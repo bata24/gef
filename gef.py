@@ -41775,9 +41775,6 @@ class KernelChecksecCommand(GenericCommand):
             for kind, value in kfs.parse_file_systems(skip_mount_path=True):
                 if kind != "entry":
                     continue
-                if value.name is None:
-                    # kfilesystems cannot print this entry, and shows only the error
-                    return False
                 found = bool(found) or (value.name == name and value.super_block is not None)
         except gdb.error:
             # kfilesystems stops with the error, and shows only the error
@@ -92916,7 +92913,7 @@ class KernelFileSystem:
         # file_system_type->fs_supers
         self.meta.append(("info", "offsetof(file_system_type, fs_supers): {:#x}".format(self.offset_fs_supers)))
 
-        # collect file_system_types who have valid fs_supers
+        # collect the file_system_types that have a valid fs_supers
         samples = []
         try:
             for fst in self.iter_file_system_types():
@@ -92931,7 +92928,7 @@ class KernelFileSystem:
         except (gdb.MemoryError, OverflowError):
             pass
         if not samples:
-            self.meta.append(("err", "Could not find file_systems who has valid fs_supers"))
+            self.meta.append(("err", "Could not find any file_system_type that has a valid fs_supers"))
             if use_debug_info:
                 self.meta.append(("err", "The debug information may not match the running kernel"))
             return None
@@ -93404,31 +93401,36 @@ class KernelFileSystem:
     def get_mount_point(self, mnt_instance):
         """Return (mount, mount point) of the mount that `mnt_instance` (an entry of super_block->s_mounts) belongs to,
         ("-", "-") if no mount of the super_block is reached from the root, or None if it cannot be resolved."""
-        if not self.kpath_ready or not is_valid_addr(mnt_instance):
+        if not self.kpath_ready:
             return None
-        mount = self.get_mount(mnt_instance)
-        # the s_mounts list head also looks like a mnt_instance, so reject what is not a mount
-        if not self.kpath.is_mount(mount):
-            return None
-        vfsmnt = mount + self.offset_mount_mnt
-        dentry = read_int_from_memory(vfsmnt + self.offset_vfsmount_mnt_root)
 
-        path_info = self.kpath.prepend_path(dentry, vfsmnt, unknown="???")
-        if path_info.status in ("cyclic", "unreadable"):
-            return None
-        filepath = path_info.path
+        ret = None
+        while is_valid_addr(mnt_instance):
+            mount = self.get_mount(mnt_instance)
+            # the s_mounts list head also looks like a mnt_instance, so reject what is not a mount
+            if not self.kpath.is_mount(mount):
+                return ret
+            vfsmnt = mount + self.offset_mount_mnt
+            dentry = read_int_from_memory(vfsmnt + self.offset_vfsmount_mnt_root)
 
-        # The reason is unclear, but this works.
-        if path_info.crossed is False and filepath == "/":
-            next_mnt_instance = self.get_next_mnt_instance(mnt_instance)
-            if next_mnt_instance:
-                ret = self.get_mount_point(next_mnt_instance)
-                if ret:
-                    return ret
-            return "-", "-"
+            path_info = self.kpath.prepend_path(dentry, vfsmnt, unknown="???")
+            if path_info.status in ("cyclic", "unreadable"):
+                return ret
+            filepath = path_info.path
 
-        mount = self.get_mount(mnt_instance)
-        return mount, filepath
+            # The root of a mount namespace and an internal mount (kern_mount) have no parent to cross, so they are
+            # named "/". Try the next mount instead. Every mount namespace adds a copy of the root (copy_mnt_ns),
+            # so this is a loop, not a recursion.
+            if path_info.crossed is False and filepath == "/":
+                ret = ("-", "-")
+                mnt_instance = self.get_next_mnt_instance(mnt_instance)
+                # NULL ends the chain of v6.18~, while it is a valid address of s390x
+                if not mnt_instance:
+                    break
+                continue
+
+            return mount, filepath
+        return ret
 
     def parse_super_block(self, fst, super_block, skip_mount_path=False):
         """Return the FsEntry of `super_block` of the file_system_type `fst`.
@@ -110407,15 +110409,20 @@ class KernelLoadCommand(GenericCommand):
             if is_arm64():
                 # VBAR is the trampoline of KPTI at EL0 (TRAMP_VALIAS + SZ_2K * slot), whose distance may be a multiple of
                 # the page size. Its EL1 entries are empty, unlike the first entry of `vectors`, which is not patched.
-                # Note that __bp_harden_el1_vectors (Spectre-BHB) has the same EL1 entries as `vectors`.
                 offset = elf.vaddr_to_offset(elf_symbols[name])
-                actual = read_memory(hint, 0x10, safe=True)
+                actual = read_memory(hint, 0x410, safe=True)
                 if offset is None or actual is None:
                     continue
                 with open(elf.filename, "rb") as fd:
                     fd.seek(elf.seek_init_offset + offset)
-                    expected = fd.read(0x10)
-                if expected != actual:
+                    expected = fd.read(0x410)
+                if expected[:0x10] != actual[:0x10]:
+                    continue
+                # VBAR is also __bp_harden_el1_vectors + SZ_2K * slot with Spectre-BHB. Its EL1 entries are the same as
+                # `vectors`, but its EL0 entries are tramp_ventry. Before the Spectre-BHB series (v5.17 and the stable
+                # backports), the alternative of KPTI patches the EL0 entries of `vectors`, so they are compared only
+                # when the vmlinux has __bp_harden_el1_vectors.
+                if elf.get_symbol_values(["__bp_harden_el1_vectors"]) and expected[0x400:] != actual[0x400:]:
                     continue
             return slide
         return None
@@ -113577,6 +113584,7 @@ class KernelOperationsCommand(GenericCommand, BufferingOutput):
             ["func_ptr", "pre_exit",                                "5.3.0",   None],
             ["func_ptr", "exit",                                    None,      None],
             ["func_ptr", "exit_batch",                              None,      None],
+            ["func_ptr", "exit_rtnl",                               "6.12.114", "6.13.0"],
             ["func_ptr", "exit_batch_rtnl",                         "5.4.290", "5.5.0"],
             ["func_ptr", "exit_batch_rtnl",                         "5.10.234", "5.11.0"],
             ["func_ptr", "exit_batch_rtnl",                         "5.15.177", "5.16.0"],
@@ -113816,21 +113824,37 @@ class KernelOperationsCommand(GenericCommand, BufferingOutput):
             ["func_ptr", "dev_config",                              None,      None],
             ["func_ptr", "freeze",                                  None,      None],
             ["func_ptr", "thaw",                                    None,      None],
-            ["func_ptr", "prereset",                                None,      "6.17.0"],
-            ["func_ptr", "softreset",                               None,      "6.17.0"],
-            ["func_ptr", "hardreset",                               None,      "6.17.0"],
-            ["func_ptr", "postreset",                               None,      "6.17.0"],
+            ["func_ptr", "prereset",                                None,      "6.12.118"],
+            ["func_ptr", "prereset",                                "6.13.0",  "6.17.0"],
+            ["func_ptr", "softreset",                               None,      "6.12.118"],
+            ["func_ptr", "softreset",                               "6.13.0",  "6.17.0"],
+            ["func_ptr", "hardreset",                               None,      "6.12.118"],
+            ["func_ptr", "hardreset",                               "6.13.0",  "6.17.0"],
+            ["func_ptr", "postreset",                               None,      "6.12.118"],
+            ["func_ptr", "postreset",                               "6.13.0",  "6.17.0"],
+            ["func_ptr", "reset.prereset",                          "6.12.118", "6.13.0"],
             ["func_ptr", "reset.prereset",                          "6.17.0",  None],
+            ["func_ptr", "reset.softreset",                         "6.12.118", "6.13.0"],
             ["func_ptr", "reset.softreset",                         "6.17.0",  None],
+            ["func_ptr", "reset.hardreset",                         "6.12.118", "6.13.0"],
             ["func_ptr", "reset.hardreset",                         "6.17.0",  None],
+            ["func_ptr", "reset.postreset",                         "6.12.118", "6.13.0"],
             ["func_ptr", "reset.postreset",                         "6.17.0",  None],
-            ["func_ptr", "pmp_prereset",                            None,      "6.17.0"],
-            ["func_ptr", "pmp_softreset",                           None,      "6.17.0"],
-            ["func_ptr", "pmp_hardreset",                           None,      "6.17.0"],
-            ["func_ptr", "pmp_postreset",                           None,      "6.17.0"],
+            ["func_ptr", "pmp_prereset",                            None,      "6.12.118"],
+            ["func_ptr", "pmp_prereset",                            "6.13.0",  "6.17.0"],
+            ["func_ptr", "pmp_softreset",                           None,      "6.12.118"],
+            ["func_ptr", "pmp_softreset",                           "6.13.0",  "6.17.0"],
+            ["func_ptr", "pmp_hardreset",                           None,      "6.12.118"],
+            ["func_ptr", "pmp_hardreset",                           "6.13.0",  "6.17.0"],
+            ["func_ptr", "pmp_postreset",                           None,      "6.12.118"],
+            ["func_ptr", "pmp_postreset",                           "6.13.0",  "6.17.0"],
+            ["func_ptr", "pmp_reset.prereset",                      "6.12.118", "6.13.0"],
             ["func_ptr", "pmp_reset.prereset",                      "6.17.0",  None],
+            ["func_ptr", "pmp_reset.softreset",                     "6.12.118", "6.13.0"],
             ["func_ptr", "pmp_reset.softreset",                     "6.17.0",  None],
+            ["func_ptr", "pmp_reset.hardreset",                     "6.12.118", "6.13.0"],
             ["func_ptr", "pmp_reset.hardreset",                     "6.17.0",  None],
+            ["func_ptr", "pmp_reset.postreset",                     "6.12.118", "6.13.0"],
             ["func_ptr", "pmp_reset.postreset",                     "6.17.0",  None],
             ["func_ptr", "error_handler",                           None,      None],
             ["func_ptr", "lost_interrupt",                          None,      None],
@@ -113924,14 +113948,18 @@ class KernelOperationsCommand(GenericCommand, BufferingOutput):
             ["func_ptr", "get_name",                                None,      None],
             ["func_ptr", "get_parent",                              None,      None],
             ["func_ptr", "commit_metadata",                         None,      None],
-            ["func_ptr", "get_uuid",                                "4.0.0",   "7.2.0"],
-            ["func_ptr", "map_blocks",                              "4.0.0",   "7.2.0"],
-            ["func_ptr", "commit_blocks",                           "4.0.0",   "7.2.0"],
+            ["func_ptr", "get_uuid",                                "4.0.0",   "6.18.64"],
+            ["func_ptr", "get_uuid",                                "6.19.0",  "7.2.0"],
+            ["func_ptr", "map_blocks",                              "4.0.0",   "6.18.64"],
+            ["func_ptr", "map_blocks",                              "6.19.0",  "7.2.0"],
+            ["func_ptr", "commit_blocks",                           "4.0.0",   "6.18.64"],
+            ["func_ptr", "commit_blocks",                           "6.19.0",  "7.2.0"],
             ["func_ptr", "fetch_iversion",                          "5.10.220", "5.11.0"],
             ["func_ptr", "fetch_iversion",                          "5.12.0",  "6.3.0"],
             ["func_ptr", "permission",                              "6.14.0",  None],
             ["func_ptr", "open",                                    "6.14.0",  None],
             ["ulong",    "flags",                                   "5.10.220", None],
+            ["ptr",      "block_ops (CONFIG_EXPORTFS_BLOCK_OPS=y)", "6.18.64",  "6.19.0"],
             ["ptr",      "block_ops (CONFIG_EXPORTFS_BLOCK_OPS=y)", "7.2.0",    None],
         ]
         members["export_operations"] = adapt_to_kernel_version(export_operations)
@@ -114053,6 +114081,7 @@ class KernelOperationsCommand(GenericCommand, BufferingOutput):
             ["func_ptr", "ndo_select_queue",                                    None,      None],
             ["func_ptr", "ndo_change_rx_flags",                                 None,      None],
             ["func_ptr", "ndo_set_rx_mode",                                     None,      None],
+            ["func_ptr", "ndo_set_rx_mode_async",                               "6.18.65", "6.19.0"],
             ["func_ptr", "ndo_set_rx_mode_async",                               "7.1.0",   None],
             ["func_ptr", "ndo_work",                                            "7.2.0",   None],
             ["func_ptr", "ndo_set_multicast_list",                              None,      "3.2.0"],
@@ -114089,7 +114118,7 @@ class KernelOperationsCommand(GenericCommand, BufferingOutput):
             ["func_ptr", "ndo_get_vf_stats",                                    "4.2.0",   None],
             ["func_ptr", "ndo_set_vf_port",                                     None,      None],
             ["func_ptr", "ndo_get_vf_port",                                     None,      None],
-            ["func_ptr", "ndo_set_vf_rss_query_en",                             "3.18.21", "3.19.0"],
+            ["func_ptr", "ndo_set_vf_rss_query_en",                             "3.18.23", "3.19.0"],
             ["func_ptr", "ndo_get_vf_guid",                                     "5.5.0",   None],
             ["func_ptr", "ndo_set_vf_guid",                                     "4.6.0",   None],
             ["func_ptr", "ndo_set_vf_rss_query_en",                             "4.1.0",   None],
@@ -114325,16 +114354,28 @@ class KernelOperationsCommand(GenericCommand, BufferingOutput):
         return members
 
     def get_layout(self, name, members):
-        struct_type = GefUtil.cached_lookup_type("struct " + name)
-        if struct_type is not None and GefUtil.type_size(struct_type):
+
+        def expand_fields(struct_type, prefix, base):
+            # a struct or union member is expanded to the names of the static table (e.g., `list.next`)
             layout = []
             for field in struct_type.fields():
+                typ = field.type.strip_typedefs()
+                if typ.code in (gdb.TYPE_CODE_STRUCT, gdb.TYPE_CODE_UNION):
+                    # the members of an anonymous struct or union have no prefix
+                    if field.name is None:
+                        child_prefix = prefix
+                    else:
+                        child_prefix = prefix + field.name + "."
+                    child_layout = expand_fields(typ, child_prefix, base + field.bitpos // 8)
+                    if child_layout is None:
+                        return None
+                    layout.extend(child_layout)
+                    continue
                 offset = GefUtil.member_offset(struct_type, field.name)
                 size = GefUtil.type_size(field.type)
                 if offset is None or size not in (1, 2, 4, 8):
-                    err("Unsupported member: {:s}.{:s}".format(name, field.name or "<anonymous>"))
+                    err("Unsupported member: {:s}.{:s}{:s}".format(name, prefix, field.name or "<anonymous>"))
                     return None
-                typ = field.type.strip_typedefs()
                 type_name = str(typ)
                 if typ.code == gdb.TYPE_CODE_PTR:
                     target = typ.target().strip_typedefs()
@@ -114344,8 +114385,12 @@ class KernelOperationsCommand(GenericCommand, BufferingOutput):
                         type_name = "char*"
                     else:
                         type_name = "ptr"
-                layout.append((type_name, field.name, offset, size))
+                layout.append((type_name, prefix + field.name, base + offset, size))
             return layout
+
+        struct_type = GefUtil.cached_lookup_type("struct " + name)
+        if struct_type is not None and GefUtil.type_size(struct_type):
+            return expand_fields(struct_type, "", 0)
 
         configs = Kernel.config().get_configs()
         if configs and any(configs.get(key) == "y" for key in ("CONFIG_RANDSTRUCT", "CONFIG_GCC_PLUGIN_RANDSTRUCT")):
@@ -114379,6 +114424,11 @@ class KernelOperationsCommand(GenericCommand, BufferingOutput):
     ))
     @Decorator.only_if_in_kernel_or_kpti_disabled
     def do_invoke(self, args):
+        # struct smp_operations is only in arch/arm
+        if args.name == "smp_operations" and not is_arm32():
+            err("smp_operations exists only on ARM32")
+            return
+
         # parse version
         if args.version:
             r = re.search(r"(\d)\.(\d+)(?:\.(\d+))?", args.version)
@@ -114443,7 +114493,12 @@ class KernelOperationsCommand(GenericCommand, BufferingOutput):
             width = AddressUtil.get_format_address_width()
             for idx, ((type_name, name), address) in enumerate(zip(members, addrs)):
                 if type_name == "char*" and address:
-                    sym = " {!r}".format(read_cstring_from_memory(address))
+                    # None if it is unreadable or not printable
+                    sym = read_cstring_from_memory(address)
+                    if sym is not None:
+                        sym = " {!r}".format(sym)
+                    else:
+                        sym = ""
                 elif type_name in ("func_ptr", "ptr"):
                     sym = Symbol.format(address)
                     if sym:
@@ -114711,16 +114766,18 @@ class KernelFileSystemsCommand(GenericCommand, BufferingOutput):
             if kind == "warn":
                 self.quiet_warn(value)
                 continue
+            # the name in a module may be unreadable (e.g., PPC32)
+            name = value.name or "???"
             if value.super_block is None:
                 self.out.append("{:#018x} {:12s} {:18s} {:20s} {:6s} {:6s} {:18s} {:18s} {:s}".format(
-                    value.fst, value.name, "-", "-", "-", "-", "-", "-", "-",
+                    value.fst, name, "-", "-", "-", "-", "-", "-", "-",
                 ))
                 continue
             parsed_mount = value.parsed_mount
             if isinstance(parsed_mount, int):
                 parsed_mount = "{:#018x}".format(parsed_mount)
             self.out.append("{:#018x} {:12s} {:#018x} {:20s} {:<6d} {:<6d} {:#018x} {:18s} {:s}".format(
-                value.fst, value.name, value.super_block, value.devname, value.major, value.minor,
+                value.fst, name, value.super_block, value.devname, value.major, value.minor,
                 value.mount, parsed_mount, value.mount_point,
             ))
         return
@@ -117394,26 +117451,26 @@ class KernelTimerCommand(GenericCommand, BufferingOutput):
         "| ...                |    | entry       |    | entry       |",
         "| vectors[0]         |--->|   next      |--->|   next      |--->...",
         "| ...                |    |   pprev     |    |   pprev     |",
-        "| vectors[512or576]  |    | expires     |    | expires     |",
+        "| vectors[511or575]  |    | expires     |    | expires     |",
         "| ...                |    | function    |    | function    |",
         "+-timer_bases[1]-----+    | ...         |    | ...         |",
         "| ...                |    +-------------+    +-------------+",
         "| vectors[0]         |",
         "| ...                |",
-        "| vectors[512or576]  |",
+        "| vectors[511or575]  |",
         "| ...                |",
         "+-timer_bases[2]-----+ <-- v6.10~",
         "| ...                |",
         "+--------------------+",
         "",
-        "Before v4.8, each cpu has one `tvec_base` (pointed by `tvec_bases` before v4.2) with 512 buckets",
-        "(tv1 to tv5). They are `struct list_head` before v4.2, and `struct hlist_head` after.",
+        "Before v4.8, each cpu has one `tvec_base` (pointed to by `tvec_bases` before v4.2) with 512 buckets",
+        "(tv1 to tv5; 128 if CONFIG_BASE_SMALL=y). They are `struct list_head` before v4.2, and `struct hlist_head` after.",
         "",
         "Simplified hrtimer structure (per-cpu):",
         "",
-        "+-hrtimer_cpu_bases--+",
+        "+-hrtimer_bases------+",
         "| ...                |",
-        "| clock_bases[0]     |   +--->+-hrtimer-------+",
+        "| clock_base[0]      |   +--->+-hrtimer-------+",
         "|   ...              |   |    | node          |",
         "|   clockid          |   |    |   node        |",
         "|   ...              |   |    |     color     |",
@@ -117424,11 +117481,11 @@ class KernelTimerCommand(GenericCommand, BufferingOutput):
         "|   get_time(~v6.17) |        |   expires     |",
         "|   ...              |        | ...           |",
         "| ...                |        | function      |",
-        "| clock_bases[8]     |        | ...           |",
+        "| clock_base[7]      |        | ...           |",
         "|   ...              |        +---------------+",
         "+--------------------+",
         "",
-        "- Classic timers are sorted by `time_to_expired`, the signed difference from `jiffies` in unsigned long.",
+        "- Classic timers are sorted by `time_to_expire`, the signed difference from `jiffies` in unsigned long.",
         "- hrtimers are sorted by `expires`, since they are listed in the order of the rbtree.",
         "- The member offsets come from the debug information (vmlinux or `ktypes-load`) when available.",
         "  They are verified by `timer_base.cpu` and `hrtimer_clock_base.cpu_base` and `index`.",
@@ -117485,6 +117542,11 @@ class KernelTimerCommand(GenericCommand, BufferingOutput):
         for timer in self.ktimer.collect_classic_timers():
             timers.setdefault((timer["cpu"], timer["base"]), []).append(timer)
 
+        # kernel addresses are full width even while stopping in the user space (e.g., KPTI is disabled)
+        width = current_arch.ptrsize * 2 + 2
+        # time_to_expire may be negative, and is as wide as that of the hrtimers
+        tte_width = max(width + len("- tick"), len("? (too hard to calc)"))
+
         # the same bases as collect_classic_timers(), which already recorded the unreadable ones
         for cpu, n, base in self.ktimer.classic_bases:
             if n is None:
@@ -117494,20 +117556,30 @@ class KernelTimerCommand(GenericCommand, BufferingOutput):
 
             # print legend
             if not self.args.quiet:
-                fmt = "{:18s}  {:18s}  {:23s}  {:18s} {:s}"
-                legend = ["timer_list", "expires", "time_to_expired", "function", "symbol"]
-                self.out.append(GefUtil.make_legend(fmt.format(*legend)))
+                fmt = "{:{w}s}  {:{w}s}  {:{tw}s}  {:{w}s} {:s}"
+                legend = ["timer_list", "expires", "time_to_expire", "function", "symbol"]
+                self.out.append(GefUtil.make_legend(fmt.format(*legend, w=width, tw=tte_width)))
 
             entries = timers.get((cpu, n), [])
             for timer in sorted(entries, key=lambda x: self.ktimer.time_to_expire(x["expires"], jiffies)):
                 tte = self.ktimer.time_to_expire(timer["expires"], jiffies)
-                self.out.append("{:#018x}  {:#018x}  {:#018x} tick  {:s}".format(
-                    timer["timer"], timer["expires"], tte,
+                # zero-pad the absolute value, then add the sign of an expired timer
+                if tte < 0:
+                    tte_str = "-{:#0{w}x} tick".format(-tte, w=width)
+                else:
+                    tte_str = "{:#0{w}x} tick".format(tte, w=width)
+                self.out.append("{:#0{w}x}  {:#0{w}x}  {:{tw}s}  {:s}".format(
+                    timer["timer"], timer["expires"], tte_str,
                     Symbol.format(timer["function"], missing="NO_SYMBOL", show_address=True, nocolor=True),
+                    w=width, tw=tte_width,
                 ).rstrip())
         return
 
     def dump_hrtimer(self):
+        # kernel addresses are full width even while stopping in the user space (e.g., KPTI is disabled)
+        width = current_arch.ptrsize * 2 + 2
+        # time_to_expire is as wide as that of the classic timers
+        tte_width = max(width + len("- tick"), len("? (too hard to calc)"))
         for clock_base in self.ktimer.iter_hrtimer_clock_bases():
             cpu, n, htb = clock_base["cpu"], clock_base["index"], clock_base["address"]
             if clock_base["get_time"] is None: # v6.18 or later
@@ -117521,16 +117593,17 @@ class KernelTimerCommand(GenericCommand, BufferingOutput):
                     Symbol.format(clock_base["get_time"], missing="NO_SYMBOL", show_address=True, nocolor=True),
                 )).rstrip())
 
-            # print legend
+            # print legend (expires is ktime_t, which is 64 bits also on 32-bit)
             if not self.args.quiet:
-                fmt = "{:18s}  {:18s}  {:23s}  {:18s} {:s}"
-                legend = ["hrtimer", "expires", "time_to_expired", "function", "symbol"]
-                self.out.append(GefUtil.make_legend(fmt.format(*legend)))
+                fmt = "{:{w}s}  {:18s}  {:{tw}s}  {:{w}s} {:s}"
+                legend = ["hrtimer", "expires", "time_to_expire", "function", "symbol"]
+                self.out.append(GefUtil.make_legend(fmt.format(*legend, w=width, tw=tte_width)))
 
             for timer in self.ktimer.read_hrtimers(clock_base):
-                self.out.append("{:#018x}  {:#018x}  {:23s}  {:s}".format(
+                self.out.append("{:#0{w}x}  {:#018x}  {:{tw}s}  {:s}".format(
                     timer["hrtimer"], timer["expires"], "? (too hard to calc)",
                     Symbol.format(timer["function"], missing="NO_SYMBOL", show_address=True, nocolor=True),
+                    w=width, tw=tte_width,
                 ).rstrip())
         return
 
@@ -117608,6 +117681,9 @@ class KernelWorkqueue:
         if not address or not is_valid_addr(address):
             return False
         if self.text.in_kernel_text(address):
+            # a Thumb function (CONFIG_THUMB2_KERNEL=y) has bit 0, which kallsyms drops like `nm`
+            if is_arm32():
+                address &= ~1
             # a work function is a function entry, not an address in the middle of one
             return not self.kallsyms_text or address in self.kallsyms_text
         # the type of kallsyms alone is not enough (e.g., `workqueues` is `t` in some v6.14+ builds)
@@ -117643,7 +117719,8 @@ class KernelWorkqueue:
 
         offset = GefUtil.offsetof("struct workqueue_struct", "name")
         if offset is not None:
-            self.name_is_pointer = False
+            # `const char *name` before v3.3, and `char name[]` after
+            self.name_is_pointer = GefUtil.member_type_code("struct workqueue_struct", "name") == gdb.TYPE_CODE_PTR
             return offset
 
         byteorder = Endian.endian_str()
@@ -117740,22 +117817,37 @@ class KernelWorkqueue:
             return read_int32_from_memory(pool + self.offset_pool_cpu, signed=True, safe=True)
 
         # a per-cpu pool is in the per-cpu area of its cpu; an unbound one is not
-        resolved = Kernel.per_cpu().resolve(pool)
-        if resolved is not None and Kernel.per_cpu().is_smp:
+        percpu = Kernel.per_cpu()
+        resolved = percpu.resolve(pool)
+        if resolved is not None and percpu.is_smp:
             return resolved[0]
+        # the per-cpu pools are in a static per-cpu variable (`cpu_worker_pools`, `global_cwq` before v3.9),
+        # so a pool outside the units is unbound
+        if percpu.is_smp and percpu.unit_ranges():
+            return -1
 
         end = worklist - pool
         if self.kversion < "3.9":
             return self.pool_cpu_hints.get(pool)
 
-        # v3.9 has cpu, id and flags before worklist; v3.10 adds node after cpu
+        # v3.9 has cpu, id and flags before worklist; v3.10 adds node after cpu.
+        # Between flags and worklist (aligned to the pointer size), `unsigned long watchdog_ts` (v4.5~),
+        # `bool cpu_stall` (v6.4~) and `int nr_running` (v5.17~) may follow.
         if self.kversion < "3.10":
             field_count = 3
         else:
             field_count = 4
         ptrsize = current_arch.ptrsize
-        for offset in range(0, end, 4):
-            tail = end - offset - field_count * 4
+        # cpu follows `lock`, which is empty only on UP without CONFIG_DEBUG_SPINLOCK, 4 bytes of arch_spinlock_t,
+        # or aligned to the pointer size with the debug members (owner, dep_map). An unlocked lock reads as cpu 0,
+        # and the other offsets would read the middle of the lock (e.g., the upper half of dep_map.name).
+        if percpu.is_up:
+            offsets = [0, 4]
+        else:
+            offsets = [4]
+        offsets.extend(range(8, end, ptrsize))
+        for offset in offsets:
+            tail = end - align(offset + field_count * 4, ptrsize)
             if tail not in (0, ptrsize, align(ptrsize + 4, ptrsize), align(ptrsize + 8, ptrsize)):
                 continue
             try:
@@ -117864,6 +117956,13 @@ class KernelWorkqueue:
             worklist = self.find_worklist(pool)
             if worklist is not None:
                 cpu = self.find_pool_cpu(pool, worklist)
+        # A running work may be queued again (e.g., by itself). `__queue_work` puts it on the pool that runs it,
+        # so it is both in `worker.current_work` and in a worklist (or a timer). Keep both states.
+        if work in records:
+            if state == "running":
+                state = "running+" + records[work]["state"]
+            else:
+                state = records[work]["state"] + "+" + state
         records[work] = {
             **parsed,
             "state": state,
@@ -118078,25 +118177,20 @@ class KernelWorkqueue:
                 state = "pending"
             else:
                 state = "idle"
-            limit = min(end, work + 0x300)
-            for function_address in range(work + self.offset_work_func + current_arch.ptrsize, limit, current_arch.ptrsize):
-                function = read_int_from_memory(function_address, safe=True)
-                if function is None:
-                    break
-                if function not in self.delayed_timer_functions:
-                    continue
-                candidate_timer = function_address - self.offset_timer_func
-                if candidate_timer <= work:
-                    continue
+            # The timer of a delayed_work follows its work_struct. Do not search after it, where the timer of the next
+            # delayed_work may be. CONFIG_LOCKDEP puts lockdep_map between them, which needs the debug information.
+            if self.offset_delayed_timer is not None:
+                candidate_timer = work + self.offset_delayed_timer
+            else:
+                candidate_timer = work + self.offset_work_func + current_arch.ptrsize
+            function = read_int_from_memory(candidate_timer + self.offset_timer_func, safe=True)
+            if function in self.delayed_timer_functions:
+                expires = read_int_from_memory(candidate_timer + self.offset_timer_expires, safe=True)
+            if expires is not None:
                 timer = candidate_timer
-                expires = read_int_from_memory(timer + self.offset_timer_expires, safe=True)
-                if expires is None:
-                    timer = None
-                    continue
                 owner = self.find_delayed_owner(work, timer) or owner
                 if pending and read_int_from_memory(timer + self.offset_timer_pending, safe=True):
                     state = "delayed"
-                break
             self.append_record(records, work, state, owner, None, timer, expires)
         return
 
@@ -118216,6 +118310,9 @@ class KernelWorkqueue:
                     value = "-"
                 self.meta.append(("info", "{:s}: {:s} ({:s})".format(label, value, source)))
         self.delayed_timer_functions = set(Ksym.get_addrs("delayed_work_timer_fn") or [])
+        # timer_list.function of a Thumb function (CONFIG_THUMB2_KERNEL=y) has bit 0, which kallsyms drops like `nm`
+        if is_arm32():
+            self.delayed_timer_functions |= {address | 1 for address in self.delayed_timer_functions}
 
         self.workqueues_by_address = {}
         self.units = []
@@ -118224,6 +118321,8 @@ class KernelWorkqueue:
         self.offset_wq_name = None
         self.name_is_pointer = False
         if self.workqueues is None:
+            # resolve it again the next time (e.g., `system_wq` is still NULL in the early boot)
+            Cache.clear_cache_for(self.resolve_layout)
             self.meta.append(("err", "workqueues: Not found"))
             return None
         self.meta.append(("info", "workqueues: {:#x}".format(self.workqueues)))
@@ -118335,7 +118434,8 @@ class KernelWorkqueueCommand(GenericCommand, BufferingOutput):
         "- `--object` scans `[object, object+size)` for initialized `work_struct`s, including unqueued `idle` work.",
         "  `delayed_work` is recognized by its `delayed_work_timer_fn` timer when available.",
         "  It does not need the workqueue list, though `queue` is then unknown.",
-        "- The running work is found from `worker_pool.busy_hash` (`global_cwq` before v3.6).",
+        "- The running work is found from `worker_pool.busy_hash` (`global_cwq` before v3.9).",
+        "  A running work that is queued again shows both states (e.g., `running+pending`).",
         "- `delayed` needs the `ktimer` layout; other states are listed without it.",
         "- The member offsets come from the debug information (vmlinux or `ktypes-load`) when available.",
     ])
@@ -118345,15 +118445,17 @@ class KernelWorkqueueCommand(GenericCommand, BufferingOutput):
         width = current_arch.ptrsize * 2 + 2
         work_width = max(width, len("work_struct"))
         queue_width = max([24] + [len(record["owner"]["name"]) for record in records.values() if record["owner"] is not None])
-        fmt = "{:<{ww}s}  {:<10s}  {:<5s}  {:<{qw}s}  {:<{w}s}  {:<{w}s}  "
+        state_width = max([10] + [len(record["state"]) for record in records.values()])
+        offset_width = max(12, len("object+{:#x}".format(self.args.size)))
+        fmt = "{:<{ww}s}  {:<{sw}s}  {:<5s}  {:<{qw}s}  {:<{w}s}  {:<{w}s}  "
         legend = ["work_struct", "state", "cpu", "queue", "timer", "expires"]
         if object_address is not None:
-            fmt += "{:<12s}  "
+            fmt += "{:<{ow}s}  "
             legend.append("offset")
         if not self.args.quiet:
             header = fmt + "{:<{w}s} {:s}"
             self.out.append(GefUtil.make_legend(header.format(
-                *legend, "function", "symbol", w=width, ww=work_width, qw=queue_width,
+                *legend, "function", "symbol", w=width, ww=work_width, sw=state_width, qw=queue_width, ow=offset_width,
             )))
 
         state_order = {"running": 0, "pending": 1, "inactive": 2, "delayed": 3, "idle": 4}
@@ -118362,7 +118464,7 @@ class KernelWorkqueueCommand(GenericCommand, BufferingOutput):
                 cpu = 0x1_0000
             else:
                 cpu = item["cpu"]
-            return state_order.get(item["state"], 9), cpu, item["work"]
+            return state_order.get(item["state"].split("+")[0], 9), cpu, item["work"]
 
         for record in sorted(records.values(), key=sort_key):
             owner = record["owner"]
@@ -118382,7 +118484,7 @@ class KernelWorkqueueCommand(GenericCommand, BufferingOutput):
                     cells.append("{:#0{w}x}".format(record[name], w=width))
             if object_address is not None:
                 cells.append("object+{:#x}".format(record["work"] - object_address))
-            line = fmt.format(*cells, w=width, ww=work_width, qw=queue_width)
+            line = fmt.format(*cells, w=width, ww=work_width, sw=state_width, qw=queue_width, ow=offset_width)
             line += Symbol.format(
                 record["function"], missing="NO_SYMBOL", ksym="prefer", show_address=True, nocolor=True,
             )
