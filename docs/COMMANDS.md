@@ -769,6 +769,7 @@ timeout 0.5 exec-until call  # abort the command after 0.5 seconds
 If the command finishes earlier, nothing happens.
 While the inferior is running, it is stopped by `interrupt`; otherwise, KeyboardInterrupt is raised.
 Only when qemu-user or pin, SIGTRAP is sent instead of `interrupt`, as with `continue-for-qemu-user`.
+A command that resumes the inferior again (e.g., user-defined `c; c`) is interrupted at each resume.
 ```
 
 ## `up`
@@ -866,11 +867,11 @@ exec-until all-branch                           # execute until call/jmp/ret ins
 exec-until indirect-branch                      # execute until indirect branch instruction (x64/x86 only)
 exec-until memaccess                            # execute until memory access instruction
 exec-until keyword "call +r[ab]x"               # execute until specified keyword (regex)
-exec-until cond "$rax==0xdead && $rbx==0xcafe"  # execute until specified condition is filled
+exec-until cond "$rax==0xdead && $rbx==0xcafe"  # execute until the specified condition is met
 exec-until user-code                            # execute until user code
 exec-until libc-code                            # execute until libc code
 exec-until secure-world                         # execute until secure world (ARM/ARM64 only)
-exec-until region-change                        # execute until different region (e.g., binary itself -> libc)
+exec-until region-change                        # execute until a different region (e.g., binary itself -> libc)
 ```
 
 ## `exec-until all-branch`
@@ -888,11 +889,11 @@ options:
   -h, --help            show this help message and exit
   -I, --print-insn      print each instruction during execution.
   -n, --use-ni          use `ni` instead of `si`.
-  -N, --skip-lib        use `ni` instead of `si` if instruction is `call xxx@plt`.
+  -N, --skip-lib        use `ni` instead of `si` for a call to a library (e.g., `call xxx@plt`).
   -e, --exclude EXCLUDE
-                        the address to exclude from breakpoints.
+                        the address of the target instruction to ignore.
   -t, --only-taken      break only if jump will be taken.
-  -T, --only-not-taken  break only if jump will be not taken.
+  -T, --only-not-taken  break only if jump will not be taken.
 ```
 
 ## `exec-until call`
@@ -910,14 +911,14 @@ options:
   -h, --help            show this help message and exit
   -I, --print-insn      print each instruction during execution.
   -n, --use-ni          use `ni` instead of `si`.
-  -N, --skip-lib        use `ni` instead of `si` if instruction is `call xxx@plt`.
+  -N, --skip-lib        use `ni` instead of `si` for a call to a library (e.g., `call xxx@plt`).
   -e, --exclude EXCLUDE
-                        the address to exclude from breakpoints.
+                        the address of the target instruction to ignore.
 ```
 
 ## `exec-until cond`
 
-Execute until specified condition is filled.
+Execute until the specified condition is met.
 
 - Alias: `next-cond`
 
@@ -933,15 +934,15 @@ options:
   -h, --help            show this help message and exit
   -I, --print-insn      print each instruction during execution.
   -n, --use-ni          use `ni` instead of `si`.
-  -N, --skip-lib        use `ni` instead of `si` if instruction is `call xxx@plt`.
+  -N, --skip-lib        use `ni` instead of `si` for a call to a library (e.g., `call xxx@plt`).
   -e, --exclude EXCLUDE
-                        the address to exclude from breakpoints.
+                        the address of the target instruction to ignore.
 ```
 
 ### Examples
 
 ```gdb
-exec-until cond "$rax==0xdead && $rbx==0xcafe"  # execute until specified condition is filled
+exec-until cond "$rax==0xdead && $rbx==0xcafe"  # execute until the specified condition is met
 exec-until cond "*(int*)$rbx==0x12"             # memory access is supported
 exec-until cond "$ALL_REG==0x34"                # compare with all regs. e.g., `($rax==0x34||$rbx==0x34||...)`
 ```
@@ -961,11 +962,11 @@ options:
   -h, --help            show this help message and exit
   -I, --print-insn      print each instruction during execution.
   -n, --use-ni          use `ni` instead of `si`.
-  -N, --skip-lib        use `ni` instead of `si` if instruction is `call xxx@plt`.
+  -N, --skip-lib        use `ni` instead of `si` for a call to a library (e.g., `call xxx@plt`).
   -e, --exclude EXCLUDE
-                        the address to exclude from breakpoints.
+                        the address of the target instruction to ignore.
   -t, --only-taken      break only if jump will be taken.
-  -T, --only-not-taken  break only if jump will be not taken.
+  -T, --only-not-taken  break only if jump will not be taken.
 ```
 
 ## `exec-until jmp`
@@ -983,16 +984,16 @@ options:
   -h, --help            show this help message and exit
   -I, --print-insn      print each instruction during execution.
   -n, --use-ni          use `ni` instead of `si`.
-  -N, --skip-lib        use `ni` instead of `si` if instruction is `call xxx@plt`.
+  -N, --skip-lib        use `ni` instead of `si` for a call to a library (e.g., `call xxx@plt`).
   -e, --exclude EXCLUDE
-                        the address to exclude from breakpoints.
+                        the address of the target instruction to ignore.
   -t, --only-taken      break only if jump will be taken.
-  -T, --only-not-taken  break only if jump will be not taken.
+  -T, --only-not-taken  break only if jump will not be taken.
 ```
 
 ## `exec-until keyword`
 
-Execute until specified keyword instruction.
+Execute until an instruction matching the specified regex.
 
 - Alias: `next-keyword`
 
@@ -1008,9 +1009,9 @@ options:
   -h, --help            show this help message and exit
   -I, --print-insn      print each instruction during execution.
   -n, --use-ni          use `ni` instead of `si`.
-  -N, --skip-lib        use `ni` instead of `si` if instruction is `call xxx@plt`.
+  -N, --skip-lib        use `ni` instead of `si` for a call to a library (e.g., `call xxx@plt`).
   -e, --exclude EXCLUDE
-                        the address to exclude from breakpoints.
+                        the address of the target instruction to ignore.
 ```
 
 ### Examples
@@ -1018,7 +1019,14 @@ options:
 ```gdb
 exec-until keyword "call +r[ab]x"                         # execute until specified keyword
 exec-until keyword "(push|pop) +(r[a-d]x|r[ds]i|r[sb]p)"  # another example
-exec-until keyword "mov +rax, QWORD PTR \\["              # another example (need double escape)
+exec-until keyword "mov +rax, QWORD PTR \\["              # another example (needs double escaping)
+```
+
+### Notes
+
+```text
+KEYWORD is searched in `MNEMONIC OPERAND, OPERAND, ...` (e.g., `mov rax, QWORD PTR [rbp-0x8]`).
+It does not include the address and the symbol of the instruction.
 ```
 
 ## `exec-until libc-code`
@@ -1036,9 +1044,9 @@ options:
   -h, --help            show this help message and exit
   -I, --print-insn      print each instruction during execution.
   -n, --use-ni          use `ni` instead of `si`.
-  -N, --skip-lib        use `ni` instead of `si` if instruction is `call xxx@plt`.
+  -N, --skip-lib        use `ni` instead of `si` for a call to a library (e.g., `call xxx@plt`).
   -e, --exclude EXCLUDE
-                        the address to exclude from breakpoints.
+                        the address of the target instruction to ignore.
 ```
 
 ## `exec-until memaccess`
@@ -1056,9 +1064,9 @@ options:
   -h, --help            show this help message and exit
   -I, --print-insn      print each instruction during execution.
   -n, --use-ni          use `ni` instead of `si`.
-  -N, --skip-lib        use `ni` instead of `si` if instruction is `call xxx@plt`.
+  -N, --skip-lib        use `ni` instead of `si` for a call to a library (e.g., `call xxx@plt`).
   -e, --exclude EXCLUDE
-                        the address to exclude from breakpoints.
+                        the address of the target instruction to ignore.
 ```
 
 ### Notes
@@ -1071,7 +1079,7 @@ Address computations (e.g., lea on x86) and register-indirect branches are exclu
 
 ## `exec-until region-change`
 
-Execute until different region.
+Execute until a different region.
 
 - Alias: `next-region-change`
 
@@ -1085,7 +1093,7 @@ options:
   -I, --print-insn      print each instruction during execution.
   -n, --use-ni          use `ni` instead of `si`.
   -e, --exclude EXCLUDE
-                        the address to exclude from breakpoints.
+                        the address of the target instruction to ignore.
 ```
 
 ## `exec-until ret`
@@ -1103,9 +1111,9 @@ options:
   -h, --help            show this help message and exit
   -I, --print-insn      print each instruction during execution.
   -n, --use-ni          use `ni` instead of `si`.
-  -N, --skip-lib        use `ni` instead of `si` if instruction is `call xxx@plt`.
+  -N, --skip-lib        use `ni` instead of `si` for a call to a library (e.g., `call xxx@plt`).
   -e, --exclude EXCLUDE
-                        the address to exclude from breakpoints.
+                        the address of the target instruction to ignore.
 ```
 
 ## `exec-until secure-world`
@@ -1124,7 +1132,7 @@ options:
   -I, --print-insn      print each instruction during execution.
   -n, --use-ni          use `ni` instead of `si`.
   -e, --exclude EXCLUDE
-                        the address to exclude from breakpoints.
+                        the address of the target instruction to ignore.
 ```
 
 ## `exec-until syscall`
@@ -1142,11 +1150,11 @@ options:
   -h, --help            show this help message and exit
   -I, --print-insn      print each instruction during execution.
   -n, --use-ni          use `ni` instead of `si`.
-  -N, --skip-lib        use `ni` instead of `si` if instruction is `call xxx@plt`.
+  -N, --skip-lib        use `ni` instead of `si` for a call to a library (e.g., `call xxx@plt`).
   -f, --filter FILTER   filter by specified syscall.
   -i, --ignore IGNORE   ignore specified syscall.
   -e, --exclude EXCLUDE
-                        the address to exclude from breakpoints.
+                        the address of the target instruction to ignore.
 ```
 
 ## `exec-until user-code`
@@ -1164,9 +1172,9 @@ options:
   -h, --help            show this help message and exit
   -I, --print-insn      print each instruction during execution.
   -n, --use-ni          use `ni` instead of `si`.
-  -N, --skip-lib        use `ni` instead of `si` if instruction is `call xxx@plt`.
+  -N, --skip-lib        use `ni` instead of `si` for a call to a library (e.g., `call xxx@plt`).
   -e, --exclude EXCLUDE
-                        the address to exclude from breakpoints.
+                        the address of the target instruction to ignore.
 ```
 
 ## `interrupt-after`
@@ -1470,7 +1478,7 @@ positional arguments:
 
 options:
   -h, --help           show this help message and exit
-  -l, --length LENGTH  the dump instruction length.
+  -l, --length LENGTH  the number of instructions to dump.
 ```
 
 # 01-f. Debugging Support - Context Extension
@@ -3924,7 +3932,7 @@ usage: strings [-h] [-f FILTER] [-e EXCLUDE] [-d DEPTH] [-r RANGE] [-s] [-m MINL
 
 positional arguments:
   LOCATION              the start location to search for. (default: all userland regions)
-  END_LOCATION          the end location to search for. (default: end of region or LOCATION+0x1000)
+  END_LOCATION          the end location to search for. (default: end of region or LOCATION+pagesize)
 
 options:
   -h, --help            show this help message and exit
@@ -3932,9 +3940,9 @@ options:
   -e, --exclude EXCLUDE
                         REGEXP exclude filter.
   -d, --depth DEPTH     recursive depth. (default: 0)
-  -r, --range RANGE     search range for recursively. (default: 64)
+  -r, --range RANGE     search range for the recursive search. (default: 64)
   -s, --skip-save       do not save the output.
-  -m, --minlen MINLEN   minimum string length (default: 7)
+  -m, --minlen MINLEN   minimum string length. (default: 7)
   -n, --no-pager        do not use the pager.
   -q, --quiet           disable the progress bar.
 ```
@@ -4578,7 +4586,7 @@ meminsert dst src 16 8
 
 ## `meminsert`
 
-Insert the contents of one memory to another.
+Insert the contents of one memory into another.
 
 
 ### Syntax
@@ -4590,7 +4598,7 @@ positional arguments:
   TO_ADDRESS    destination of meminsert.
   FROM_ADDRESS  source of meminsert.
   SIZE1         the pushed back size for meminsert.
-  SIZE2         the inserted(slided) size for meminsert.
+  SIZE2         the inserted (slid) size for meminsert.
 
 options:
   -h, --help    show this help message and exit
@@ -4654,7 +4662,7 @@ If you want to specify a large value for `VALUE`, use the `patch string` command
 
 ## `memswap`
 
-Swap the contents of one memory to another.
+Swap the contents of one memory with another.
 
 
 ### Syntax
@@ -5342,7 +5350,7 @@ For integer bases other than base1, each leading zero symbol represents one zero
 
 ## `base-n-encode file`
 
-Encode baseN from file.
+Encode file to baseN.
 
 
 ### Syntax
@@ -5375,7 +5383,7 @@ For integer bases other than base1, each leading zero symbol represents one zero
 
 ## `base-n-encode memory`
 
-Encode baseN from memory values.
+Encode memory values to baseN.
 
 
 ### Syntax
@@ -5406,7 +5414,7 @@ For integer bases other than base1, each leading zero symbol represents one zero
 
 ## `base-n-encode value`
 
-Encode baseN from specified values.
+Encode specified values to baseN.
 
 
 ### Syntax
@@ -5456,7 +5464,7 @@ command:
 ### Notes
 
 ```text
-[32b/04B] means 32 bits (4 bytes).
+[32b/ 4B] means 32 bits (4 bytes).
 ```
 
 ## `crc file`
@@ -5483,7 +5491,7 @@ options:
 ### Notes
 
 ```text
-[32b/04B] means 32 bits (4 bytes).
+[32b/ 4B] means 32 bits (4 bytes).
 ```
 
 ## `crc memory`
@@ -5515,12 +5523,12 @@ crc memory $rsp 0x20
 ### Notes
 
 ```text
-[32b/04B] means 32 bits (4 bytes).
+[32b/ 4B] means 32 bits (4 bytes).
 ```
 
 ## `crc value`
 
-Calculate hash from specified values.
+Calculate crc from specified values.
 
 
 ### Syntax
@@ -5548,7 +5556,7 @@ crc value --hex "41 42 43 44"
 ### Notes
 
 ```text
-[32b/04B] means 32 bits (4 bytes).
+[32b/ 4B] means 32 bits (4 bytes).
 ```
 
 ## `hash`
@@ -5571,7 +5579,7 @@ command:
 ### Notes
 
 ```text
-[128b/16B] means 128 bits (16 bytes).
+[ 128b/ 16B] means 128 bits (16 bytes).
 The salt for BLAKE2s and BLAKE2b is blank.
 The key for KMAC128 and KMAC256 is blank.
 The key for SipHash is "\0" * 16.
@@ -5596,7 +5604,7 @@ positional arguments:
 
 options:
   -h, --help            show this help message and exit
-  -f, --filter REGEX    filter by REGEX pattern.
+  -f, --filter REGEX    filter by REGEX pattern. the case and separators (-, /) are also ignored.
   -l, --length-filter LENGTH_FILTER
                         filter by hash byte length.
   -s, --smart           increase output smart level. (-s, -ss)
@@ -5607,7 +5615,7 @@ options:
 ### Notes
 
 ```text
-[128b/16B] means 128 bits (16 bytes).
+[ 128b/ 16B] means 128 bits (16 bytes).
 The salt for BLAKE2s and BLAKE2b is blank.
 The key for KMAC128 and KMAC256 is blank.
 The key for SipHash is "\0" * 16.
@@ -5617,7 +5625,7 @@ To calculate FSB hash, install `gmpy2` into the Python environment used by GEF.
 
 ## `hash known-collision`
 
-Show hash collision example.
+Show known hash collision examples.
 
 
 ### Syntax
@@ -5628,17 +5636,6 @@ usage: hash known-collision [-h] [-n]
 options:
   -h, --help      show this help message and exit
   -n, --no-pager  do not use the pager.
-```
-
-### Notes
-
-```text
-[128b/16B] means 128 bits (16 bytes).
-The salt for BLAKE2s and BLAKE2b is blank.
-The key for KMAC128 and KMAC256 is blank.
-The key for SipHash is "\0" * 16.
-The key for HalfSipHash is "\0" * 8.
-To calculate FSB hash, install `gmpy2` into the Python environment used by GEF.
 ```
 
 ## `hash list`
@@ -5653,7 +5650,7 @@ usage: hash list [-h] [-f REGEX] [-l LENGTH_FILTER] [-s] [-n]
 
 options:
   -h, --help            show this help message and exit
-  -f, --filter REGEX    filter by REGEX pattern.
+  -f, --filter REGEX    filter by REGEX pattern. the case and separators (-, /) are also ignored.
   -l, --length-filter LENGTH_FILTER
                         filter by hash byte length.
   -s, --smart           increase output smart level. (-s, -ss)
@@ -5676,7 +5673,7 @@ positional arguments:
 
 options:
   -h, --help            show this help message and exit
-  -f, --filter REGEX    filter by REGEX pattern.
+  -f, --filter REGEX    filter by REGEX pattern. the case and separators (-, /) are also ignored.
   -l, --length-filter LENGTH_FILTER
                         filter by hash byte length.
   -s, --smart           increase output smart level. (-s, -ss)
@@ -5693,7 +5690,7 @@ hash memory $rsp 0x20
 ### Notes
 
 ```text
-[128b/16B] means 128 bits (16 bytes).
+[ 128b/ 16B] means 128 bits (16 bytes).
 The salt for BLAKE2s and BLAKE2b is blank.
 The key for KMAC128 and KMAC256 is blank.
 The key for SipHash is "\0" * 16.
@@ -5713,7 +5710,7 @@ usage: hash test [-h] [-f REGEX] [-l LENGTH_FILTER] [-s] [--extended | -t | -T] 
 
 options:
   -h, --help            show this help message and exit
-  -f, --filter REGEX    filter by REGEX pattern.
+  -f, --filter REGEX    filter by REGEX pattern. the case and separators (-, /) are also ignored.
   -l, --length-filter LENGTH_FILTER
                         filter by hash byte length.
   -s, --smart           show only failed.
@@ -5741,7 +5738,7 @@ positional arguments:
 options:
   -h, --help            show this help message and exit
   --hex                 interpret VALUE as hex. invalid character is ignored.
-  -f, --filter REGEX    filter by REGEX pattern.
+  -f, --filter REGEX    filter by REGEX pattern. the case and separators (-, /) are also ignored.
   -l, --length-filter LENGTH_FILTER
                         filter by hash byte length.
   -s, --smart           increase output smart level. (-s, -ss)
@@ -5759,7 +5756,7 @@ hash value --hex "41 42 43 44"
 ### Notes
 
 ```text
-[128b/16B] means 128 bits (16 bytes).
+[ 128b/ 16B] means 128 bits (16 bytes).
 The salt for BLAKE2s and BLAKE2b is blank.
 The key for KMAC128 and KMAC256 is blank.
 The key for SipHash is "\0" * 16.
@@ -5769,7 +5766,7 @@ To calculate FSB hash, install `gmpy2` into the Python environment used by GEF.
 
 ## `is-mem-zero`
 
-Check if all the memory in the specified range is 0x00, 0xff.
+Check if all the memory in the specified range is 0x00 or 0xff.
 
 
 ### Syntax
@@ -6221,7 +6218,7 @@ options:
   -e, --exclude EXCLUDE
                         exclude character in hex.
   -a, --ascii-gradation
-                        show heatmap with ascii range word.
+                        use ASCII characters for the heatmap.
   -t, --topn TOPN       outputs the top N numbers. (default: 16)
   -n, --no-pager        do not use the pager.
 ```
@@ -6229,7 +6226,7 @@ options:
 ### Examples
 
 ```gdb
-freq-analysis $rax 0x1000               # ragne: $rax ~ $rax + 0x1000
+freq-analysis $rax 0x1000               # range: $rax ~ $rax + 0x1000
 freq-analysis $rax                      # range: $rax ~ end of the region to which $rax belongs
 freq-analysis $rax 0x1000 -a            # use ascii compatible result
 freq-analysis $rax 0x1000 -e 00 -e 01   # exclude some characters
@@ -6417,7 +6414,7 @@ Visualize memory data like an image.
 ### Syntax
 
 ```text
-usage: vdump [-h] [-d] [-w WIDTH] [-c {r,g,b}] [-n] [-A] [-Ab AUTO_INCLEMENT_BEGIN_WIDTH] [-Ae AUTO_INCLEMENT_END_WIDTH] [-As AUTO_INCLEMENT_STEP_WIDTH] LOCATION [SIZE]
+usage: vdump [-h] [-d] [-w WIDTH] [-c {r,g,b}] [-n] [-A] [-Ab AUTO_INCREMENT_BEGIN_WIDTH] [-Ae AUTO_INCREMENT_END_WIDTH] [-As AUTO_INCREMENT_STEP_WIDTH] LOCATION [SIZE]
 
 positional arguments:
   LOCATION              start address to dump.
@@ -6430,14 +6427,14 @@ options:
   -w, --width WIDTH     the number of wrap bytes. (default: sqrt(len(content)))
   -c, --color {r,g,b}   convert the grayscale tone to either r,g,b.
   -n, --negate          negate the grayscale tone.
-  -A, --auto-width-inclement
+  -A, --auto-width-increment
                         repeat the display while shifting the interpretation of the width.
-  -Ab, --auto-inclement-begin-width AUTO_INCLEMENT_BEGIN_WIDTH
-                        auto inclement begin width. (default: 16)
-  -Ae, --auto-inclement-end-width AUTO_INCLEMENT_END_WIDTH
-                        auto inclement end width. (default: max(begin_width, min(len(data) // begin_width, 512)))
-  -As, --auto-inclement-step-width AUTO_INCLEMENT_STEP_WIDTH
-                        auto inclement step width. (default: 2)
+  -Ab, --auto-increment-begin-width AUTO_INCREMENT_BEGIN_WIDTH
+                        auto increment begin width. (default: 16)
+  -Ae, --auto-increment-end-width AUTO_INCREMENT_END_WIDTH
+                        auto increment end width. (default: max(begin_width, min(len(data) // begin_width, 512)))
+  -As, --auto-increment-step-width AUTO_INCREMENT_STEP_WIDTH
+                        auto increment step width. (default: 2)
 ```
 
 ### Examples
@@ -6448,7 +6445,7 @@ vdump -w 0x100 $rsp 0x1000                        # use fixed width
 vdump -c r $rsp 0x1000                            # change color: gray -> red
 vdump -c r -n $rsp 0x1000                         # change color: gray -> red and negate
 vdump -A $rsp 0x1000                              # bruteforce the width
-vdump -A -Ab 0x100 -Ae 0x200 -As 0x10 $rsp 0x1000 # bruteforce the width (w=0x100; w<0x200; w+=0x10)
+vdump -A -Ab 0x100 -Ae 0x200 -As 0x10 $rsp 0x1000 # bruteforce the width (w=0x100; w<=0x200; w+=0x10)
 ```
 
 # 04-a. Register - View
@@ -10126,8 +10123,8 @@ usage: gdtinfo [-h] [--only-gdt] [--only-ldt] [--ldt-base ADDRESS] [-q] [-v] [-n
 
 options:
   -h, --help          show this help message and exit
-  --only-gdt          show only GDT entries (qemu-system only).
-  --only-ldt          show only LDT entries (qemu-system only).
+  --only-gdt          show only GDT entries (qemu-system/VMware only).
+  --only-ldt          show only LDT entries (qemu-system/VMware only).
   --ldt-base ADDRESS  supply a known full cached LDT base instead of inferring it from the GDT.
   -q, --quiet         enable quiet mode.
   -v, --verbose       also display bit information of gdt entries.
@@ -10137,7 +10134,7 @@ options:
 ### Notes
 
 ```text
-This command is intended to dump the GDTR and LDTR when working with qemu-system.
+This command is intended to dump the GDTR and LDTR when working with qemu-system or VMware.
 When you're debugging a normal userland app you can't read the GDTR or LDTR,
 so this is just to show you an example of what information is stored there.
 However, the segment registers show the correct (real) values.
@@ -11371,7 +11368,7 @@ Display process list.
 ### Syntax
 
 ```text
-usage: ktask [-h] [-hh] [-f FILTER] [-T TASK_FILTER] [-m] [-r] [-i] [-t] [-F] [-s] [-S] [-N] [-u] [--init-task INIT_TASK] [--meta] [--all] [-n] [-q]
+usage: ktask [-h] [-hh] [-f FILTER] [-T TASK_FILTER] [-m] [-r] [-i] [-t] [-F] [-s] [-S] [-N] [-u] [--no-current] [--init-task INIT_TASK] [--meta] [--all] [-n] [-q]
 
 options:
   -h, --help            show this help message and exit
@@ -11390,6 +11387,7 @@ options:
                         print namespaces for each user process.
   -u, --user-process-only
                         display user-land process (+ thread) only.
+  --no-current          ignore the current task of each CPU (for kdiff).
   --init-task INIT_TASK
                         specifies the address of init_task.
   --meta                display offset information.
@@ -12005,7 +12003,7 @@ kdmesg -q
 ```text
 The information such as [T1] or [C0] is the caller context ID.
 Originally, this information is displayed when CONFIG_PRINTK_CALLER=y.
-However it is always displayed because it is useful.
+However it is displayed whenever the record has it, because it is useful.
 
 prb points to the active ringbuffer; it may point to storage other than printk_rb_static.
 
@@ -13856,26 +13854,26 @@ Simplified timer structure (per-cpu):
 | ...                |    | entry       |    | entry       |
 | vectors[0]         |--->|   next      |--->|   next      |--->...
 | ...                |    |   pprev     |    |   pprev     |
-| vectors[512or576]  |    | expires     |    | expires     |
+| vectors[511or575]  |    | expires     |    | expires     |
 | ...                |    | function    |    | function    |
 +-timer_bases[1]-----+    | ...         |    | ...         |
 | ...                |    +-------------+    +-------------+
 | vectors[0]         |
 | ...                |
-| vectors[512or576]  |
+| vectors[511or575]  |
 | ...                |
 +-timer_bases[2]-----+ <-- v6.10~
 | ...                |
 +--------------------+
 
-Before v4.8, each cpu has one `tvec_base` (pointed by `tvec_bases` before v4.2) with 512 buckets
-(tv1 to tv5). They are `struct list_head` before v4.2, and `struct hlist_head` after.
+Before v4.8, each cpu has one `tvec_base` (pointed to by `tvec_bases` before v4.2) with 512 buckets
+(tv1 to tv5; 128 if CONFIG_BASE_SMALL=y). They are `struct list_head` before v4.2, and `struct hlist_head` after.
 
 Simplified hrtimer structure (per-cpu):
 
-+-hrtimer_cpu_bases--+
++-hrtimer_bases------+
 | ...                |
-| clock_bases[0]     |   +--->+-hrtimer-------+
+| clock_base[0]      |   +--->+-hrtimer-------+
 |   ...              |   |    | node          |
 |   clockid          |   |    |   node        |
 |   ...              |   |    |     color     |
@@ -13886,11 +13884,11 @@ Simplified hrtimer structure (per-cpu):
 |   get_time(~v6.17) |        |   expires     |
 |   ...              |        | ...           |
 | ...                |        | function      |
-| clock_bases[8]     |        | ...           |
+| clock_base[7]      |        | ...           |
 |   ...              |        +---------------+
 +--------------------+
 
-- Classic timers are sorted by `time_to_expired`, the signed difference from `jiffies` in unsigned long.
+- Classic timers are sorted by `time_to_expire`, the signed difference from `jiffies` in unsigned long.
 - hrtimers are sorted by `expires`, since they are listed in the order of the rbtree.
 - The member offsets come from the debug information (vmlinux or `ktypes-load`) when available.
   They are verified by `timer_base.cpu` and `hrtimer_clock_base.cpu_base` and `index`.
@@ -14371,7 +14369,8 @@ Simplified workqueue structures (`==>` shows where each column comes from):
 - `--object` scans `[object, object+size)` for initialized `work_struct`s, including unqueued `idle` work.
   `delayed_work` is recognized by its `delayed_work_timer_fn` timer when available.
   It does not need the workqueue list, though `queue` is then unknown.
-- The running work is found from `worker_pool.busy_hash` (`global_cwq` before v3.6).
+- The running work is found from `worker_pool.busy_hash` (`global_cwq` before v3.9).
+  A running work that is queued again shows both states (e.g., `running+pending`).
 - `delayed` needs the `ktimer` layout; other states are listed without it.
 - The member offsets come from the debug information (vmlinux or `ktypes-load`) when available.
 ```
@@ -14563,7 +14562,7 @@ positional arguments:
 
 options:
   -h, --help     show this help message and exit
-  -v, --verbose  also list caches merged into the same physical cache.
+  -v, --verbose  check the caches merged into the same physical cache for any cache (by default, only for a well-known cache outside KGDB).
   -r, --rescan   do not use cache in underlying commands.
   -q, --quiet    suppress progress messages, show result only.
 ```
@@ -14581,8 +14580,7 @@ Unified resolver combining kvmmap/virt2page/pageinfo/slab-contains/buddy-contain
 The type candidate is inferred from the slab cache name, so `Confidence` is reported honestly:
 mergeable caches (kmalloc-*) and unaligned addresses lower it. SLUB may merge dedicated caches,
 so use -v to list the caches sharing the same physical kmem_cache via kmem-cache-alias.
-GEF's pageinfo-based page classification currently supports v4.18 and later;
-slab object resolution works on older kernels too.
+A page is classified as `pageinfo` decodes it, and a page table page is told on v4.18 and later (PG_table).
 ```
 
 ## `slab-contains`
@@ -14650,18 +14648,18 @@ options:
   -l, --list            list all slab cache names.
   -L, --list-no-sort    list all slab cache names without sort.
   --meta                display offset information.
-  --cpu CPU             filter by specific cpu.
+  --cpu CPU             filter array_cache by specific cpu.
   -R, --reverse-walk    reverse order walk for slab_caches->list_head.
   -s, --simple          skip displaying layout and freelist.
   --skip-partial        skip displaying slabs_partial.
   --skip-full           skip displaying slabs_full.
   --skip-free           skip displaying slabs_free.
-  --hexdump-used SIZE   hexdump `used chunks` if layout is resolved.
-  --hexdump-freed SIZE  hexdump `unused (freed) chunks` if layout is resolved.
+  --hexdump-used SIZE   hexdump `used chunks` if layout is resolved (SIZE is hex).
+  --hexdump-freed SIZE  hexdump `unused (freed) chunks` if layout is resolved (SIZE is hex).
   --telescope-used SIZE
-                        telescope `used chunks` if layout is resolved.
+                        telescope `used chunks` if layout is resolved (SIZE is hex).
   --telescope-freed SIZE
-                        telescope `unused (freed) chunks` if layout is resolved.
+                        telescope `unused (freed) chunks` if layout is resolved (SIZE is hex).
   -r, --rescan          do not use cached offset.
   -n, --no-pager        do not use the pager.
   -q, --quiet           enable quiet mode.
@@ -14671,7 +14669,7 @@ options:
 
 ```gdb
 slab-dump kmalloc-256          # dump kmalloc-256 from all cpus
-slab-dump kmalloc-256 --cpu 1  # dump kmalloc-256 from cpu 1
+slab-dump kmalloc-256 --cpu 1  # dump kmalloc-256 with only the array_cache of cpu 1
 slab-dump --list               # list slab cache names
 ```
 
@@ -14700,7 +14698,9 @@ Simplified SLAB structure:
     +------------------+  |       | slabs_partial   |------+     | freelist  |    | freelist  |
                           |       | slabs_full      |----->...   | s_mem     |-+  | s_mem     |-+
       +-------------------+       | slabs_free      |----->...   | active    | |  | active    | |
-      |                           +-----------------+            +-----------+ |  +-----------+ |
+      |                           | shared          |-----+      +-----------+ |  +-----------+ |
+      |                           | alien (NUMA)    |--+  +->array_cache       |                |
+      |                           +-----------------+  +---->alien_cache[]     |                |
       v                                                                        |                |
     +-array_cache--------+                                         +-----------+    +-----------+
     | avail              |                                         |                |
@@ -14716,6 +14716,7 @@ Simplified SLAB structure:
 * `struct page` has been split into `struct page` and `struct slab` since kernel 5.17.
   The structure name used for SLAB has been changed to `struct slab`.
 * Chunks in array_cache are marked as in-use, even though they are actually reusable.
+  It includes the shared array_cache and the alien array_caches (for the other nodes) of each node.
 * SLAB was removed in kernel 6.8.
 ```
 
@@ -14752,8 +14753,8 @@ options:
 ### Examples
 
 ```gdb
-slob-dump kmalloc-256  # dump kmalloc-256 kmem_cache and all freelists
-slob-dump --list       # list slob cache names
+slob-dump -v task_struct  # dump task_struct kmem_cache and all freelists
+slob-dump --list          # list slob cache names
 ```
 
 ### Notes
@@ -14779,9 +14780,9 @@ Simplified SLOB structure:
    +------------------+                      +-------------+
    small : size < 0x100                      |
    medium: 0x100 <= size < 0x400             |   +-chunk-----+   +-chunk-----+
-   large : 0x400 <= size < 0x1000            +-->| units     |-->| -offset   |-->...
+   large : 0x400 <= size < PAGE_SIZE         +-->| units     |-->| -offset   |-->...
 * size is only judged when first inserted,       | offset    |   +-----------+
-  so divided remainder is stay on.               +-----------+   (when units=1, stored negative offset)
+  so the divided remainder stays on that list.   +-----------+   (when units=1, stored negative offset)
 
 * `struct page` has been split into `struct page` and `struct slab` since kernel 5.17.
   The structure name used for SLOB has been changed to `struct slab`.
@@ -14819,12 +14820,12 @@ options:
   --only-partial        kernel < 7.0: dump only partial pages. kernel >= 7.0: ignored.
   --only-node           kernel < 7.0: dump only node pages. kernel >= 7.0: ignored.
   --skip-sheaf          skip dumping cpu_sheaves / slab_sheaf path (6.18+).
-  --hexdump-used SIZE   hexdump `used chunks` if layout is resolved.
-  --hexdump-freed SIZE  hexdump `unused (freed) chunks` if layout is resolved.
+  --hexdump-used SIZE   hexdump `used chunks` if layout is resolved (SIZE is hex).
+  --hexdump-freed SIZE  hexdump `unused (freed) chunks` if layout is resolved (SIZE is hex).
   --telescope-used SIZE
-                        telescope `used chunks` if layout is resolved.
+                        telescope `used chunks` if layout is resolved (SIZE is hex).
   --telescope-freed SIZE
-                        telescope `unused (freed) chunks` if layout is resolved.
+                        telescope `unused (freed) chunks` if layout is resolved (SIZE is hex).
   --slub-debug-y        assumes `CONFIG_SLUB_DEBUG=y` and dumps kmem_cache_node->full slabs.
   -r, --rescan          do not use cached offset.
   -n, --no-pager        do not use the pager.
@@ -14893,7 +14894,7 @@ Simplified SLUB structure:
   |  | | page/slab      |---->+-page/slab(active)--+         +-chunk---+  +-chunk---+
   |  | | partial        |--+  | freelist           |----+    | ^       |  | ^       |
   |  | +----------------+  |  |                    |    |    | |offset |  | |offset |
-  |  |                     |  +------------------ -+    |    | v       |  | v       |
+  |  |                     |  +--------------------+    |    | v       |  | v       |
   |  |                     |                            +--->| next    |->| next    |->NULL
   |  |                     |                                 +---------+  +---------+
   |  |                     |
@@ -14936,11 +14937,12 @@ Simplified SLUB structure:
 * If all chunks in certain page (or slab) are in use, they will not be displayed by this command.
   This is because they cannot be reached by parsing from `slab_caches`.
   So use `slab-contains` (if you know the address) or `kvmmap` (if you want to see all slabs even if it takes time).
-* `slab_sheaf`/`barn` introduced in 6.18 is not used by default, but used by setting it when calling `kmem_cache_create`.
+* `slab_sheaf`/`barn` was introduced in 6.18. In 6.18 and 6.19, it is not used by default, but used by setting it when calling `kmem_cache_create`.
   `slab_sheaf.objects[]` is a stack that grows downwards and caches freed addresses.
-* `kmem_cache_cpu` is removed from 7.0. active/partial slabs no longer exist.
-  In kernel >= 7.0, this command dumps `cpu_sheaves` and node slabs by default.
   The top of the stack is represented by `slab_sheaf.size`.
+* `kmem_cache_cpu` is removed from 7.0. active/partial slabs no longer exist.
+  In kernel >= 7.0, `slab_sheaf`/`barn` is used by most caches,
+  and this command dumps `cpu_sheaves` and node slabs by default.
 * `--partial`, `--node`, `--only-partial`, and `--only-node` affect only kernel < 7.0.
 * To see the CONFIG_SLAB_VIRTUAL ASCII diagram, execute `slub-dump --help-for-slab-virtual`.
 ```
@@ -14966,12 +14968,12 @@ options:
   --meta                display offset information.
   -R, --reverse-walk    reverse order walk for slab_caches->list_head.
   -s, --simple          skip displaying layout and freelist.
-  --hexdump-used SIZE   hexdump `used chunks` if layout is resolved.
-  --hexdump-freed SIZE  hexdump `unused (freed) chunks` if layout is resolved.
+  --hexdump-used SIZE   hexdump `used chunks` if layout is resolved (SIZE is hex).
+  --hexdump-freed SIZE  hexdump `unused (freed) chunks` if layout is resolved (SIZE is hex).
   --telescope-used SIZE
-                        telescope `used chunks` if layout is resolved.
+                        telescope `used chunks` if layout is resolved (SIZE is hex).
   --telescope-freed SIZE
-                        telescope `unused (freed) chunks` if layout is resolved.
+                        telescope `unused (freed) chunks` if layout is resolved (SIZE is hex).
   -r, --rescan          do not use cached offset.
   -n, --no-pager        do not use the pager.
   -q, --quiet           enable quiet mode.
@@ -15708,15 +15710,16 @@ kdiff save -c 'kops file_operations 0xffffffff81000000'
 ### Notes
 
 ```text
-Snapshots are kept in /tmp/gef/kdiff-UID until `kdiff clear` removes them.
+Snapshots are usually kept in /tmp/gef/kdiff-UID until `kdiff clear` or `gef reset-cache --hard` removes them.
 Compare snapshots taken from the same kernel instance.
-Without -t, task/module/sysctl/irq/syscall and, on x86, IDT/GDT are compared.
+Without -t and -c, `save` takes task/module/sysctl/irq/syscall and, on x86, IDT/GDT.
+Without -t and -c, `diff` compares the commands in the snapshot.
 Use -c to include address-specific tables such as `kops file_operations ADDRESS`.
 ```
 
 ## `ksearch-code-ptr`
 
-Search the code pointer in kernel data area.
+Search for code pointers in the kernel data area.
 
 
 ### Syntax
@@ -16230,7 +16233,7 @@ Perform CRC32 reverse calculation limited to ASCII character range.
 ### Syntax
 
 ```text
-usage: crc32rev [-h] [-p POLY] [--poly-reflected] [-i INIT_VALUE] [-o XOROUT] [--refin] [--no-refin] [--refout] [--no-refout] [--preset {,base,ieee,isohdlc,adccp,v42,xz,pkzip,aixm,q,autosar,base91d,d,bzip2,aal5,dectb,b,cdromedc,cksum,posix,iscsi,base91c,castagnoli,interlaken,c,nvme,jamcrc,mef,mpeg2,ether,xfer,koopman,k}] [-l] [--prefix PREFIX] [--suffix SUFFIX] [--prefix-hex PREFIX_HEX] [--suffix-hex SUFFIX_HEX] [--charset CHARSET] [-b BRIDGE_LENGTH] [-c] [-k IDX CHAR] [-K IDX HEX_CHAR] [-n] [WANTED_CRC]
+usage: crc32rev [-h] [-p POLY] [--poly-reflected] [-i INIT_VALUE] [-o XOROUT] [--refin] [--no-refin] [--refout] [--no-refout] [--preset {,base,ieee,isohdlc,adccp,v42,xz,pkzip,ether,aixm,q,autosar,base91d,d,bzip2,aal5,dectb,b,cdromedc,cksum,posix,iscsi,base91c,castagnoli,interlaken,c,nvme,jamcrc,mef,mpeg2,xfer,koopman,k}] [-l] [--prefix PREFIX] [--suffix SUFFIX] [--prefix-hex PREFIX_HEX] [--suffix-hex SUFFIX_HEX] [--charset CHARSET] [-b BRIDGE_LENGTH] [-c] [-k IDX CHAR] [-K IDX HEX_CHAR] [-n] [WANTED_CRC]
 
 positional arguments:
   WANTED_CRC            target CRC value (hex).
@@ -16240,13 +16243,13 @@ options:
   -p, --poly POLY       generator polynomial in MSB form.
   --poly-reflected      treat --poly as already reflected (LSB form, e.g., 0xedb88320).
   -i, --init-value INIT_VALUE
-                        initial CRC register value.
+                        initial CRC register value in MSB form.
   -o, --xorout XOROUT   final XOR value applied after output reflection.
   --refin               enable input reflection (LSB-first).
   --no-refin            disable input reflection (MSB-first).
   --refout              enable output reflection.
   --no-refout           disable output reflection.
-  --preset {,base,ieee,isohdlc,adccp,v42,xz,pkzip,aixm,q,autosar,base91d,d,bzip2,aal5,dectb,b,cdromedc,cksum,posix,iscsi,base91c,castagnoli,interlaken,c,nvme,jamcrc,mef,mpeg2,ether,xfer,koopman,k}
+  --preset {,base,ieee,isohdlc,adccp,v42,xz,pkzip,ether,aixm,q,autosar,base91d,d,bzip2,aal5,dectb,b,cdromedc,cksum,posix,iscsi,base91c,castagnoli,interlaken,c,nvme,jamcrc,mef,mpeg2,xfer,koopman,k}
                         quick parameter presets, explicit flags override preset values.
   -l, --list            print CRC presets.
   --prefix PREFIX       prefix string (ASCII).
@@ -16302,7 +16305,7 @@ options:
 # 07-f. Misc - Diff
 ## `diffo`
 
-The base command to diff of the command outputs.
+The base command to diff the command outputs.
 
 
 ### Syntax
@@ -16319,7 +16322,7 @@ command:
 
 ## `diffo clear`
 
-Clear all saved outputs.
+Clear saved outputs.
 
 
 ### Syntax
