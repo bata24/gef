@@ -9025,6 +9025,10 @@ class ARM(Architecture):
         if tls is not None:
             return tls
 
+        tls = get_register("$tpidruro") # native gdb (org.gnu.gdb.arm.tls)
+        if tls is not None:
+            return tls
+
         if is_rr() or is_qiling(): # unsupported ExecAsm when rr; the mrc kills qiling
             return None
         if self.is_thumb():
@@ -107708,6 +107712,7 @@ class KernelTaskCommand(GenericCommand, BufferingOutput):
                              "otherwise, it disassembles bpf_func.")
     parser.add_argument("-N", "--print-namespace", action="store_true", help="print namespaces for each user process.")
     parser.add_argument("-u", "--user-process-only", action="store_true", help="display user-land process (+ thread) only.")
+    parser.add_argument("--no-current", action="store_true", help="ignore the current task of each CPU (for kdiff).")
     parser.add_argument("--init-task", type=AddressUtil.parse_address, help="specifies the address of init_task.")
     parser.add_argument("--meta", action="store_true", help="display offset information.")
     parser.add_argument("--all", action="store_true", help="enable all options.")
@@ -108071,7 +108076,7 @@ class KernelTaskCommand(GenericCommand, BufferingOutput):
 
     def dump(self):
         tasks = self.ktask.get_tasks(
-            include_current=True, threads=self.args.print_thread, all_ids=self.args.print_all_id,
+            include_current=not self.args.no_current, threads=self.args.print_thread, all_ids=self.args.print_all_id,
             comm_filter=self.args.filter, task_filter=self.args.task_filter, user_only=self.args.user_process_only,
         )
         self.append_task_legend()
@@ -119121,20 +119126,21 @@ class KernelPciDevice:
         pci_ids_file_name = "/usr/share/misc/pci.ids"
         if os.path.exists(pci_ids_file_name) and os.path.getsize(pci_ids_file_name) > 0:
             self.meta.append(("info", "use {:s}".format(pci_ids_file_name)))
-            with open(pci_ids_file_name) as f:
+            # pci.ids is UTF-8, but the default encoding depends on the locale (e.g., ASCII if LC_ALL=C)
+            with open(pci_ids_file_name, encoding="utf-8", errors="replace") as f:
                 content = f.read()
         else:
             pci_ids_file_name = os.path.join(GEF_TEMP_DIR, "pci.ids")
             if os.path.exists(pci_ids_file_name) and os.path.getsize(pci_ids_file_name) > 0:
                 self.meta.append(("info", "use {:s}".format(pci_ids_file_name)))
-                with open(pci_ids_file_name) as f:
+                with open(pci_ids_file_name, encoding="utf-8", errors="replace") as f:
                     content = f.read()
             else:
                 url = "https://raw.githubusercontent.com/pciutils/pciids/master/pci.ids"
                 self.meta.append(("info", "use {:s}".format(url)))
-                content = String.bytes2str(http_get(url) or "")
+                content = (http_get(url) or b"").decode("utf-8", errors="replace")
                 if content:
-                    with open(pci_ids_file_name, "w") as f:
+                    with open(pci_ids_file_name, "w", encoding="utf-8") as f:
                         f.write(content)
                 else:
                     self.meta.append(("info", "Connection timed out: {:s}".format(url)))
@@ -119550,7 +119556,7 @@ class KernelConfigCommand(GenericCommand, BufferingOutput):
 
 @register_command
 class KernelSearchCodePtrCommand(GenericCommand, BufferingOutput):
-    """Search the code pointer in kernel data area."""
+    """Search for code pointers in the kernel data area."""
 
     _cmdline_ = "ksearch-code-ptr"
     _category_ = "06-l. Qemu-system/KGDB Cooperation - Other"
@@ -119639,7 +119645,7 @@ class KernelSearchCodePtrCommand(GenericCommand, BufferingOutput):
 
         self.klayout = Kernel.layout()
         if not self.klayout.is_complete:
-            err("Unsupported environment which has RWX data area")
+            err("The kernel memory layout could not be determined correctly")
             return
         # The other arches may map the whole image as RWX (e.g., the KSEG0 of MIPS), where .data is resolved apart from .rodata
         if self.klayout.rwx:
@@ -119651,17 +119657,30 @@ class KernelSearchCodePtrCommand(GenericCommand, BufferingOutput):
                 return
 
         maps = sorted(self.klayout.maps, key=lambda entry: entry.vstart)
-        self.map_starts = [entry.vstart for entry in maps]
-        self.map_ends = [entry.vend for entry in maps]
+        # The maps may overlap (e.g., the IBATs for .text in the DBAT for the whole lowmem on PPC32), so merge them
+        self.map_starts = []
+        self.map_ends = []
+        for entry in maps:
+            vstart = entry.vstart
+            # The lowcore (8KB) of s390x is at 0, so a small integer would be followed as a pointer
+            if is_s390x():
+                vstart = max(vstart, 0x2000)
+            if vstart >= entry.vend:
+                continue
+            if self.map_ends and vstart <= self.map_ends[-1]:
+                self.map_ends[-1] = max(self.map_ends[-1], entry.vend)
+                continue
+            self.map_starts.append(vstart)
+            self.map_ends.append(entry.vend)
         self.invalid_addrs = {}
         self.out = []
 
         # The data area may contain unmapped holes (e.g., freed __init between .data and .bss)
         rw_data = []
         unreadable = []
-        for entry in maps:
-            start = max(entry.vstart, self.klayout.rw_base)
-            end = min(entry.vend, self.klayout.rw_end)
+        for map_start, map_end in zip(self.map_starts, self.map_ends):
+            start = max(map_start, self.klayout.rw_base)
+            end = min(map_end, self.klayout.rw_end)
             if start >= end:
                 continue
             data = read_memory(start, end - start, safe=True)
@@ -119713,7 +119732,7 @@ class KernelDiffCommand(GenericCommand, BufferingOutput):
     _category_ = "06-l. Qemu-system/KGDB Cooperation - Other"
 
     target_commands = {
-        "task": "ktask --quiet --no-pager --print-all-id --print-thread",
+        "task": "ktask --quiet --no-pager --print-all-id --print-thread --no-current",
         "module": "kmod --quiet --no-pager",
         "sysctl": "ksysctl --quiet --no-pager --verbose",
         "irq": "kirq --quiet --no-pager",
@@ -119725,14 +119744,14 @@ class KernelDiffCommand(GenericCommand, BufferingOutput):
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
     if (sys.version_info.major, sys.version_info.minor) >= (3, 7):
-        subparsers = parser.add_subparsers(title="command", dest="action", required=True)
+        subparsers = parser.add_subparsers(title="command", dest="command", required=True)
     else:
-        subparsers = parser.add_subparsers(title="command", dest="action")
+        subparsers = parser.add_subparsers(title="command", dest="command")
 
     save_parser = subparsers.add_parser("save", help="append a snapshot.")
     save_parser.add_argument("-t", "--target", action="append", choices=target_commands, default=[],
-                             help="target to snapshot; may be specified multiple times. (default: all)")
-    save_parser.add_argument("-c", "--command", action="append", default=[], metavar="COMMAND",
+                             help="target to snapshot; may be specified multiple times. (default: all, or none with -c)")
+    save_parser.add_argument("-c", "--command", action="append", dest="commands", default=[], metavar="COMMAND",
                              help="additional GDB command to snapshot; may be specified multiple times.")
 
     list_parser = subparsers.add_parser("list", help="list saved snapshots.")
@@ -119742,7 +119761,7 @@ class KernelDiffCommand(GenericCommand, BufferingOutput):
     diff_parser.add_argument("index", metavar="N", nargs="*", type=int, help="snapshot index.")
     diff_parser.add_argument("-t", "--target", action="append", choices=target_commands, default=[],
                              help="target to compare; may be specified multiple times. (default: saved targets)")
-    diff_parser.add_argument("-c", "--command", action="append", default=[], metavar="COMMAND",
+    diff_parser.add_argument("-c", "--command", action="append", dest="commands", default=[], metavar="COMMAND",
                              help="additional GDB command to compare; may be specified multiple times.")
     diff_parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
 
@@ -119763,16 +119782,23 @@ class KernelDiffCommand(GenericCommand, BufferingOutput):
     ]).format(_cmdline_)
 
     _note_ = "\n".join([
-        "Snapshots are kept in /tmp/gef/kdiff-UID until `kdiff clear` removes them.",
+        "Snapshots are usually kept in /tmp/gef/kdiff-UID until `kdiff clear` or `gef reset-cache --hard` removes them.",
         "Compare snapshots taken from the same kernel instance.",
-        "Without -t, task/module/sysctl/irq/syscall and, on x86, IDT/GDT are compared.",
+        "Without -t and -c, `save` takes task/module/sysctl/irq/syscall and, on x86, IDT/GDT.",
+        "Without -t and -c, `diff` compares the commands in the snapshot.",
         "Use -c to include address-specific tables such as `kops file_operations ADDRESS`.",
     ])
 
     def get_commands(self, args, saved_snapshot=None):
         if args.target:
             targets = args.target
-        elif args.command:
+            # idtinfo and gdtinfo only print that the arch is unsupported
+            if is_x86():
+                pass
+            elif "idt" in targets or "gdt" in targets:
+                err("The idt and gdt targets are only for x86")
+                return None
+        elif args.commands:
             targets = []
         elif saved_snapshot is not None:
             return list(saved_snapshot)
@@ -119782,7 +119808,7 @@ class KernelDiffCommand(GenericCommand, BufferingOutput):
                 targets += ["idt", "gdt"]
 
         commands = [self.target_commands[target] for target in targets]
-        commands += args.command
+        commands += args.commands
         return list(dict.fromkeys(commands))
 
     @staticmethod
@@ -119797,14 +119823,26 @@ class KernelDiffCommand(GenericCommand, BufferingOutput):
 
     @staticmethod
     def get_snapshot_directory():
-        return os.path.join(GEF_TEMP_DIR, "kdiff-{:d}".format(os.geteuid()))
+        directory = os.path.join(GEF_TEMP_DIR, "kdiff-{:d}".format(os.geteuid()))
+        if not os.path.lexists(directory):
+            os.mkdir(directory, 0o700)
+        # GEF_TEMP_DIR has no sticky bit, so a directory or a link put by another user must not be used.
+        st = os.lstat(directory)
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid():
+            err("{:s} is not your directory. Please delete it first.".format(directory))
+            return None
+        return directory
 
     @staticmethod
     def get_saved_files():
         directory = KernelDiffCommand.get_snapshot_directory()
-        if not os.path.exists(directory):
+        if directory is None:
             return []
-        paths = [path for path in GefUtil.walk(directory) if path.endswith(".json")]
+        paths = []
+        for name in os.listdir(directory):
+            path = os.path.join(directory, name)
+            if name.endswith(".json") and stat.S_ISREG(os.lstat(path).st_mode):
+                paths.append(path)
         return sorted(paths, key=os.path.getmtime)
 
     @staticmethod
@@ -119846,8 +119884,8 @@ class KernelDiffCommand(GenericCommand, BufferingOutput):
     @staticmethod
     def save_snapshot(kernel_id, snapshot):
         directory = KernelDiffCommand.get_snapshot_directory()
-        if not os.path.exists(directory):
-            os.mkdir(directory)
+        if directory is None:
+            return None
         fd, path = GefUtil.mkstemp(dir=directory, prefix="snapshot", suffix=".json")
         with os.fdopen(fd, "w") as f:
             json.dump({"kernel": kernel_id, "commands": snapshot}, f)
@@ -119887,20 +119925,32 @@ class KernelDiffCommand(GenericCommand, BufferingOutput):
                     err("Recursive kdiff command is not allowed")
                     return None
                 try:
-                    output = gdb.execute(command, to_string=True)
+                    # the pager of a command without --no-pager would take the output
+                    with ContextManager.config("gef.always_no_pager", True):
+                        output = gdb.execute(command, to_string=True)
                 except (gdb.error, gdb.MemoryError) as e:
                     err("Failed to execute `{!s}`: {!s}".format(command, e))
                     return None
-                snapshot[command] = self.normalize_output(output)
+                lines = self.normalize_output(output)
+                for i, line in enumerate(lines):
+                    # The targets are quiet, but the errors and the traceback of GenericCommand.invoke are printed
+                    if line.startswith("[!] ") or line == "--- Exception raised ---":
+                        gef_print("\n".join(lines[i:]))
+                        err("Failed to execute `{!s}`".format(command))
+                        return None
+                # e.g., kmod without any module, or a failure that quiet hides
+                if not lines:
+                    warn("`{!s}` printed nothing".format(command))
+                snapshot[command] = lines
         finally:
             GefUtil.get_terminal_size = original_terminal_size
         return snapshot
 
     @staticmethod
     def color_diff_line(line):
-        if line.startswith("+") and not line.startswith("+++"):
+        if line.startswith("+"):
             return Color.greenify(line)
-        if line.startswith("-") and not line.startswith("---"):
+        if line.startswith("-"):
             return Color.redify(line)
         return line
 
@@ -119910,6 +119960,9 @@ class KernelDiffCommand(GenericCommand, BufferingOutput):
         changed_commands = 0
         commands = list(dict.fromkeys(list(previous) + list(current)))
         for command in commands:
+            if command not in previous or command not in current:
+                warn("Skip `{:s}`, which is not saved in both snapshots".format(command))
+                continue
             diff = list(difflib.unified_diff(
                 previous.get(command, []), current.get(command, []),
                 fromfile=previous_name, tofile=current_name, lineterm="", n=1,
@@ -119918,7 +119971,9 @@ class KernelDiffCommand(GenericCommand, BufferingOutput):
                 continue
             changed_commands += 1
             self.out.append(titlify(command))
-            self.out.extend(self.color_diff_line(line) for line in diff)
+            # the file headers; a removed or added line may also start with `---` or `+++` (e.g., titlify)
+            self.out.extend(diff[:2])
+            self.out.extend(self.color_diff_line(line) for line in diff[2:])
 
         if not self.out:
             ok("No kernel changes detected")
@@ -119978,6 +120033,8 @@ class KernelDiffCommand(GenericCommand, BufferingOutput):
     @Decorator.only_if_in_kernel_or_kpti_disabled
     def save_current_snapshot(self, args):
         commands = self.get_commands(args)
+        if commands is None:
+            return
         if not commands:
             err("No snapshot target specified")
             return
@@ -119989,6 +120046,8 @@ class KernelDiffCommand(GenericCommand, BufferingOutput):
             return
 
         path = self.save_snapshot(kernel_id, snapshot)
+        if path is None:
+            return
         index = self.get_saved_files().index(path)
         ok("Kernel snapshot saved as [{:d}]: {:s}".format(index, path))
         return
@@ -120004,6 +120063,8 @@ class KernelDiffCommand(GenericCommand, BufferingOutput):
         _, saved = ret
         saved_commands = saved.get("commands", {})
         commands = self.get_commands(args, saved_commands)
+        if commands is None:
+            return
         if not commands:
             err("No snapshot target specified")
             return
@@ -120013,11 +120074,18 @@ class KernelDiffCommand(GenericCommand, BufferingOutput):
             err("The snapshot belongs to a different kernel")
             return
 
+        for command in commands:
+            if command not in saved_commands:
+                warn("Skip `{:s}`, which is not saved in snapshot[{:d}]".format(command, index))
+        commands = [command for command in commands if command in saved_commands]
+        if not commands:
+            return
+
         info("Taking kernel snapshot ({:d} commands)".format(len(commands)))
         current = self.take_snapshot(commands)
         if current is None:
             return
-        previous = {command: saved_commands.get(command, []) for command in commands}
+        previous = {command: saved_commands[command] for command in commands}
         self.compare_snapshots(previous, current, "snapshot[{:d}]".format(index), "current")
         return
 
@@ -120040,13 +120108,17 @@ class KernelDiffCommand(GenericCommand, BufferingOutput):
     @Decorator.parse_args
     @Decorator.exclude_specific_arch(arch=("x86_16", "ARM32M"))
     def do_invoke(self, args):
-        if args.action == "save":
+        # Python 3.6 does not require the subcommand
+        if args.command is None:
+            self.usage()
+            return
+        if args.command == "save":
             self.save_current_snapshot(args)
             return
-        if args.action == "list":
+        if args.command == "list":
             self.list_snapshots(args)
             return
-        if args.action == "clear":
+        if args.command == "clear":
             if "all" in args.index:
                 if args.index != ["all"]:
                     err("Do not combine all with snapshot indexes")
@@ -120066,7 +120138,7 @@ class KernelDiffCommand(GenericCommand, BufferingOutput):
             err("Specify at most two snapshot indexes")
             return
         if len(indexes) == 2:
-            if args.target or args.command:
+            if args.target or args.commands:
                 err("Target options cannot be used when comparing saved snapshots")
                 return
             self.compare_saved_snapshots(*indexes)
@@ -122113,23 +122185,16 @@ class TlsCommand(GenericCommand, BufferingOutput):
 
     @staticmethod
     def get_direction():
-        if is_x86() or is_sparc64() or is_s390x():
+        if is_x86() or is_sparc() or is_s390x():
             direction = -1
         else:
             direction = 1
         return direction
 
-    def get_specific_tls(self, thread_id):
-        threads = gdb.selected_inferior().threads()
-        threads = [th for th in threads if th.num == thread_id]
-
-        if len(threads) != 1:
-            err("Could not find the target thread")
-            return
-
+    def get_specific_tls(self, thread):
         with ContextManager.selected_thread():
             try:
-                threads[0].switch()
+                thread.switch()
                 tls = current_arch.get_tls()
             except Exception:
                 tls = None
@@ -122215,9 +122280,18 @@ class TlsCommand(GenericCommand, BufferingOutput):
             return
 
         if args.thread_id is not None:
-            tls = self.get_specific_tls(args.thread_id)
+            threads = gdb.selected_inferior().threads()
+            threads = [th for th in threads if th.num == args.thread_id]
+            if len(threads) != 1:
+                err("Could not find the target thread")
+                return
+            tls = self.get_specific_tls(threads[0])
         else:
-            tls = current_arch.get_tls()
+            # e.g., ExecAsm cannot run on a core file
+            try:
+                tls = current_arch.get_tls()
+            except Exception:
+                tls = None
         if tls is None:
             err("Failed to get TLS address")
             return
@@ -122292,8 +122366,8 @@ class GdtInfoCommand(GenericCommand, BufferingOutput):
     _category_ = "06-b. Qemu-system/KGDB Cooperation - Register"
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
-    parser.add_argument("--only-gdt", action="store_true", help="show only GDT entries (qemu-system only).")
-    parser.add_argument("--only-ldt", action="store_true", help="show only LDT entries (qemu-system only).")
+    parser.add_argument("--only-gdt", action="store_true", help="show only GDT entries (qemu-system/VMware only).")
+    parser.add_argument("--only-ldt", action="store_true", help="show only LDT entries (qemu-system/VMware only).")
     parser.add_argument("--ldt-base", type=AddressUtil.parse_address, metavar="ADDRESS",
                         help="supply a known full cached LDT base instead of inferring it from the GDT.")
     parser.add_argument("-q", "--quiet", action="store_true", help="enable quiet mode.")
@@ -122302,7 +122376,7 @@ class GdtInfoCommand(GenericCommand, BufferingOutput):
     _syntax_ = parser.format_help()
 
     _note_ = "\n".join([
-        "This command is intended to dump the GDTR and LDTR when working with qemu-system.",
+        "This command is intended to dump the GDTR and LDTR when working with qemu-system or VMware.",
         "When you're debugging a normal userland app you can't read the GDTR or LDTR,",
         "so this is just to show you an example of what information is stored there.",
         "However, the segment registers show the correct (real) values.",
@@ -122359,23 +122433,38 @@ class GdtInfoCommand(GenericCommand, BufferingOutput):
         25: "APMBIOS",
         26: "ESPFIX_SS",
         27: "PERCPU",
-        28: "STACK_CANARY",
+        28: "STACK_CANARY/CPUNODE", # STACK_CANARY until v5.12, unused v5.13-v6.2, CPUNODE (VDSO getcpu) since v6.3
         29: "UNUSED",
         30: "UNUSED",
         31: "DOUBLEFAULT_TSS",
     }
 
+    @staticmethod
+    def is_selector_loaded():
+        # In real mode and VM86 mode, a segment register holds a segment value, not a selector of GDT/LDT
+        if is_qemu_system():
+            return QemuMonitor.get_x86_segments().get("protected", True)
+        if is_vmware():
+            return GefUtil.get_x86_descriptor_mode() != "real"
+        return True
+
     def print_seg_info(self):
         if not is_alive():
             return
+        selector_loaded = self.is_selector_loaded()
         self.out.append(titlify("Current register values"))
         for k in ["cs", "ds", "es", "fs", "gs", "ss"]:
             v = get_register(k)
+            red_k = Color.colorify("{:4s}".format(k), "bold red")
+            if not selector_loaded:
+                self.out.append("{:s}: {:#4x}".format(red_k, v))
+                continue
             rpl = v & 0b11
             ti = (v >> 2) & 0b1
             index = (v >> 3)
-            red_k = Color.colorify("{:4s}".format(k), "bold red")
             self.out.append("{:s}: {:#4x} (=rpl:{:d}, ti:{:d}, index:{:d})".format(red_k, v, rpl, ti, index))
+        if not selector_loaded:
+            self.out.append(" * In real mode or VM86 mode, these values are not selectors")
         self.out.append(" * rpl: Requested Privilege Level (0:Ring0, 3:Ring3)")
         self.out.append(" * ti: Table Indicator (0:GDT, 1:LDT)")
         self.out.append(" * index: Index of GDT/LDT")
@@ -122482,7 +122571,7 @@ class GdtInfoCommand(GenericCommand, BufferingOutput):
                 else:
                     # CODE segment
                     entry["e_s"] = Color.boldify("CODE")
-                    entry["rw_s"] = ["RO", "RX"][entry["rw"]]
+                    entry["rw_s"] = ["XO", "RX"][entry["rw"]]
                     entry["dc_s"] = ["NON-CONFORMING", "CONFORMING"][entry["dc"]]
                 entry["ac_s"] = ["NotAccessed", "Accessed"][entry["ac"]]
 
@@ -122538,7 +122627,7 @@ class GdtInfoCommand(GenericCommand, BufferingOutput):
 
     def get_segreg_list(self, ldt=False):
         regs = {}
-        if is_alive():
+        if is_alive() and self.is_selector_loaded():
             for k in ["cs", "ds", "es", "fs", "gs", "ss"]:
                 v = get_register(k)
                 ti = (v >> 2) & 0b1
@@ -122575,7 +122664,7 @@ class GdtInfoCommand(GenericCommand, BufferingOutput):
             # parse and make string
             entry = self.entry_unpack(entries[i])
             if concat_prev:
-                # lower half of 64bit SYSTEM entries
+                # upper half of 64bit SYSTEM entries
                 estr = self.entry2str([entries[i - 1], entries[i]])
                 concat_prev = False
 
@@ -122583,7 +122672,7 @@ class GdtInfoCommand(GenericCommand, BufferingOutput):
                     segname += "-part2"
 
             elif entry.s == 0 and entry.type_bytes in (2, 9, 11, 12) and long_mode and i + 1 < len(entries):
-                # upper half of 64bit SYSTEM entries
+                # lower half of 64bit SYSTEM entries
                 estr = self.entry2str(entries[i], value_only=True)
                 concat_prev = True
 
@@ -122599,7 +122688,7 @@ class GdtInfoCommand(GenericCommand, BufferingOutput):
             reglist = regs.get(i, [])
             if reglist:
                 regstr = Color.colorify(
-                    " <- {:s}".format(" ,".join(reglist)),
+                    " <- {:s}".format(", ".join(reglist)),
                     Config.get("theme.dereference_register_value"),
                 )
             else:
@@ -122678,6 +122767,11 @@ class GdtInfoCommand(GenericCommand, BufferingOutput):
                 0x0000_0000_0000_0000,
                 0xc400_8970_6000_206b,
             ]
+            # QEMU linux-user for i386 puts its __USER_CS (0x23) and __USER_DS (0x2b) at 4 and 5
+            if is_qemu_user():
+                segm_desc = {**segm_desc, 4: "USER_CS", 5: "USER_DS"}
+                entries[4] = 0x00cf_fb00_0000_ffff
+                entries[5] = 0x00cf_f300_0000_ffff
 
         self.print_entries(entries, segm_desc)
         return
@@ -240507,20 +240601,32 @@ class GefArchListCommand(GenericCommand, BufferingOutput):
             inst_len = str(arch.instruction_length)
         self.out.append("{:30s}  ->  {!s}".format("instruction length", inst_len))
 
-        if arch.return_register is None:
+        # CSKY decides the registers by the ABI of the debuggee, so they are properties
+        if arch.arch == "CSKY":
+            ret_regs = "ABIv1:$r2 / ABIv2:$r0"
+        elif arch.return_register is None:
             ret_regs = "different for each system call"
         else:
             ret_regs = str(arch.return_register)
         self.out.append("{:30s}  ->  {!s}".format("return register", ret_regs))
 
-        fparams = ", ".join(arch.function_parameters)
-        if len(arch.function_parameters) == 1:
-            fparams += " (passing via stack)"
+        if arch.arch == "CSKY":
+            fparams = "ABIv1:$r2, $r3, $r4, $r5, $r6, $r7 / ABIv2:$r0, $r1, $r2, $r3"
+        else:
+            fparams = ", ".join(arch.function_parameters)
+            if len(arch.function_parameters) == 1:
+                fparams += " (passing via stack)"
         self.out.append("{:30s}  ->  {!s}".format("function parameters", fparams))
 
-        self.out.append("{:30s}  ->  {!s}".format("syscall register", arch.syscall_register))
+        if arch.arch == "CSKY":
+            sreg = "ABIv1:$r1 / ABIv2:$r7"
+        else:
+            sreg = arch.syscall_register
+        self.out.append("{:30s}  ->  {!s}".format("syscall register", sreg))
 
-        if arch.syscall_parameters is None:
+        if arch.arch == "CSKY":
+            sparams = "ABIv1:$r2, $r3, $r4, $r5, $r6, $r7 / ABIv2:$r0, $r1, $r2, $r3, $r4, $r5"
+        elif arch.syscall_parameters is None:
             sparams = "different for each system call"
         else:
             sparams = ", ".join(arch.syscall_parameters)
