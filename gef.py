@@ -88583,8 +88583,9 @@ class Kernel:
             if kversion < "6.2":
                 return "SLUB"
             elif kversion < "7.0":
-                # care for both deactivate_slab and deactivate_slab.cold
-                if Ksym.get_addrs("deactivate_slab", match="in"):
+                # care for both deactivate_slab and deactivate_slab.cold, but not defer_deactivate_slab,
+                # which is out of `#ifndef CONFIG_SLUB_TINY` since 6.18
+                if Ksym.get_addrs("deactivate_slab", match="split"):
                     return "SLUB"
                 else:
                     return "SLUB_TINY"
@@ -88678,7 +88679,7 @@ class Kernel:
             resolver = Kernel.slab()
             if not resolver.initialize():
                 return groups
-            for cache in resolver.walk_caches(["kmalloc-256"], [], simple=True)[1:]:
+            for cache in resolver.walk_caches(["kmalloc-256"], [], simple=True, skip_page2virt=True)[1:]:
                 groups.append([(page["address"], page.get("s_mem_base")) for page in KernelSlab.get_cache_pages(cache)])
         elif allocator == "SLOB":
             resolver = Kernel.slob()
@@ -111200,7 +111201,8 @@ class KernelBlockDevice:
         for cache in caches or []:
             if allocator == "SLUB":
                 for page, freelist_fastpath in KernelSlub.get_cache_pages(cache):
-                    if is_valid_addr(page["address"]) and page["virt_addr"] is not None:
+                    # a NULL page of a cpu (readable on s390x) is not parsed and has no virt_addr
+                    if page.get("virt_addr") is not None:
                         freelist_sheaf = Kernel.slub().get_page_sheaf_objects(cache, page)
                         layouts.append(KernelSlub.get_page_layout(cache, page, freelist_fastpath, freelist_sheaf))
             elif allocator == "SLUB_TINY":
@@ -168516,8 +168518,13 @@ class KernelSlabAllocator:
     def read_inuse_objects_frozen(addr):
         """Return (inuse, objects, frozen) of `unsigned inuse:16; unsigned objects:15; unsigned frozen:1;`
         in struct slab (struct page before v5.17) of SLUB and SLUB_TINY.
-        A big-endian compiler allocates the bit-fields from the most significant bit."""
+        A big-endian compiler allocates the bit-fields from the most significant bit.
+        Before v3.1, struct page has `u16 inuse; u16 objects;`, which are not bit-fields, and no frozen."""
         x = read_int32_from_memory(addr)
+        if Kernel.version() < "3.1":
+            if Endian.is_big_endian():
+                return x >> 16, x & 0xffff, 0
+            return x & 0xffff, x >> 16, 0
         if Endian.is_big_endian():
             return x >> 16, (x >> 1) & 0x7fff, x & 1
         return x & 0xffff, (x >> 16) & 0x7fff, x >> 31
@@ -168681,8 +168688,8 @@ class KernelSlub(KernelSlabAllocator):
     """
     struct kmem_cache {                          // if CONFIG_SLAB_VIRTUAL=y
         ...
-        struct kmem_cache_order_objects min;     // [ANNOTATION]
-        struct kmem_cache_order_objects oo;      //    In kernel < 6.1.56, `min` and `oo` are swapped.
+        struct kmem_cache_order_objects oo;      // [ANNOTATION]
+        struct kmem_cache_order_objects min;     //    In kernel < 6.1.56, `oo` and `min` are swapped.
         unsigned long nr_freed_pages;            // if CONFIG_SLAB_VIRTUAL=y && kernel < 6.1.56
         struct list_head freed_slabs_normal;     // if CONFIG_SLAB_VIRTUAL=y && kernel < 6.1.56
         struct list_head freed_slabs_min;        // if CONFIG_SLAB_VIRTUAL=y && kernel < 6.1.56
@@ -168916,10 +168923,18 @@ class KernelSlub(KernelSlabAllocator):
             )))
 
             # offsetof(kmem_cache_cpu, partial)
-            if kversion < "3.2":
+            # `partial` is in kernel >= 3.2, and needs CONFIG_SLUB_CPU_PARTIAL=y (depends on CONFIG_SMP) since 4.13
+            if GefUtil.sizeof("kmem_cache_cpu") is not None:
+                self.kmem_cache_cpu_offset_partial = GefUtil.offsetof("kmem_cache_cpu", "partial")
+            elif kversion < "3.2":
+                self.kmem_cache_cpu_offset_partial = None
+            elif "4.13" <= kversion and self.percpu.per_cpu_offset is None:
                 self.kmem_cache_cpu_offset_partial = None
             else:
                 self.kmem_cache_cpu_offset_partial = current_arch.ptrsize * 3
+            if self.kmem_cache_cpu_offset_partial is None:
+                self.meta.append(("info", "offsetof(kmem_cache_cpu, partial): Not present"))
+            else:
                 self.meta.append(("info", "offsetof(kmem_cache_cpu, partial): {:#x}".format(
                     self.kmem_cache_cpu_offset_partial,
                 )))
@@ -169172,6 +169187,11 @@ class KernelSlub(KernelSlabAllocator):
         return True
 
     def resolve_kmem_cache_offset_random(self):
+        # user specified (`--no-xor` also applies when DWARF is available, since `slub-dump` hides the xor key)
+        if self.no_xor:
+            self.kmem_cache_offset_random = None
+            return
+
         # fast path
         # find kmem_cache.random
         self.kmem_cache_offset_random = GefUtil.offsetof("kmem_cache", "random")
@@ -169186,10 +169206,6 @@ class KernelSlub(KernelSlabAllocator):
             pass
 
         # slow path
-        if self.no_xor:
-            self.kmem_cache_offset_random = None
-            return
-
         if self.offset_random is not None:
             self.kmem_cache_offset_random = self.offset_random
             return
@@ -169385,6 +169401,16 @@ class KernelSlub(KernelSlabAllocator):
                 self.kmem_cache_offset_node = offset
                 self.kmem_cache_node_step = current_arch.ptrsize
             else:
+                # per_node[0].barn is NULL in a cache without sheaves (e.g., booted with slub_debug), and then
+                # the first valid pointer is per_node[0].node. per_node[0].node is never NULL, so the slot after
+                # the barn is valid in all caches. Its content is not checked, since the lock of PREEMPT_RT with
+                # LOCK_STAT pushes `partial` out of the window of is_kmem_cache_node().
+                for kmem_cache in kmem_caches:
+                    kmem_cache_top = kmem_cache - self.kmem_cache_offset_list
+                    node = read_int_from_memory(kmem_cache_top + offset + current_arch.ptrsize, safe=True)
+                    if not node or not is_valid_addr(node):
+                        offset -= current_arch.ptrsize
+                        break
                 self.kmem_cache_offset_barn = offset
                 self.kmem_cache_offset_node = offset + current_arch.ptrsize
                 self.kmem_cache_node_step = current_arch.ptrsize * 2
@@ -169616,6 +169642,9 @@ class KernelSlub(KernelSlabAllocator):
                 # kernel < 5.9), not node.
                 node_offset = candidate_offset + 4 + 4
                 node_addr = read_int_from_memory(kmem_cache_top + node_offset)
+                if "7.1" <= kversion and node_addr == 0:
+                    # per_node[0].barn is NULL in a cache without sheaves, so check per_node[0].node instead
+                    node_addr = read_int_from_memory(kmem_cache_top + node_offset + current_arch.ptrsize)
                 if not is_valid_addr(node_addr) or node_addr == kmem_cache_top + node_offset:
                     if kversion < "7.0":
                         found = False
@@ -169624,6 +169653,8 @@ class KernelSlub(KernelSlabAllocator):
                         # cpu_stats may exist (if CONFIG_SLUB_STATS=y)
                         node_offset = candidate_offset + 4 + 4 + current_arch.ptrsize
                         node_addr = read_int_from_memory(kmem_cache_top + node_offset)
+                        if "7.1" <= kversion and node_addr == 0:
+                            node_addr = read_int_from_memory(kmem_cache_top + node_offset + current_arch.ptrsize)
                         if not is_valid_addr(node_addr) or node_addr == kmem_cache_top + node_offset:
                             found = False
                             break
@@ -169765,8 +169796,8 @@ class KernelSlub(KernelSlabAllocator):
         else:
             # Heuristic detection that CONFIG_SLAB_VIRTUAL is enabled or not from `struct kmem_cache`.
             # If enabled, `struct kmem_cache` has 2 doubly-link-lists above `kmem_cache->name`.
-            #     - kmem_cache->freed_slabs_normal (6.1.56 <= kernel)
-            #     - kmem_cache->freed_slabs (kernel < 6.1.56)
+            #     - kmem_cache->freed_slabs_normal (kernel < 6.1.56)
+            #     - kmem_cache->virtual.freed_slabs (6.1.56 <= kernel)
             #     - kmem_cache->freed_slabs_min
 
             def has_freed_slabs_lists(freed_slabs_normal, freed_slabs_min):
@@ -169794,15 +169825,17 @@ class KernelSlub(KernelSlabAllocator):
             self.meta.append(("info", "CONFIG_SLAB_VIRTUAL: detected"))
 
             # 1. get global queue buffering freed slabs
+            # The offsets below are needed even without the queue, which only `--tlbflush-queue` uses.
             self.slub_tlbflush_queue = KernelAddressHeuristicFinder.get_slub_tlbflush_queue()
-            if not self.slub_tlbflush_queue:
-                return False
-            self.meta.append(("info", "slub_tlbflush_queue: {:#x}".format(self.slub_tlbflush_queue)))
+            if self.slub_tlbflush_queue is None:
+                self.meta.append(("info", "slub_tlbflush_queue: Not found"))
+            else:
+                self.meta.append(("info", "slub_tlbflush_queue: {:#x}".format(self.slub_tlbflush_queue)))
 
             # 2. parse extra members of kmem_cache
-            #   - kmem_cache->nr_freed_pages (6.1-based, 6.12-based) or kmem_cache->virtual.nr_freed_pages (6.6-based)
-            #   - kmem_cache->freed_slabs_normal (6.1-based, 6.12-based) or kmem_cache->virtual.freed_slabs (6.6-based)
-            #   - kmem_cache->freed_slabs_min (6.1-based, 6.12-based) or kmem_cache->virtual.freed_slabs_min (6.6-based)
+            #   - kmem_cache->nr_freed_pages (6.1-based) or kmem_cache->virtual.nr_freed_pages (6.6-based, 6.12-based)
+            #   - kmem_cache->freed_slabs_normal (6.1-based) or kmem_cache->virtual.freed_slabs (6.6-based, 6.12-based)
+            #   - kmem_cache->freed_slabs_min (6.1-based) or kmem_cache->virtual.freed_slabs_min (6.6-based, 6.12-based)
 
             # offsetof(kmem_cache, nr_freed_pages)
             if kversion < "6.1.56":
@@ -169984,10 +170017,16 @@ class KernelSlub(KernelSlabAllocator):
                     offset_candidate_list_head = current_arch.ptrsize * i
                     if is_double_link_list(kmem_cache_node + offset_candidate_list_head):
                         offset_candidate = offset_candidate_list_head + current_arch.ptrsize * 2
-                        # search valid pointer which locates next to it
-                        if is_valid_addr_addr(kmem_cache_node + offset_candidate):
-                            self.kmem_cache_node_offset_barn = offset_candidate
-                            return
+                        # search valid pointer which locates next to it.
+                        # `nr_slabs` after `partial` (CONFIG_SLUB_DEBUG=y) is a small integer, which is readable on
+                        # s390x (the lowcore), so check that it points to node_barn, which has the sheaves lists.
+                        barn = read_int_from_memory(kmem_cache_node + offset_candidate, safe=True)
+                        if not barn or not is_valid_addr(barn):
+                            continue
+                        if not any(is_double_link_list(barn + current_arch.ptrsize * j) for j in range(0x20)):
+                            continue
+                        self.kmem_cache_node_offset_barn = offset_candidate
+                        return
         return
 
     def get_node_barn(self, kmem_cache_addr, kmem_cache_node, node_index):
@@ -170380,7 +170419,8 @@ class KernelSlub(KernelSlabAllocator):
         active_page["address"] = page = read_int_from_memory(
             kmem_cache["kmem_cache_cpu"][cpu]["address"] + self.kmem_cache_cpu_offset_page,
         )
-        if is_valid_addr(page):
+        # NULL is readable on s390x (the lowcore)
+        if page and is_valid_addr(page):
             inuse, objects, frozen = self.read_inuse_objects_frozen(page + self.page_offset_inuse_objects_frozen)
             active_page["inuse"] = inuse
             active_page["objects"] = objects
@@ -170415,8 +170455,14 @@ class KernelSlub(KernelSlabAllocator):
         while True:
             partial_page = {}
             partial_page["address"] = current_partial_page
-            if not is_valid_addr(current_partial_page):
+            # NULL is readable on s390x (the lowcore)
+            if not current_partial_page or not is_valid_addr(current_partial_page):
                 kmem_cache["kmem_cache_cpu"][cpu]["partial_pages"].append(partial_page)
+                break
+            # A partial slab belongs to this cache. Without CONFIG_SLUB_CPU_PARTIAL (e.g., SMP and no DWARF),
+            # the word is a member after `slab` or the next per-cpu variable.
+            slab_cache = read_int_from_memory(current_partial_page + self.page_offset_slab_cache, safe=True)
+            if slab_cache != kmem_cache["address"]:
                 break
             inuse, objects, frozen = self.read_inuse_objects_frozen(
                 current_partial_page + self.page_offset_inuse_objects_frozen,
@@ -170506,7 +170552,8 @@ class KernelSlub(KernelSlabAllocator):
 
         node_barn = {}
         node_barn["address"] = self.get_node_barn(kmem_cache["address"], kmem_cache_node, node_index)
-        if is_valid_addr(node_barn["address"]):
+        # NULL is readable on s390x (the lowcore)
+        if node_barn["address"] and is_valid_addr(node_barn["address"]):
             # full
             node_barn["sheaves_full"] = []
             sheaves_full = read_link_list(node_barn["address"] + self.node_barn_offset_sheaves_full)
@@ -170524,7 +170571,7 @@ class KernelSlub(KernelSlabAllocator):
         kmem_cache["node_barn"].append(node_barn)
         return
 
-    def walk_caches_node_page(self, kmem_cache, *, simple=False, skip_page2virt=False, slub_debug_y=False):
+    def walk_caches_node_page(self, kmem_cache, *, simple=False, skip_page2virt=False, slub_debug_y=False, barn=True):
         if not self.kmem_cache_offset_node:
             return
         if not self.kmem_cache_node_offset_partial:
@@ -170569,8 +170616,9 @@ class KernelSlub(KernelSlabAllocator):
                  simple=simple, skip_page2virt=skip_page2virt)
                 kmem_cache["nodes_full"].append(node_page_list_full)
 
-            # node barn
-            self.walk_node_barn_list(kmem_cache, current_kmem_cache_node, node_index)
+            # node barn (`--skip-sheaf` skips it with cpu_sheaves)
+            if barn:
+                self.walk_node_barn_list(kmem_cache, current_kmem_cache_node, node_index)
 
         return
 
@@ -170597,7 +170645,8 @@ class KernelSlub(KernelSlabAllocator):
     def walk_sheaf(self, addr, kmem_cache_addr):
         sheaf = {}
         sheaf["address"] = addr
-        if not is_valid_addr(sheaf["address"]):
+        # NULL is readable on s390x (the lowcore)
+        if not sheaf["address"] or not is_valid_addr(sheaf["address"]):
             return sheaf
         sheaf["kmem_cache"] = read_int_from_memory(sheaf["address"] + self.slab_sheaf_offset_kmem_cache)
         assert sheaf["kmem_cache"] in [0, kmem_cache_addr]
@@ -170760,7 +170809,9 @@ class KernelSlub(KernelSlabAllocator):
                     self.walk_cpu_sheaves(cpu, kmem_cache)
             # parse node
             if node:
-                self.walk_caches_node_page(kmem_cache, simple=simple, skip_page2virt=skip_page2virt, slub_debug_y=slub_debug_y)
+                self.walk_caches_node_page(
+                    kmem_cache, simple=simple, skip_page2virt=skip_page2virt, slub_debug_y=slub_debug_y, barn=cpu_sheaves,
+                )
         return parsed_caches
 
     @staticmethod
@@ -170786,7 +170837,8 @@ class KernelSlub(KernelSlabAllocator):
         start_addr = page["virt_addr"] + kmem_cache["red_left_pad"]
         layout = []
         for idx, chunk in enumerate(range(start_addr, end_virt, kmem_cache["size"])):
-            if chunk + kmem_cache["size"] > end_virt:
+            # an object takes `size` bytes from its left red zone, which is before `chunk`
+            if chunk - kmem_cache["red_left_pad"] + kmem_cache["size"] > end_virt:
                 break
             if chunk in freelist_fastpath[:-1]:
                 layout.append((idx, chunk, "fast", freelist_fastpath[freelist_fastpath.index(chunk) + 1]))
@@ -170871,13 +170923,13 @@ class SlubDumpCommand(GenericCommand, BufferingOutput, SlabDumpCommandMixin):
                        help="kernel < 7.0: dump only node pages. kernel >= 7.0: ignored.")
     parser.add_argument("--skip-sheaf", action="store_true", help="skip dumping cpu_sheaves / slab_sheaf path (6.18+).")
     parser.add_argument("--hexdump-used", metavar="SIZE", type=lambda x: int(x, 16), default=0,
-                        help="hexdump `used chunks` if layout is resolved.")
+                        help="hexdump `used chunks` if layout is resolved (SIZE is hex).")
     parser.add_argument("--hexdump-freed", metavar="SIZE", type=lambda x: int(x, 16), default=0,
-                        help="hexdump `unused (freed) chunks` if layout is resolved.")
+                        help="hexdump `unused (freed) chunks` if layout is resolved (SIZE is hex).")
     parser.add_argument("--telescope-used", metavar="SIZE", type=lambda x: int(x, 16), default=0,
-                        help="telescope `used chunks` if layout is resolved.")
+                        help="telescope `used chunks` if layout is resolved (SIZE is hex).")
     parser.add_argument("--telescope-freed", metavar="SIZE", type=lambda x: int(x, 16), default=0,
-                        help="telescope `unused (freed) chunks` if layout is resolved.")
+                        help="telescope `unused (freed) chunks` if layout is resolved (SIZE is hex).")
     parser.add_argument("--slub-debug-y", action="store_true",
                         help="assumes `CONFIG_SLUB_DEBUG=y` and dumps kmem_cache_node->full slabs.")
     parser.add_argument("-r", "--rescan", action="store_true", help="do not use cached offset.")
@@ -170949,7 +171001,7 @@ class SlubDumpCommand(GenericCommand, BufferingOutput, SlabDumpCommandMixin):
         "  |  | | page/slab      |---->+-page/slab(active)--+         +-chunk---+  +-chunk---+",
         "  |  | | partial        |--+  | freelist           |----+    | ^       |  | ^       |",
         "  |  | +----------------+  |  |                    |    |    | |offset |  | |offset |",
-        "  |  |                     |  +------------------ -+    |    | v       |  | v       |",
+        "  |  |                     |  +--------------------+    |    | v       |  | v       |",
         "  |  |                     |                            +--->| next    |->| next    |->NULL",
         "  |  |                     |                                 +---------+  +---------+",
         "  |  |                     |",
@@ -170992,12 +171044,13 @@ class SlubDumpCommand(GenericCommand, BufferingOutput, SlabDumpCommandMixin):
         "* If all chunks in certain page (or slab) are in use, they will not be displayed by this command.",
         "  This is because they cannot be reached by parsing from `slab_caches`.",
         "  So use `slab-contains` (if you know the address) or `kvmmap` (if you want to see all slabs even if it takes time).",
-        "* `slab_sheaf`/`barn` introduced in 6.18 is not used by default, "
+        "* `slab_sheaf`/`barn` was introduced in 6.18. In 6.18 and 6.19, it is not used by default, "
         "but used by setting it when calling `kmem_cache_create`.",
         "  `slab_sheaf.objects[]` is a stack that grows downwards and caches freed addresses.",
-        "* `kmem_cache_cpu` is removed from 7.0. active/partial slabs no longer exist.",
-        "  In kernel >= 7.0, this command dumps `cpu_sheaves` and node slabs by default.",
         "  The top of the stack is represented by `slab_sheaf.size`.",
+        "* `kmem_cache_cpu` is removed from 7.0. active/partial slabs no longer exist.",
+        "  In kernel >= 7.0, `slab_sheaf`/`barn` is used by most caches,",
+        "  and this command dumps `cpu_sheaves` and node slabs by default.",
         "* `--partial`, `--node`, `--only-partial`, and `--only-node` affect only kernel < 7.0.",
         "* To see the CONFIG_SLAB_VIRTUAL ASCII diagram, execute `slub-dump --help-for-slab-virtual`.",
     ])
@@ -171009,7 +171062,7 @@ class SlubDumpCommand(GenericCommand, BufferingOutput, SlabDumpCommandMixin):
         "  it also has a structure for managing released slab structures.",
         "",
         "Structures in `CONFIG_SLAB_VIRTUAL=y`",
-        "- v6.1-based, v6.12-based",
+        "- v6.1-based",
         "                                 +---slab----------+    +---slab----------+   +---slab----------+",
         "       (Temporary Lists)         | backing_folio   |    | backing_folio   |   | backing_folio   |",
         "       +-slub_tlbflush_queue-+   | oo              |    | oo              |   | oo              |",
@@ -171055,7 +171108,7 @@ class SlubDumpCommand(GenericCommand, BufferingOutput, SlabDumpCommandMixin):
         "    +-----------------+",
         "",
         "",
-        "- v6.6-based",
+        "- v6.6-based, v6.12-based",
         "                                 +-virtual_slab-+     +-virtual_slab-+   +-virtual_slab-+",
         "       (Temporary Lists)         | ...          |     | ...          |   | ...          |",
         "       +-slub_tlbflush_queue-+   | slab_cache   |--+  | slab_cache   |   | slab_cache   |",
@@ -171105,6 +171158,8 @@ class SlubDumpCommand(GenericCommand, BufferingOutput, SlabDumpCommandMixin):
         "* If oo_order(virtual_slab->slab.oo) == oo_order(kmem_cache->min),",
         "  `slub_tlbflush_worker` uses `kmem_cache->freed_slabs_min` as freelist of pages for the `kmem_cache`.",
         "  Otherwise, it uses `kmem_cache->freed_slabs`.",
+        "* v6.12-based has the kmem_cache of v6.6-based, but links `slab->flush_list_elem` to `slub_tlbflush_queue`",
+        "  like v6.1-based.",
     ]
     _note2_ = "\n".join(_note2_)
 
@@ -171181,7 +171236,7 @@ class SlubDumpCommand(GenericCommand, BufferingOutput, SlabDumpCommandMixin):
                         if (
                             chunk_offset < 0
                             or chunk_offset % kmem_cache["size"]
-                            or chunk_addr + kmem_cache["size"] > end_virt
+                            or chunk_addr - kmem_cache["red_left_pad"] + kmem_cache["size"] > end_virt
                             or page["objects"] <= chunk_idx
                         ):
                             chunk_idx = ""
@@ -171231,8 +171286,8 @@ class SlubDumpCommand(GenericCommand, BufferingOutput, SlabDumpCommandMixin):
         page_addr_s = Color.colorify_hex(page["address"], slab_address_color)
         self.out.append("      {:s}: {:s}".format(tag_s, page_addr_s))
 
-        # fast return if invalid
-        if not is_valid_addr(page["address"]):
+        # fast return if invalid (NULL is readable on s390x, the lowcore)
+        if not page["address"] or not is_valid_addr(page["address"]):
             return
 
         # print virtual address
@@ -171306,11 +171361,15 @@ class SlubDumpCommand(GenericCommand, BufferingOutput, SlabDumpCommandMixin):
         for i, chunk in enumerate(sheaf["objects"]):
             chunk_s = Color.colorify_hex(chunk, freed_address_color)
             if i == 0:
-                self.out.append("        objects:  {:#05x} {:s}".format(i, chunk_s))
-            elif i == len(sheaf["objects"]) - 1:
-                self.out.append("                  {:#05x} {:s} <- top".format(i, chunk_s))
+                objects_label = "objects:"
             else:
-                self.out.append("                  {:#05x} {:s}".format(i, chunk_s))
+                objects_label = ""
+            # a sheaf of one object has the top at the first line
+            if i == len(sheaf["objects"]) - 1:
+                top_msg = " <- top"
+            else:
+                top_msg = ""
+            self.out.append("        {:9s} {:#05x} {:s}{:s}".format(objects_label, i, chunk_s, top_msg))
 
             if self.args.hexdump_freed:
                 peeked_data = read_memory(chunk, self.args.hexdump_freed)
@@ -171407,8 +171466,13 @@ class SlubDumpCommand(GenericCommand, BufferingOutput, SlabDumpCommandMixin):
                     if self.kslub.swap is True:
                         fmt = "    random (xor key): {:#x} ^ byteswap(&chunk->next)"
                         self.out.append(fmt.format(kmem_cache["random"]))
-                    else:
+                    elif self.kslub.swap is False:
                         fmt = "    random (xor key): {:#x} ^ &chunk->next"
+                        self.out.append(fmt.format(kmem_cache["random"]))
+                    else:
+                        # No next pointer was decoded (e.g., -s or empty freelists), so byteswap is unknown.
+                        # The version does not tell it, since stable kernels (e.g., 4.14.336) backported swab().
+                        fmt = "    random (xor key): {:#x}"
                         self.out.append(fmt.format(kmem_cache["random"]))
             self.out.append("    red_left_pad: {:#x}".format(kmem_cache["red_left_pad"]))
 
@@ -171532,6 +171596,9 @@ class SlubDumpCommand(GenericCommand, BufferingOutput, SlabDumpCommandMixin):
 
         if self.args.tlbflush_queue and not (self.args.list or self.args.list_no_sort):
             if self.kslub.slab_virtual_enabled:
+                if self.kslub.slub_tlbflush_queue is None:
+                    self.quiet_err("Failed to resolve `slub_tlbflush_queue`")
+                    return
                 parsed_queue = self.kslub.walk_slab_list(
                     self.kslub.slub_tlbflush_queue, self.kslub.page_offset_flush_list_elem, resolve_virt=True,
                 )
@@ -171605,6 +171672,14 @@ class SlubDumpCommand(GenericCommand, BufferingOutput, SlabDumpCommandMixin):
         return Kernel.slub().get_kmem_caches(target_names)
 
     @Decorator.parse_args
+    def do_invoke(self, args):
+        # like -hh, the diagram is shown without connecting to the kernel
+        if args.help_for_slab_virtual:
+            gef_print(self._note2_.strip())
+            return
+        self.slub_dump(args)
+        return
+
     @Decorator.only_if_gdb_running
     @Decorator.only_if_specific_gdb_mode(mode=("qemu-system", "vmware", "kgdb"))
     @Decorator.only_if_specific_arch(arch=(
@@ -171612,12 +171687,12 @@ class SlubDumpCommand(GenericCommand, BufferingOutput, SlabDumpCommandMixin):
         "S390X", "LOONGARCH64", "SPARC32",
     ))
     @Decorator.only_if_in_kernel_or_kpti_disabled
-    def do_invoke(self, args):
+    def slub_dump(self, args):
         if args.hexdump_used < 0 or args.hexdump_freed < 0:
-            err("Hexdump size must be >= 0")
+            self.quiet_err("Hexdump size must be >= 0")
             return
-        if args.help_for_slab_virtual:
-            gef_print(self._note2_.strip())
+        if args.telescope_used < 0 or args.telescope_freed < 0:
+            self.quiet_err("Telescope size must be >= 0")
             return
 
         self.quiet_info("Wait for memory scan")
@@ -171781,6 +171856,9 @@ class KernelSlubTiny(KernelSlabAllocator):
 
         # offsetof(kmem_cache, list)
         self.resolve_kmem_cache_offset_list()
+        if self.kmem_cache_offset_list is None:
+            self.meta.append(("info", "offsetof(kmem_cache, list): Not found"))
+            return None
         self.meta.append(("info", "offsetof(kmem_cache, list): {:#x}".format(self.kmem_cache_offset_list)))
 
         # offsetof(kmem_cache, name)
@@ -171803,12 +171881,16 @@ class KernelSlubTiny(KernelSlabAllocator):
         self.kmem_cache_offset_red_left_pad = self.kmem_cache_offset_name - current_arch.ptrsize
         self.meta.append(("info", "offsetof(kmem_cache, red_left_pad): {:#x}".format(self.kmem_cache_offset_red_left_pad)))
 
-        # offsetof(kmem_cache, node)
+        # offsetof(kmem_cache, node) or offsetof(kmem_cache, per_node[0].node)
         self.resolve_kmem_cache_offset_node()
-        if self.kmem_cache_offset_node is None:
-            self.meta.append(("info", "offsetof(kmem_cache, node): Not found"))
+        if kversion < "7.1":
+            node_member = "node"
         else:
-            self.meta.append(("info", "offsetof(kmem_cache, node): {:#x}".format(self.kmem_cache_offset_node)))
+            node_member = "per_node[0].node"
+        if self.kmem_cache_offset_node is None:
+            self.meta.append(("info", "offsetof(kmem_cache, {:s}): Not found".format(node_member)))
+            return None
+        self.meta.append(("info", "offsetof(kmem_cache, {:s}): {:#x}".format(node_member, self.kmem_cache_offset_node)))
 
         # offsetof(slab, next)
         self.slab_offset_next = current_arch.ptrsize * 2
@@ -171874,6 +171956,11 @@ class KernelSlubTiny(KernelSlabAllocator):
             matches = sum(read_int32_from_memory(cache + offset_object_size) == size for cache, size in kmalloc_sizes)
             candidate = max(candidate, (count, matches, candidate_offset))
 
+        # every candidate fails if a kmem_cache cannot be read
+        if candidate[2] == -1:
+            self.kmem_cache_offset_list = None
+            return
+
         # `flags` is not the head of the structure since v6.18, so add it back
         self.kmem_cache_offset_list = candidate[2] + self.kmem_cache_offset_flags
         return
@@ -171899,7 +171986,11 @@ class KernelSlubTiny(KernelSlabAllocator):
 
     def resolve_kmem_cache_offset_node(self):
         # fast path
-        self.kmem_cache_offset_node = GefUtil.offsetof("kmem_cache", "node")
+        # kmem_cache has `per_node[]` of {barn, node} instead of `node[]` since v7.1
+        if Kernel.version() < "7.1":
+            self.kmem_cache_offset_node = GefUtil.offsetof("kmem_cache", "node")
+        else:
+            self.kmem_cache_offset_node = GefUtil.offsetof("kmem_cache", "per_node[0].node")
         if self.kmem_cache_offset_node is not None:
             return
 
@@ -172068,12 +172159,14 @@ class KernelSlubTiny(KernelSlabAllocator):
         kversion = Kernel.version()
         if kversion and kversion >= "7.1":
             step = current_arch.ptrsize * 2
+            array = "((struct kmem_cache *)0)->per_node"
         else:
             step = current_arch.ptrsize
+            array = "((struct kmem_cache *)0)->node"
         count_offset = self.kmem_cache_offset_node - (step - current_arch.ptrsize)
         count = GefUtil.get_kernel_cache_node_count(self, count_offset, step)
         for node_index, current_kmem_cache_node in GefUtil.iter_kernel_node_pointers(
-                kmem_cache_node_array, "((struct kmem_cache *)0)->node", step=step, count=count):
+                kmem_cache_node_array, array, step=step, count=count):
             # node list
             node_page_list = []
             node_page_head = current_kmem_cache_node + self.kmem_cache_node_offset_partial
@@ -172172,15 +172265,17 @@ class KernelSlubTiny(KernelSlabAllocator):
     @staticmethod
     def get_page_layout(kmem_cache, page):
         """Return [(index, chunk, state, next), ...] of the objects in `page`. The state is "freed" with the next
-        chunk of the freelist, "never-used" or "in-use". The left red zone is the first "never-used" entry."""
+        chunk of the freelist, "never-used" or "in-use"."""
         pagesize = Kernel.slab_page_size()
         freelist = page["freelist"]
         end_virt = page["virt_addr"] + page["num_pages"] * pagesize
         start_addr = page["virt_addr"] + kmem_cache["red_left_pad"]
         layout = []
-        if kmem_cache["red_left_pad"]:
-            layout.append((0, page["virt_addr"], "never-used", None))
-        for idx, chunk in enumerate(range(start_addr, end_virt, kmem_cache["size"]), start=len(layout)):
+        # like slub-dump, the index starts from the object after the left red zone (always 0 in SLUB_TINY),
+        # and the remainder of a slab is not an object
+        for idx, chunk in enumerate(range(start_addr, end_virt, kmem_cache["size"])):
+            if chunk - kmem_cache["red_left_pad"] + kmem_cache["size"] > end_virt:
+                break
             if chunk in freelist[:-1]:
                 layout.append((idx, chunk, "freed", freelist[freelist.index(chunk) + 1]))
             elif page["objects"] <= idx:
@@ -172206,13 +172301,13 @@ class SlubTinyDumpCommand(GenericCommand, BufferingOutput, SlabDumpCommandMixin)
     parser.add_argument("-R", "--reverse-walk", action="store_true", help="reverse order walk for slab_caches->list_head.")
     parser.add_argument("-s", "--simple", action="store_true", help="skip displaying layout and freelist.")
     parser.add_argument("--hexdump-used", metavar="SIZE", type=lambda x: int(x, 16), default=0,
-                        help="hexdump `used chunks` if layout is resolved.")
+                        help="hexdump `used chunks` if layout is resolved (SIZE is hex).")
     parser.add_argument("--hexdump-freed", metavar="SIZE", type=lambda x: int(x, 16), default=0,
-                        help="hexdump `unused (freed) chunks` if layout is resolved.")
+                        help="hexdump `unused (freed) chunks` if layout is resolved (SIZE is hex).")
     parser.add_argument("--telescope-used", metavar="SIZE", type=lambda x: int(x, 16), default=0,
-                        help="telescope `used chunks` if layout is resolved.")
+                        help="telescope `used chunks` if layout is resolved (SIZE is hex).")
     parser.add_argument("--telescope-freed", metavar="SIZE", type=lambda x: int(x, 16), default=0,
-                        help="telescope `unused (freed) chunks` if layout is resolved.")
+                        help="telescope `unused (freed) chunks` if layout is resolved (SIZE is hex).")
     parser.add_argument("-r", "--rescan", action="store_true", help="do not use cached offset.")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     parser.add_argument("-q", "--quiet", action="store_true", help="enable quiet mode.")
@@ -172310,6 +172405,7 @@ class SlubTinyDumpCommand(GenericCommand, BufferingOutput, SlabDumpCommandMixin)
         return
 
     def dump_page_print_freelist(self, kmem_cache, page, freelist):
+        pagesize = Kernel.slab_page_size()
         freed_address_color = Config.get("theme.heap_chunk_address_freed")
 
         if freelist == [] or freelist == [0]:
@@ -172324,8 +172420,15 @@ class SlubTinyDumpCommand(GenericCommand, BufferingOutput, SlabDumpCommandMixin)
                     chunk_idx = ""
                     msg = chunk_addr
                 else:
-                    chunk_idx = (chunk_addr - page["virt_addr"]) // kmem_cache["size"]
-                    if chunk_idx < 0 or page["objects"] <= chunk_idx:
+                    chunk_offset = chunk_addr - page["virt_addr"] - kmem_cache["red_left_pad"]
+                    chunk_idx = chunk_offset // kmem_cache["size"]
+                    end_virt = page["virt_addr"] + page["num_pages"] * pagesize
+                    if (
+                        chunk_offset < 0
+                        or chunk_offset % kmem_cache["size"]
+                        or chunk_addr - kmem_cache["red_left_pad"] + kmem_cache["size"] > end_virt
+                        or page["objects"] <= chunk_idx
+                    ):
                         chunk_idx = ""
                     else:
                         chunk_idx = "{:#05x}".format(chunk_idx)
@@ -172476,7 +172579,10 @@ class SlubTinyDumpCommand(GenericCommand, BufferingOutput, SlabDumpCommandMixin)
     @Decorator.only_if_in_kernel_or_kpti_disabled
     def do_invoke(self, args):
         if args.hexdump_used < 0 or args.hexdump_freed < 0:
-            err("Hexdump size must be >= 0")
+            self.quiet_err("Hexdump size must be >= 0")
+            return
+        if args.telescope_used < 0 or args.telescope_freed < 0:
+            self.quiet_err("Telescope size must be >= 0")
             return
         self.quiet_info("Wait for memory scan")
 
@@ -172785,8 +172891,37 @@ class KernelSlab(KernelSlabAllocator):
             self.kmem_cache_node_offset_slabs_free,
         )))
 
+        # offsetof(kmem_cache_node, shared)
+        self.resolve_kmem_cache_node_offset_shared()
+        if self.kmem_cache_node_offset_shared is None:
+            # UP has no shared array_cache
+            self.meta.append(("info", "offsetof(kmem_cache_node, shared): Not found"))
+        else:
+            self.meta.append(("info", "offsetof(kmem_cache_node, shared): {:#x}".format(
+                self.kmem_cache_node_offset_shared,
+            )))
+
+            # offsetof(kmem_cache_node, alien)
+            self.kmem_cache_node_offset_alien = self.kmem_cache_node_offset_shared + current_arch.ptrsize
+            self.meta.append(("info", "offsetof(kmem_cache_node, alien): {:#x}".format(
+                self.kmem_cache_node_offset_alien,
+            )))
+
+            # offsetof(alien_cache, ac)
+            # alien[] points to `struct alien_cache { spinlock_t lock; struct array_cache ac; }` since 3.18,
+            # and to array_cache itself before.
+            if kversion < "3.18":
+                self.alien_cache_offset_ac = 0
+            else:
+                self.alien_cache_offset_ac = GefUtil.offsetof("alien_cache", "ac")
+                if self.alien_cache_offset_ac is None:
+                    # sizeof(spinlock_t) aligned to the pointer, the same as before slabs_partial
+                    self.alien_cache_offset_ac = self.kmem_cache_node_offset_slabs_partial
+                self.meta.append(("info", "offsetof(alien_cache, ac): {:#x}".format(self.alien_cache_offset_ac)))
+
         if kversion < "3.13":
             self.page_offset_next = 0
+            self.page_offset_colouroff = current_arch.ptrsize * 2
             self.page_offset_s_mem = current_arch.ptrsize * 3
             self.page_offset_active = current_arch.ptrsize * 4
             self.page_offset_freelist = self.page_offset_active + 4
@@ -172794,7 +172929,7 @@ class KernelSlab(KernelSlabAllocator):
             self.array_cache_offset_avail = 0
             self.array_cache_offset_limit = 4
             self.array_cache_offset_entry = 16 + self.resolve_legacy_array_lock_size()
-            for member in ("next", "s_mem", "active", "freelist"):
+            for member in ("next", "colouroff", "s_mem", "active", "freelist"):
                 self.meta.append(("info", "offsetof(slab, {:s}): {:#x}".format(
                     member, getattr(self, "page_offset_" + member),
                 )))
@@ -172888,6 +173023,11 @@ class KernelSlab(KernelSlabAllocator):
         offset = GefUtil.offsetof("array_cache", "entry")
         if offset is not None:
             return offset - 16
+        # kmem_cache_node (3.7~) starts with list_lock, which is spinlock_t like array_cache.lock
+        if "3.7" <= Kernel.version():
+            return self.kmem_cache_node_offset_slabs_partial
+        # the lock may have the pointers to the static lockdep data in the kernel image (CONFIG_DEBUG_LOCK_ALLOC)
+        image_start, image_end = KernelAddressHeuristicFinderUtil.get_kernel_image_range() or (0, 0)
         # the newest caches at the head of the list are rarely used, and all their arrays may be empty
         for entry in self.parse_kmem_caches_for_initialize():
             cache = entry - self.kmem_cache_offset_list
@@ -172896,7 +173036,15 @@ class KernelSlab(KernelSlabAllocator):
             if not avail:
                 continue
             for offset in range(16, 0x80, current_arch.ptrsize):
-                if is_valid_addr_addr(array + offset):
+                value = read_int_from_memory(array + offset, safe=True)
+                if value is None:
+                    break
+                # SPINLOCK_MAGIC (CONFIG_DEBUG_SPINLOCK) is a valid address on 32-bit 3G/1G with RAM over about 490MB
+                if value == 0xdead_4ead:
+                    continue
+                if image_start <= value < image_end:
+                    continue
+                if is_valid_addr(value):
                     return offset - 16
         return 0
 
@@ -172959,7 +173107,7 @@ class KernelSlab(KernelSlabAllocator):
                 if not slab or slab == kmem_cache:
                     continue
                 s_mem = read_int_from_memory(slab + self.page_offset_s_mem, safe=True)
-                colour = read_int_from_memory(slab + current_arch.ptrsize * 2, safe=True)
+                colour = read_int_from_memory(slab + self.page_offset_colouroff, safe=True)
                 if s_mem is None or colour is None:
                     continue
                 base = s_mem - colour
@@ -173130,6 +173278,44 @@ class KernelSlab(KernelSlabAllocator):
                 return
         return
 
+    def resolve_kmem_cache_node_offset_shared(self):
+        # fast path
+        self.kmem_cache_node_offset_shared = GefUtil.offsetof("kmem_cache_node", "shared")
+        if self.kmem_cache_node_offset_shared is None:
+            self.kmem_cache_node_offset_shared = GefUtil.offsetof("kmem_list3", "shared")
+        if self.kmem_cache_node_offset_shared is not None:
+            return
+
+        # slow path
+        # `shared` follows free_objects, free_limit and colour_next (and list_lock before 3.7) after slabs_free,
+        # and the counters before free_objects change (num_slabs in 4.9, total_slabs and free_slabs since 4.10).
+        # So search the array_cache that alloc_arraycache() creates with the batchcount 0xbaadf00d.
+        # `shared` is NULL in a cache whose size is over PAGE_SIZE, and in all caches on UP.
+        kversion = Kernel.version()
+        start_offset = self.kmem_cache_node_offset_slabs_free + current_arch.ptrsize * 2
+        for entry in self.parse_kmem_caches_for_initialize():
+            cache = entry - self.kmem_cache_offset_list
+            # `nodelists[MAX_NUMNODES]` (~v3.0) and `node[MAX_NUMNODES]` (v3.18~) are in kmem_cache,
+            # while `**node` (v3.1 ~ v3.17) points to the array
+            if kversion < "3.1" or "3.18" <= kversion:
+                array = cache + self.kmem_cache_offset_node
+            else:
+                array = read_int_from_memory(cache + self.kmem_cache_offset_node, safe=True)
+            if not array:
+                continue
+            node = read_int_from_memory(array, safe=True)
+            if not node or not is_valid_addr(node):
+                continue
+            for offset in range(start_offset, start_offset + 0x80, current_arch.ptrsize):
+                shared = read_int_from_memory(node + offset, safe=True)
+                if not shared or not is_valid_addr(shared):
+                    continue
+                # array_cache.batchcount
+                if read_int32_from_memory(shared + 4 * 2, safe=True) == 0xbaad_f00d:
+                    self.kmem_cache_node_offset_shared = offset
+                    return
+        return
+
     def get_array_cache_cpu(self, addr, cpu):
         kversion = Kernel.version()
         if "3.18" <= kversion:
@@ -173139,19 +173325,28 @@ class KernelSlab(KernelSlabAllocator):
         else:
             return read_int_from_memory(addr + self.kmem_cache_offset_array + current_arch.ptrsize * cpu)
 
-    def walk_array_cache(self, array_cache, cpu, kmem_cache, *, simple=False):
-        if simple:
-            return []
+    def walk_array_cache(self, array_cache, *, simple=False):
+        """Return {"address", "avail", "limit", "freelist"} of the array_cache, or {} if it is unavailable."""
+        # NULL is readable on s390x (the lowcore)
+        if not array_cache or not is_valid_addr(array_cache):
+            return {}
 
-        freelist = []
+        parsed = {}
+        parsed["address"] = array_cache
+        parsed["avail"] = read_int32_from_memory(array_cache + self.array_cache_offset_avail)
+        parsed["limit"] = read_int32_from_memory(array_cache + self.array_cache_offset_limit)
+        parsed["freelist"] = []
+        if simple:
+            return parsed
+
         entry = array_cache + self.array_cache_offset_entry
-        end = entry + kmem_cache["array_cache"][cpu]["avail"] * current_arch.ptrsize
+        end = entry + parsed["avail"] * current_arch.ptrsize
         for current in range(entry, end, current_arch.ptrsize):
             chunk = read_int_from_memory(current)
-            freelist.append(chunk)
-        return freelist
+            parsed["freelist"].append(chunk)
+        return parsed
 
-    def walk_node_list(self, node_page_head, current_node_page, kmem_cache, *, simple=False):
+    def walk_node_list(self, node_page_head, current_node_page, kmem_cache, *, simple=False, skip_page2virt=False):
         pagesize = Kernel.slab_page_size()
         kversion = Kernel.version()
         node_page_list = []
@@ -173166,7 +173361,27 @@ class KernelSlab(KernelSlabAllocator):
                 node_page_list.append(node_page)
                 break
             node_page["s_mem"] = read_int_from_memory(node_page["address"] + self.page_offset_s_mem)
-            node_page["s_mem_base"] = node_page["s_mem"] & -pagesize
+            # The colour may be over a page in a slab of 2 or more pages, so the base is not `s_mem & -pagesize`.
+            if kversion < "3.13":
+                # `colouroff` of struct slab includes struct slab and kmem_bufctl_t[] if they are on the slab
+                colouroff = read_int_from_memory(node_page["address"] + self.page_offset_colouroff)
+                node_page["s_mem_base"] = node_page["s_mem"] - colouroff
+                node_page["freelist_addr"] = node_page["address"]
+            else:
+                if skip_page2virt:
+                    virt = None
+                else:
+                    virt = Kernel.page2virt(node_page["address"])
+                if virt is None:
+                    # page2virt itself uses the slabs of kmalloc-256, whose colour is in the first page
+                    virt = node_page["s_mem"] & -pagesize
+                node_page["s_mem_base"] = virt
+                node_page["freelist_addr"] = read_int_from_memory(node_page["address"] + self.page_offset_freelist)
+            # the management before the objects (~4.5) is not the colour
+            if node_page["s_mem_base"] <= node_page["freelist_addr"] < node_page["s_mem"]:
+                node_page["colour_off"] = node_page["freelist_addr"] - node_page["s_mem_base"]
+            else:
+                node_page["colour_off"] = node_page["s_mem"] - node_page["s_mem_base"]
 
             if not simple and kversion < "3.13":
                 freelist = []
@@ -173180,7 +173395,7 @@ class KernelSlab(KernelSlabAllocator):
                 node_page["freelist"] = freelist
 
             if not simple and "3.13" <= kversion:
-                freelist_addr = read_int_from_memory(node_page["address"] + self.page_offset_freelist)
+                freelist_addr = node_page["freelist_addr"]
                 if is_valid_addr(freelist_addr):
                     active = read_int32_from_memory(node_page["address"] + self.page_offset_active)
                     if "3.15" <= kversion:
@@ -173196,7 +173411,9 @@ class KernelSlab(KernelSlabAllocator):
             current_node_page = read_int_from_memory(node_page["address"] + self.page_offset_next)
         return node_page_list
 
-    def walk_caches(self, target_names, cpus, *, names_only=False, reverse_walk=False, simple=False, quiet=True):
+    def walk_caches(
+        self, target_names, cpus, *, names_only=False, reverse_walk=False, simple=False, quiet=True, skip_page2virt=False,
+    ):
         kversion = Kernel.version()
         current_kmem_cache = self.get_next_kmem_cache(self.slab_caches, point_to_base=False, reverse_walk=reverse_walk)
         parsed_caches = [{"name": "slab_caches", "next": current_kmem_cache}]
@@ -173254,14 +173471,9 @@ class KernelSlab(KernelSlabAllocator):
             kmem_cache["array_cache"] = {}
             kmem_cache["array_cache"]["freelist_all"] = []
             for cpu in cpus:
-                kmem_cache["array_cache"][cpu] = {}
-                if not is_valid_addr(self.get_array_cache_cpu(kmem_cache["address"], cpu)):
-                    continue
-                kmem_cache["array_cache"][cpu]["address"] = array_cache = self.get_array_cache_cpu(kmem_cache["address"], cpu)
-                kmem_cache["array_cache"][cpu]["avail"] = read_int32_from_memory(array_cache + self.array_cache_offset_avail)
-                kmem_cache["array_cache"][cpu]["limit"] = read_int32_from_memory(array_cache + self.array_cache_offset_limit)
-                kmem_cache["array_cache"][cpu]["freelist"] = self.walk_array_cache(array_cache, cpu, kmem_cache, simple=simple)
-                kmem_cache["array_cache"]["freelist_all"].extend(kmem_cache["array_cache"][cpu]["freelist"])
+                array_cache = self.get_array_cache_cpu(kmem_cache["address"], cpu)
+                kmem_cache["array_cache"][cpu] = self.walk_array_cache(array_cache, simple=simple)
+                kmem_cache["array_cache"]["freelist_all"].extend(kmem_cache["array_cache"][cpu].get("freelist", []))
 
             # parse node
             kmem_cache["nodes"] = []
@@ -173289,22 +173501,50 @@ class KernelSlab(KernelSlabAllocator):
                 if is_valid_addr(node_page_head):
                     current_node_page = read_int_from_memory(node_page_head)
                     slabs_list["slabs_partial"] = self.walk_node_list(
-                        node_page_head, current_node_page, kmem_cache, simple=simple,
+                        node_page_head, current_node_page, kmem_cache, simple=simple, skip_page2virt=skip_page2virt,
                     )
 
                 node_page_head = current_kmem_cache_node + self.kmem_cache_node_offset_slabs_full
                 if is_valid_addr(node_page_head):
                     current_node_page = read_int_from_memory(node_page_head)
-                    slabs_list["slabs_full"] = self.walk_node_list(node_page_head, current_node_page, kmem_cache, simple=simple)
+                    slabs_list["slabs_full"] = self.walk_node_list(
+                        node_page_head, current_node_page, kmem_cache, simple=simple, skip_page2virt=skip_page2virt,
+                    )
 
                 node_page_head = current_kmem_cache_node + self.kmem_cache_node_offset_slabs_free
                 if is_valid_addr(node_page_head):
                     current_node_page = read_int_from_memory(node_page_head)
-                    slabs_list["slabs_free"] = self.walk_node_list(node_page_head, current_node_page, kmem_cache, simple=simple)
+                    slabs_list["slabs_free"] = self.walk_node_list(
+                        node_page_head, current_node_page, kmem_cache, simple=simple, skip_page2virt=skip_page2virt,
+                    )
 
                 kmem_cache["node_ids"].append(node_index)
                 kmem_cache["node_addresses"].append(current_kmem_cache_node)
                 kmem_cache["nodes"].append(slabs_list)
+
+            # parse the shared array_cache and the alien array_caches of each node.
+            # A free object in them is not in the freelist of the slab, like one in the array_cache of a cpu.
+            if self.kmem_cache_node_offset_shared is not None:
+                kmem_cache["shared"] = []
+                kmem_cache["alien"] = []
+                for node_addr in kmem_cache["node_addresses"]:
+                    shared = read_int_from_memory(node_addr + self.kmem_cache_node_offset_shared, safe=True)
+                    kmem_cache["shared"].append(self.walk_array_cache(shared, simple=simple))
+                    kmem_cache["array_cache"]["freelist_all"].extend(kmem_cache["shared"][-1].get("freelist", []))
+
+                    # alien[] is indexed by the node id (NUMA only), and it is NULL for the node itself
+                    aliens = {}
+                    alien = read_int_from_memory(node_addr + self.kmem_cache_node_offset_alien, safe=True)
+                    if alien and is_valid_addr(alien):
+                        for node_id in kmem_cache["node_ids"]:
+                            alien_cache = read_int_from_memory(alien + current_arch.ptrsize * node_id, safe=True)
+                            if not alien_cache:
+                                continue
+                            parsed_alien = self.walk_array_cache(alien_cache + self.alien_cache_offset_ac, simple=simple)
+                            if parsed_alien:
+                                aliens[node_id] = parsed_alien
+                                kmem_cache["array_cache"]["freelist_all"].extend(parsed_alien["freelist"])
+                    kmem_cache["alien"].append(aliens)
 
         return parsed_caches
 
@@ -173316,15 +173556,25 @@ class KernelSlab(KernelSlabAllocator):
     @staticmethod
     def get_page_layout(kmem_cache, page):
         """Return [(index, chunk, state, next), ...] of the objects in `page`. The state is "freed" with the next
-        index of the freelist (None at the end), "array_cache", "never-used" or "in-use".
-        The colour offset is the first "never-used" entry, whose index is None."""
+        index of the freelist (None at the end), "array_cache" or "in-use".
+        The colour ("never-used") and the management on the slab are the entries whose index is None."""
         pagesize = Kernel.slab_page_size()
         freelist = page["freelist"]
         end_virt = page["s_mem_base"] + kmem_cache["pagesperslab"] * pagesize
+        objects_end = page["s_mem"] + kmem_cache["objperslab"] * kmem_cache["size"]
+        if Kernel.version() < "3.13":
+            management = "struct slab + freelist"
+        else:
+            management = "freelist"
         layout = []
-        if page["s_mem"] != page["s_mem_base"]:
+        if page["colour_off"]:
             layout.append((None, page["s_mem_base"], "never-used", None))
-        for idx, chunk in enumerate(range(page["s_mem"], end_virt, kmem_cache["size"])):
+        # struct slab and kmem_bufctl_t[] (~3.12) or freelist_idx_t[] (~4.5) on the slab are before the objects
+        if page["s_mem_base"] + page["colour_off"] < page["s_mem"]:
+            layout.append((None, page["s_mem_base"] + page["colour_off"], management, None))
+        # the remainder of the slab after the last object is not an object
+        for idx in range(kmem_cache["objperslab"]):
+            chunk = page["s_mem"] + idx * kmem_cache["size"]
             if idx in freelist:
                 next_idx = freelist.index(idx) + 1
                 if next_idx == len(freelist):
@@ -173333,10 +173583,11 @@ class KernelSlab(KernelSlabAllocator):
                     layout.append((idx, chunk, "freed", freelist[next_idx]))
             elif "array_cache" in kmem_cache and chunk in kmem_cache["array_cache"]["freelist_all"]:
                 layout.append((idx, chunk, "array_cache", None))
-            elif kmem_cache["objperslab"] <= idx:
-                layout.append((idx, chunk, "never-used", None))
             else:
                 layout.append((idx, chunk, "in-use", None))
+        # freelist_idx_t[] on the slab is at the end of it since 4.6 (OBJFREELIST_SLAB uses a free object instead)
+        if objects_end <= page["freelist_addr"] < end_virt:
+            layout.append((None, page["freelist_addr"], management, None))
         return layout
 
 
@@ -173353,20 +173604,20 @@ class SlabDumpCommand(GenericCommand, BufferingOutput, SlabDumpCommandMixin):
     parser.add_argument("-l", "--list", action="store_true", help="list all slab cache names.")
     parser.add_argument("-L", "--list-no-sort", action="store_true", help="list all slab cache names without sort.")
     parser.add_argument("--meta", action="store_true", help="display offset information.")
-    parser.add_argument("--cpu", type=int, help="filter by specific cpu.")
+    parser.add_argument("--cpu", type=int, help="filter array_cache by specific cpu.")
     parser.add_argument("-R", "--reverse-walk", action="store_true", help="reverse order walk for slab_caches->list_head.")
     parser.add_argument("-s", "--simple", action="store_true", help="skip displaying layout and freelist.")
     parser.add_argument("--skip-partial", action="store_true", help="skip displaying slabs_partial.")
     parser.add_argument("--skip-full", action="store_true", help="skip displaying slabs_full.")
     parser.add_argument("--skip-free", action="store_true", help="skip displaying slabs_free.")
     parser.add_argument("--hexdump-used", metavar="SIZE", type=lambda x: int(x, 16), default=0,
-                        help="hexdump `used chunks` if layout is resolved.")
+                        help="hexdump `used chunks` if layout is resolved (SIZE is hex).")
     parser.add_argument("--hexdump-freed", metavar="SIZE", type=lambda x: int(x, 16), default=0,
-                        help="hexdump `unused (freed) chunks` if layout is resolved.")
+                        help="hexdump `unused (freed) chunks` if layout is resolved (SIZE is hex).")
     parser.add_argument("--telescope-used", metavar="SIZE", type=lambda x: int(x, 16), default=0,
-                        help="telescope `used chunks` if layout is resolved.")
+                        help="telescope `used chunks` if layout is resolved (SIZE is hex).")
     parser.add_argument("--telescope-freed", metavar="SIZE", type=lambda x: int(x, 16), default=0,
-                        help="telescope `unused (freed) chunks` if layout is resolved.")
+                        help="telescope `unused (freed) chunks` if layout is resolved (SIZE is hex).")
     parser.add_argument("-r", "--rescan", action="store_true", help="do not use cached offset.")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     parser.add_argument("-q", "--quiet", action="store_true", help="enable quiet mode.")
@@ -173374,7 +173625,7 @@ class SlabDumpCommand(GenericCommand, BufferingOutput, SlabDumpCommandMixin):
 
     _example_ = "\n".join([
         "{0:s} kmalloc-256          # dump kmalloc-256 from all cpus",
-        "{0:s} kmalloc-256 --cpu 1  # dump kmalloc-256 from cpu 1",
+        "{0:s} kmalloc-256 --cpu 1  # dump kmalloc-256 with only the array_cache of cpu 1",
         "{0:s} --list               # list slab cache names",
     ]).format(_cmdline_)
 
@@ -173401,7 +173652,9 @@ class SlabDumpCommand(GenericCommand, BufferingOutput, SlabDumpCommandMixin):
         "    +------------------+  |       | slabs_partial   |------+     | freelist  |    | freelist  |",
         "                          |       | slabs_full      |----->...   | s_mem     |-+  | s_mem     |-+",
         "      +-------------------+       | slabs_free      |----->...   | active    | |  | active    | |",
-        "      |                           +-----------------+            +-----------+ |  +-----------+ |",
+        "      |                           | shared          |-----+      +-----------+ |  +-----------+ |",
+        "      |                           | alien (NUMA)    |--+  +->array_cache       |                |",
+        "      |                           +-----------------+  +---->alien_cache[]     |                |",
         "      v                                                                        |                |",
         "    +-array_cache--------+                                         +-----------+    +-----------+",
         "    | avail              |                                         |                |",
@@ -173417,6 +173670,7 @@ class SlabDumpCommand(GenericCommand, BufferingOutput, SlabDumpCommandMixin):
         "* `struct page` has been split into `struct page` and `struct slab` since kernel 5.17.",
         "  The structure name used for SLAB has been changed to `struct slab`.",
         "* Chunks in array_cache are marked as in-use, even though they are actually reusable.",
+        "  It includes the shared array_cache and the alien array_caches (for the other nodes) of each node.",
         "* SLAB was removed in kernel 6.8.",
     ])
 
@@ -173436,24 +173690,25 @@ class SlabDumpCommand(GenericCommand, BufferingOutput, SlabDumpCommandMixin):
 
         # print virtual address
         colored_s_mem_base = Color.colorify_hex(page["s_mem_base"], heap_page_color)
-        mask = Kernel.slab_page_size() - 1
-        self.out.append("        virtual address (s_mem & ~{:#x}): {:s}".format(mask, colored_s_mem_base))
+        self.out.append("        virtual address: {:s}".format(colored_s_mem_base))
 
         # print info
         self.out.append("        num pages: {:d}".format(kmem_cache["pagesperslab"]))
-
-        colour_off = page["s_mem"] - page["s_mem_base"]
-        self.out.append("        colour offset: {:#x}".format(colour_off))
+        self.out.append("        colour offset: {:#x}".format(page["colour_off"]))
 
         if self.args.simple:
             return
 
         # print layout
-        for idx, chunk, state, next_idx in KernelSlab.get_page_layout(kmem_cache, page):
+        for i, (idx, chunk, state, next_idx) in enumerate(KernelSlab.get_page_layout(kmem_cache, page)):
+            if i == 0:
+                layout_label = "layout:"
+            else:
+                layout_label = ""
             if idx is None:
-                # colour offset
+                # colour offset or the management on the slab
                 chunk_s = Color.colorify_hex(chunk, used_address_color)
-                self.out.append("        {:7s}   ---- {:s} ({:s})".format("layout:", chunk_s, "never-used"))
+                self.out.append("        {:7s}   ---- {:s} ({:s})".format(layout_label, chunk_s, state))
                 continue
             if state == "freed" and next_idx is None:
                 next_msg = "next: None"
@@ -173467,10 +173722,6 @@ class SlabDumpCommand(GenericCommand, BufferingOutput, SlabDumpCommandMixin):
             else:
                 next_msg = state
                 chunk_s = Color.colorify_hex(chunk, used_address_color)
-            if idx == 0:
-                layout_label = "layout:"
-            else:
-                layout_label = ""
             self.out.append("        {:7s}   {:#04x} {:s} ({:s})".format(layout_label, idx, chunk_s, next_msg))
 
             # dump chunks
@@ -173509,26 +173760,23 @@ class SlabDumpCommand(GenericCommand, BufferingOutput, SlabDumpCommandMixin):
                     self.out.append("        {:9s} {:#04x} {:s}".format("", idx, msg))
         return
 
-    def dump_array_cache(self, cpu, kmem_cache):
+    def dump_array_cache(self, tag, array_cache):
         label_active_color = Config.get("theme.heap_label_active")
         freed_address_color = Config.get("theme.heap_chunk_address_freed")
 
-        tag_s = Color.colorify("array_cache (cpu{:d})".format(cpu), label_active_color)
-        if "array_cache" not in kmem_cache:
+        tag_s = Color.colorify(tag, label_active_color)
+        if "address" not in array_cache:
             self.out.append("      {:s}: (none)".format(tag_s))
             return
-        if "address" not in kmem_cache["array_cache"][cpu]:
-            self.out.append("      {:s}: (none)".format(tag_s))
-            return
-        self.out.append("      {:s}: {:#x}".format(tag_s, kmem_cache["array_cache"][cpu]["address"]))
+        self.out.append("      {:s}: {:#x}".format(tag_s, array_cache["address"]))
 
-        self.out.append("        avail: {:d}".format(kmem_cache["array_cache"][cpu]["avail"]))
-        self.out.append("        limit: {:d}".format(kmem_cache["array_cache"][cpu]["limit"]))
+        self.out.append("        avail: {:d}".format(array_cache["avail"]))
+        self.out.append("        limit: {:d}".format(array_cache["limit"]))
 
         if self.args.simple:
             return
 
-        freelist = kmem_cache["array_cache"][cpu]["freelist"]
+        freelist = array_cache["freelist"]
         if freelist == []:
             self.out.append("        entry: (none)")
         else:
@@ -173569,7 +173817,7 @@ class SlabDumpCommand(GenericCommand, BufferingOutput, SlabDumpCommandMixin):
 
             # dump array_cache
             for cpu in cpus:
-                self.dump_array_cache(cpu, kmem_cache)
+                self.dump_array_cache("array_cache (cpu{:d})".format(cpu), kmem_cache["array_cache"][cpu])
 
             # dump nodes
             if len(kmem_cache["nodes"]) == 0:
@@ -173579,6 +173827,12 @@ class SlabDumpCommand(GenericCommand, BufferingOutput, SlabDumpCommandMixin):
                     node_addr = kmem_cache["node_addresses"][node_index]
                     node_id = kmem_cache["node_ids"][node_index]
                     self.out.append("    kmem_cache_node[{:d}]: {:#x}".format(node_id, node_addr))
+
+                    # the shared array_cache, and the alien array_caches for the other nodes (NUMA only)
+                    if "shared" in kmem_cache:
+                        self.dump_array_cache("node[{:d}].shared".format(node_id), kmem_cache["shared"][node_index])
+                        for alien_node_id, alien in kmem_cache["alien"][node_index].items():
+                            self.dump_array_cache("node[{:d}].alien[{:d}]".format(node_id, alien_node_id), alien)
 
                     if not self.args.skip_partial and "slabs_partial" in slabs_list:
                         if len(slabs_list["slabs_partial"]) == 0:
@@ -173633,8 +173887,10 @@ class SlabDumpCommand(GenericCommand, BufferingOutput, SlabDumpCommandMixin):
                 return
             target_cpus = [cpu]
 
+        # The node slabs are not dedicated to a cpu, so the array_caches of all cpus decide their layout,
+        # and `--cpu` filters only the array_caches to dump.
         parsed_caches = self.kslab.walk_caches(
-            target_names, target_cpus,
+            target_names, list(range(self.kslab.ncpus)),
             names_only=self.args.list or self.args.list_no_sort,
             reverse_walk=self.args.reverse_walk,
             simple=self.args.simple,
@@ -173660,7 +173916,10 @@ class SlabDumpCommand(GenericCommand, BufferingOutput, SlabDumpCommandMixin):
     @Decorator.only_if_in_kernel_or_kpti_disabled
     def do_invoke(self, args):
         if args.hexdump_used < 0 or args.hexdump_freed < 0:
-            err("Hexdump size must be >= 0")
+            self.quiet_err("Hexdump size must be >= 0")
+            return
+        if args.telescope_used < 0 or args.telescope_freed < 0:
+            self.quiet_err("Telescope size must be >= 0")
             return
         self.quiet_info("Wait for memory scan")
 
@@ -173794,7 +174053,10 @@ class KernelSlob(KernelSlabAllocator):
             self.meta.append(("info", "free_slob_small: {:#x}".format(self.free_slob_small)))
 
         # offsetof(kmem_cache, list)
-        if kversion < "4.16":
+        if kversion < "4.15" and is_64bit():
+            # `flags` is `unsigned long` before slab_flags_t (v4.15~), so it is 8 bytes after the padding
+            self.kmem_cache_offset_list = current_arch.ptrsize * 3 + 4 * 4 + 8
+        elif kversion < "4.16":
             self.kmem_cache_offset_list = current_arch.ptrsize * 3 + 4 * 4
         else:
             self.kmem_cache_offset_list = current_arch.ptrsize * 3 + 4 * 6
@@ -173813,7 +174075,10 @@ class KernelSlob(KernelSlabAllocator):
         self.meta.append(("info", "offsetof(kmem_cache, size): {:#x}".format(self.kmem_cache_offset_size)))
 
         # offsetof(kmem_cache, flags)
-        self.kmem_cache_offset_flags = 4 * 3
+        if kversion < "4.15" and is_64bit():
+            self.kmem_cache_offset_flags = 4 * 4
+        else:
+            self.kmem_cache_offset_flags = 4 * 3
         self.meta.append(("info", "offsetof(kmem_cache, flags): {:#x}".format(self.kmem_cache_offset_flags)))
 
         page_offset_union = current_arch.ptrsize
@@ -173850,6 +174115,13 @@ class KernelSlob(KernelSlabAllocator):
         else:
             self.page_offset_units = current_arch.ptrsize * 5
         self.meta.append(("info", "offsetof({:s}, units): {:#x}".format(Kernel.slab_page_str(), self.page_offset_units)))
+
+        # sizeof(slob_t), whose slobidx_t is s16 if PAGE_SIZE <= 32767 * 2, otherwise s32
+        if Kernel.slab_page_size() <= 32767 * 2:
+            self.sizeof_slob_t = 2
+        else:
+            self.sizeof_slob_t = 4
+        self.meta.append(("info", "sizeof(slob_t): {:#x}".format(self.sizeof_slob_t)))
 
         return True
 
@@ -174055,10 +174327,7 @@ class KernelSlob(KernelSlabAllocator):
             return []
 
         pagesize = Kernel.slab_page_size()
-        if pagesize <= 32767:
-            unit = 2
-        else:
-            unit = 4
+        unit = self.sizeof_slob_t
         if unit == 2:
             read_index = read_int16_from_memory
         else:
@@ -174099,7 +174368,11 @@ class KernelSlob(KernelSlabAllocator):
             seen.add(current)
             page = {}
             page["address"] = current - self.page_offset_next
-            page["units"] = read_int32_from_memory(page["address"] + self.page_offset_units)
+            if Kernel.version() < "5.17":
+                page["units"] = read_int32_from_memory(page["address"] + self.page_offset_units)
+            else:
+                # `long units` of struct slab
+                page["units"] = read_int_from_memory(page["address"] + self.page_offset_units)
             freelist_head = read_int_from_memory(page["address"] + self.page_offset_freelist)
             page["virt_addr"] = freelist_head & -pagesize
             page["num_pages"] = 1
@@ -174185,8 +174458,8 @@ class SlobDumpCommand(GenericCommand, BufferingOutput, SlabDumpCommandMixin):
     _syntax_ = parser.format_help()
 
     _example_ = "\n".join([
-        "{0:s} kmalloc-256  # dump kmalloc-256 kmem_cache and all freelists",
-        "{0:s} --list       # list slob cache names",
+        "{0:s} -v task_struct  # dump task_struct kmem_cache and all freelists",
+        "{0:s} --list          # list slob cache names",
     ]).format(_cmdline_)
 
     _note_ = "\n".join([
@@ -174210,9 +174483,9 @@ class SlobDumpCommand(GenericCommand, BufferingOutput, SlabDumpCommandMixin):
         "   +------------------+                      +-------------+",
         "   small : size < 0x100                      |",
         "   medium: 0x100 <= size < 0x400             |   +-chunk-----+   +-chunk-----+",
-        "   large : 0x400 <= size < 0x1000            +-->| units     |-->| -offset   |-->...",
+        "   large : 0x400 <= size < PAGE_SIZE         +-->| units     |-->| -offset   |-->...",
         "* size is only judged when first inserted,       | offset    |   +-----------+",
-        "  so divided remainder is stay on.               +-----------+   (when units=1, stored negative offset)",
+        "  so the divided remainder stays on that list.   +-----------+   (when units=1, stored negative offset)",
         "",
         "* `struct page` has been split into `struct page` and `struct slab` since kernel 5.17.",
         "  The structure name used for SLOB has been changed to `struct slab`.",
@@ -174220,7 +174493,7 @@ class SlobDumpCommand(GenericCommand, BufferingOutput, SlabDumpCommandMixin):
     ])
 
     def dump_freelist(self, tag, page_freelist):
-        pagesize = Kernel.slab_page_size()
+        unit_size = self.kslob.sizeof_slob_t
         chunk_size_color = Config.get("theme.heap_chunk_size")
         label_active_color = Config.get("theme.heap_label_active")
         heap_page_color = Config.get("theme.heap_page_address")
@@ -174239,10 +174512,6 @@ class SlobDumpCommand(GenericCommand, BufferingOutput, SlabDumpCommandMixin):
                     freelist_label = "freelist:"
                 else:
                     freelist_label = ""
-                if pagesize <= 32767:
-                    unit_size = 2
-                else:
-                    unit_size = 4
                 self.out.append("    {:9s} {:s} (units: {:#x}, size: {:s})".format(
                     freelist_label,
                     Color.colorify_hex(chunk, freed_address_color),
@@ -174402,7 +174671,74 @@ class KernelSlabContains:
         else:
             self.kmem_cache_offset_red_left_pad = resolver.kmem_cache_offset_red_left_pad
             self.page_offset_inuse_objects_frozen = getattr(resolver, prefix + "_offset_inuse_objects_frozen")
+            self.resolve_kfence()
         return True
+
+    def resolve_kfence(self):
+        """Resolve the pool and the metadata of KFENCE (v5.12~). It needs CONFIG_KALLSYMS_ALL=y."""
+        self.kfence_pool = None
+
+        """
+        struct kfence_metadata {
+            struct list_head list;
+            struct rcu_head rcu_head;
+            raw_spinlock_t lock;
+            enum kfence_object_state state;
+            unsigned long addr;
+            size_t size;
+            struct kmem_cache *cache;
+            ...
+        };
+        """
+
+        pool_ptr = Ksym.get_addr("__kfence_pool")
+        metadata = Ksym.get_addr("kfence_metadata")
+        if not pool_ptr or not metadata:
+            return
+        # NULL if KFENCE is disabled (e.g., kfence.sample_interval=0)
+        pool = read_int_from_memory(pool_ptr, safe=True)
+        if not pool:
+            return
+        # the static array became a pointer to the array allocated with the pool in 6.6
+        if "6.6" <= Kernel.version():
+            metadata = read_int_from_memory(metadata, safe=True)
+            if not metadata:
+                return
+        configs = Kernel.config().get_configs() or {}
+
+        # fast path
+        offset_addr = GefUtil.offsetof("kfence_metadata", "addr")
+        sizeof_metadata = GefUtil.sizeof("kfence_metadata")
+
+        # slow path
+        # ALIGN_DOWN(kfence_metadata[i].addr, PAGE_SIZE) is always the page of the object i,
+        # which is __kfence_pool + PAGE_SIZE * 2 * (i + 1). So search `addr` and the next metadata.
+        if offset_addr is None or sizeof_metadata is None:
+            pagesize = Kernel.slab_page_size()
+            data = read_memory(metadata, 0x2000, safe=True)
+            if data is None:
+                return
+            pages = [x & -pagesize for x in slice_unpack(data, current_arch.ptrsize)]
+            offset_addr = None
+            for i in range(0x100 // current_arch.ptrsize):
+                if pages[i] != pool + pagesize * 2:
+                    continue
+                for stride in range(1, (len(pages) - i) // 3):
+                    if pages[i + stride] == pool + pagesize * 4 and pages[i + stride * 2] == pool + pagesize * 6:
+                        offset_addr = current_arch.ptrsize * i
+                        sizeof_metadata = current_arch.ptrsize * stride
+                        break
+                if offset_addr is not None:
+                    break
+            if offset_addr is None:
+                return
+
+        self.kfence_pool = pool
+        self.kfence_num_objects = int(configs.get("CONFIG_KFENCE_NUM_OBJECTS", "255"))
+        self.kfence_metadata = metadata
+        self.kfence_metadata_offset_addr = offset_addr
+        self.sizeof_kfence_metadata = sizeof_metadata
+        return
 
     def virt2page_wrapper(self, vaddr):
         if self.slab_virtual_enabled:
@@ -174453,6 +174789,7 @@ class KernelSlabContains:
             obj["error"] = "Failed to initialize"
             return obj
 
+        kversion = Kernel.version()
         current = address & -pagesize
         try:
             while True:
@@ -174462,6 +174799,13 @@ class KernelSlabContains:
                     return obj
 
                 obj["pages"].append(page)
+
+                # ~v4.3: a tail page has PG_tail (or PG_compound with PG_reclaim) and `first_page`,
+                # which is in the union with slab_cache, instead of the bit 0 of compound_head
+                if kversion < "4.4":
+                    if KernelPage.get_head_page(page) != page:
+                        current -= pagesize
+                        continue
 
                 page_next = read_int_from_memory(page + self.page_offset_next)
                 if page_next & 1:
@@ -174477,9 +174821,22 @@ class KernelSlabContains:
                     current -= pagesize
                     continue
 
-                if kmem_cache & 1:
+                # slab_cache is in the union with compound_head since v6.2. Before that, it is in the union with
+                # `mapping`, which is odd in an anonymous page.
+                if "6.2" <= kversion and kmem_cache & 1:
                     current -= pagesize
                     continue
+
+                # the head page is a slab page (PG_slab ~v6.9, the page type v6.10~)
+                if not self.slab_virtual_enabled:
+                    if kversion < "6.10":
+                        is_slab = KernelPage.has_flag(read_int_from_memory(page), "PG_slab")
+                    else:
+                        page_type = read_int32_from_memory(page + KernelPage.get_page_layout()["mapcount"])
+                        is_slab = "slab" in KernelPage.get_pagetype_str(page_type)
+                    if not is_slab:
+                        obj["error"] = "This address is not managed by slab (not a slab page)"
+                        return obj
 
                 obj["kmem_cache"] = kmem_cache
                 obj["base"] = current
@@ -174506,6 +174863,16 @@ class KernelSlabContains:
                 else:
                     red_left_pad = 0
                 color_offset = 0
+                # KFENCE places an object at either end of a page in its pool, and the slab has `objects = 1`
+                if self.kfence_pool is not None:
+                    index = (current - self.kfence_pool) // pagesize // 2 - 1
+                    if 0 <= index < self.kfence_num_objects:
+                        meta = self.kfence_metadata + self.sizeof_kfence_metadata * index
+                        kfence_addr = read_int_from_memory(meta + self.kfence_metadata_offset_addr, safe=True)
+                        # ALIGN_DOWN(meta->addr, PAGE_SIZE) is the page of the object, which is not a guard page
+                        if kfence_addr is not None and kfence_addr & -pagesize == current:
+                            red_left_pad = 0
+                            color_offset = kfence_addr - current
                 _, objects, _ = KernelSlabAllocator.read_inuse_objects_frozen(page + self.page_offset_inuse_objects_frozen)
                 pages_needed = (slab_cache_size * objects + (pagesize - 1)) // pagesize
                 # Round the required page count up to 2^n.
@@ -174515,8 +174882,9 @@ class KernelSlabContains:
                     num_pages = 0
             else:
                 red_left_pad = 0
+                # the first object is `s_mem`, whose colour may be over a page in a slab of 2 or more pages
                 s_mem = read_int_from_memory(page + self.page_offset_s_mem)
-                color_offset = s_mem & (pagesize - 1)
+                color_offset = s_mem - current
                 gfporder = read_int32_from_memory(kmem_cache + self.kmem_cache_offset_gfporder)
                 num_pages = 1 << gfporder
                 objects = read_int32_from_memory(kmem_cache + self.kmem_cache_offset_num)
@@ -174666,6 +175034,9 @@ class SlabContainsCommand(GenericCommand):
         self.kslab_contains = Kernel.slab_contains()
 
         if args.rescan:
+            # KernelSlabContains copies the offsets that the resolver of the allocator caches
+            for resolver in (KernelSlub, KernelSlubTiny, KernelSlab, KernelSlabVirtual):
+                Cache.clear_cache_for(resolver.initialize)
             Cache.clear_cache_for(self.kslab_contains.initialize)
 
         self.allocator = Kernel.get_slab_type()
@@ -174693,7 +175064,9 @@ class KobjCommand(GenericCommand):
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("address", metavar="ADDRESS", type=AddressUtil.parse_address, help="target address.")
-    parser.add_argument("-v", "--verbose", action="store_true", help="also list caches merged into the same physical cache.")
+    parser.add_argument("-v", "--verbose", action="store_true",
+                        help="check the caches merged into the same physical cache for any cache "
+                             "(by default, only for a well-known cache outside KGDB).")
     parser.add_argument("-r", "--rescan", action="store_true", help="do not use cache in underlying commands.")
     parser.add_argument("-q", "--quiet", action="store_true", help="suppress progress messages, show result only.")
     _syntax_ = parser.format_help()
@@ -174707,8 +175080,7 @@ class KobjCommand(GenericCommand):
         "The type candidate is inferred from the slab cache name, so `Confidence` is reported honestly:",
         "mergeable caches (kmalloc-*) and unaligned addresses lower it. SLUB may merge dedicated caches,",
         "so use -v to list the caches sharing the same physical kmem_cache via kmem-cache-alias.",
-        "GEF's pageinfo-based page classification currently supports v4.18 and later;",
-        "slab object resolution works on older kernels too.",
+        "A page is classified as `pageinfo` decodes it, and a page table page is told on v4.18 and later (PG_table).",
     ])
 
     # Well-known caches whose name differs from the struct, or that are frequently targeted.
@@ -174727,7 +175099,6 @@ class KobjCommand(GenericCommand):
         "sock_inode_cache": "struct socket_alloc",
         "skbuff_head_cache": "struct sk_buff",
         "skbuff_fclone_cache": "struct sk_buff_fclones (paired/fclone sk_buff instances)",
-        "kmalloc_large": "large kmalloc allocation (multi-page)",
         "key_jar": "struct key",
         "mnt_cache": "struct mount",
         "uid_cache": "struct user_struct",
@@ -174751,6 +175122,17 @@ class KobjCommand(GenericCommand):
         "user_namespace": "struct user_namespace",
     }
 
+    # Page types of the pages that are not raw, by the name of `pageinfo` without the prefix (PG_ or PGTY_).
+    PAGE_TYPE_HINTS = {
+        "large_kmalloc": "large kmalloc allocation (multi-page)",
+        "hugetlb": "HugeTLB page",
+        "zsmalloc": "zsmalloc page (zram/zswap)",
+        "offline": "offline page (balloon or memory hotplug)",
+        "balloon": "balloon page",
+        "guard": "guard page of CONFIG_DEBUG_PAGEALLOC",
+        "unaccepted": "unaccepted memory",
+    }
+
     def emit(self, label, value):
         gef_print("{:14s}{}".format(label, value))
         return
@@ -174761,7 +175143,10 @@ class KobjCommand(GenericCommand):
         ranges = []
 
         def add(start, end, label, kind):
-            if start and end and start < end and start <= addr < end:
+            # 0 is a valid start (e.g., the direct map of s390x)
+            if start is None or end is None:
+                return
+            if start < end and start <= addr < end:
                 ranges.append((end - start, start, end, label, kind))
             return
 
@@ -174797,7 +175182,10 @@ class KobjCommand(GenericCommand):
 
         try:
             consts = F.consts()
-            add(consts.MODULES_VADDR, consts.MODULES_END, "modules", "module")
+            # x86_32, MIPS32, PPC64 and SPARC32 load the modules in the vmalloc area, and their consts return its range.
+            # Then the modules are told only by the regions of the loaded modules above.
+            if (consts.MODULES_VADDR, consts.MODULES_END) != (F.get_VMALLOC_START(), F.get_VMALLOC_END()):
+                add(consts.MODULES_VADDR, consts.MODULES_END, "modules", "module")
             if is_x86_64() or is_arm64() or is_riscv() or is_ppc64() or is_s390x() or is_loongarch64():
                 add(F.get_VMEMMAP_START(), F.get_VMEMMAP_END(), "vmemmap (struct page array)", "vmemmap")
             add(F.get_VMALLOC_START(), F.get_VMALLOC_END(), "vmalloc", "vmalloc")
@@ -174859,7 +175247,8 @@ class KobjCommand(GenericCommand):
 
         if name in self.CACHE_TYPE_HINTS:
             return self.CACHE_TYPE_HINTS[name], conf_ok
-        for prefix in ("kmalloc-cg-", "dma-kmalloc-", "kmalloc-rcl-", "kmalloc-"):
+        # `size-N` is the kmalloc cache of SLAB before 3.10
+        for prefix in ("kmalloc-cg-", "dma-kmalloc-", "kmalloc-rcl-", "kmalloc-", "size-"):
             if name.startswith(prefix):
                 return "generic kmalloc buffer ({:s}); type not determinable".format(name), conf_maybe
         if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
@@ -174873,6 +175262,9 @@ class KobjCommand(GenericCommand):
             return None
         resolver = Kernel.slab_contains()
         if self.rr:
+            # the same as `slab-contains -r`
+            for allocator_resolver in (KernelSlub, KernelSlubTiny, KernelSlab, KernelSlabVirtual):
+                Cache.clear_cache_for(allocator_resolver.initialize)
             Cache.clear_cache_for(resolver.initialize)
         if not resolver.initialize(allocator):
             return None
@@ -174917,12 +175309,18 @@ class KobjCommand(GenericCommand):
             return
         if slab["state"]:
             self.emit("State", self.color_state(slab["state"]))
-        candidate, confidence = self.type_candidate(slab["name"], aligned, slab["object_size"])
+        # A memcg child cache (v3.x~v5.8) is named like `filp(1234:systemd-journald.service)`, and SLAB names
+        # its DMA cache like `size-64(DMA)`. Like kmem-cache-alias, anything after the parentheses is ignored.
+        name = slab["name"]
+        if "(" in name:
+            name = name[:name.find("(")]
+        candidate, confidence = self.type_candidate(name, aligned, slab["object_size"])
 
         # If the physical cache has merged aliases, the reported name is only the owner: the
         # object may belong to any merged cache. In KGDB, reserve the full alias lookup for -v.
-        if self.args.verbose or (confidence == "high" and not is_kgdb()):
-            aliases = self.get_merged_aliases(slab["name"])
+        checked = self.args.verbose or (confidence == "high" and not is_kgdb())
+        if checked:
+            aliases = self.get_merged_aliases(name)
         else:
             aliases = None
         if aliases != [] and confidence == "high":
@@ -174933,7 +175331,10 @@ class KobjCommand(GenericCommand):
         if not aligned and slab["offset"] != -1:
             self.emit("Remarks", Color.redify("address is not at an object boundary"))
         if aliases is None and confidence == "medium":
-            self.emit("Remarks", "cache merge status could not be verified")
+            if checked:
+                self.emit("Remarks", "cache merge status could not be verified")
+            else:
+                self.emit("Remarks", "cache merge status is not checked (use -v to check it)")
         if aliases:
             self.emit("Merged with", ", ".join(aliases))
             self.emit("Remarks", "merged cache: object may instead be one of the above types")
@@ -174942,7 +175343,10 @@ class KobjCommand(GenericCommand):
     def get_merged_aliases(self, name):
         """Return the caches merged into the same physical cache as `name` (excluding itself),
         [] when verified not merged, or None when merge status could not be determined."""
-        groups = Kernel.kmem_cache_alias().get_alias_groups()
+        kcache_alias = Kernel.kmem_cache_alias()
+        if self.rr:
+            Cache.clear_cache_for(kcache_alias.initialize)
+        groups = kcache_alias.get_alias_groups()
         if groups is None:
             return None
         matches = [entry for entry in groups.values() if entry["slab_cache_name"] == name]
@@ -174970,6 +175374,9 @@ class KobjCommand(GenericCommand):
             ptype = ""
             if page_info["slot6_kind"] == "type":
                 ptype = KernelPage.get_pagetype_str(page_info["slot6_raw"])
+            elif page_info["slot6_kind"] == "slab":
+                # PG_slab is a page flag until v6.9, like `pageinfo` shows it
+                ptype = "PG_slab"
         except Exception:
             # like the `pageinfo` command, a failed decode means that the page metadata is unavailable
             return None
@@ -174982,6 +175389,8 @@ class KobjCommand(GenericCommand):
             if kversion is None or kversion < "3.0":
                 return None
             kcontains = Kernel.buddy_contains()
+            if self.rr:
+                Cache.clear_cache_for(kcontains.buddy.initialize)
             if not kcontains.buddy.initialize():
                 return None
             kcontains.buddy.resolve_migratetype_names()
@@ -175006,9 +175415,14 @@ class KobjCommand(GenericCommand):
         in_buddy, refcount, ptype, _ = page_state
 
         self.emit("Allocator", "buddy (page allocator)")
-        if in_buddy:
-            self.emit("State", self.color_state("freed"))
+        # Only the head page of a free buddy block has PG_buddy and the order, and the other pages have refcount 0.
+        # `buddy-contains -L` resolves them as a part of the block.
+        if in_buddy or not refcount:
             block = self.get_buddy_block(addr)
+        else:
+            block = None
+        if in_buddy or block:
+            self.emit("State", self.color_state("freed"))
             if block:
                 self.emit("Block", "order {:d} ({:#x} bytes)".format(*block))
             self.emit("Candidate", "free page block in buddy allocator")
@@ -175019,17 +175433,34 @@ class KobjCommand(GenericCommand):
             self.emit("State", self.color_state("allocated"))
         else:
             self.emit("State", "unknown")
+        pcp_remark = False
         if "table" in ptype:
             candidate, confidence = "page table page ({:s})".format(ptype), "medium"
         elif "slab" in ptype.lower():
             candidate, confidence = "slab page (cache could not be resolved)", "low"
         else:
             candidate, confidence = "raw page (page cache / anonymous / driver buffer)", "low"
+            # A free page in a per-cpu (pcp) list has neither PG_buddy nor a buddy block. A typed page may have
+            # refcount 0 too, since slab (v6.14~) and large kmalloc (v6.17~) use frozen pages.
+            pcp_remark = not refcount
+            for name, hint in self.PAGE_TYPE_HINTS.items():
+                if name in ptype:
+                    candidate, confidence = "{:s} ({:s})".format(hint, ptype), "medium"
+                    pcp_remark = False
+                    break
         self.emit("Candidate", candidate)
         self.emit("Confidence", confidence)
+        if pcp_remark:
+            self.emit("Remarks", "refcount is 0, so it may be a free page in a per-cpu (pcp) list")
         return
 
     def report_lowmem(self, addr):
+        # e.g., a hole of the direct map or a mistyped address, which has neither an object nor the page metadata
+        if not is_valid_addr(addr):
+            self.emit("Allocator", "n/a (not mapped)")
+            self.emit("Candidate", "unmapped address (not a readable object)")
+            self.emit("Confidence", "low")
+            return
         page = Kernel.virt2page(addr & -KernelAddressHeuristicFinder.consts().PAGE_SIZE)
         slab = self.get_slab(addr)
         if slab:
@@ -216307,7 +216738,8 @@ class KernelVMMapCommand(GenericCommand, BufferingOutput):
         page_size = KernelAddressHeuristicFinder.consts().PAGE_SIZE
         for cache in caches or []:
             for page, _ in KernelSlub.get_cache_pages(cache):
-                if is_valid_addr(page["address"]) and page["virt_addr"]:
+                # a NULL page of a cpu (readable on s390x) is not parsed and has no virt_addr
+                if page.get("virt_addr"):
                     description = "slab cache ({:s})".format(cache["name"])
                     self.insert_region(page["virt_addr"], page["num_pages"] * page_size, description, merge=False)
 
@@ -216771,7 +217203,7 @@ class KernelPage:
             resolver = Kernel.slab()
             if not resolver.initialize():
                 return None
-            caches = resolver.walk_caches(names, [], simple=True)[1:]
+            caches = resolver.walk_caches(names, [], simple=True, skip_page2virt=True)[1:]
             pages = [page for cache in caches for page in KernelSlab.get_cache_pages(cache)]
         elif allocator == "SLOB":
             resolver = Kernel.slob()
