@@ -6927,6 +6927,12 @@ class String:
         b"-....-" : b"-",
         b"-.--."  : b"(",
         b"-.--.-" : b")",
+        b".----." : b"'",
+        b".-..-." : b'"',
+        b"---..." : b":",
+        b"-...-"  : b"=",
+        b".-.-."  : b"+",
+        b".--.-." : b"@",
     }
 
     @staticmethod
@@ -7037,7 +7043,8 @@ class String:
 
         words = []
         for word in a.split(b"   "):
-            words.append(b"".join(String.MORSE_CODE_DICT.get(elem, elem) for elem in word.split()))
+            # an unknown code is bracketed to keep the boundaries
+            words.append(b"".join(String.MORSE_CODE_DICT.get(elem, b"[" + elem + b"]") for elem in word.split()))
         return b" ".join(words)
 
     @staticmethod
@@ -165101,6 +165108,36 @@ class JsonCommand(GenericCommand, BufferingOutput):
         super().__init__(prefix=prefix, complete=complete)
         return
 
+    @staticmethod
+    def format_json(text):
+        """Indent JSON text like json.dumps(indent=2), but keep the values and the keys as written."""
+
+        def reject_constant(name):
+            raise ValueError("{:s} is not valid JSON".format(name))
+
+        # validate without converting the values, since a huge number or a duplicate key is still valid JSON
+        json.loads(text, parse_int=str, parse_float=str, parse_constant=reject_constant)
+
+        out = []
+        depth = 0
+        prev = None
+        # a string, a number or a literal, and a structural character
+        for token in re.findall(r'"(?:[^"\\]+|\\.)*"|[^\s"{}\[\],:]+|\S', text):
+            if token in ("}", "]"):
+                depth -= 1
+                # an empty container stays {} or []
+                if prev not in ("{", "["):
+                    out.append("\n" + "  " * depth)
+            elif prev in ("{", "[", ","):
+                out.append("\n" + "  " * depth)
+            out.append(token)
+            if token in ("{", "["):
+                depth += 1
+            elif token == ":":
+                out.append(" ")
+            prev = token
+        return "".join(out)
+
     @Decorator.parse_args
     def do_invoke(self, args):
         self.usage()
@@ -165166,9 +165203,12 @@ class JsonMemoryCommand(JsonCommand):
             return
 
         try:
-            jstr = json.dumps(json.loads(j), indent=2, allow_nan=False)
+            jstr = self.format_json(j.decode(json.detect_encoding(j)))
         except (ValueError, UnicodeDecodeError):
             err("Invalid JSON")
+            return
+        except RecursionError:
+            err("Too deeply nested JSON")
             return
 
         self.out = []
@@ -165200,9 +165240,12 @@ class JsonValueCommand(JsonCommand):
     @Decorator.parse_args
     def do_invoke(self, args):
         try:
-            jstr = json.dumps(json.loads(self.args.value), indent=2, allow_nan=False)
+            jstr = self.format_json(args.value)
         except (ValueError, UnicodeDecodeError):
             err("Invalid JSON")
+            return
+        except RecursionError:
+            err("Too deeply nested JSON")
             return
 
         self.out = []
@@ -165755,14 +165798,14 @@ class Crc32revCommand(GenericCommand):
     parser.add_argument("-p", "--poly", type=lambda x: int(x, 16), help="generator polynomial in MSB form.")
     parser.add_argument("--poly-reflected", action="store_true",
                         help="treat --poly as already reflected (LSB form, e.g., 0xedb88320).")
-    parser.add_argument("-i", "--init-value", type=lambda x: int(x, 16), help="initial CRC register value.")
+    parser.add_argument("-i", "--init-value", type=lambda x: int(x, 16), help="initial CRC register value in MSB form.")
     parser.add_argument("-o", "--xorout", type=lambda x: int(x, 16), help="final XOR value applied after output reflection.")
     parser.add_argument("--refin", action="store_true", help="enable input reflection (LSB-first).")
     parser.add_argument("--no-refin", action="store_true", help="disable input reflection (MSB-first).")
     parser.add_argument("--refout", action="store_true", help="enable output reflection.")
     parser.add_argument("--no-refout", action="store_true", help="disable output reflection.")
     parser.add_argument("--preset", choices=[
-        "", "base", "ieee", "isohdlc", "adccp", "v42", "xz", "pkzip",
+        "", "base", "ieee", "isohdlc", "adccp", "v42", "xz", "pkzip", "ether",
         "aixm", "q",
         "autosar",
         "base91d", "d",
@@ -165772,7 +165815,7 @@ class Crc32revCommand(GenericCommand):
         "iscsi", "base91c", "castagnoli", "interlaken", "c", "nvme",
         "jamcrc",
         "mef",
-        "mpeg2", "ether",
+        "mpeg2",
         "xfer",
         "koopman", "k",
     ], default="", help="quick parameter presets, explicit flags override preset values.")
@@ -165818,6 +165861,7 @@ class Crc32revCommand(GenericCommand):
         "v42":         (0x04c1_1db7, 0xffff_ffff, 0xffff_ffff, True,  True,   True),
         "xz":          (0x04c1_1db7, 0xffff_ffff, 0xffff_ffff, True,  True,   True),
         "pkzip":       (0x04c1_1db7, 0xffff_ffff, 0xffff_ffff, True,  True,   True),
+        "ether":       (0x04c1_1db7, 0xffff_ffff, 0xffff_ffff, True,  True,   True),
         "aixm":        (0x8141_41ab, 0x0000_0000, 0x0000_0000, False, False,  False),
         "q":           (0x8141_41ab, 0x0000_0000, 0x0000_0000, False, False,  True),
         "autosar":     (0xf4ac_fb13, 0xffff_ffff, 0xffff_ffff, True,  True,   False),
@@ -165839,7 +165883,6 @@ class Crc32revCommand(GenericCommand):
         "jamcrc":      (0x04c1_1db7, 0xffff_ffff, 0x0000_0000, True,  True,   False),
         "mef":         (0x741b_8cd7, 0xffff_ffff, 0x0000_0000, True,  True,   False),
         "mpeg2":       (0x04c1_1db7, 0xffff_ffff, 0x0000_0000, False, False,  False),
-        "ether":       (0x04c1_1db7, 0xffff_ffff, 0x0000_0000, False, False,  True),
         "xfer":        (0x0000_00af, 0x0000_0000, 0x0000_0000, False, False,  False),
         "koopman":     (0x741b_8cd7, 0xffff_ffff, 0xffff_ffff, True,  True,   False),
         "k":           (0x741b_8cd7, 0xffff_ffff, 0xffff_ffff, True,  True,   True),
@@ -165870,8 +165913,11 @@ class Crc32revCommand(GenericCommand):
         # override from CLI
         if self.args.poly is not None:
             poly = self.args.poly & 0xffff_ffff
-        if self.args.poly_reflected:
-            poly = self.reflect32(poly)
+            if self.args.poly_reflected:
+                poly = self.reflect32(poly)
+        elif self.args.poly_reflected:
+            err("--poly-reflected requires --poly")
+            return False
         if not (poly & 1):
             err("Polynomial must have a nonzero constant term for reverse calculation")
             return False
@@ -165891,6 +165937,9 @@ class Crc32revCommand(GenericCommand):
         if refin != refout:
             err("refin and refout must have the same value")
             return False
+        # the init value is in MSB form, but the register of the reflected algorithm is in LSB form
+        if refin:
+            init_value = self.reflect32(init_value)
         # build
         CRC = collections.namedtuple("CRC", ["poly", "rpoly", "init_value", "xorout", "refin", "refout"])
         self.CRC = CRC(poly, rpoly, init_value, xorout, refin, refout)
@@ -166035,21 +166084,20 @@ class Crc32revCommand(GenericCommand):
         return known_map
 
     def build_known_constraints(self, bridge_length, charset, known_map):
-        """Return per-position choices for head and fixed-byte checks for tail."""
+        """Return per-position choices for head and tail."""
         tail_length = 4
         head_length = bridge_length - tail_length
         head_choices = [charset for _ in range(head_length)]
-        tail_checks = []
+        tail_choices = [charset for _ in range(tail_length)]
         for idx, b in known_map.items():
             if idx >= bridge_length:
                 return None
-            if b not in charset:
-                return None
+            # a known value is used even if it is not in the charset
             if idx < head_length:
                 head_choices[idx] = (b,)
             else:
-                tail_checks.append((idx - head_length, b))
-        return head_choices, tuple(tail_checks)
+                tail_choices[idx - head_length] = (b,)
+        return head_choices, tail_choices
 
     def find_reverse(self, prefix, suffix, lengths, charset, known_map):
         """Search charset-limited bridges of lengths."""
@@ -166070,17 +166118,14 @@ class Crc32revCommand(GenericCommand):
             constraints = self.build_known_constraints(bridge_length, charset, known_map)
             if constraints is None:
                 continue
-            head_choices, tail_checks = constraints
+            head_choices, tail_choices = constraints
 
             for head in itertools.product(*head_choices):
                 head = list(head)
                 new_prefix = prefix + head
                 tail = list(self.find_bridge_tail(init_value, wanted_crc, new_prefix, suffix))
 
-                if not all(c in charset for c in tail):
-                    continue
-
-                if not all(tail[pos] == b for pos, b in tail_checks):
+                if not all(c in choices for c, choices in zip(tail, tail_choices)):
                     continue
 
                 bridge = head + tail
@@ -166152,6 +166197,9 @@ class Crc32revCommand(GenericCommand):
 
         known_map = self.build_known_map()
         if known_map is None:
+            return
+        if known_map and max(known_map) >= lengths[-1]:
+            err("known IDX must be < {:d}".format(lengths[-1]))
             return
 
         charset = tuple(String.str2bytes(self.args.charset))
@@ -167175,6 +167223,8 @@ class MorseDecodeMemoryCommand(MorseDecodeCommand):
         if mem is None:
             err("Memory read error")
             return False
+        # SIZE may be longer than the string
+        mem = mem.split(b"\0")[0]
 
         decoded = String.morse_decode(mem)
         gef_print("{!s}".format(decoded))
@@ -167271,6 +167321,8 @@ class MorseEncodeMemoryCommand(MorseEncodeCommand):
         if mem is None:
             err("Memory read error")
             return False
+        # SIZE may be longer than the string
+        mem = mem.split(b"\0")[0]
 
         encoded = String.morse_encode(mem)
         gef_print("{!s}".format(encoded))
@@ -167305,7 +167357,7 @@ class MorseEncodeValueCommand(MorseEncodeCommand):
 
 @register_command
 class IsMemoryZeroCommand(GenericCommand):
-    """Check if all the memory in the specified range is 0x00, 0xff."""
+    """Check if all the memory in the specified range is 0x00 or 0xff."""
 
     _cmdline_ = "is-mem-zero"
     _category_ = "03-e. Memory - Calculation"
@@ -167329,7 +167381,12 @@ class IsMemoryZeroCommand(GenericCommand):
         nonzero_addr = None
         current = addr
         while current < end:
-            read_size = min(end - current, page_size)
+            # do not read across a page boundary, since the next page may be unmapped
+            if current & get_pagesize_mask_low():
+                read_size = align_to_pagesize(current) - current
+            else:
+                read_size = page_size
+            read_size = min(end - current, read_size)
             try:
                 if phys_mode:
                     data = read_physmem(current, read_size)
@@ -167369,10 +167426,14 @@ class IsMemoryZeroCommand(GenericCommand):
         if nonzero_addr is None:
             warn("Scan failed to find non-zero byte unexpectedly")
             return
-        found_addr = ProcessMap.lookup(nonzero_addr)
+        if phys_mode:
+            # do not truncate a physical address to the width of a virtual address (e.g., PAE and LPAE)
+            found_addr = "{:#x}".format(nonzero_addr)
+        else:
+            found_addr = ProcessMap.lookup(nonzero_addr)
         info("{:#x} - {:#x} is {:s}".format(start, end, Color.colorify("NON-ZERO", "bold red")))
         info("Around {!s} is NON-ZERO".format(found_addr))
-        info("Length of 0x00: {:d}".format(found_addr.value - start))
+        info("Length of 0x00: {:d}".format(nonzero_addr - start))
         return
 
     @Decorator.parse_args
@@ -167481,8 +167542,6 @@ class SequenceLengthCommand(GenericCommand):
                 read_size = align_to_pagesize(current) - current
             else:
                 read_size = get_pagesize()
-            while read_size < unit:
-                read_size += get_pagesize()
             # read
             try:
                 if phys_mode:
@@ -167498,6 +167557,11 @@ class SequenceLengthCommand(GenericCommand):
                     return None
                 warn("Read error {:#x}, stopped counting there".format(current))
                 return count, target
+            # goto next
+            current += read_size
+            # read page by page until a whole unit is read, so that the units in the readable pages are counted
+            if len(data) < unit:
+                continue
             # init target
             if target is None:
                 target = data[:unit]
@@ -167514,8 +167578,6 @@ class SequenceLengthCommand(GenericCommand):
                 data = elem
             else:
                 data = b""
-            # goto next
-            current += read_size
         return None
 
     @Decorator.parse_args
@@ -167533,7 +167595,11 @@ class SequenceLengthCommand(GenericCommand):
             err("Too large unit size")
             return
 
-        addr = ProcessMap.lookup(args.addr)
+        if args.phys:
+            # do not truncate a physical address to the width of a virtual address (e.g., PAE and LPAE)
+            addr = "{:#x}".format(args.addr)
+        else:
+            addr = ProcessMap.lookup(args.addr)
         info("Check from {!s} in units of {:s} bytes".format(
             addr, Color.colorify_hex(args.unit, "bold"),
         ))
@@ -167544,12 +167610,15 @@ class SequenceLengthCommand(GenericCommand):
 
         count, target = ret
         size = args.unit * count
-        end = ProcessMap.lookup(args.addr + size)
+        if args.phys:
+            end = "{:#x}".format(args.addr + size)
+        else:
+            end = ProcessMap.lookup(args.addr + size)
 
         if len(target) > 0x100:
             target = target[:0x100] + b"..."
 
-        gef_print("{!s} - {!s} is same value".format(addr, end))
+        gef_print("{!s} - {!s} have the same value".format(addr, end))
         gef_print("{!s} is found {:s} times, {:s} bytes".format(
             target,
             Color.colorify_hex(count, "bold"),
@@ -167838,6 +167907,18 @@ class SaveOutputCommand(GenericCommand):
         super().__init__(prefix=False, complete=gdb.COMPLETE_COMMAND)
         return
 
+    @staticmethod
+    def get_save_directory():
+        directory = os.path.join(GEF_TEMP_DIR, "diff-{:d}".format(os.geteuid()))
+        if not os.path.lexists(directory):
+            os.mkdir(directory, 0o700)
+        # GEF_TEMP_DIR has no sticky bit, so a directory or a link put by another user must not be used.
+        st = os.lstat(directory)
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid():
+            err("{:s} is not your directory. Please delete it first.".format(directory))
+            return None
+        return directory
+
     # Need not @Decorator.parse_args because argparse can't stop interpreting options for user specified command.
     def do_invoke(self, argv):
         if not argv or argv in (["-h"], ["--help"]):
@@ -167869,23 +167950,30 @@ class SaveOutputCommand(GenericCommand):
         if current_output.startswith("\x1b[H\x1b[2J"):
             current_output = current_output[7:]
 
-        # save
-        dloc = os.path.join(GEF_TEMP_DIR, "diff")
-        if not os.path.exists(dloc):
-            os.mkdir(dloc)
-        tmp_fd, tmp_path = GefUtil.mkstemp(dir=dloc, suffix=".txt")
-        os.fdopen(tmp_fd, "w").write(current_output)
-        open(tmp_path[:-4] + ".cmd", "w").write(cmd)
-        info("The output is saved to {:s}.(txt|cmd)".format(tmp_path[:-4]))
+        # print before saving so that a failure of saving does not lose the output.
+        # print() adds a newline, but the output already ends with one.
+        gef_print(current_output.rstrip("\n"), less=not always_no_pager)
 
-        # print
-        gef_print(current_output, less=not always_no_pager)
+        # save
+        dloc = self.get_save_directory()
+        if dloc is None:
+            return
+        try:
+            tmp_fd, tmp_path = GefUtil.mkstemp(dir=dloc, suffix=".txt")
+            with os.fdopen(tmp_fd, "w", encoding="utf-8") as f:
+                f.write(current_output)
+            with open(tmp_path[:-4] + ".cmd", "w", encoding="utf-8") as f:
+                f.write(cmd)
+        except OSError as e:
+            err("Failed to save the output: {!s}".format(e))
+            return
+        info("The output is saved to {:s}.(txt|cmd)".format(tmp_path[:-4]))
         return
 
 
 @register_command
 class DiffOutputCommand(GenericCommand):
-    """The base command to diff of the command outputs."""
+    """The base command to diff the command outputs."""
 
     _cmdline_ = "diffo"
     _category_ = "07-f. Misc - Diff"
@@ -167908,13 +167996,16 @@ class DiffOutputCommand(GenericCommand):
         return
 
     def get_saved_files(self):
-        dloc = os.path.join(GEF_TEMP_DIR, "diff")
-        if not os.path.exists(dloc):
+        dloc = SaveOutputCommand.get_save_directory()
+        if dloc is None:
             return []
 
         saved_files = []
-        for path in GefUtil.walk(dloc):
-            if not path.endswith(".txt"):
+        for name in os.listdir(dloc):
+            if not name.endswith(".txt"):
+                continue
+            path = os.path.join(dloc, name)
+            if not stat.S_ISREG(os.lstat(path).st_mode):
                 continue
             if not os.path.isfile(path[:-4] + ".cmd"):
                 warn("Missing command file for {:s}; use `diffo clear --all` to remove it".format(path))
@@ -167956,9 +168047,22 @@ class DiffOutputColordiffCommand(DiffOutputCommand):
 
     def make_diff(self, path1, path2):
         option = Config.get("diffo.colordiff_option")
-        cmd = [self.colordiff] + shlex.split(option) + ["--", path1, path2]
-        result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-        return result.stdout.rstrip("\n")
+        try:
+            option = shlex.split(option)
+        except ValueError as e:
+            err("Invalid diffo.colordiff_option: {!s}".format(e))
+            return None
+        cmd = [self.colordiff] + option + ["--", path1, path2]
+        result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        # diff -y of diffutils 3.10 or older cuts a line by bytes, so a multibyte character may be split
+        output = result.stdout.decode("utf-8", errors="replace").rstrip("\n")
+        # the exit status is 0 if same (the output of -y is not empty), 1 if different, and 2 if trouble
+        if result.returncode == 0:
+            return ""
+        if result.returncode != 1:
+            err("Failed to diff: {:s}".format(output))
+            return None
+        return output
 
     @Decorator.parse_args
     def do_invoke(self, args):
@@ -167983,6 +168087,8 @@ class DiffOutputColordiffCommand(DiffOutputCommand):
             return
 
         output = self.make_diff(f1, f2)
+        if output is None:
+            return
 
         if output:
             gef_print(output, less=not args.no_pager)
@@ -168018,8 +168124,16 @@ class DiffOutputGitDiffCommand(DiffOutputCommand):
 
     def make_diff(self, path1, path2):
         cmd = [self.git, "diff", "--no-index", "--color=always", "--", path1, path2]
-        result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-        return result.stdout.rstrip("\n")
+        result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        # the outputs saved on gdb with a UTF-8 locale may be compared on gdb with the C locale
+        output = result.stdout.decode("utf-8", errors="replace").rstrip("\n")
+        # the exit status is 0 if same, 1 if different, and others if trouble
+        if result.returncode == 0:
+            return ""
+        if result.returncode != 1:
+            err("Failed to diff: {:s}".format(output))
+            return None
+        return output
 
     @Decorator.parse_args
     def do_invoke(self, args):
@@ -168044,6 +168158,8 @@ class DiffOutputGitDiffCommand(DiffOutputCommand):
             return
 
         output = self.make_diff(f1, f2)
+        if output is None:
+            return
 
         if output:
             gef_print(output, less=not args.no_pager)
@@ -168076,18 +168192,18 @@ class DiffOutputListCommand(DiffOutputCommand):
         gef_print(GefUtil.make_legend(fmt.format(*legend)))
 
         for idx, path in enumerate(file_list):
-            data = open(path, "rb").read()
-            size = len(data)
+            size = os.path.getsize(path)
             mtime = datetime.datetime.fromtimestamp(os.path.getmtime(path))
-            cmd = open(path[:-4] + ".cmd", "rb").read()
-            cmd = String.bytes2str(cmd)
-            gef_print("{:<3d}  {}  {:{:d}s}  {:<7d}  {:s}".format(idx, mtime, path, max_path, size, cmd))
+            # saveo writes the command in UTF-8
+            cmd = open(path[:-4] + ".cmd", encoding="utf-8", errors="replace").read()
+            # str(mtime) has no microseconds part if it is 0
+            gef_print("{:<3d}  {!s:26s}  {:{:d}s}  {:<7d}  {:s}".format(idx, mtime, path, max_path, size, cmd))
         return
 
 
 @register_command
 class DiffOutputClearCommand(DiffOutputCommand):
-    """Clear all saved outputs."""
+    """Clear saved outputs."""
 
     _cmdline_ = "diffo clear"
     _category_ = "07-f. Misc - Diff"
@@ -168103,11 +168219,20 @@ class DiffOutputClearCommand(DiffOutputCommand):
 
     @Decorator.parse_args
     def do_invoke(self, args):
+        if args.all and args.n:
+            err("Do not combine --all with indexes")
+            return
+
+        paths = []
         if args.all:
-            dloc = os.path.join(GEF_TEMP_DIR, "diff")
-            for path in GefUtil.walk(dloc):
-                if path.endswith((".txt", ".cmd")):
-                    os.unlink(path)
+            dloc = SaveOutputCommand.get_save_directory()
+            if dloc is None:
+                return
+            # including a file without the pair, which `diffo list` does not show
+            for name in os.listdir(dloc):
+                path = os.path.join(dloc, name)
+                if name.endswith((".txt", ".cmd")) and stat.S_ISREG(os.lstat(path).st_mode):
+                    paths.append(path)
         elif args.n:
             saved_files = self.get_saved_files()
             if any(i < 0 or i >= len(saved_files) for i in args.n):
@@ -168115,13 +168240,15 @@ class DiffOutputClearCommand(DiffOutputCommand):
                 return
             for i, path in enumerate(saved_files):
                 if i in args.n:
-                    os.unlink(path)
-                    os.unlink(path[:-4] + ".cmd")
+                    paths.append(path)
+                    paths.append(path[:-4] + ".cmd")
         else:
             self.usage()
             return
 
-        info("Removed")
+        for path in paths:
+            os.unlink(path)
+        info("Removed {:d} files".format(len(paths)))
         return
 
 
