@@ -90420,6 +90420,7 @@ class KernelRadixTree:
         else:
             shift = (height - 1) * (self.num_slots.bit_length() - 1)
 
+        slots = node + self.offset_slots
         for slot, entry in enumerate(slice_unpack(data, current_arch.ptrsize)):
             if entry == 0:
                 continue
@@ -90428,7 +90429,12 @@ class KernelRadixTree:
             child_index = index + (slot << shift)
             if height is None:
                 if entry & 3 == cls.RADIX_TREE_INDIRECT_PTR:
-                    yield from self.parse_node_indexed(entry - cls.RADIX_TREE_INDIRECT_PTR, None, child_index)
+                    child = entry - cls.RADIX_TREE_INDIRECT_PTR
+                    # a sibling of a multi-order entry points to its canonical slot in this node (v4.7~v4.19),
+                    # e.g., the PMD entry of fs DAX
+                    if slots <= child < slots + len(data):
+                        continue
+                    yield from self.parse_node_indexed(child, None, child_index)
                 elif is_valid_addr(entry):
                     yield child_index, entry
             elif height > 1:
@@ -95647,11 +95653,20 @@ class KernelPipe:
         return None
 
     def get_pipe_files(self):
-        """Return ([(file, inode), ...], error) of the pipes opened by the user processes."""
+        """Return ([(file, inode), ...], {file: [(comm, pid, fd), ...]}, error) of the pipes opened by the user
+        processes. A struct file shared by some fds (e.g., dup or fork) appears once with all of its owners."""
         files, error = KernelTask.get_user_files()
         if files is None:
-            return None, error
-        return [(file["file"], file["inode"]) for _, file in files if file["path"].startswith("pipe:[")], None
+            return None, None, error
+        pipe_files = []
+        owners = {}
+        for info, file in files:
+            if not file["path"].startswith("pipe:["):
+                continue
+            if file["file"] not in owners:
+                pipe_files.append((file["file"], file["inode"]))
+            owners.setdefault(file["file"], []).append((info["comm"], info["pid"], file["fd"]))
+        return pipe_files, owners, None
 
     def get_pipe(self, inode):
         """Return the pipe of `inode` as a dict. "buffers" is None if the ring state is unexpected."""
@@ -96116,6 +96131,10 @@ class KernelPipe:
                 pipe_inode_infos.append(pipe_inode_info)
 
         PAGE_SIZE = KernelAddressHeuristicFinder.consts().PAGE_SIZE
+        # e.g., the TLB refill handler of MIPS with XPA is not parsed
+        if PAGE_SIZE is None:
+            self.meta.append(("err", "Could not resolve the page size"))
+            return None
         fallback_offset = None
         first_offset = align_to_ptrsize(self.get_header_offsets()[-1] + 4)
         image_range = KernelAddressHeuristicFinderUtil.get_kernel_image_range()
@@ -175806,26 +175825,27 @@ class KernelKmemCacheAlias:
     def get_used_caches(allocator):
         """Return the kmem_caches of `allocator` ("SLUB" or "SLUB_TINY") in the order of `slub-dump --list`
         (or `slub-tiny-dump --list`): sorted by object size, chunk size and name. A cache whose name is empty or has
-        a whitespace is skipped, as it cannot be told apart in that list."""
+        a whitespace is skipped, as it cannot be told apart in that list. Return None if the allocator is not resolved."""
         # slub-dump and slub-tiny-dump resolve page2virt first
         KernelSlub.warmup_page2virt()
         if allocator == "SLUB":
             if not Kernel.version():
-                return []
+                return None
             kslub = Kernel.slub()
             if not kslub.initialize():
-                return []
+                return None
             parsed_caches = kslub.walk_cache_list()
         else:
             kslub_tiny = Kernel.slub_tiny()
             if not kslub_tiny.initialize():
-                return []
+                return None
             parsed_caches = kslub_tiny.walk_caches([], names_only=True)
         caches = sorted(parsed_caches[1:], key=lambda x: (x["object_size"], x["size"], x["name"]))
         return [kmem_cache for kmem_cache in caches if re.fullmatch(r"\S+", kmem_cache["name"])]
 
     def parse_kmem_cache_alias(self, allocator):
-        """Return (alias_groups, meta). `meta` is the (level, message) list of the caches that are not found."""
+        """Return (alias_groups, meta). `meta` is the (level, message) list of the caches that are not found.
+        alias_groups is None if the caches in use are not resolved."""
         meta = []
 
         # get children_root
@@ -175877,25 +175897,28 @@ class KernelKmemCacheAlias:
             return
 
         # the caches in use, as `slub-dump --list` (or `slub-tiny-dump --list`) lists them
+        used_caches = self.get_used_caches(allocator)
+        if used_caches is None:
+            return None, meta
         used_names = []
-        for kmem_cache in self.get_used_caches(allocator):
+        for kmem_cache in used_caches:
             used_names.append([kmem_cache["object_size"], kmem_cache["size"], kmem_cache["name"], kmem_cache["address"]])
 
         # identify the actual slab_cache name in use
         for object_size, chunk_size, slab_cache_name, kmem_cache in used_names:
-            original_slab_cache_name = slab_cache_name
-
-            # In older kernels, the slab_cache name may include the process name,
-            # such as "kmalloc-512(342:serial-getty@ttyAMA0.service)".
-            # To support this, anything after the parentheses is ignored.
+            # In v4.0-v5.8 with CONFIG_MEMCG_KMEM, slab_caches also has the memcg child caches named after
+            # the parent, css->serial_nr and the cgroup, such as "kmalloc-512(342:serial-getty@ttyAMA0.service)".
+            # They are not aliases, and their sysfs directories are in "<parent>/cgroup/", not in the slab directory.
+            # So a cache is skipped if its name before the parentheses is in the slab directory.
             if slab_cache_name not in alias_groups:
                 if "(" in slab_cache_name:
-                    slab_cache_name = slab_cache_name[:slab_cache_name.find("(")]
+                    if slab_cache_name[:slab_cache_name.find("(")] in alias_groups:
+                        continue
 
             # skip if not found
             if slab_cache_name not in alias_groups:
-                meta.append(("err", "Could not find key: {:s}".format(original_slab_cache_name)))
-                add_unresolved_cache(original_slab_cache_name, object_size, chunk_size, kmem_cache)
+                meta.append(("err", "Could not find key: {:s}".format(slab_cache_name)))
+                add_unresolved_cache(slab_cache_name, object_size, chunk_size, kmem_cache)
                 continue
 
             target_name = alias_groups[slab_cache_name]["alias"]
@@ -175910,7 +175933,7 @@ class KernelKmemCacheAlias:
                         if int(group_size.group(1)) == chunk_size:
                             candidates.append(k)
                 if len(candidates) != 1:
-                    add_unresolved_cache(original_slab_cache_name, object_size, chunk_size, kmem_cache)
+                    add_unresolved_cache(slab_cache_name, object_size, chunk_size, kmem_cache)
                     continue
                 target_name = candidates[0]
 
@@ -175952,7 +175975,7 @@ class KernelKmemCacheAlias:
             # cache with the same name.
             if not resolved:
                 if not any(v["kmem_cache"] == kmem_cache for v in alias_groups.values()):
-                    add_unresolved_cache(original_slab_cache_name, object_size, chunk_size, kmem_cache)
+                    add_unresolved_cache(slab_cache_name, object_size, chunk_size, kmem_cache)
         return alias_groups, meta
 
 
@@ -175967,7 +175990,8 @@ class KmemCacheAliasCommand(GenericCommand, BufferingOutput):
     parser.add_argument("names", nargs="*", help="filter by specific cache name(s) (substring match).")
     parser.add_argument("-s", "--sort-by-size", action="store_true", help="sort by object size.")
     parser.add_argument("-m", "--merged-only", action="store_true",
-                        help="show only merged caches grouped by physical cache.")
+                        help="show only merged caches grouped by physical cache. "
+                             "with names, the groups of the matched caches are shown even if not merged.")
     parser.add_argument("--meta", action="store_true", help="display offset information.")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     parser.add_argument("-q", "--quiet", action="store_true", help="show result only.")
@@ -176096,7 +176120,7 @@ class KmemCacheAliasCommand(GenericCommand, BufferingOutput):
 
                 if child["unresolved"]:
                     line = tree_char + Color.colorify(name_str, "yellow") + " (Unresolved Physical Cache)"
-                elif name_str == phys_name:
+                elif child["logical_name"] == phys_name:
                     if not already_colored:
                         name_str = Color.colorify(name_str, "green")
                     line = tree_char + name_str + " (Physical Owner)"
@@ -176201,6 +176225,11 @@ class KmemCacheAliasCommand(GenericCommand, BufferingOutput):
         alias_groups, meta = kcache_alias.parse_kmem_cache_alias(self.allocator)
         for func, line in Kernel.export_meta(self, meta):
             func(line)
+        if alias_groups is None:
+            for func, line in Kernel.export_meta(self, Kernel.slub().meta):
+                func(line)
+            self.quiet_err("Failed to initialize")
+            return
         if self.args.merged_only:
             self.make_output_merged(alias_groups)
         else:
@@ -176305,7 +176334,9 @@ class KernelBuddy:
             unsigned long wait_table_bits; // ~v4.8
             ZONE_PADDING(_pad1_)
             spinlock_t lock; // ~v3.19
-            struct free_area free_area[MAX_ORDER];
+            struct free_area free_area[MAX_ORDER]; // ~v6.3
+            struct free_area free_area[MAX_ORDER + 1]; // v6.4~v6.7
+            struct free_area free_area[NR_PAGE_ORDERS]; // v6.8~
             ...
         };
 
@@ -176401,9 +176432,15 @@ class KernelBuddy:
         self.sizeof_free_area = sizeof_list_head * self.MIGRATE_TYPES + current_arch.ptrsize
         self.meta.append(("info", "sizeof(free_area): {:#x}".format(self.sizeof_free_area)))
 
-        # MAX_ORDER
+        # MAX_ORDER (the number of free_area[]), which v6.4 redefines as the largest order and v6.8 renames
         self.resolve_MAX_ORDER()
-        self.meta.append(("info", "MAX_ORDER: {:d}".format(self.MAX_ORDER)))
+        kversion = Kernel.version()
+        if kversion < "6.4":
+            self.meta.append(("info", "MAX_ORDER: {:d}".format(self.MAX_ORDER)))
+        elif kversion < "6.8":
+            self.meta.append(("info", "MAX_ORDER: {:d}".format(self.MAX_ORDER - 1)))
+        else:
+            self.meta.append(("info", "NR_PAGE_ORDERS: {:d}".format(self.MAX_ORDER)))
 
         """
         struct page { // v5.18~
@@ -176472,23 +176509,7 @@ class KernelBuddy:
         entries.sort(key=lambda entry: entry["page"])
         return entries
 
-    def get_entry_addresses(self, entry, *, skip_phys=False, for_sort=False, use_physmap=False, maps=None):
-        if for_sort:
-            virt = Kernel.page2virt(entry["page"])
-            phys = None
-            if virt is not None and not skip_phys:
-                if use_physmap:
-                    physmap = None
-                    if is_x86_64():
-                        physmap = KernelAddressHeuristicFinder.get_PAGE_OFFSET()
-                    elif is_arm64():
-                        physmap = KernelAddressHeuristicFinder.consts().physmap_base
-                    if physmap is not None:
-                        phys = virt - physmap
-                else:
-                    phys = AddrMap.v2p(virt, maps=maps)
-            return {"virt": virt, "phys": phys}
-
+    def get_entry_addresses(self, entry, *, skip_phys=False):
         phys = Kernel.page2phys(entry["page"])
         result_phys = phys
         if skip_phys:
@@ -176531,6 +176552,12 @@ class KernelBuddy:
         if not ("5.14" <= kversion < "6.10"):
             return None
 
+        # CONFIG_HUGETLB_PAGE_SIZE_VARIABLE (PPC64 Book3S) makes pageblock_order a variable set from hpage_shift,
+        # e.g., 12 (16MB) on Hash with 4KB pages while PMD_SHIFT gives 9. PMD_SHIFT is used if it is not found.
+        pageblock_order = Ksym.get_addr("pageblock_order")
+        if pageblock_order:
+            return read_int32_from_memory(pageblock_order)
+
         if is_riscv32():
             PMD_SHIFT = 22
         elif is_riscv64():
@@ -176544,7 +176571,6 @@ class KernelBuddy:
         CONFIG_HUGETLB_PAGE = bool(
             Ksym.get_addr("hugetlb_fault") or Ksym.get_addr("hugetlbfs_read_iter")
         )
-        # CONFIG_HUGETLB_PAGE_SIZE_VARIABLE is ia64 or ppc only, so ignored
 
         if "5.14" <= kversion < "5.18":
             if CONFIG_HUGETLB_PAGE:
@@ -176609,7 +176635,11 @@ class KernelBuddy:
                 if options["pcp_index_filter"] and index not in options["pcp_index_filter"]:
                     continue
                 head = pcp + self.offset_lists + sizeof_list_head * index
-                lists.append(self.walk_pcp_list(head, index, cpu_num, is_highmem, options))
+                pcp_list = self.walk_pcp_list(head, index, cpu_num, is_highmem, options)
+                # filtered by order or mtype
+                if pcp_list is None:
+                    continue
+                lists.append(pcp_list)
             result[cpu_num] = lists
         return result
 
@@ -176910,7 +176940,7 @@ class KernelBuddy:
                         "Movable",
                         "Reclaimable",
                         "HighAtomic",
-                        "Contiguous", # CONFIG_CMA needs CONFIG_MEMORY_ISOLATION, so there is only this pattern
+                        "CMA", # CONFIG_CMA needs CONFIG_MEMORY_ISOLATION, so there is only this pattern
                         "Isolate",
                     ]
                 else:
@@ -176919,7 +176949,7 @@ class KernelBuddy:
                         "Reclaimable",
                         "Movable",
                         "Reserve",
-                        "Contiguous", # CONFIG_CMA needs CONFIG_MEMORY_ISOLATION, so there is only this pattern
+                        "CMA", # CONFIG_CMA needs CONFIG_MEMORY_ISOLATION, so there is only this pattern
                         "Isolate",
                     ]
             else:
@@ -176964,7 +176994,7 @@ class KernelBuddy:
                     "Unmovable",
                     "Movable",
                     "Reclaimable",
-                    "Contiguous", # CONFIG_CMA needs CONFIG_MEMORY_ISOLATION, so there is only this pattern
+                    "CMA", # CONFIG_CMA needs CONFIG_MEMORY_ISOLATION, so there is only this pattern
                     "HighAtomic",
                     "Isolate",
                 ]
@@ -177044,12 +177074,14 @@ class KernelBuddy:
                 HPAGE_PMD_ORDER = HPAGE_PMD_SHIFT - PAGE_SHIFT
                 order = HPAGE_PMD_ORDER
 
+        if options["mtype_filter"] and mtype not in options["mtype_filter"]:
+            # the only THP list of 6.0~6.9 takes every migratetype
+            if mtype_str != "THP":
+                return None
+        if options["order_filter"] and order not in options["order_filter"]:
+            return None
         size = Kernel.slab_page_size() * (2 ** order)
-        entries = []
-        if not (options["mtype_filter"] and mtype not in options["mtype_filter"]) and not (
-            options["order_filter"] and order not in options["order_filter"]
-        ):
-            entries = self.walk_list(list_i, size, is_highmem, options["count"], cpu_num)
+        entries = self.walk_list(list_i, size, is_highmem, options["count"], cpu_num)
         return {"index": i, "order": order, "size": size, "mtype": mtype, "mtype_name": mtype_str, "entries": entries}
 
 
@@ -177212,7 +177244,7 @@ class KernelBuddyContains:
 
 @register_command
 class BuddyDumpCommand(GenericCommand, BufferingOutput):
-    """Dump the zone of the page allocator (buddy allocator) free-list."""
+    """Dump the free lists of the zones of the page allocator (buddy allocator)."""
 
     _cmdline_ = "buddy-dump"
     _category_ = "06-h. Qemu-system/KGDB Cooperation - Linux Allocator"
@@ -177233,14 +177265,12 @@ class BuddyDumpCommand(GenericCommand, BufferingOutput):
     parser.add_argument("-F", "--skip-pcp", action="store_true", help="skip dumping per-cpu pages (dump only free_area).")
     parser.add_argument("--cpu", action="append", type=int, help="filter by specific cpu for per-cpu pages.")
     parser.add_argument("-s", "--sort", action="store_true",
-                        help="sort by page address instead of link list order of each size. overrides -c to 0.")
+                        help="sort by page address instead of linked list order of each list. overrides -c to 0.")
     parser.add_argument("-S", "--sort-verbose", action="store_true",
                         help="enable --sort and add used area. filtered areas are treated as used. overrides -c to 0.")
-    parser.add_argument("-Q", "--skip-phys", action="store_true", help="skip virt -> phys translation.")
-    parser.add_argument("-M", "--use-physmap", action="store_true",
-                        help="use physmap for virt -> phys translation to speed up (when KGDB mode, x64/arm64 only).")
+    parser.add_argument("-Q", "--skip-phys", action="store_true", help="do not show the phys column.")
     parser.add_argument("--MIGRATE_PCPTYPES", type=int, choices=[3, 4], default=3,
-                        help="use specify value; linux: 3, android: 4 (2023~).")
+                        help="use the specified value; linux: 3, android: 4 (2023~).")
     parser.add_argument("--meta", action="store_true", help="display offset information.")
     parser.add_argument("-r", "--rescan", action="store_true", help="do not use cache.")
     parser.add_argument("-c", "--count", metavar="N", type=AddressUtil.parse_address, default=5,
@@ -177282,7 +177312,7 @@ class BuddyDumpCommand(GenericCommand, BufferingOutput):
         "  |   |  ...                               | |        |   +-lists[0]-------+ |    | flags    |",
         "  |   |  name                              | |        |   | next           |----->| lru.next |->...",
         "  |   |  ...                               | |        |   | prev           | |    | lru.prev |",
-        "  |   |  free_area[MAX_ORDER]              | |        |   +-lists[1]-------+ |    | ...      |",
+        "  |   |  free_area[NR_PAGE_ORDERS]         | |        |   +-lists[1]-------+ |    | ...      |",
         "  |   |    +-free_area[0]----------------+ | |        |   | ...            | |    +----------+",
         "  |   |    | free_list[MIGRATE_TYPES]    | | |        |   +----------------+ |",
         "  |   |    |   +-free_list[0]----------+ | | |        +----------------------+",
@@ -177348,7 +177378,17 @@ class BuddyDumpCommand(GenericCommand, BufferingOutput):
     def make_output_for_sort(self, nodes):
         entries = self.kbuddy.get_sorted_entries(nodes)
 
-        prev_virt = None
+        # the used area before the first free block starts at the lowest System RAM (0 if it is not found)
+        ram_start = 0
+        if self.args.sort_verbose:
+            root = KernelAddressHeuristicFinder.get_iomem_resource()
+            if root:
+                layout = KernelResourceLayout.get_layout(root, "PCI mem", 0x200)
+                if layout:
+                    resources, _ = KernelResourceLayout.walk(root, layout)
+                    ram_start = min((start for _, start, _, name, _ in resources if name == "System RAM"), default=0)
+
+        prev_phys = None
         prev_size = None
         first = True
         align = AddressUtil.get_format_address_width()
@@ -177356,27 +177396,19 @@ class BuddyDumpCommand(GenericCommand, BufferingOutput):
             if not self.args.sort_verbose:
                 self.out.append(self.format_entry(entry))
                 continue
+            # the used area is measured by phys, which the HighMem pages without virt also have
+            phys = Kernel.page2phys(entry["page"])
             if first:
-                skip_phys = self.args.skip_phys
-            else:
-                skip_phys = True
-            addresses = self.kbuddy.get_entry_addresses(
-                entry, for_sort=True, skip_phys=skip_phys,
-                use_physmap=self.args.use_physmap, maps=self.maps,
-            )
-            virt = addresses["virt"]
-            if first:
-                phys = addresses["phys"]
-                if phys is not None and not self.kbuddy.list_scan_incomplete:
-                    self.out.append("    used:{:{:d}s}  size:{:#08x}".format("", align, phys))
+                if phys is not None and phys != ram_start and not self.kbuddy.list_scan_incomplete:
+                    self.out.append("    used:{:{:d}s}  size:{:#08x}".format("", align, phys - ram_start))
                 first = False
             elif (
-                not self.kbuddy.list_scan_incomplete and isinstance(virt, int) and isinstance(prev_virt, int)
-                and prev_virt + prev_size != virt
+                not self.kbuddy.list_scan_incomplete and isinstance(phys, int) and isinstance(prev_phys, int)
+                and prev_phys + prev_size != phys
             ):
-                self.out.append("    used:{:{:d}s}  size:{:#08x}".format("", align, virt - (prev_virt + prev_size)))
+                self.out.append("    used:{:{:d}s}  size:{:#08x}".format("", align, phys - (prev_phys + prev_size)))
             self.out.append(self.format_entry(entry))
-            prev_virt, prev_size = virt, entry["size"]
+            prev_phys, prev_size = phys, entry["size"]
         return
 
     def make_output(self, nodes):
@@ -177426,6 +177458,9 @@ class BuddyDumpCommand(GenericCommand, BufferingOutput):
         if any(order < 0 for order in args.order_filter or []):
             err("Order must be >= 0")
             return
+        if args.count < 0:
+            err("Count must be >= 0")
+            return
         kversion = Kernel.version()
         if kversion is None:
             self.quiet_err("Could not find Linux kernel")
@@ -177433,12 +177468,6 @@ class BuddyDumpCommand(GenericCommand, BufferingOutput):
         if kversion < "3.0":
             self.quiet_err("Unsupported before v3.0")
             return
-
-        # parse args
-        if self.args.use_physmap:
-            if not (is_x86_64() or is_arm64()):
-                self.quiet_err("Unsupported architecture")
-                return
 
         self.kbuddy = Kernel.buddy(args.MIGRATE_PCPTYPES)
         if args.rescan:
@@ -177463,14 +177492,6 @@ class BuddyDumpCommand(GenericCommand, BufferingOutput):
 
         # migratetype_names
         self.kbuddy.resolve_migratetype_names()
-
-        # do not use cache
-        self.maps = None
-        if self.args.sort_verbose and not self.args.skip_phys and not self.args.use_physmap:
-            self.maps = AddrMap.get_maps()
-            if not self.maps:
-                self.quiet_err("Failed to resolve maps")
-                return
 
         # dump
         node_entries = self.kbuddy.get_nodes(
@@ -177505,13 +177526,11 @@ class BuddyContainsCommand(BuddyDumpCommand):
     parser.add_argument("-p", "--page", action="store_true",
                         help="interpret ADDRESS as a `struct page` address instead of a virtual address.")
     parser.add_argument("-L", "--skip-free-list", action="store_true",
-                        help="do not walk the free lists use struct page metadata only. "
+                        help="do not walk the free lists; use struct page metadata only. "
                              "pcp free pages and zone/mtype/cpu cannot be reported in this mode.")
-    parser.add_argument("-Q", "--skip-phys", action="store_true", help="skip virt -> phys translation.")
-    parser.add_argument("-M", "--use-physmap", action="store_true",
-                        help="use physmap for virt -> phys translation (x64/arm64 only).")
+    parser.add_argument("-Q", "--skip-phys", action="store_true", help="do not show the phys column.")
     parser.add_argument("--MIGRATE_PCPTYPES", type=int, choices=[3, 4], default=3,
-                        help="use specify value; linux: 3, android: 4 (2023~).")
+                        help="use the specified value; linux: 3, android: 4 (2023~).")
     parser.add_argument("--meta", action="store_true", help="display offset information.")
     parser.add_argument("-r", "--rescan", action="store_true", help="do not use cache.")
     parser.add_argument("-q", "--quiet", action="store_true", help="show result only.")
@@ -177523,10 +177542,12 @@ class BuddyContainsCommand(BuddyDumpCommand):
         "A free block of order N is described by its head page only, page->private holds the",
         "order and PG_buddy is set on the head, while the tail pages carry neither. So a page",
         "that was merged into a higher order block cannot be identified from its own struct",
+        "page. -L checks the head page at the position aligned to each order instead.",
         "",
         "Two modes:",
         "  default: walk the free lists like buddy-dump and locate the block.",
-        "  -L     : read struct page flags only but cannot report pcp free pages.",
+        "  -L     : read PG_buddy (page_type or _mapcount) and page->private of struct page only,",
+        "           but cannot report pcp free pages.",
     ])
 
     _example_ = "\n".join([
@@ -177543,9 +177564,7 @@ class BuddyContainsCommand(BuddyDumpCommand):
 
         size = PAGE_SIZE << order
         head_phys = head_pfn << PAGE_SHIFT
-        head_virt = self.kbuddy.get_entry_addresses(
-            {"page": head_page}, for_sort=True, skip_phys=True,
-        )["virt"]
+        head_virt = Kernel.page2virt(head_page)
 
         page_str = Color.colorify("{:#x}".format(head_page), freed_address_color)
         size_str = Color.colorify_hex(size, chunk_size_color)
@@ -177667,14 +177686,9 @@ class BuddyContainsCommand(BuddyDumpCommand):
             return
 
         # parse args
-        if self.args.skip_free_list and (self.args.skip_phys or self.args.use_physmap):
-            self.quiet_err("options -Q/-M cannot be used with -L")
+        if self.args.skip_free_list and self.args.skip_phys:
+            self.quiet_err("option -Q cannot be used with -L")
             return
-
-        if self.args.use_physmap:
-            if not (is_x86_64() or is_arm64()):
-                self.quiet_err("Unsupported architecture")
-                return
 
         self.kcontains = Kernel.buddy_contains(args.MIGRATE_PCPTYPES)
         self.kbuddy = self.kcontains.buddy
@@ -177746,10 +177760,10 @@ class KernelPipeCommand(GenericCommand, BufferingOutput):
         "|",
         "|  +-dentry---+  +->+-inode-----+  +->+-pipe_inode_info--------+  +->+-pipe_buffer-+",
         "|  | ...      |  |  | ...       |  |  | ...                    |  |  | page        |--->page",
-        "+->| d_inode  |--+  | i_pipe    |--+  | head, tail, (v5.5~)    |  |  | offset      |",
-        "   | ...      |     | ...       |     | max_usage, (v5.5~)     |  |  | len         |",
-        "   +----------+     +-----------+     | ring_size, (v5.5~)     |  |  | ...         |",
-        "                                      | nrbuf, curbuf, (~v5.4) |  |  +-------------+",
+        "+->| d_inode  |--+  | i_pipe    |--+  | head, tail (v5.5~)     |  |  | offset      |",
+        "   | ...      |     | ...       |     | max_usage (v5.5~)      |  |  | len         |",
+        "   +----------+     +-----------+     | ring_size (v5.5~)      |  |  | ...         |",
+        "                                      | nrbufs, curbuf (~v5.4) |  |  +-------------+",
         "                                      | buffers (~v5.4)        |  |  | page        |--->page",
         "                                      | ...                    |  |  | offset      |",
         "                                      | bufs                   |--+  | len         |",
@@ -177776,7 +177790,7 @@ class KernelPipeCommand(GenericCommand, BufferingOutput):
             flags_str = "none"
         return flags_str
 
-    def dump_pipe(self, pipe_files):
+    def dump_pipe(self, pipe_files, owners):
         heap_page_color = Config.get("theme.heap_page_address")
         freed_address_color = Config.get("theme.heap_chunk_address_freed")
         used_address_color = Config.get("theme.heap_chunk_address_used")
@@ -177792,8 +177806,11 @@ class KernelPipeCommand(GenericCommand, BufferingOutput):
             if self.args.file_filter and not (set(self.args.file_filter) & set(files)):
                 continue
 
-            related_files = ", ".join(["{:#x}".format(x) for x in files])
-            self.out.append("inode: {:#x} (related struct file: {:s})".format(inode, related_files))
+            related_files = []
+            for file in files:
+                fds = ", ".join("{:s}[{:d}] fd={:d}".format(comm, pid, fd) for comm, pid, fd in owners[file])
+                related_files.append("{:#x} ({:s})".format(file, fds))
+            self.out.append("inode: {:#x} (related struct file: {:s})".format(inode, ", ".join(related_files)))
 
             pipe = self.kpipe.get_pipe(inode)
             self.out.append("  pipe_inode_info: {:#x}".format(pipe["pipe_inode_info"]))
@@ -177803,7 +177820,7 @@ class KernelPipeCommand(GenericCommand, BufferingOutput):
                     pipe["head"], pipe["tail"], pipe["max_usage"], pipe["ring_size"],
                 ))
             else:
-                self.out.append("    nrbuf: {:d}, curbuf: {:d}, buffers: {:d}".format(
+                self.out.append("    nrbufs: {:d}, curbuf: {:d}, buffers: {:d}".format(
                     pipe["used"], pipe["tail"], pipe["ring_size"],
                 ))
             if pipe["buffers"] is None:
@@ -177867,7 +177884,7 @@ class KernelPipeCommand(GenericCommand, BufferingOutput):
             return
 
         self.kpipe = Kernel.pipe()
-        pipe_files, error = self.kpipe.get_pipe_files()
+        pipe_files, owners, error = self.kpipe.get_pipe_files()
         if pipe_files is None:
             self.quiet_err(error)
             return
@@ -177888,7 +177905,7 @@ class KernelPipeCommand(GenericCommand, BufferingOutput):
 
         # dump
         self.out = []
-        self.dump_pipe(pipe_files)
+        self.dump_pipe(pipe_files, owners)
         self.print_output(check_terminal_size=True)
         return
 
@@ -177996,6 +178013,18 @@ class KernelPageCacheCommand(GenericCommand, BufferingOutput):
         if not is_valid_addr(mapping):
             self.meta.append((err, "Invalid inode->i_mapping"))
             return
+
+        # hugetlbfs indexes the page cache by the huge page until v6.7, which indexes it by PAGE_SIZE
+        self.huge_index = False
+        offset_sb = None
+        if self.kversion < "6.7":
+            offset_sb = kpath.get_offset_i_sb(inode)
+        if offset_sb is not None:
+            kfs = Kernel.file_system()
+            if kfs.offset_s_type is None:
+                kfs.initialize()
+            super_block = read_int_from_memory(inode + offset_sb)
+            self.huge_index = kfs.get_fstype_name(super_block) == "hugetlbfs"
 
         offset_size = GefUtil.offsetof("inode", "i_size")
         if offset_size is None and self.kversion >= "3.10":
@@ -178120,15 +178149,28 @@ class KernelPageCacheCommand(GenericCommand, BufferingOutput):
         flags = read_int_from_memory(page)
         order = 0
         if KernelPage.has_flag(flags, "PG_head"):
+            second_page = page + self.kpage.sizeof_struct_page
             if self.kversion >= "6.6":
                 order = KernelPage.get_folio_order(page, self.kpage.sizeof_struct_page)
-            elif "compound_dtor" in self.page_layout:
-                order = read_int8_from_memory(
-                    page + self.kpage.sizeof_struct_page + self.page_layout["compound_dtor"] + 1,
-                )
+            elif self.kversion >= "4.18":
+                # unsigned char compound_dtor, compound_order;
+                order = read_int8_from_memory(second_page + self.page_layout["compound_dtor"] + 1)
+            elif self.kversion >= "4.4":
+                # unsigned int (64-bit) or unsigned short (32-bit) compound_dtor, compound_order;
+                if is_64bit():
+                    order = read_int32_from_memory(second_page + self.page_layout["compound_dtor"] + 4)
+                else:
+                    order = read_int16_from_memory(second_page + self.page_layout["compound_dtor"] + 2)
+            else:
+                # page[1].lru.prev
+                order = read_int_from_memory(second_page + self.page_layout["lru"] + current_arch.ptrsize)
         if order >= current_arch.ptrsize * 8 - self.kpage.PAGE_SHIFT:
             return {"error": "Invalid compound order: {:#x}".format(page)}
         first = read_int_from_memory(page + self.offset_page_index)
+        # hugetlbfs indexes the page cache by the huge page until v6.7
+        if self.huge_index:
+            first <<= order
+            index <<= order
         if not first <= index < first + (1 << order):
             return {"error": "Invalid page index: {:#x}".format(page)}
         start = first * self.page_size
@@ -218004,7 +218046,14 @@ class KernelPage:
         if "4.8" <= kversion < "6.2":
             # file THP counts its PMD mappings in page->_mapcount; PageAnon(), PageHuge() (HUGETLB_PAGE_DTOR)
             is_anon = read_int_from_memory(head_page + layout["mapping"]) & 1
-            is_hugetlb = read_int32_from_memory(second_page + layout["compound_dtor"]) & 0xff == 2
+            # unsigned char (v4.18~), unsigned int (64-bit) or unsigned short (32-bit) compound_dtor
+            if kversion >= "4.18":
+                compound_dtor = read_int8_from_memory(second_page + layout["compound_dtor"])
+            elif is_64bit():
+                compound_dtor = read_int32_from_memory(second_page + layout["compound_dtor"])
+            else:
+                compound_dtor = read_int16_from_memory(second_page + layout["compound_dtor"])
+            is_hugetlb = compound_dtor == 2
             if not is_anon and not (is_hugetlb and Ksym.get_addr("hugetlb_fault")):
                 return mapcount_raw, None, mapcount
 

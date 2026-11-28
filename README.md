@@ -400,7 +400,7 @@ For the usage and options of each command, see [docs/COMMANDS.md](docs/COMMANDS.
     - Even with such an address (object), this command may be able to resolve `kmem_cache`.
 - `kmem-cache-alias`: dumps `kmem_cache` alias name.
     - ![](images/kmem-cache-alias.png)
-- `buddy-dump`: dumps the zone of the page allocator (buddy allocator) free-list.
+- `buddy-dump`: dumps the free lists of the zones of the page allocator (buddy allocator).
     - ![](images/buddy-dump.png)
 - `buddy-contains`: resolves which buddy allocator block contains it.
     - ![](images/buddy-contains.png)

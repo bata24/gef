@@ -13382,10 +13382,10 @@ Simplified pipe structure:
 |
 |  +-dentry---+  +->+-inode-----+  +->+-pipe_inode_info--------+  +->+-pipe_buffer-+
 |  | ...      |  |  | ...       |  |  | ...                    |  |  | page        |--->page
-+->| d_inode  |--+  | i_pipe    |--+  | head, tail, (v5.5~)    |  |  | offset      |
-   | ...      |     | ...       |     | max_usage, (v5.5~)     |  |  | len         |
-   +----------+     +-----------+     | ring_size, (v5.5~)     |  |  | ...         |
-                                      | nrbuf, curbuf, (~v5.4) |  |  +-------------+
++->| d_inode  |--+  | i_pipe    |--+  | head, tail (v5.5~)     |  |  | offset      |
+   | ...      |     | ...       |     | max_usage (v5.5~)      |  |  | len         |
+   +----------+     +-----------+     | ring_size (v5.5~)      |  |  | ...         |
+                                      | nrbufs, curbuf (~v5.4) |  |  +-------------+
                                       | buffers (~v5.4)        |  |  | page        |--->page
                                       | ...                    |  |  | offset      |
                                       | bufs                   |--+  | len         |
@@ -14384,7 +14384,7 @@ Resolves which buddy block an address belongs to.
 ### Syntax
 
 ```text
-usage: buddy-contains [-h] [-p] [-L] [-Q] [-M] [--MIGRATE_PCPTYPES {3,4}] [--meta] [-r] [-q] ADDRESS
+usage: buddy-contains [-h] [-p] [-L] [-Q] [--MIGRATE_PCPTYPES {3,4}] [--meta] [-r] [-q] ADDRESS
 
 positional arguments:
   ADDRESS               target address.
@@ -14392,11 +14392,10 @@ positional arguments:
 options:
   -h, --help            show this help message and exit
   -p, --page            interpret ADDRESS as a `struct page` address instead of a virtual address.
-  -L, --skip-free-list  do not walk the free lists use struct page metadata only. pcp free pages and zone/mtype/cpu cannot be reported in this mode.
-  -Q, --skip-phys       skip virt -> phys translation.
-  -M, --use-physmap     use physmap for virt -> phys translation (x64/arm64 only).
+  -L, --skip-free-list  do not walk the free lists; use struct page metadata only. pcp free pages and zone/mtype/cpu cannot be reported in this mode.
+  -Q, --skip-phys       do not show the phys column.
   --MIGRATE_PCPTYPES {3,4}
-                        use specify value; linux: 3, android: 4 (2023~).
+                        use the specified value; linux: 3, android: 4 (2023~).
   --meta                display offset information.
   -r, --rescan          do not use cache.
   -q, --quiet           show result only.
@@ -14418,22 +14417,24 @@ Given an address, resolves which buddy allocator block contains it.
 A free block of order N is described by its head page only, page->private holds the
 order and PG_buddy is set on the head, while the tail pages carry neither. So a page
 that was merged into a higher order block cannot be identified from its own struct
+page. -L checks the head page at the position aligned to each order instead.
 
 Two modes:
   default: walk the free lists like buddy-dump and locate the block.
-  -L     : read struct page flags only but cannot report pcp free pages.
+  -L     : read PG_buddy (page_type or _mapcount) and page->private of struct page only,
+           but cannot report pcp free pages.
 ```
 
 ## `buddy-dump`
 
-Dump the zone of the page allocator (buddy allocator) free-list.
+Dump the free lists of the zones of the page allocator (buddy allocator).
 
 - Alias: `zone-dump`, `pcplist`
 
 ### Syntax
 
 ```text
-usage: buddy-dump [-h] [-hh] [-z {DMA,DMA32,Normal,HighMem,Movable,Device}] [-o ORDER_FILTER] [-m MTYPE_FILTER] [-p PCP_INDEX_FILTER] [-P] [-F] [--cpu CPU] [-s] [-S] [-Q] [-M] [--MIGRATE_PCPTYPES {3,4}] [--meta] [-r] [-c N] [-v] [-vv] [-n] [-q]
+usage: buddy-dump [-h] [-hh] [-z {DMA,DMA32,Normal,HighMem,Movable,Device}] [-o ORDER_FILTER] [-m MTYPE_FILTER] [-p PCP_INDEX_FILTER] [-P] [-F] [--cpu CPU] [-s] [-S] [-Q] [--MIGRATE_PCPTYPES {3,4}] [--meta] [-r] [-c N] [-v] [-vv] [-n] [-q]
 
 options:
   -h, --help            show this help message and exit
@@ -14449,12 +14450,11 @@ options:
   -P, --only-pcp        dump only per-cpu pages.
   -F, --skip-pcp        skip dumping per-cpu pages (dump only free_area).
   --cpu CPU             filter by specific cpu for per-cpu pages.
-  -s, --sort            sort by page address instead of link list order of each size. overrides -c to 0.
+  -s, --sort            sort by page address instead of linked list order of each list. overrides -c to 0.
   -S, --sort-verbose    enable --sort and add used area. filtered areas are treated as used. overrides -c to 0.
-  -Q, --skip-phys       skip virt -> phys translation.
-  -M, --use-physmap     use physmap for virt -> phys translation to speed up (when KGDB mode, x64/arm64 only).
+  -Q, --skip-phys       do not show the phys column.
   --MIGRATE_PCPTYPES {3,4}
-                        use specify value; linux: 3, android: 4 (2023~).
+                        use the specified value; linux: 3, android: 4 (2023~).
   --meta                display offset information.
   -r, --rescan          do not use cache.
   -c, --count N         max entries to read per list (default: 5, 0=unlimited). -s/-S/-v/-vv override this to 0.
@@ -14496,7 +14496,7 @@ Simplified buddy allocator structure:
   |   |  ...                               | |        |   +-lists[0]-------+ |    | flags    |
   |   |  name                              | |        |   | next           |----->| lru.next |->...
   |   |  ...                               | |        |   | prev           | |    | lru.prev |
-  |   |  free_area[MAX_ORDER]              | |        |   +-lists[1]-------+ |    | ...      |
+  |   |  free_area[NR_PAGE_ORDERS]         | |        |   +-lists[1]-------+ |    | ...      |
   |   |    +-free_area[0]----------------+ | |        |   | ...            | |    +----------+
   |   |    | free_list[MIGRATE_TYPES]    | | |        |   +----------------+ |
   |   |    |   +-free_list[0]----------+ | | |        +----------------------+
@@ -14534,7 +14534,7 @@ positional arguments:
 options:
   -h, --help          show this help message and exit
   -s, --sort-by-size  sort by object size.
-  -m, --merged-only   show only merged caches grouped by physical cache.
+  -m, --merged-only   show only merged caches grouped by physical cache. with names, the groups of the matched caches are shown even if not merged.
   --meta              display offset information.
   -n, --no-pager      do not use the pager.
   -q, --quiet         show result only.
