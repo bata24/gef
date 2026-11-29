@@ -8058,14 +8058,14 @@ Print v8 tagged object, or load more commands from internet.
 usage: v8 [-h] [--revision REVISION] (-l | -L | ADDRESS)
 
 positional arguments:
-  ADDRESS               target map address.
+  ADDRESS               the tagged value to print (HeapObject, Smi or compressed pointer).
 
 options:
   -h, --help            show this help message and exit
   -l, --load-v8-gdbinit
                         load gdbinit for v8 from internet.
   -L, --list-command    show newly added commands from v8 gdbinit.
-  --revision REVISION   V8 revision or tag for the external gdbinit.
+  --revision REVISION   V8 revision or tag for the external gdbinit. (default: main, or the last loaded one for -L)
 ```
 
 ## `v8-dump-space`
@@ -9764,10 +9764,10 @@ Simplified Zig heap structure:
 
 * Allocators are found from debug types, or by validating vtables, buckets, bitmaps, and allocation tables.
 * --allocator overrides detection with a concrete allocator object, pointer, or address (not mem.Allocator).
-* 0.11 uses circular lists, 0.12-0.13 use treaps, and 0.14-0.15 use linked buckets.
+* 0.11 uses circular lists, 0.12-0.13 use treaps, and 0.14 or later uses linked buckets.
 * Freed slots are recorded in the bitmap, not in a free list. Slots never allocated are omitted.
 * Retained freed large entries are shown with --verbose; their data is not read because it may be unmapped.
-* Fully freed, unlinked buckets in 0.14-0.15 cannot be enumerated, even with retain_metadata.
+* Fully freed, unlinked buckets in 0.14 or later cannot be enumerated, even with retain_metadata.
 * ArenaAllocator, FixedBufferAllocator, page_allocator, and smp_allocator are unsupported.
 ```
 
