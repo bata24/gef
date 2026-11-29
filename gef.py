@@ -623,13 +623,28 @@ class MemoryCache:
         return
 
     @staticmethod
+    def is_other_cpu_selected():
+        """Return True if gdb.Inferior.read_memory() and write_memory() use a cpu other than the selected thread.
+        GDB 14 and later send `Hgp1.0` before them, and qemu-system takes it as the first cpu."""
+        if not is_qemu_system() or GDB_VERSION < (14, 0):
+            return False
+        # a physical address is the same on all cpus
+        if MemoryCache.default_namespace == "physical":
+            return False
+        thread = gdb.selected_thread()
+        if thread is None:
+            return False
+        # the thread N is the cpu N-1 (see PageTable.execute_monitor)
+        return thread.num != 1
+
+    @staticmethod
     def read_raw(addr, length):
         """Return a `length` long byte array at `addr`, without using the cache.
-        `gdb.Inferior.read_memory()` does not tell the stub which thread is selected, so under
-        qemu-system a virtual address is always translated by the first cpu. When that cpu is
+        `gdb.Inferior.read_memory()` may not use the selected thread (see is_other_cpu_selected()), so under
+        qemu-system a virtual address may be translated by the first cpu. When that cpu is
         stopped in userland, it cannot reach the kernel, and the read fails even though the
         selected cpu is stopped in the kernel. `gdb.parse_and_eval()` is evaluated in the
-        selected thread instead, so retry with it."""
+        selected thread instead, so retry with it, or use it from the first if another cpu is selected."""
         if length == 0:
             return b""
         end = AddressUtil.get_vmem_end()
@@ -637,34 +652,40 @@ class MemoryCache:
             raise gdb.MemoryError("Memory read outside address space: {:#x}+{:#x}".format(addr, length))
         if QemuMonitor.check_gic_address(addr, length, physical=MemoryCache.default_namespace == "physical"):
             raise gdb.MemoryError("Refused to read a device that QEMU cannot read: {:#x}+{:#x}".format(addr, length))
-        try:
-            if GDB_VERSION < (15, 0) and length > 0x100_0000:
-                # before gdb 15.x, gdb allocates the whole buffer first and dies by internal-error
-                # if it fails (PR python/31631), so read a large range in pieces
-                out = bytearray()
-                while len(out) < length:
-                    size = min(0x100_0000, length - len(out))
-                    out += gdb.selected_inferior().read_memory(addr + len(out), size).tobytes()
-                return bytes(out)
-            return gdb.selected_inferior().read_memory(addr, length).tobytes()
-        except gdb.MemoryError as e:
-            out = bytearray()
+        error = None
+        if not MemoryCache.is_other_cpu_selected():
             try:
-                while len(out) < length:
-                    # a value bigger than `max-value-size` (64KB by default) is refused,
-                    # and a scan like `ks -rv` asks for the whole kernel image at once
-                    value = gdb.parse_and_eval("*(unsigned char (*)[{:d}]){:#x}".format(
-                        min(0x8000, length - len(out)), addr + len(out),
-                    ))
-                    out += value.bytes # `Value.bytes` needs GDB 14 or later
-            except (gdb.error, AttributeError):
-                raise e from None
-            return bytes(out)
-        except gdb.error as e:
-            # a core file raises it for a region that is not dumped
-            if "unavailable" in str(e):
-                raise gdb.MemoryError(str(e)) from None
-            raise
+                if GDB_VERSION < (15, 0) and length > 0x100_0000:
+                    # before gdb 15.x, gdb allocates the whole buffer first and dies by internal-error
+                    # if it fails (PR python/31631), so read a large range in pieces
+                    out = bytearray()
+                    while len(out) < length:
+                        size = min(0x100_0000, length - len(out))
+                        out += gdb.selected_inferior().read_memory(addr + len(out), size).tobytes()
+                    return bytes(out)
+                return gdb.selected_inferior().read_memory(addr, length).tobytes()
+            except gdb.MemoryError as e:
+                error = e
+            except gdb.error as e:
+                # a core file raises it for a region that is not dumped
+                if "unavailable" in str(e):
+                    raise gdb.MemoryError(str(e)) from None
+                raise
+
+        out = bytearray()
+        try:
+            while len(out) < length:
+                # a value bigger than `max-value-size` (64KB by default) is refused,
+                # and a scan like `ks -rv` asks for the whole kernel image at once
+                value = gdb.parse_and_eval("*(unsigned char (*)[{:d}]){:#x}".format(
+                    min(0x8000, length - len(out)), addr + len(out),
+                ))
+                out += value.bytes # `Value.bytes` needs GDB 14 or later
+        except (gdb.error, AttributeError):
+            if error is None:
+                raise
+            raise error from None
+        return bytes(out)
 
     @staticmethod
     def read(addr, length, reader=None, namespace=None):
@@ -13990,9 +14011,20 @@ def write_memory(addr, data):
     length = len(data)
     if length == 0:
         return 0
+    # the remote target truncates the address to the target width (e.g., a physical address above 4GiB on ARM32 LPAE)
+    end = AddressUtil.get_vmem_end()
+    if not 0 <= addr < end or not length <= end - addr:
+        raise gdb.MemoryError("Memory write outside address space: {:#x}+{:#x}".format(addr, length))
 
     try:
-        gdb.selected_inferior().write_memory(addr, data, length)
+        if MemoryCache.is_other_cpu_selected():
+            # gdb.Value.assign() (GDB 14 or later) writes in the selected thread
+            for offset in range(0, length, 0x8000):
+                chunk = data[offset:offset + 0x8000]
+                value = gdb.parse_and_eval("*(unsigned char (*)[{:d}]){:#x}".format(len(chunk), addr + offset))
+                value.assign(gdb.Value(bytes(chunk), value.type))
+        else:
+            gdb.selected_inferior().write_memory(addr, data, length)
         return length
     except gdb.MemoryError:
         pass
@@ -14274,7 +14306,13 @@ def read_physmem(paddr, size, already_physmode=False):
                 zlen = (end + 1) - start
                 out += b"\x00" * zlen
                 continue
-            out += b"".join([bytes.fromhex(x)[::-1] for x in line.split()[2:4]])
+            # 32-bit kernels print 4 words of 4 bytes (BYTESPERWORD) per line, as values of the kernel endianness
+            words = line.split()[2:]
+            if not words:
+                continue
+            word_size = len(words[0]) // 2
+            for word in words[:16 // word_size]:
+                out += int(word, 16).to_bytes(word_size, Endian.endian_str())
         return out[paddr & 0xf:][:size]
 
     # ----
@@ -14331,6 +14369,45 @@ def write_physmem(paddr, data, already_physmode=False):
             pass
         return None
 
+    def qemu_system_proc_mem(paddr, data):
+        # The same way as read_physmem. It reaches an address that the remote protocol truncates to the target width
+        # (e.g., above 4GiB on ARM32 LPAE), and works without qqemu.PhyMemMode (before qemu 4.1.0).
+        qemu_system_pid = Pid.get_pid()
+        if qemu_system_pid is None:
+            return None
+        ranges = QemuMonitor.get_physical_memory_ranges()
+        # all the parts are translated first, so as not to write only some of them
+        parts = []
+        current = paddr
+        end = paddr + len(data)
+        try:
+            while current < end:
+                region_end = next((stop for start, stop in ranges if start <= current < stop), None)
+                if region_end is None:
+                    return None
+                res = gdb.execute("monitor gpa2hva {:#x}".format(current), to_string=True)
+                r = re.search("is (0x[0-9a-f]+)", res)
+                if not r:
+                    return None
+                write_size = min(end, region_end) - current
+                parts.append((int(r.group(1), 16), data[current - paddr:current - paddr + write_size]))
+                current += write_size
+            with open("/proc/{:d}/mem".format(qemu_system_pid), "r+b") as fd:
+                for hva, part in parts:
+                    fd.seek(hva)
+                    fd.write(part)
+        except (gdb.error, OSError, ValueError, OverflowError):
+            return None
+        finally:
+            # it may be written partially even on failure
+            Cache.flush_gdb_dcache()
+            MemoryCache.reset()
+        # TCG may run the code translated before the write (see TemporaryDummyBreakpoint).
+        # KVM has no translation, and it could not insert the breakpoint at an unmapped 0x0.
+        if not is_kvm_enabled():
+            TemporaryDummyBreakpoint()
+        return len(data)
+
     # ----
 
     if len(data) == 0:
@@ -14345,10 +14422,14 @@ def write_physmem(paddr, data, already_physmode=False):
     if not is_qemu_system() and not is_vmware(): # kgdb is unsupported
         return None
 
-    if not is_supported_physmode():
-        return None
+    if is_supported_physmode():
+        ret = transparent_write(paddr, data)
+        if ret is not None:
+            return ret
 
-    return transparent_write(paddr, data)
+    if is_qemu_system():
+        return qemu_system_proc_mem(paddr, data)
+    return None
 
 
 @Cache.cache_until_next
@@ -35629,10 +35710,17 @@ class GlibcHeapDumpImageCommand(GenericCommand):
         ])
 
         if self.args.save_as_png:
+            # GEF_TEMP_DIR has no sticky bit, so the png is created here, not by following a link put by another user.
+            png_path = image_path[:-4] + ".png"
+            try:
+                os.close(os.open(png_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644))
+            except OSError as e:
+                err("Failed to create {:s}: {!s}".format(png_path, e))
+                return None
             cmd = "{:s} {:s} {:s} {:s}".format(
                 shlex.quote(GefUtil.which("convert")),
                 " ".join(command_options),
-                shlex.quote("rgb:" + image_path), shlex.quote("PNG:" + image_path[:-4] + ".png"),
+                shlex.quote("rgb:" + image_path), shlex.quote("PNG:" + png_path),
             )
         else:
             cmd = "{:s} {:s} {:s} sixel:-".format(
@@ -35690,6 +35778,8 @@ class GlibcHeapDumpImageCommand(GenericCommand):
         if image_path:
             try:
                 cmd = self.make_command_line(image_path)
+                if cmd is None:
+                    return
                 ret = GefUtil.os_system(cmd)
             finally:
                 os.unlink(image_path)
@@ -50453,6 +50543,12 @@ class PatchCommand(GenericCommand):
                 s += " ..."
             return s
 
+        def format_addr(self):
+            # a physical address has no symbol, and it may be above the target width (e.g., ARM32 LPAE)
+            if self.phys:
+                return "{:#0{:d}x}".format(self.addr, current_arch.ptrsize * 2 + 2)
+            return Symbol.format(self.addr, show_address=True)
+
         def a(self):
             return self.format_bytes(self.after_data)
 
@@ -50468,13 +50564,8 @@ class PatchCommand(GenericCommand):
             if not is_qemu_system():
                 return None
             try:
-                if GDB_VERSION >= (14, 0):
-                    # gdb 14 and later send `Hgp1.0` for gdb.Inferior.write_memory(), so the stub uses the first cpu,
-                    # which the monitor also uses
-                    res = gdb.execute("monitor gva2gpa {:#x}".format(self.addr), to_string=True)
-                else:
-                    # older gdb uses the cpu of the selected thread
-                    res = PageTable.execute_monitor("gva2gpa {:#x}".format(self.addr))
+                # write_memory() uses the cpu of the selected thread (see MemoryCache.is_other_cpu_selected)
+                res = PageTable.execute_monitor("gva2gpa {:#x}".format(self.addr))
             except gdb.error:
                 return None
             r = re.search(r"gpa: (0x[0-9a-fA-F]+|0)\b", res)
@@ -50482,15 +50573,32 @@ class PatchCommand(GenericCommand):
                 return int(r.group(1), 16)
             return None
 
+        def read(self, safe=False):
+            if not self.phys:
+                return read_memory(self.addr, self.length, safe=safe)
+            # read_physmem also reaches an address above the target width (e.g., 4GiB on ARM32 LPAE)
+            data = read_physmem(self.addr, self.length)
+            if data is None and not safe:
+                raise gdb.MemoryError("Cannot access physical memory at {:#x}".format(self.addr))
+            return data
+
+        def write(self, data):
+            if not self.phys:
+                write_memory(self.addr, data)
+                return
+            if write_physmem(self.addr, data) is None:
+                raise gdb.MemoryError("Cannot write physical memory at {:#x}".format(self.addr))
+            return
+
         def recover_failed_patch(self, redo):
-            changed = read_memory(self.addr, self.length, safe=True)
+            changed = self.read(safe=True)
             if changed != self.before_data:
                 try:
-                    write_memory(self.addr, self.before_data)
+                    self.write(self.before_data)
                 except Exception:
                     pass
 
-            remaining = read_memory(self.addr, self.length, safe=True)
+            remaining = self.read(safe=True)
             if remaining is None:
                 warn("Patch failed; memory could not be checked after rollback")
                 return
@@ -50528,9 +50636,10 @@ class PatchCommand(GenericCommand):
             else:
                 target_mode = "virt"
             with QemuMonitor.use_mmu_mode(target_mode) as available:
-                if not available:
+                # read_physmem and write_physmem also work without the physical mode (before qemu 4.1.0)
+                if not available and not self.phys:
                     raise gdb.error("Could not select {:s} memory mode".format(target_mode))
-                current = read_memory(self.addr, self.length)
+                current = self.read()
                 if redo:
                     if current != self.before_data:
                         warn("Memory at {:#x} was changed after the undo".format(self.addr))
@@ -50540,7 +50649,7 @@ class PatchCommand(GenericCommand):
                 # the next undo restores the memory just before this write
                 self.before_data = current
                 try:
-                    write_memory(self.addr, data)
+                    self.write(data)
                 except Exception:
                     self.recover_failed_patch(redo)
                     raise
@@ -50551,11 +50660,11 @@ class PatchCommand(GenericCommand):
                     self.remove_history(redo=True)
                 else:
                     PatchCommand.clear_redo_history()
-                self.after_data = read_memory(self.addr, self.length)
+                self.after_data = self.read()
 
             # print
             if not silent:
-                ok("Patch success: {:s}: {:s} -> {:s}".format(Symbol.format(self.addr, show_address=True), self.b(), self.a()))
+                ok("Patch success: {:s}: {:s} -> {:s}".format(self.format_addr(), self.b(), self.a()))
 
             return
 
@@ -50585,12 +50694,13 @@ class PatchCommand(GenericCommand):
             else:
                 target_mode = "virt"
             with QemuMonitor.use_mmu_mode(target_mode) as available:
-                if not available:
+                # read_physmem and write_physmem also work without the physical mode (before qemu 4.1.0)
+                if not available and not self.phys:
                     raise gdb.error("Could not select {:s} memory mode".format(target_mode))
-                current = read_memory(self.addr, self.length)
+                current = self.read()
                 if current != self.after_data:
                     warn("Memory at {:#x} was changed after the patch".format(self.addr))
-                write_memory(self.addr, self.before_data)
+                self.write(self.before_data)
                 self.remove_history()
                 if undo:
                     self.insert_history(redo=True)
@@ -50599,9 +50709,7 @@ class PatchCommand(GenericCommand):
 
             # print
             if not silent:
-                ok("Revert success: {:s}: {:s} -> {:s}".format(
-                    Symbol.format(self.addr, show_address=True), self.format_bytes(current), self.b(),
-                ))
+                ok("Revert success: {:s}: {:s} -> {:s}".format(self.format_addr(), self.format_bytes(current), self.b()))
 
             return
 
@@ -51509,10 +51617,7 @@ class PatchHistoryCommand(PatchCommand, BufferingOutput):
                         if j > 8:
                             self.out.append("    ...")
                             break
-                    self.out.append("    {:s}: {:s} -> {:s}".format(
-                        Symbol.format(patch_info.addr, show_address=True),
-                        patch_info.b(), patch_info.a(),
-                    ))
+                    self.out.append("    {:s}: {:s} -> {:s}".format(patch_info.format_addr(), patch_info.b(), patch_info.a()))
                 self.out.append("[{:s}]".format(Color.boldify("{:d}".format(i))))
             if args.redo:
                 self.out.append(titlify("FUTURE"))
@@ -89143,12 +89248,16 @@ class KernelLayout:
                 # the #DE handler is asm_exc_divide_error [5.8~] or divide_error [~5.7]
                 base, limit = GefUtil.get_x86_descriptor_table_register("idtr")
                 if base is not None and is_valid_addr(base):
-                    idt_data = read_memory(base, min(limit + 1, current_arch.ptrsize * 2 * 256))
-                    entries = slice_unpack(idt_data, current_arch.ptrsize * 2)
-                    idt0 = IdtInfoCommand.idt_unpack(entries[0])
-                    div0_handler = idt0.offset
-                    if is_valid_addr(div0_handler):
-                        return div0_handler
+                    # a cpu that is not up yet (e.g., halted in the firmware) may have an IDT shorter than an entry
+                    entry_size = current_arch.ptrsize * 2
+                    size = min(limit + 1, entry_size * 256)
+                    idt_data = read_memory(base, size - size % entry_size)
+                    entries = slice_unpack(idt_data, entry_size)
+                    if entries:
+                        idt0 = IdtInfoCommand.idt_unpack(entries[0])
+                        div0_handler = idt0.offset
+                        if is_valid_addr(div0_handler):
+                            return div0_handler
 
             elif is_kdb(): # not kgdb
                 r = Symbol.resolve_kdb_address("asm_exc_divide_error")
@@ -194787,18 +194896,17 @@ class JemallocV4(JemallocBase):
             cache_oblivious = self.symbol_value("config_cache_oblivious")
             if cache_oblivious == 0:
                 large_pad = 0
-            else:
+            elif cache_oblivious is not None:
                 large_pad = self.page
         bins = collections.defaultdict(lambda: collections.defaultdict(list))
+        found = []
         for chunk, arena, index in self.scan_chunks(self.chunksize):
             self.arenas[index] = arena
             for pageind, binind, npages in self.run_starts(chunk):
                 addr = chunk + pageind * self.page
                 if binind is None:
-                    # cache-oblivious runs are padded by one page
-                    run_size = npages * self.page
-                    if run_size > large_pad and pageind + npages <= self.chunk_npages:
-                        self.large[index].append(self.large_record(addr, addr, run_size - large_pad, run_size))
+                    if pageind + npages <= self.chunk_npages:
+                        found.append((index, addr, npages * self.page))
                     continue
                 run = self.run_header(chunk, pageind)
                 reg_size, nregs, reg0 = self.bin_info[binind]
@@ -194819,6 +194927,24 @@ class JemallocV4(JemallocBase):
                     "nfree": read_int32_from_memory(run + 0x4),
                     "free": self.read_free_regions(run + 0x8, nregs),
                 })
+        if large_pad is None:
+            # Cache-oblivious runs are padded by one page, so the run size is a large size class plus a page.
+            # It is 0 with --disable-cache-oblivious, where the run size is a large size class.
+            # Both fit if the size class plus a page is also a size class (e.g., 0x5000 of 0x4000 and 0x5000).
+            sizes = {self.size_from_szind(x) for x in range(self.nbins, self.nclasses)}
+            padded = unpadded = 0
+            for _, _, run_size in found:
+                if run_size not in sizes:
+                    padded += 1
+                elif run_size - self.page not in sizes:
+                    unpadded += 1
+            if unpadded and not padded:
+                large_pad = 0
+            else:
+                large_pad = self.page
+        for index, addr, run_size in found:
+            if run_size > large_pad:
+                self.large[index].append(self.large_record(addr, addr, run_size - large_pad, run_size))
         return bins
 
     def find_tcache(self, start, data, arenas):
@@ -195067,6 +195193,39 @@ class JemallocV5(JemallocBase):
         offsets = self.symbol_address("arena_bin_offsets")
         if offsets is not None and self.version >= (5, 3):
             self.bin_offsets = slice_unpack(read_memory(offsets, 4 * self.nbins), 4)
+        elif self.arenas:
+            arena = self.arenas[min(self.arenas)]
+            if self.bins_indirect:
+                # v5.2 allocates the shards of all size classes in a row after arena_t and points to them from bins_t
+                bin_addrs = [self.bin_address(arena, i) for i in range(self.nbins)]
+                if None not in bin_addrs:
+                    self.bin_offsets = [x - arena for x in bin_addrs]
+            elif self.version >= (5, 3):
+                # Without the symbol, arena_bin_offsets[] is searched in the writable maps. It holds
+                # offsetof(arena_t, all_bins) plus sizeof(bin_t) times the shards before each size class.
+                bin_size = self.off["bin"]
+                for _, data in self.read_writable_maps():
+                    words = slice_unpack(data[:len(data) & ~3], 4)
+                    for k in range(len(words) - self.nbins + 1):
+                        # the bins follow arena_t like the table
+                        if not 0 < words[k] < 0x30000:
+                            continue
+                        # 1 to BIN_SHARDS_MAX (64) shards per size class
+                        if not 0 < words[k + 1] - words[k] <= bin_size * 64:
+                            continue
+                        offsets = words[k:k + self.nbins]
+                        for x, y in zip(offsets, offsets[1:]):
+                            if not 0 < y - x <= bin_size * 64 or (y - x) % bin_size:
+                                break
+                        else:
+                            # bin[i].slabcur of the arena must be a slab of size class i
+                            self.bin_offsets = offsets
+                            if self.arena_index(arena, None, min_count=1) is not None:
+                                self.off["bins"] = offsets[0]
+                                break
+                            self.bin_offsets = None
+                    if self.bin_offsets is not None:
+                        break
         self.n_shards = []
         for i in range(self.nbins):
             n_shards = self.symbol_value("bin_infos[{:d}].n_shards".format(i))
@@ -203224,6 +203383,8 @@ class UclibcNgHeapDumpCommand(GenericCommand, BufferingOutput):
 
     UNSORTED_BIN = 1
 
+    # fastbin_index(sz) is (sz >> 3) - 2, and mallopt(M_MXFAST) allows up to MAX_FAST_SIZE (80) on both.
+    # 64bit has no chunk of an odd index or smaller than MINSIZE (0x20).
     fast_size_table = [
         # 64bit  32bit
         ["none", 0x10],
@@ -203234,9 +203395,9 @@ class UclibcNgHeapDumpCommand(GenericCommand, BufferingOutput):
         ["none", 0x38],
         [0x40,   0x40],
         ["none", 0x48],
-        [0x50,   "none"],
-        ["none", "none"],
-        ["none", None],
+        [0x50,   0x50],
+        ["none", 0x58],
+        [0x60,   None],
     ]
 
     size_table = [
@@ -203336,9 +203497,10 @@ class UclibcNgHeapDumpCommand(GenericCommand, BufferingOutput):
         [(0x800000, 0xa00000), (0x800000, 0xa00000)],
         [(0xa00000, 0xc00000), (0xa00000, 0xc00000)],
         [(0xc00000, 0xe00000), (0xc00000, 0xe00000)],
-        [(0xe00000, 0x0),      (0xe00000, 0x0)],
+        [(0xe00000, None),     (0xe00000, None)], # no upper bound
     ]
 
+    @Decorator.switch_to_intel_syntax
     def get_malloc_state(self):
         # fast path
         address = Symbol.resolve_address("__malloc_state")
@@ -203367,22 +203529,22 @@ class UclibcNgHeapDumpCommand(GenericCommand, BufferingOutput):
             malloc = int(elem[-1], 16)
 
         # heuristic search from assembly
+        # malloc refers to __malloc_lock before __malloc_state, so each candidate is checked like find_malloc_state
         lines = gdb.execute("x/40i {:#x}".format(malloc), to_string=True)
         if is_x86_64():
             for line in lines.splitlines():
                 m = re.search(r"\[rip\+0x\w+\].*#\s*(0x\w+)", line)
                 if m:
                     malloc_state = int(m.group(1), 16)
-                    if is_valid_addr(malloc_state):
-                        max_fast = read_int_from_memory(malloc_state)
-                        if max_fast != 0 and (max_fast & ~0x3) <= 0xb0:
-                            return malloc_state
+                    if self.is_malloc_state(malloc_state):
+                        return malloc_state
         elif is_x86_32():
             base = None
             regname = None
             for line in lines.splitlines():
                 if base is None:
-                    m = re.search(r"^\s*(0x\w+).+:\s+add\s+(\S+),\s*(0x\w+)", line)
+                    # the pc line starts with `=> `
+                    m = re.search(r"^(?:=>)?\s*(0x\w+).+:\s+add\s+(\S+),\s*(0x\w+)", line)
                     if m:
                         base = int(m.group(1), 16) + int(m.group(3), 16)
                         regname = m.group(2)
@@ -203391,12 +203553,43 @@ class UclibcNgHeapDumpCommand(GenericCommand, BufferingOutput):
                     m = re.search(r"(?:DWORD PTR |lea\s+\w+,\s*)\[(\w+)\+(0x\w+)\]", line)
                     if m and m.group(1) == regname:
                         malloc_state = base + int(m.group(2), 16)
-                        if is_valid_addr(malloc_state):
-                            max_fast = read_int_from_memory(malloc_state)
-                            if max_fast != 0 and (max_fast & ~0x3) <= 0xb0:
-                                return malloc_state
+                        if self.is_malloc_state(malloc_state):
+                            return malloc_state
 
         return None
+
+    def is_malloc_state(self, address):
+        """Return True if `address` looks like malloc_state initialized by malloc_init_state()."""
+        ptrsize = current_arch.ptrsize
+        nfast = 10
+        if ptrsize == 8:
+            nfast = 11
+        bins_offset = nfast + 3
+        data = read_memory(address, (bins_offset + 96 * 2) * ptrsize, safe=True)
+        if data is None:
+            return False
+        words = slice_unpack(data, ptrsize)
+        # max_fast is SMALLBIN_WIDTH or more, with the flags in the low 2 bits (a lock is 0, 1 or 2)
+        if not 8 <= words[0] & ~3 <= 0xb0:
+            return False
+        if not is_valid_addr(words[nfast + 1]): # top
+            return False
+        # bin_at(i) is two words before bins[2*i]; bins[0:2] are unused.
+        if words[bins_offset] or words[bins_offset + 1]:
+            return False
+        for index in range(1, 96):
+            head = address + (bins_offset + index * 2 - 2) * ptrsize
+            fd, bk = words[bins_offset + index * 2:bins_offset + index * 2 + 2]
+            if fd == bk == head:
+                continue
+            if not fd or not bk or fd % (2 * ptrsize) or bk % (2 * ptrsize):
+                return False
+            # a corrupted heap (e.g., an overwritten bk of a free chunk) may break one of the links back to the bin
+            if read_int_from_memory(fd + 3 * ptrsize, safe=True) == head:
+                continue
+            if read_int_from_memory(bk + 2 * ptrsize, safe=True) != head:
+                return False
+        return True
 
     def find_malloc_state(self):
         filepath = Path.get_filepath() or Path.get_remote_filepath()
@@ -203423,24 +203616,12 @@ class UclibcNgHeapDumpCommand(GenericCommand, BufferingOutput):
                     continue
                 words = slice_unpack(data, ptrsize)
                 for i in range(len(words) - nwords + 1):
-                    if not 8 <= words[i] & ~3 <= 0xb0 or not is_valid_addr(words[i + nfast + 1]):
+                    # quick checks before is_malloc_state()
+                    if not 8 <= words[i] & ~3 <= 0xb0:
                         continue
-                    bins = i + bins_offset
-                    if words[bins] or words[bins + 1]:
+                    if words[i + bins_offset] or words[i + bins_offset + 1]:
                         continue
-                    # bin_at(i) is two words before bins[2*i]; bins[0:2] are unused.
-                    for index in range(1, 96):
-                        head = start + (bins + index * 2 - 2) * ptrsize
-                        fd, bk = words[bins + index * 2:bins + index * 2 + 2]
-                        if fd == bk == head:
-                            continue
-                        if not fd or not bk or fd % (2 * ptrsize) or bk % (2 * ptrsize):
-                            break
-                        if read_int_from_memory(fd + 3 * ptrsize, safe=True) != head:
-                            break
-                        if read_int_from_memory(bk + 2 * ptrsize, safe=True) != head:
-                            break
-                    else:
+                    if self.is_malloc_state(start + i * ptrsize):
                         return start + i * ptrsize
         return None
 
@@ -203585,11 +203766,29 @@ class UclibcNgHeapDumpCommand(GenericCommand, BufferingOutput):
         try:
             top_sz = read_int_from_memory(malloc_state["top"] + current_arch.ptrsize) & ~0b11
             heap_end = malloc_state["top"] + top_sz
-            malloc_state["heap_base"] = heap_end - malloc_state["sbrked_mem"]
+            # a corrupted size of top (e.g., House of Force) is limited by the mapping of top
+            section = ProcessMap.process_lookup_address(malloc_state["top"])
+            if section is not None:
+                heap_end = min(heap_end, section.page_end)
+            # sbrked_mem counts from the break before sysmalloc() aligns the first chunk (e.g., after a foreign sbrk(4))
+            malloc_state["heap_base"] = align(heap_end - malloc_state["sbrked_mem"], current_arch.ptrsize * 2)
         except gdb.MemoryError:
             malloc_state["heap_base"] = 0
 
         return GefUtil.dict_to_namedtuple("MallocState", malloc_state)
+
+    def check_heap_base(self, malloc_state):
+        # top is bin_at(av, 1), which is the address of bins[0], until the first sysmalloc() (e.g., only mmap is used)
+        if malloc_state.top == malloc_state.smallbins[0][0] or malloc_state.sbrked_mem == 0:
+            err("The heap is not initialized yet")
+            return False
+        # after mmap is used instead of brk, sbrked_mem also counts the mmapped part apart from the heap
+        if malloc_state.morecore_properties & 1 == 0: # MORECORE_CONTIGUOUS_BIT
+            warn("The heap is not contiguous, so the heap base may be wrong")
+        if malloc_state.heap_base is None or not is_valid_addr(malloc_state.heap_base):
+            err("Could not find the heap base")
+            return False
+        return True
 
     def read_fastbin(self, address):
         nodes = []
@@ -203618,42 +203817,50 @@ class UclibcNgHeapDumpCommand(GenericCommand, BufferingOutput):
             "small_bins": {},
             "large_bins": {},
         }
+        # (kind, index) -> where the list is corrupted
+        self.bins_errors = {}
         # fastbins
         for i in range(self.NFASTBINS):
             addr, n, size = malloc_state.fastbins[i]
             seen, error = self.read_fastbin(n)
             self.bins_info["fastbins"][i] = seen
+            # the chunks after the corrupted link are shown as used
             if error:
-                self.bins_dict_for_address = {}
-                err("Corrupted fastbins[{:d}]: {:s}; chunk allocation states are unknown".format(i, error))
-                return False
+                self.bins_errors[("fastbins", i)] = error
+                err("Corrupted fastbins[{:d}]: {:s}; the states of the chunks after it are unknown".format(i, error))
         # smallbins / unsortedbin
         for i in range(len(malloc_state.smallbins)):
             addr, n, p, size = malloc_state.smallbins[i]
             seen = []
             seen_addresses = set()
-            while n and addr - current_arch.ptrsize * 2 != n and n not in seen_addresses:
+            while n and addr - current_arch.ptrsize * 2 != n:
+                if n in seen_addresses:
+                    self.bins_errors[("small_bins", i)] = "{:#x} (loop detected)".format(n)
+                    break
+                next_n = uClibcNgHeap.uClibcChunk(n, from_base=True).fwd
+                if next_n is None:
+                    self.bins_errors[("small_bins", i)] = "{:#x} (unreadable chunk)".format(n)
+                    break
                 seen.append(n)
                 seen_addresses.add(n)
-                try:
-                    chunk = uClibcNgHeap.uClibcChunk(n, from_base=True)
-                    n = chunk.fwd
-                except gdb.MemoryError:
-                    break
+                n = next_n
             self.bins_info["small_bins"][i] = seen
         # largebins
         for i in range(len(malloc_state.largebins)):
             addr, n, p, size = malloc_state.largebins[i]
             seen = []
             seen_addresses = set()
-            while n and addr - current_arch.ptrsize * 2 != n and n not in seen_addresses:
+            while n and addr - current_arch.ptrsize * 2 != n:
+                if n in seen_addresses:
+                    self.bins_errors[("large_bins", i)] = "{:#x} (loop detected)".format(n)
+                    break
+                next_n = uClibcNgHeap.uClibcChunk(n, from_base=True).fwd
+                if next_n is None:
+                    self.bins_errors[("large_bins", i)] = "{:#x} (unreadable chunk)".format(n)
+                    break
                 seen.append(n)
                 seen_addresses.add(n)
-                try:
-                    chunk = uClibcNgHeap.uClibcChunk(n, from_base=True)
-                    n = chunk.fwd
-                except gdb.MemoryError:
-                    break
+                n = next_n
             self.bins_info["large_bins"][i] = seen
 
         # make table
@@ -203689,15 +203896,15 @@ class UclibcNgHeapDumpCommand(GenericCommand, BufferingOutput):
             for address in largebin_list:
                 pos = position_table[address]
                 size = self.size_table[self.NSMALLBINS + largebin_idx][is_32bit()]
-                if isinstance(size, tuple):
-                    sz = "{:#x}-{:#x}".format(size[0], size[1])
+                if size[1] is None:
+                    sz = "{:#x}-".format(size[0])
                 else:
-                    sz = size
+                    sz = "{:#x}-{:#x}".format(size[0], size[1])
                 m = "largebins[idx={:d},sz={:s}][{:s}/{:d}]".format(
                     self.NSMALLBINS + largebin_idx, sz, pos, len(largebin_list),
                 )
                 self.bins_dict_for_address.setdefault(address, []).append(m)
-        return True
+        return
 
     def get_bins_info(self, malloc_state, address):
         info = list(self.bins_dict_for_address.get(address, []))
@@ -203732,6 +203939,12 @@ class UclibcNgHeapDumpCommand(GenericCommand, BufferingOutput):
                 if addr == malloc_state.top:
                     break
                 if size < current_arch.ptrsize * 4 or size % (current_arch.ptrsize * 2):
+                    if self.is_fencepost(addr):
+                        self.info_add_out("End of a segment at the fenceposts ({:#x}); top ({:#x}) is in another one".format(
+                            addr, malloc_state.top,
+                        ))
+                        self.info_add_out("Give its first chunk as LOCATION of uclibc-ng-chunks to walk it")
+                        break
                     self.err_add_out("Corrupted: invalid chunk size")
                     break
                 addr += size
@@ -203740,8 +203953,24 @@ class UclibcNgHeapDumpCommand(GenericCommand, BufferingOutput):
             pbar.close()
         return
 
+    def is_fencepost(self, addr):
+        # sysmalloc() ends a segment that the next one does not follow (e.g., after a foreign sbrk)
+        # with 2 fenceposts of size SIZE_SZ, and the first one loses PREV_INUSE when the old top is freed.
+        ptrsize = current_arch.ptrsize
+        size1 = read_int_from_memory(addr + ptrsize, safe=True)
+        size2 = read_int_from_memory(addr + ptrsize * 2, safe=True)
+        if size1 is None or size2 is None:
+            return False
+        if size1 & ~3 != ptrsize:
+            return False
+        return size2 == ptrsize | 1
+
     def dump_malloc_state(self, malloc_state):
         chunk_size_color = Config.get("theme.heap_chunk_size")
+
+        # malloc_init_state() sets max_fast at the first malloc, and all the fields are 0 until then
+        if malloc_state.max_fast == 0:
+            self.info_add_out("malloc_state is not initialized yet")
 
         self.verbose_add_out("malloc_state: {!s}".format(ProcessMap.lookup(malloc_state.address)))
         max_fast_flags = "|".join(malloc_state.max_fast_flags)
@@ -203795,17 +204024,24 @@ class UclibcNgHeapDumpCommand(GenericCommand, BufferingOutput):
                 while is_valid_addr(n) and n not in seen:
                     seen.add(n)
                     chunk = uClibcNgHeap.uClibcChunk(n, from_base=True)
-                    self.out.append(" -> {}".format(chunk.to_str()))
+                    try:
+                        self.out.append(" -> {}".format(chunk.to_str()))
+                    except gdb.MemoryError:
+                        self.err_add_out("Corrupted {:s}[{:d}]: {:#x} (unreadable chunk)".format(
+                            ["small_bins", "unsorted_bin"][i == self.UNSORTED_BIN], i, n,
+                        ))
+                        break
                     n = chunk.fwd
 
         self.out.append(titlify("Large Bins"))
         for i in range(len(malloc_state.largebins)):
             addr, n, p, size = malloc_state.largebins[i]
-            if addr - current_arch.ptrsize * 2 != n or self.args.verbose:
-                if isinstance(size, tuple):
-                    colored_size = Color.colorify("{:#x}-{:#x}".format(*size), chunk_size_color)
+            # all bins are 0 before malloc_init_state()
+            if (n and addr - current_arch.ptrsize * 2 != n) or self.args.verbose:
+                if size[1] is None:
+                    colored_size = Color.colorify("{:#x}-".format(size[0]), chunk_size_color)
                 else:
-                    colored_size = Color.colorify(size, chunk_size_color)
+                    colored_size = Color.colorify("{:#x}-{:#x}".format(*size), chunk_size_color)
                 self.out.append("large_bins[idx={:d}, size={:s}, @{!s}]: fd={!s}, bk={!s}".format(
                     self.NSMALLBINS + i, colored_size,
                     ProcessMap.lookup(addr),
@@ -203813,12 +204049,18 @@ class UclibcNgHeapDumpCommand(GenericCommand, BufferingOutput):
                     ProcessMap.lookup(p),
                 ))
 
-            if addr - current_arch.ptrsize * 2 != n:
+            if n and addr - current_arch.ptrsize * 2 != n:
                 seen = {addr - current_arch.ptrsize * 2}
                 while is_valid_addr(n) and n not in seen:
                     seen.add(n)
                     chunk = uClibcNgHeap.uClibcChunk(n, from_base=True)
-                    self.out.append(" -> {}".format(chunk.to_str()))
+                    try:
+                        self.out.append(" -> {}".format(chunk.to_str()))
+                    except gdb.MemoryError:
+                        self.err_add_out("Corrupted large_bins[{:d}]: {:#x} (unreadable chunk)".format(
+                            self.NSMALLBINS + i, n,
+                        ))
+                        break
                     n = chunk.fwd
 
         for i in range(self.BINMAPSIZE + 1):
@@ -203883,6 +204125,8 @@ class UclibcNgVisualHeapCommand(UclibcNgHeapDumpCommand, BufferingOutput):
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     _syntax_ = parser.format_help()
 
+    _note_ = None
+
     normal_colors = [
         Color.redify,
         Color.greenify,
@@ -203905,7 +204149,11 @@ class UclibcNgVisualHeapCommand(UclibcNgHeapDumpCommand, BufferingOutput):
             return (decode_fd and x[0] == 1, x[1])
 
         unpack = GefUtil.get_unpack()
-        display_end = max(malloc_state.top + current_arch.ptrsize * 4 - chunk.chunk_base_address, 0)
+        # an mmapped chunk is outside the heap that ends at top
+        if chunk.has_m_bit():
+            display_end = len(chunk.data)
+        else:
+            display_end = max(malloc_state.top + current_arch.ptrsize * 4 - chunk.chunk_base_address, 0)
         data = slicer(chunk.data[:display_end], current_arch.ptrsize * 2)
         group_line_threshold = 8
 
@@ -204015,6 +204263,15 @@ class UclibcNgVisualHeapCommand(UclibcNgHeapDumpCommand, BufferingOutput):
                     msg = "incomplete chunk header"
                 else:
                     size = chunk.size
+                    if self.is_fencepost(addr):
+                        # the fenceposts are drawn as one chunk of 2 rows
+                        chunk.data = read_memory(addr, current_arch.ptrsize * 4)
+                        self.generate_visual_chunk(malloc_state, chunk, i)
+                        self.info_add_out("End of a segment at the fenceposts ({:#x}); top ({:#x}) is in another one".format(
+                            addr, malloc_state.top,
+                        ))
+                        self.info_add_out("Give its first chunk as LOCATION to walk it")
+                        break
                     if size < current_arch.ptrsize * 4 or size % (current_arch.ptrsize * 2):
                         msg = "invalid chunk size"
                     elif addr != malloc_state.top and addr + size > malloc_state.top:
@@ -204068,21 +204325,34 @@ class UclibcNgVisualHeapCommand(UclibcNgHeapDumpCommand, BufferingOutput):
             err("Could not find malloc_state")
             return
 
-        if malloc_state.heap_base is None or not is_valid_addr(malloc_state.heap_base):
-            err("Could not find the heap base")
+        if not self.check_heap_base(malloc_state):
             return
 
-        if not self.init_bins_info(malloc_state):
-            return
+        self.init_bins_info(malloc_state)
 
         if args.location is None:
             dump_start = malloc_state.heap_base
         else:
             dump_start = args.location
+            if not is_valid_addr(dump_start):
+                err("Invalid heap start: {:#x}".format(dump_start))
+                return
 
         self.out = []
         Cache.reset_gef_caches(all=True)
-        self.generate_visual_heap(malloc_state, dump_start, args.max_count)
+        chunk = uClibcNgHeap.uClibcChunk(dump_start, from_base=True)
+        if malloc_state.heap_base <= dump_start <= malloc_state.top:
+            self.generate_visual_heap(malloc_state, dump_start, args.max_count)
+        elif chunk.has_m_bit():
+            # an mmapped chunk is outside the heap and alone
+            chunk.data = read_memory(dump_start, chunk.size, safe=True)
+            if chunk.data is None:
+                err("Unreadable chunk @ {:#x}".format(dump_start))
+                return
+            self.generate_visual_chunk(malloc_state, chunk, 0)
+        else:
+            err("Invalid heap start: {:#x}".format(dump_start))
+            return
         self.print_output()
         return
 
@@ -204099,6 +204369,8 @@ class UclibcNgTopCommand(UclibcNgHeapDumpCommand):
                         help="use specific address for malloc_state.")
     _syntax_ = parser.format_help()
 
+    _note_ = None
+
     @Decorator.parse_args
     @Decorator.only_if_gdb_running
     @Decorator.exclude_specific_gdb_mode(mode=("qemu-system", "kgdb", "vmware", "wine"))
@@ -204113,8 +204385,7 @@ class UclibcNgTopCommand(UclibcNgHeapDumpCommand):
             err("Could not find malloc_state")
             return
 
-        if malloc_state.heap_base is None or not is_valid_addr(malloc_state.heap_base):
-            err("Could not find the heap base")
+        if not self.check_heap_base(malloc_state):
             return
 
         info("malloc_state.top: {:#x}".format(malloc_state.top))
@@ -204142,6 +204413,8 @@ class UclibcNgChunkCommand(UclibcNgHeapDumpCommand):
                         help="decode Safe-Linking fastbin links during traversal and display (default: plain links).")
     _syntax_ = parser.format_help()
 
+    _note_ = None
+
     def __init__(self):
         super().__init__(complete=gdb.COMPLETE_LOCATION)
         return
@@ -204160,8 +204433,7 @@ class UclibcNgChunkCommand(UclibcNgHeapDumpCommand):
             err("Could not find malloc_state")
             return
 
-        if not self.init_bins_info(malloc_state):
-            return
+        self.init_bins_info(malloc_state)
         chunk = uClibcNgHeap.uClibcChunk(args.location, from_base=args.as_base)
         try:
             gef_print(self.chunk_to_str(malloc_state, chunk))
@@ -204199,6 +204471,18 @@ class UclibcNgChunksCommand(UclibcNgHeapDumpCommand, BufferingOutput):
                         help="decode Safe-Linking fastbin links during traversal and display (default: plain links).")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     _syntax_ = parser.format_help()
+
+    _note_ = "\n".join([
+        "about the annotation:",
+        '  - "fastbins[idx=2,sz=0x20][1/2]"',
+        "    - idx: 0-origin index.",
+        "    - sz : the size of the chunk including metadata.",
+        "    - 1/ : a position in the free-list.",
+        "    -  /2: parsed free-list length up to a corrupted link.",
+        '  - "largebins[idx=32,sz=0x100-0x140][1/1]"',
+        "    - idx: 0-origin index that `i-th idx` means `bins[i*2 : (i+1)*2]`.",
+        "    - sz : the size range of the chunk including metadata.",
+    ])
 
     def __init__(self):
         super().__init__(complete=gdb.COMPLETE_LOCATION)
@@ -204241,12 +204525,10 @@ class UclibcNgChunksCommand(UclibcNgHeapDumpCommand, BufferingOutput):
             err("Could not find malloc_state")
             return
 
-        if malloc_state.heap_base is None or not is_valid_addr(malloc_state.heap_base):
-            err("Could not find the heap base")
+        if not self.check_heap_base(malloc_state):
             return
 
-        if not self.init_bins_info(malloc_state):
-            return
+        self.init_bins_info(malloc_state)
 
         if args.location is None:
             dump_start = malloc_state.heap_base
@@ -204273,6 +204555,8 @@ class UclibcNgParseCommand(UclibcNgHeapDumpCommand, BufferingOutput):
                         help="decode Safe-Linking fastbin links during traversal and display (default: plain links).")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     _syntax_ = parser.format_help()
+
+    _note_ = UclibcNgChunksCommand._note_
 
     def make_line(self, malloc_state, chunk, width, prev_width):
         info = self.bins_dict_for_address.get(chunk.chunk_base_address)
@@ -204341,12 +204625,10 @@ class UclibcNgParseCommand(UclibcNgHeapDumpCommand, BufferingOutput):
             err("Could not find malloc_state")
             return
 
-        if malloc_state.heap_base is None or not is_valid_addr(malloc_state.heap_base):
-            err("Could not find the heap base")
+        if not self.check_heap_base(malloc_state):
             return
 
-        if not self.init_bins_info(malloc_state):
-            return
+        self.init_bins_info(malloc_state)
         self.out = []
         self.parse_heap(malloc_state, malloc_state.heap_base)
         self.print_output(check_terminal_size=True)
@@ -204369,6 +204651,8 @@ class UclibcNgBinsSimpleCommand(UclibcNgHeapDumpCommand):
     parser.add_argument("-v", "--verbose", action="store_true", help="display empty bins.")
     _syntax_ = parser.format_help()
 
+    _note_ = None
+
     def bins_simple(self, malloc_state):
 
         def get_size(c):
@@ -204379,6 +204663,8 @@ class UclibcNgBinsSimpleCommand(UclibcNgHeapDumpCommand):
             except gdb.MemoryError:
                 return ""
 
+        corrupted_msg_color = Config.get("theme.heap_corrupted_msg")
+
         gef_print(titlify("malloc_state: {:s}".format(
             Symbol.format(malloc_state.address, show_address=True, nocolor=True)),
             color="bold", msg_color="bold",
@@ -204387,20 +204673,26 @@ class UclibcNgBinsSimpleCommand(UclibcNgHeapDumpCommand):
         # fastbins
         gef_print(titlify("fastbins"))
         for i, chunks in self.bins_info["fastbins"].items():
-            if chunks or self.args.verbose:
-                m = " -> ".join(Symbol.format(c, show_address=True) for c in chunks)
+            m = [Symbol.format(c, show_address=True) for c in chunks]
+            error = self.bins_errors.get(("fastbins", i))
+            if error:
+                m.append(Color.colorify(error, corrupted_msg_color))
+            if m or self.args.verbose:
                 size = self.fast_size_table[i][is_32bit()]
                 if isinstance(size, int):
-                    gef_print("{:#x} [{:d}]: {:s}".format(size, i, m).rstrip())
+                    gef_print("{:#x} [{:d}]: {:s}".format(size, i, " -> ".join(m)).rstrip())
                 else:
-                    gef_print("[{:d}]: {:s}".format(i, m).rstrip())
+                    gef_print("[{:d}]: {:s}".format(i, " -> ".join(m)).rstrip())
 
         # unsorted bin
         gef_print(titlify("unsorted bin"))
         chunks = self.bins_info["small_bins"][self.UNSORTED_BIN]
-        if chunks or self.args.verbose:
-            m = " <-> ".join("{:s}{:s}".format(Symbol.format(c, show_address=True), get_size(c)) for c in chunks)
-            gef_print("any [{:d}]: {:s}".format(self.UNSORTED_BIN, m).rstrip())
+        m = ["{:s}{:s}".format(Symbol.format(c, show_address=True), get_size(c)) for c in chunks]
+        error = self.bins_errors.get(("small_bins", self.UNSORTED_BIN))
+        if error:
+            m.append(Color.colorify(error, corrupted_msg_color))
+        if m or self.args.verbose:
+            gef_print("any [{:d}]: {:s}".format(self.UNSORTED_BIN, " <-> ".join(m)).rstrip())
 
         # small bins
         gef_print(titlify("small bins"))
@@ -204408,17 +204700,27 @@ class UclibcNgBinsSimpleCommand(UclibcNgHeapDumpCommand):
             size = self.size_table[i][is_32bit()]
             if not isinstance(size, tuple):
                 continue
-            if chunks or self.args.verbose:
-                m = " <-> ".join(Symbol.format(c, show_address=True) for c in chunks)
-                gef_print("{:#x} [{:d}]: {:s}".format(size[0], i, m).rstrip())
+            m = [Symbol.format(c, show_address=True) for c in chunks]
+            error = self.bins_errors.get(("small_bins", i))
+            if error:
+                m.append(Color.colorify(error, corrupted_msg_color))
+            if m or self.args.verbose:
+                gef_print("{:#x} [{:d}]: {:s}".format(size[0], i, " <-> ".join(m)).rstrip())
 
         # large bins
         gef_print(titlify("large bins"))
         for i, chunks in self.bins_info["large_bins"].items():
-            if chunks or self.args.verbose:
-                m = " <-> ".join("{:s}{:s}".format(Symbol.format(c, show_address=True), get_size(c)) for c in chunks)
+            m = ["{:s}{:s}".format(Symbol.format(c, show_address=True), get_size(c)) for c in chunks]
+            error = self.bins_errors.get(("large_bins", i))
+            if error:
+                m.append(Color.colorify(error, corrupted_msg_color))
+            if m or self.args.verbose:
                 size_min, size_max = self.size_table[self.NSMALLBINS + i][is_32bit()]
-                gef_print("{:#x}-{:#x} [{:d}]: {:s}".format(size_min, size_max, self.NSMALLBINS + i, m).rstrip())
+                if size_max is None:
+                    label = "{:#x}-".format(size_min)
+                else:
+                    label = "{:#x}-{:#x}".format(size_min, size_max)
+                gef_print("{:s} [{:d}]: {:s}".format(label, self.NSMALLBINS + i, " <-> ".join(m)).rstrip())
 
         # top / last_remainder
         gef_print(titlify("malloc_state"))
@@ -204442,8 +204744,7 @@ class UclibcNgBinsSimpleCommand(UclibcNgHeapDumpCommand):
             err("Could not find malloc_state")
             return
 
-        if not self.init_bins_info(malloc_state):
-            return
+        self.init_bins_info(malloc_state)
         self.bins_simple(malloc_state)
         return
 
@@ -204461,14 +204762,28 @@ class UclibcNgArenaCommand(UclibcNgHeapDumpCommand, BufferingOutput):
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     _syntax_ = parser.format_help()
 
+    _note_ = None
+
     def parse_malloc_state(self, malloc_state):
-        try:
-            cmd = "p ((struct malloc_state*) {:#x})[0]".format(malloc_state.address)
+        # the program may have its own `struct malloc_state`, so the debuginfo is used only if the offsets fit
+        ptrsize = current_arch.ptrsize
+        offsets = {
+            "max_fast": 0, "fastbins": ptrsize, "top": ptrsize * (self.NFASTBINS + 1),
+            "last_remainder": ptrsize * (self.NFASTBINS + 2), "bins": ptrsize * (self.NFASTBINS + 3),
+        }
+        result = None
+        cmd = "p ((struct malloc_state*) {:#x})[0]".format(malloc_state.address)
+        if all(GefUtil.offsetof("struct malloc_state", k) == v for k, v in offsets.items()):
+            try:
+                result = gdb.execute(cmd, to_string=True)
+            except gdb.error:
+                pass
+
+        if result is not None:
             title = titlify("[malloc_state - parsed via debuginfo] --- {:s}".format(cmd))
-            result = gdb.execute(cmd, to_string=True)
             self.out.append(title)
             self.out.extend(result.splitlines())
-        except gdb.error:
+        else:
             title = titlify("[malloc_state - parsed heuristically] --- {:#x}".format(malloc_state.address))
             self.out.append(title)
             self.out.append("$1 = {")
@@ -204542,11 +204857,11 @@ class UclibcNgSnapshotCommand(UclibcNgHeapDumpCommand):
     parser.add_argument("--malloc_state", type=AddressUtil.parse_address,
                         help="use specific address for malloc_state.")
     parser.add_argument("-s", "--safe-linking-decode", action="store_true",
-                        help="decode Safe-Linking fastbin links during traversal and display (default: plain links).")
+                        help="decode Safe-Linking fastbin links to mark freed chunks (default: plain links).")
     _syntax_ = parser.format_help()
 
     _note_ = "\n".join([
-        "The snapshot can be compared by `uclibc-ng-snapshot-compare` or `heap snapshot-compare`.",
+        "The snapshot can be compared by `uclibc-ng-snapshot-compare`, or by `heap snapshot-compare` with 2 files.",
     ])
 
     def dump_heap(self, malloc_state):
@@ -204561,8 +204876,7 @@ class UclibcNgSnapshotCommand(UclibcNgHeapDumpCommand):
             err("Failed to dump memory")
             return None
 
-        if not self.init_bins_info(malloc_state):
-            return
+        self.init_bins_info(malloc_state)
         chunks = []
         for chunk in self.iter_chunks(malloc_state, heap_base):
             addr = chunk.chunk_base_address
@@ -204598,8 +204912,7 @@ class UclibcNgSnapshotCommand(UclibcNgHeapDumpCommand):
             err("Could not find malloc_state")
             return
 
-        if malloc_state.heap_base is None or not is_valid_addr(malloc_state.heap_base):
-            err("Could not find the heap base")
+        if not self.check_heap_base(malloc_state):
             return
 
         self.out = []
@@ -204688,8 +205001,7 @@ class UclibcNgSnapshotCompareCommand(UclibcNgSnapshotCommand, GlibcHeapSnapshotC
                 err("Could not find malloc_state")
                 return
 
-            if malloc_state.heap_base is None or not is_valid_addr(malloc_state.heap_base):
-                err("Could not find the heap base")
+            if not self.check_heap_base(malloc_state):
                 return
 
             self.out = []
@@ -204766,12 +205078,10 @@ class UclibcNgDumpImageCommand(UclibcNgHeapDumpCommand, GlibcHeapDumpImageComman
             err("Could not find malloc_state")
             return
 
-        if malloc_state.heap_base is None or not is_valid_addr(malloc_state.heap_base):
-            err("Could not find the heap base")
+        if not self.check_heap_base(malloc_state):
             return
 
-        if not self.init_bins_info(malloc_state):
-            return
+        self.init_bins_info(malloc_state)
 
         if args.location is None:
             dump_start = malloc_state.heap_base
@@ -204803,6 +205113,8 @@ class UclibcNgDumpImageCommand(UclibcNgHeapDumpCommand, GlibcHeapDumpImageComman
         if image_path:
             try:
                 cmd = self.make_command_line(image_path)
+                if cmd is None:
+                    return
                 ret = GefUtil.os_system(cmd)
             finally:
                 os.unlink(image_path)
@@ -204839,7 +205151,7 @@ class XStringCommand(GenericCommand, BufferingOutput):
     def dump_string(self, address, count, max_length, tohex, quiet, max_read=0):
         for _ in range(count):
             if not is_valid_addr(address):
-                err("Memory read error at {:#x}".format(address))
+                self.err_add_out("Memory read error at {:#x}".format(address))
                 break
 
             # read string
@@ -204882,13 +205194,16 @@ class XStringCommand(GenericCommand, BufferingOutput):
                 cs = s[:max_length]
             else:
                 cs = s
+            # the mark is put outside the data like `"ab"...` of gdb, so that it is not taken for the bytes
             if len(cs) < len(s) or pos == -1:
-                cs += b"..."
+                ellipsis = "..."
+            else:
+                ellipsis = ""
 
             if tohex:
-                cs = cs.hex()
+                cs = cs.hex() + ellipsis
             else:
-                cs = repr(cs)
+                cs = repr(cs) + ellipsis
 
             suffix = ""
             if read_limit_reached:
@@ -204909,6 +205224,10 @@ class XStringCommand(GenericCommand, BufferingOutput):
                 ))
 
             # go to next address
+            if read_limit_reached:
+                # like x/s of gdb with `set print elements`, the next string follows the inspected bytes
+                address += len(s)
+                continue
             if pos == -1:
                 break
             address += pos + 1
@@ -204925,6 +205244,9 @@ class XStringCommand(GenericCommand, BufferingOutput):
                 count = count[1:]
             if args.count.endswith("s"):
                 count = count[:-1]
+            # no number means 1 like x/s
+            if count == "":
+                count = "1"
             try:
                 count = int(count)
             except ValueError:
@@ -204987,20 +205309,44 @@ class XColoredCommand(GenericCommand, BufferingOutput):
             err("Invalid --color-num")
             return
 
+        error = None
         try:
             ret = gdb.execute("x{:s} {:#x}".format(args.format, args.address), to_string=True)
-            ret = ret.strip()
+        except gdb.MemoryError as e:
+            # x returns no output when it reaches an unreadable address, so retry with fewer units.
+            error = e
+            ret = ""
+            m = re.fullmatch(r"/(-?)(\d+)(\w*)", args.format)
+            if m:
+                sign, count, fmt = m.groups()
+                # the first `low` units are readable, but the first `high` units are not
+                low = 0
+                high = int(count)
+                while high - low > 1:
+                    mid = (low + high) // 2
+                    try:
+                        ret = gdb.execute("x/{:s}{:d}{:s} {:#x}".format(sign, mid, fmt, args.address), to_string=True)
+                        low = mid
+                    except gdb.MemoryError:
+                        high = mid
         except gdb.error as e:
             err(e)
             return
+        # x/i indents the lines other than the pc line, so keep the leading spaces
+        ret = ret.rstrip()
 
         self.out = []
         for i, line in enumerate(ret.splitlines()):
+            # the quiet mode drops the address column like xs
+            if args.quiet and ":\t" in line:
+                _, line = line.split(":\t", 1)
             if args.interval and args.interval > 0:
                 color_func = self.colors[:args.color_num][(i // args.interval) % args.color_num]
             else:
                 color_func = self.colors[:args.color_num][0]
             self.out.append(color_func(line))
+        if error is not None:
+            self.err_add_out(str(error))
 
         self.print_output(check_terminal_size=True)
         return
@@ -205159,6 +205505,13 @@ class XphysAddrCommand(GenericCommand):
             return
         dump_size, target = ret
 
+        # the physical read of qemu-system silently answers 0 at the secure memory, which only xsm can read
+        if is_qemu_system() and (is_arm32() or is_arm64()):
+            if SecureMemory.contains(args.location):
+                info("Redirect to xsm command")
+                gdb.execute("xsm {:s} --phys {:#x}".format(args.format, args.location))
+                return
+
         # read
         if dump_type == "i":
             data = XphysAddrCommand.read_instruction_memory(target, dump_size)
@@ -205211,9 +205564,7 @@ class XSecureMemAddrCommand(GenericCommand):
             if 0 <= args.location < sm.sm_size:
                 return args.location
 
-            err("Offset {:#x} is not default secure memory ({:#x}-{:#x})".format(
-                args.location, sm.sm_base, sm.sm_base + sm.sm_size,
-            ))
+            err("Offset {:#x} is outside the secure memory (0x0-{:#x})".format(args.location, sm.sm_size))
             return None
 
         elif args.virt:
@@ -205283,9 +205634,8 @@ class XSecureMemAddrCommand(GenericCommand):
             return
         dump_size, target_offset = ret
 
-        # read
-        if dump_type == "i":
-            dump_size = min(dump_size, sm.sm_size - target_offset)
+        # read up to the end of the secure memory, so that a failure is only for the privilege
+        dump_size = min(dump_size, sm.sm_size - target_offset)
         data = SecureMemory.read(target_offset, dump_size, args.verbose)
         if data is None:
             err("Memory read error ({:s})".format(SecureMemory.PRIVILEGE_HINT))
@@ -205380,19 +205730,27 @@ class WSecureMemAddrCommand(GenericCommand):
     @Decorator.only_if_specific_gdb_mode(mode=("qemu-system",))
     @Decorator.only_if_specific_arch(arch=("ARM32", "ARM64"))
     def do_invoke(self, args):
+        sizes = {"byte": 1, "short": 2, "dword": 4, "qword": 8}
         try:
+            if args.mode in sizes:
+                value = int(args.value, 0)
+                # like patch, a negative value is written as two's complement
+                if not AddressUtil.fits_width(value, sizes[args.mode] * 8):
+                    err("{:s} value out of range: {:s}".format(args.mode.upper(), args.value))
+                    return
+                value &= (1 << sizes[args.mode] * 8) - 1
             if args.mode == "byte":
-                data = p8(int(args.value, 0))
+                data = p8(value)
             elif args.mode == "short":
-                data = p16(int(args.value, 0))
+                data = p16(value)
             elif args.mode == "dword":
-                data = p32(int(args.value, 0))
+                data = p32(value)
             elif args.mode == "qword":
-                data = p64(int(args.value, 0))
+                data = p64(value)
             elif args.mode == "string":
                 try:
                     data = codecs.escape_decode(args.value)[0]
-                except binascii.Error:
+                except ValueError: # e.g., "\x4" and a trailing "\"
                     err('Could not decode "\\xXX" encoded string')
                     return
             elif args.mode == "hex":
@@ -205416,6 +205774,9 @@ class WSecureMemAddrCommand(GenericCommand):
             return
 
         # write
+        if target_offset + len(data) > sm.sm_size:
+            err("Write range is outside secure memory")
+            return
         ret = SecureMemory.write(target_offset, data, args.verbose)
         if ret is None:
             err("Memory write error ({:s})".format(SecureMemory.PRIVILEGE_HINT))
@@ -205441,10 +205802,9 @@ class BreakSecureMemAddrCommand(GenericCommand):
 
     def aarch64_get_maps_el3(self):
         maps = AddrMap.get_maps(command="pagewalk 3 --quiet --no-pager --no-merge --disable-color")
-        if maps == []:
-            warn("Make sure you are in EL1 (=kernel mode)")
-            warn("Make sure qemu 3.x or higher")
-            return None
+        # the page table of EL3 is read from TTBR0_EL3 regardless of the current EL
+        if maps == [] and self.args.verbose:
+            info("No EL3 mapping (EL3 is absent, its MMU is disabled, or switching to EL3 failed)")
         return maps
 
     @Decorator.parse_args
@@ -205455,24 +205815,24 @@ class BreakSecureMemAddrCommand(GenericCommand):
         if args.verbose:
             info("Phys address: {:#x}".format(args.location))
 
+        el3_virt_addrs = []
         if is_arm64():
-            maps = self.aarch64_get_maps_el3()
-            if maps:
-                virt_addrs = AddrMap.p2v(args.location, maps=maps)
-                # found any, fast return
-                if virt_addrs:
-                    with ContextManager.exception_level(3, info=info) as switched:
-                        if switched:
-                            for virt_addr in virt_addrs:
-                                gdb.execute("break *{:#x}".format(virt_addr))
-                    return
+            # TF-A also maps the memory of BL32 identically but as XN, so only the executable ones (e.g., BL31) are used
+            maps = [entry for entry in self.aarch64_get_maps_el3() if entry.is_executable()]
+            el3_virt_addrs = AddrMap.p2v(args.location, maps=maps)
+            if el3_virt_addrs:
+                with ContextManager.exception_level(3, info=info) as switched:
+                    if switched:
+                        for virt_addr in el3_virt_addrs:
+                            gdb.execute("break *{:#x}".format(virt_addr))
 
+        # the alias of S-EL1 is always added since OP-TEE runs there (e.g., the random address of CFG_CORE_ASLR)
         maps = AddrMap.get_maps(force_secure=True, verbose=args.verbose)
-        virt_addrs = AddrMap.p2v(args.location, maps=maps)
+        virt_addrs = [x for x in AddrMap.p2v(args.location, maps=maps) if x not in el3_virt_addrs]
         if args.verbose:
             for virt_addr in virt_addrs:
                 info("p2v: {:#x} -> {:#x}".format(args.location, virt_addr))
-        if virt_addrs == []:
+        if virt_addrs == [] and el3_virt_addrs == []:
             warn("Could not find virtual address")
             return
 
@@ -205660,11 +206020,20 @@ class OpteeBreakTaAddrCommand(GenericCommand):
             __thread_enter_user_mode = virt_start + len(x[0])
 
         else:
-            r = x[0].rfind(b"\xe0\x07\x00\xa9")
-            if r == -1 or r < 4:
+            # `sub sp, sp, #imm` opens the function 9 instructions before the pattern, so it is searched in 16 of them.
+            # A farther one belongs to another routine (e.g., OP-TEE 3.6 has no `stp x0, x1, [sp]` after the sub).
+            __thread_enter_user_mode = None
+            for pos in range(len(x[0]) - 4, max(len(x[0]) - 0x44, -1), -4):
+                if u32(x[0][pos:pos + 4]) & 0xff8003ff != 0xd10003ff: # sub sp, sp, #imm
+                    continue
+                # OP-TEE ~3.6 loads the pointer to the return values before it
+                if pos >= 4 and u32(x[0][pos - 4:pos]) == 0xf94003e8: # ldr x8, [sp]
+                    pos -= 4
+                __thread_enter_user_mode = virt_start + pos
+                break
+            if __thread_enter_user_mode is None:
                 err("Could not find __thread_enter_user_mode")
                 return None
-            __thread_enter_user_mode = virt_start + (r - 4)
 
         return __thread_enter_user_mode
 
@@ -205907,55 +206276,71 @@ class OpteeTaDumpCommand(GenericCommand, BufferingOutput):
         "133af0ca-bdab-11eb-9130-43bf7873bf67": "hello_world-rs",
         "1585d412-bdab-11eb-ba91-3b085fd2601f": "hotp-rs",
         "17556a46-bdab-11eb-b325-d38c9a9af725": "message_passing_interface-rs",
+        "1945e8e7-0278-4bfb-bb99-af1080b2a934": "optee_example_ecdsa",
         "197c710c-bdab-11eb-8f3f-17a5f698d23b": "random-rs",
         "1b5f5b74-e9cf-4e62-8c3e-7e41da6d76f6": "mnist-rs (train)",
         "1cd6d392-bdab-11eb-9082-abc902ac5cd4": "secure_storage-rs",
+        "1dc6a16b-2fba-4aa1-9519-ea8a6c8c16e5": "optee_example_sha",
         "1ed47816-bdab-11eb-9ebd-3ffe0648da93": "serde-rs",
         "21b1a1da-bdab-11eb-b614-275a7098826f": "time-rs",
         "25497083-a58a-4fc5-8a72-1ad7b69b8562": "large",
         "255fc838-de89-42d3-9a8e-d044c50fa57c": "supp_plugin-rs (ta)",
         "2a287631-de1b-4fdd-a55c-b9312e40769a": "optee_example_plugins",
+        "2f6e0d48-c574-426d-824e-40198cde5cac": "gprof.pta",
         "3616069b-504d-4044-9497-feb84a073a14": "bti_test",
         "380231ac-fb99-47ad-a689-9e017eb6e78a": "supp_plugin",
-        "3a2f8978-5dc0-11e8-9c2d-fa7ae01bbebc": "inter_ta-rs (system)",
-        "3b996a7d-2c2b-4a49-a896-e1fb5766d2f4": "socket (?)",
+        "39800861-182a-4720-9b67-2bcd622bc0b5": "attestation.pta",
+        "3a2f8978-5dc0-11e8-9c2d-fa7ae01bbebc": "system.pta",
+        "3b996a7d-2c2b-4a49-a896-e1fb5766d2f4": "socket.pta",
+        "3f3eb880-3639-11ec-9b9d-0f3fc9468f50": "apdu.pta",
         "484d4143-2d53-4841-3120-4a6f636b6542": "optee_example_hotp",
         "4d573443-6a56-4272-ac6f-2425af9ef9bb": "gatekeeper",
+        "50c82425-94da-4072-a3e0-58ef063767c0": "optee_example_ecdh",
         "528938ce-fc59-11e8-8eb2-f2801f1b9fd1": "miss",
+        "54af4a68-19be-40d7-bbe6-8950350a8744": "remoteproc.pta",
         "59db8536-e5e6-11eb-8e9b-a316ce7a6568": "tcp_client-rs",
         "5b9e0e40-2636-11e1-ad9e-0002a5d5c51b": "os_test",
         "5c206987-16a3-59cc-ab0f-64b9cfc9e758": "subkey1",
         "5ce0c432-0ab0-40e5-a056-782ca0e6aba2": "concurrent_large",
+        "5cfa57f6-1a4c-407f-94a7-a56c8c47019d": "rk_secure_boot.pta",
         "5dbac793-f574-4871-8ad3-04331ec17f24": "optee_example_aes",
         "60276949-7ff3-4920-9bce-840c9dcf3098": "tmesg",
         "614789f2-39c0-4ebf-b235-92b32ac107ed": "sha_perf",
         "68373894-5bb3-403c-9eec-3114a1f5d3fc": "teep-agent-ta",
         "69547de6-f47e-11eb-994e-f34e88d5c2b4": "tls_server-rs",
-        "6e256cba-fc4d-4941-ad09-2ca1860342dd": "secstor_ta_mgmt",
+        "6e256cba-fc4d-4941-ad09-2ca1860342dd": "secstor_ta_mgmt.pta",
         "7011a688-ddde-4053-a5a9-7b3c4ddf13b8": "device.pta",
+        "721f4da9-da05-40d4-a1a3-8377c1e08b0a": "widevine.pta",
         "731e279e-aafb-4575-a771-38caa6f0cca6": "storage2",
         "80a4c275-0a47-4905-8285-1486a9771a08": "remoteproc",
+        "83268b7c-85e3-11e8-adc0-fa7ae01bbebc": "imx_manufacturing_protection.pta",
         "873bcd08-c2c3-11e6-a937-d0bf9c45c61c": "socket",
         "87c2d78e-eb7b-11eb-8d25-df4d5338f285": "udp_socket-rs",
         "8aaaf200-2450-11e4-abe2-0002a5d5c51b": "optee_example_hello_world",
         "8d82573a-926d-4754-9353-32dc29997f74": "hello-teep-ta",
+        "94cf71ad-80e6-40b5-a7c6-3dc501eb2803": "stm32mp_bsec.pta",
+        "9abdf255-d8fa-40de-8f60-4d0b27927b7d": "imx_ocotp.pta",
         "a3859d33-b540-4a69-8d29-696dde9115cc": "property-rs",
         "a4c04d50-f180-11e8-8eb2-f2801f1b9fd1": "sims_keepalive",
         "a720ccbb-51da-417d-b82e-e5445d474a7a": "subkey2",
         "a734eed9-d6a1-4244-aa50-7c99719e7b7b": "optee_example_acipher",
-        "a8cfe406-d4f5-4a2e-9f8d-a25dc754c099": "stm32_pwr.pta (?)",
+        "a77955f9-eea1-44fd-add5-4a9d962afcf5": "veraison_attestation.pta",
+        "a8cfe406-d4f5-4a2e-9f8d-a25dc754c099": "scmi.pta",
+        "ab7a617c-b8e7-4d8f-8301-d09b61036b64": "rng.pta",
         "b3091a65-9751-4784-abf7-0298a7cc35ba": "os_test_lib_dl",
         "b689f2a7-8adf-477a-9f99-32e90c0ad0a2": "storage",
         "b6c53aba-9669-4668-a7f2-205629d00f86": "optee_example_random",
         "bc50d971-d4c9-42c4-82cb-343fb7f37896": "optee-ftpm",
         "bcac6292-5b9d-4b20-a2e5-b389d5e8ae2f": "build_with_optee_utee_sys-rs",
+        "be0e5821-e718-4f77-ab3e-8e6c73a9c735": "scp03.pta",
+        "bfdbe409-3302-4abf-99bc-5f623226a739": "imx_digprog.pta",
         "c3f6e2c0-3548-11e1-b86c-0800200c9a66": "create_fail_test",
         "c7e478c2-89b3-46eb-ac19-571e66c3830d": "signature_verification-rs",
         "c9d73f40-ba45-4315-92c4-cf1255958729": "client_pool-rs",
         "cb3e5ba0-adf1-11e0-998b-0002a5d5c51b": "crypt",
         "d17f73a0-36ef-11e1-984a-0002a5d5c51b": "rpc_test",
         "d96a5b40-c3e5-21e3-8794-1002a5d5c61b": "invoke_tests.pta",
-        "d96a5b40-e2c7-b1af-8794-1002a5d5c61b": "stats",
+        "d96a5b40-e2c7-b1af-8794-1002a5d5c61b": "stats.pta",
         "dba51a17-0563-11e7-93b1-6fa7b0071a51": "keymaster",
         "e13010e0-2ae1-11e5-896a-0002a5d5c51b": "concurrent",
         "e55291e1-521c-4dca-aa24-51e34ab32ad9": "secure_db_abstraction-rs",
@@ -205965,13 +206350,16 @@ class OpteeTaDumpCommand(GenericCommand, BufferingOutput):
         "ec55bfe2-d9c7-11eb-8b0e-f3f8fad927f7": "tls_client-rs",
         "ec59c1fc-b9e0-4c3c-8756-0a3cc48f0088": "error_handling-rs",
         "ee90d523-90ad-46a0-859d-8eea0b150086": "tpm_log_test",
+        "ef477737-0db1-4a9d-8437-f2f535c0bd92": "imx_dek_blob.pta",
         "ef620757-fa2b-4f19-a1c4-6e51cfe4c0f9": "supp_plugin-rs (plugin)",
         "f04a0fe7-1f5d-4b9b-abf7-619b85b4ce8c": "trusted_keys",
+        "f066f150-42af-404f-ae32-c8e6cd117e70": "optee_example_sign_verify",
         "f07bfc66-958c-4a15-99c0-260e4e7375dd": "tee-supplicant plugin",
         "f157cda0-550c-11e5-a6fa-0002a5d5c51b": "storage_benchmark",
+        "f389f8c8-845f-496c-8bbe-d64bd24c92fd": "rtc.pta",
         "f4e750bb-1437-4fbf-8785-8d3580c34994": "optee_example_secure_storage",
-        "fd02c9da-306c-48c7-a49c-bbd827ae86ee": "pkcs11",
         "fa9ea860-ef3b-4d59-8457-5564a60c0379": "inter_ta-rs",
+        "fd02c9da-306c-48c7-a49c-bbd827ae86ee": "pkcs11",
         "ff09aa8a-fbb9-4734-ae8c-d7cd1a3f6744": "mnist-rs (inference)",
         "ffd2bded-ab7d-4988-95ee-e4962fff7154": "os_test_lib",
     }
@@ -206002,13 +206390,13 @@ class OpteeTaDumpMemoryCommand(OpteeTaDumpCommand):
 
     _note_ = "\n".join([
         "Walk the global TEE context list (`tee_ctxes`) and print `struct tee_ta_ctx` currently linked to it.",
-        "- A context is added to this list the first time its TA is successfully loaded.",
-        "  (that is: after `ldelf` has relocated the ELF and handed the entry point back to the OP-TEE core)",
-        "- A TA that has never been loaded will therefore not appear here.",
-        "- For normal user TAs the entry is removed automatically when the last session is closed and the context is freed,",
-        "  so terminated TAs usually vanish from the list.",
-        "- `TA_FLAG_SINGLE_INSTANCE`, `TA_FLAG_INSTANCE_KEEP_ALIVE`, early-TAs and pseudo-TAs stay linked once they",
-        "  have been created because the core keeps them resident.",
+        "- A context is added to this list when its TA starts to be loaded, before `ldelf` runs,",
+        "  and it is removed if the load fails. A TA still being loaded by `ldelf` has no flags (`none`) yet.",
+        "- A TA that has never been opened will therefore not appear here.",
+        "- The entry is removed when the last session is closed and the context is freed,",
+        "  so terminated TAs usually vanish from the list. Early TAs follow the same rule.",
+        "- Only a TA with both `TA_FLAG_SINGLE_INSTANCE` and `TA_FLAG_INSTANCE_KEEP_ALIVE` (e.g., most pseudo-TAs)",
+        "  stays linked. Even then, a panicked TA is removed unless it has `TA_FLAG_INSTANCE_KEEP_CRASHED`.",
         "- ref_count shows the number of sessions currently open for that TA (the live open-session reference counter),",
         "  not a cumulative load count.",
     ])
@@ -206194,15 +206582,11 @@ class OpteeTaDumpMemoryCommand(OpteeTaDumpCommand):
                         continue
 
             candidate_head.append(addr)
-
-        if len(candidate_head) == 0:
-            err("Could not find &tee_ctxes")
-        elif len(candidate_head) > 1:
-            warn("Found multiple candidate for &tee_ctxes")
         return candidate_head
 
     def get_flags_str(self, flags_value):
         flags_dic = {
+            0x0000_2000: "TA_FLAG_INSTANCE_KEEP_CRASHED",
             0x0000_1000: "TA_FLAG_DEVICE_ENUM_TEE_STORAGE_PRIVATE",
             0x0000_0800: "TA_FLAG_DONT_CLOSE_HANDLE_ON_CORRUPT_OBJECT",
             0x0000_0400: "TA_FLAG_DEVICE_ENUM_SUPP",
@@ -206217,7 +206601,9 @@ class OpteeTaDumpMemoryCommand(OpteeTaDumpCommand):
             0x0000_0002: "TA_FLAG_EXEC_DDR",
             0x0000_0001: "TA_FLAG_USER_MODE",
         }
-        flags, _ = GefUtil.flags_to_names(flags_value, flags_dic)
+        flags, unknown = GefUtil.flags_to_names(flags_value, flags_dic)
+        if unknown:
+            flags.append("{:#x}".format(unknown))
 
         flags_str = "|".join(flags)
         if flags_str == "":
@@ -206275,7 +206661,7 @@ class OpteeTaDumpMemoryCommand(OpteeTaDumpCommand):
                 # goto next
                 current = read_int_from_memory(current + offsetof_link)
 
-            width = max((len(taa.hint) for taa in taa_ctx_list), default=0)
+            width = max([len(taa.hint) for taa in taa_ctx_list] + [len("hint")])
             fmt = "{:10s}  {:36s}  {:{:d}s}  {:10s}  {:10s}  {:s}"
             legend = ["tee_ta_ctx", "uuid", "hint", width, "ops", "ref_count", "flags"]
             self.out.append(GefUtil.make_legend(fmt.format(*legend)))
@@ -206309,11 +206695,15 @@ class OpteeTaDumpMemoryCommand(OpteeTaDumpCommand):
 
         self.out = []
         list_heads = self.find_list_head(data, entry.vstart)
+        if not list_heads and not args.for_old_version:
+            info("Trying with --for-old-version...")
+            args.for_old_version = True
+            list_heads = self.find_list_head(data, entry.vstart)
         if not list_heads:
-            if not args.for_old_version:
-                info("Trying with --for-old-version...")
-                gdb.execute("optee-ta-dump memory --for-old-version")
+            err("Could not find &tee_ctxes")
             return
+        if len(list_heads) > 1:
+            warn("Found multiple candidates for &tee_ctxes")
 
         self.dump_service(data, entry.vstart, list_heads)
         self.print_output(check_terminal_size=True)
@@ -206448,11 +206838,13 @@ class OpteeTaDumpDirectoryCommand(OpteeTaDumpCommand):
         return ta_list
 
     def dump_directory(self):
-        fmt = "{:39s}  {:11s}  {:8s}  {:s}"
+        fmt = "{:39s}  {:21s}  {:8s}  {:s}"
         legend = ["filename", "TA type", "size", "hint"]
         self.out.append(GefUtil.make_legend(fmt.format(*legend)))
 
-        for filepath in GefUtil.walk(self.args.host_dir):
+        errors = []
+        count = 0
+        for filepath in GefUtil.walk(self.args.host_dir, onerror=errors.append):
             filename = os.path.basename(filepath)
             r = re.fullmatch(
                 r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.ta",
@@ -206460,6 +206852,7 @@ class OpteeTaDumpDirectoryCommand(OpteeTaDumpCommand):
             )
             if not r:
                 continue
+            count += 1
 
             # uuid -> hint
             uuid = filename[:-3]
@@ -206473,9 +206866,13 @@ class OpteeTaDumpDirectoryCommand(OpteeTaDumpCommand):
                 continue
 
             # dump
-            self.out.append("{:39s}  {:11s}  {:8s}  {:s}".format(
-                filename, ta_list[0].img_type[1], ta_list[0].img_size[1], hint,
-            ))
+            # the TA follows the subkeys that sign it
+            ta_type = ta_list[-1].img_type[1]
+            if len(ta_list) == 2:
+                ta_type += "+1 subkey"
+            elif len(ta_list) > 2:
+                ta_type += "+{:d} subkeys".format(len(ta_list) - 1)
+            self.out.append(fmt.format(filename, ta_type, ta_list[-1].img_size[1], hint))
             if self.args.verbose:
                 for ta_info in ta_list:
                     for k, v in ta_info._asdict().items():
@@ -206486,6 +206883,12 @@ class OpteeTaDumpDirectoryCommand(OpteeTaDumpCommand):
                         else:
                             self.out.append("  {:20s}: {:s}".format(k, v))
                     self.out.append("")
+
+        # os.walk skips unreadable directories silently
+        for error in errors:
+            self.warn_add_out("Could not read {!s}: {!s}".format(error.filename, error.strerror))
+        if count == 0:
+            self.warn_add_out("No TA file found")
         return
 
     @Decorator.parse_args
@@ -206651,15 +207054,6 @@ class OpteeShmListCommand(GenericCommand, BufferingOutput):
                 if not found:
                     break
 
-                # already parsed
-                if len(seen) == 1: # first element
-                    for _, ents in candidate_head:
-                        if current in [e[0] for e in ents]:
-                            found = False
-                            break
-                    if not found:
-                        break
-
                 # add entry
                 entries.append([current, ops, size, refc, cookie, mm, page_offset, pages])
                 # goto next
@@ -206668,11 +207062,20 @@ class OpteeShmListCommand(GenericCommand, BufferingOutput):
             if found:
                 candidate_head.append([head_addr, entries])
 
-        if len(candidate_head) == 0:
-            err("Could not find &reg_shm_list")
-        elif len(candidate_head) > 1:
-            warn("Found multiple candidate for &reg_shm_list")
-        return candidate_head
+        # A word pointing into the list (e.g., a stale thread_ctx.rpc_mobj) looks like the head of the rest of it.
+        # Such a candidate may come before the real head, so drop it after collecting all of them.
+        # The candidates of the same list are merged into the lowest one.
+        tails = set()
+        for _, entries in candidate_head:
+            tails.update(e[0] for e in entries[1:])
+        list_heads = []
+        firsts = set()
+        for head_addr, entries in candidate_head:
+            if entries[0][0] in tails or entries[0][0] in firsts:
+                continue
+            firsts.add(entries[0][0])
+            list_heads.append([head_addr, entries])
+        return list_heads
 
     def dump_list(self, list_heads):
         for head, entries in list_heads:
@@ -206723,8 +207126,11 @@ class OpteeShmListCommand(GenericCommand, BufferingOutput):
             phys_size = None
         parsed_list_heads = self.find_reg_shm_list(data, entry.vstart, phys_size)
         if not parsed_list_heads:
-            err("Could not find reg_shm_list")
+            # the head of an empty list is just a NULL word
+            err("Could not find &reg_shm_list (an empty list cannot be detected)")
             return
+        if len(parsed_list_heads) > 1:
+            warn("Found multiple candidates for &reg_shm_list")
 
         self.out = []
         self.dump_list(parsed_list_heads)
@@ -245807,9 +246213,9 @@ class GefUtil:
         return String.bytes2str(res)
 
     @staticmethod
-    def walk(directory):
+    def walk(directory, onerror=None):
         """Return all file path excluding directories and symbolic links."""
-        for root, _dirs, files in os.walk(directory):
+        for root, _dirs, files in os.walk(directory, onerror=onerror):
             for f in sorted(files):
                 path = os.path.join(root, f)
                 if os.path.islink(path):

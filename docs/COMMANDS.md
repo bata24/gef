@@ -7533,22 +7533,6 @@ options:
   -n, --no-pager        do not use the pager.
 ```
 
-### Notes
-
-```text
-The main structural differences between uclibc-ng (malloc-standard) and glibc are:
-- No tcache. There are fastbins, an unsorted bin, small bins, and large bins.
-- No thread arena. Therefore, chunks do not have the NON_MAIN_ARENA flag.
-The structure of malloc-standard has remained largely unchanged from version 1.0 to the latest.
-Only libc/stdlib/malloc-standard is supported, not malloc or malloc-simple.
-Without __malloc_state symbols, non-x86 targets require --malloc_state.
-Static x86 ET_EXEC builds can also be detected without symbols.
-Links are plain by default. Use -s for builds with Safe-Linking, including uClibc-ng 1.0.54 and 1.0.58.
-Safe-Linking shifts by PAGE_SHIFT: 13 on alpha/cris/or1k/sparc64, the page size on aarch64/arc, 12 otherwise.
-Since the final version of uclibc (not uclibc-ng) uses the same structure,
-this command should also be usable with uclibc.
-```
-
 ## `uclibc-ng-bins-simple`
 
 Simply display information on the bins for uClibc-ng.
@@ -7567,22 +7551,6 @@ options:
   -s, --safe-linking-decode
                         decode Safe-Linking fastbin links during traversal and display (default: plain links).
   -v, --verbose         display empty bins.
-```
-
-### Notes
-
-```text
-The main structural differences between uclibc-ng (malloc-standard) and glibc are:
-- No tcache. There are fastbins, an unsorted bin, small bins, and large bins.
-- No thread arena. Therefore, chunks do not have the NON_MAIN_ARENA flag.
-The structure of malloc-standard has remained largely unchanged from version 1.0 to the latest.
-Only libc/stdlib/malloc-standard is supported, not malloc or malloc-simple.
-Without __malloc_state symbols, non-x86 targets require --malloc_state.
-Static x86 ET_EXEC builds can also be detected without symbols.
-Links are plain by default. Use -s for builds with Safe-Linking, including uClibc-ng 1.0.54 and 1.0.58.
-Safe-Linking shifts by PAGE_SHIFT: 13 on alpha/cris/or1k/sparc64, the page size on aarch64/arc, 12 otherwise.
-Since the final version of uclibc (not uclibc-ng) uses the same structure,
-this command should also be usable with uclibc.
 ```
 
 ## `uclibc-ng-chunk`
@@ -7605,22 +7573,6 @@ options:
   -b, --as-base         use LOCATION as chunk base address (chunk_base_address = chunk_address - ptrsize * 2).
   -s, --safe-linking-decode
                         decode Safe-Linking fastbin links during traversal and display (default: plain links).
-```
-
-### Notes
-
-```text
-The main structural differences between uclibc-ng (malloc-standard) and glibc are:
-- No tcache. There are fastbins, an unsorted bin, small bins, and large bins.
-- No thread arena. Therefore, chunks do not have the NON_MAIN_ARENA flag.
-The structure of malloc-standard has remained largely unchanged from version 1.0 to the latest.
-Only libc/stdlib/malloc-standard is supported, not malloc or malloc-simple.
-Without __malloc_state symbols, non-x86 targets require --malloc_state.
-Static x86 ET_EXEC builds can also be detected without symbols.
-Links are plain by default. Use -s for builds with Safe-Linking, including uClibc-ng 1.0.54 and 1.0.58.
-Safe-Linking shifts by PAGE_SHIFT: 13 on alpha/cris/or1k/sparc64, the page size on aarch64/arc, 12 otherwise.
-Since the final version of uclibc (not uclibc-ng) uses the same structure,
-this command should also be usable with uclibc.
 ```
 
 ## `uclibc-ng-chunks`
@@ -7652,17 +7604,15 @@ options:
 ### Notes
 
 ```text
-The main structural differences between uclibc-ng (malloc-standard) and glibc are:
-- No tcache. There are fastbins, an unsorted bin, small bins, and large bins.
-- No thread arena. Therefore, chunks do not have the NON_MAIN_ARENA flag.
-The structure of malloc-standard has remained largely unchanged from version 1.0 to the latest.
-Only libc/stdlib/malloc-standard is supported, not malloc or malloc-simple.
-Without __malloc_state symbols, non-x86 targets require --malloc_state.
-Static x86 ET_EXEC builds can also be detected without symbols.
-Links are plain by default. Use -s for builds with Safe-Linking, including uClibc-ng 1.0.54 and 1.0.58.
-Safe-Linking shifts by PAGE_SHIFT: 13 on alpha/cris/or1k/sparc64, the page size on aarch64/arc, 12 otherwise.
-Since the final version of uclibc (not uclibc-ng) uses the same structure,
-this command should also be usable with uclibc.
+about the annotation:
+  - "fastbins[idx=2,sz=0x20][1/2]"
+    - idx: 0-origin index.
+    - sz : the size of the chunk including metadata.
+    - 1/ : a position in the free-list.
+    -  /2: parsed free-list length up to a corrupted link.
+  - "largebins[idx=32,sz=0x100-0x140][1/1]"
+    - idx: 0-origin index that `i-th idx` means `bins[i*2 : (i+1)*2]`.
+    - sz : the size range of the chunk including metadata.
 ```
 
 ## `uclibc-ng-dump-image`
@@ -7762,17 +7712,15 @@ options:
 ### Notes
 
 ```text
-The main structural differences between uclibc-ng (malloc-standard) and glibc are:
-- No tcache. There are fastbins, an unsorted bin, small bins, and large bins.
-- No thread arena. Therefore, chunks do not have the NON_MAIN_ARENA flag.
-The structure of malloc-standard has remained largely unchanged from version 1.0 to the latest.
-Only libc/stdlib/malloc-standard is supported, not malloc or malloc-simple.
-Without __malloc_state symbols, non-x86 targets require --malloc_state.
-Static x86 ET_EXEC builds can also be detected without symbols.
-Links are plain by default. Use -s for builds with Safe-Linking, including uClibc-ng 1.0.54 and 1.0.58.
-Safe-Linking shifts by PAGE_SHIFT: 13 on alpha/cris/or1k/sparc64, the page size on aarch64/arc, 12 otherwise.
-Since the final version of uclibc (not uclibc-ng) uses the same structure,
-this command should also be usable with uclibc.
+about the annotation:
+  - "fastbins[idx=2,sz=0x20][1/2]"
+    - idx: 0-origin index.
+    - sz : the size of the chunk including metadata.
+    - 1/ : a position in the free-list.
+    -  /2: parsed free-list length up to a corrupted link.
+  - "largebins[idx=32,sz=0x100-0x140][1/1]"
+    - idx: 0-origin index that `i-th idx` means `bins[i*2 : (i+1)*2]`.
+    - sz : the size range of the chunk including metadata.
 ```
 
 ## `uclibc-ng-snapshot`
@@ -7790,13 +7738,13 @@ options:
   --malloc_state MALLOC_STATE
                         use specific address for malloc_state.
   -s, --safe-linking-decode
-                        decode Safe-Linking fastbin links during traversal and display (default: plain links).
+                        decode Safe-Linking fastbin links to mark freed chunks (default: plain links).
 ```
 
 ### Notes
 
 ```text
-The snapshot can be compared by `uclibc-ng-snapshot-compare` or `heap snapshot-compare`.
+The snapshot can be compared by `uclibc-ng-snapshot-compare`, or by `heap snapshot-compare` with 2 files.
 ```
 
 ## `uclibc-ng-snapshot-compare`
@@ -7855,22 +7803,6 @@ options:
                         use specific address for malloc_state.
 ```
 
-### Notes
-
-```text
-The main structural differences between uclibc-ng (malloc-standard) and glibc are:
-- No tcache. There are fastbins, an unsorted bin, small bins, and large bins.
-- No thread arena. Therefore, chunks do not have the NON_MAIN_ARENA flag.
-The structure of malloc-standard has remained largely unchanged from version 1.0 to the latest.
-Only libc/stdlib/malloc-standard is supported, not malloc or malloc-simple.
-Without __malloc_state symbols, non-x86 targets require --malloc_state.
-Static x86 ET_EXEC builds can also be detected without symbols.
-Links are plain by default. Use -s for builds with Safe-Linking, including uClibc-ng 1.0.54 and 1.0.58.
-Safe-Linking shifts by PAGE_SHIFT: 13 on alpha/cris/or1k/sparc64, the page size on aarch64/arc, 12 otherwise.
-Since the final version of uclibc (not uclibc-ng) uses the same structure,
-this command should also be usable with uclibc.
-```
-
 ## `uclibc-ng-visual-heap`
 
 Visualize chunks on a heap for uClibc-ng.
@@ -7894,22 +7826,6 @@ options:
   -s, --safe-linking-decode
                         decode Safe-Linking fastbin links during traversal and display (default: plain links).
   -n, --no-pager        do not use the pager.
-```
-
-### Notes
-
-```text
-The main structural differences between uclibc-ng (malloc-standard) and glibc are:
-- No tcache. There are fastbins, an unsorted bin, small bins, and large bins.
-- No thread arena. Therefore, chunks do not have the NON_MAIN_ARENA flag.
-The structure of malloc-standard has remained largely unchanged from version 1.0 to the latest.
-Only libc/stdlib/malloc-standard is supported, not malloc or malloc-simple.
-Without __malloc_state symbols, non-x86 targets require --malloc_state.
-Static x86 ET_EXEC builds can also be detected without symbols.
-Links are plain by default. Use -s for builds with Safe-Linking, including uClibc-ng 1.0.54 and 1.0.58.
-Safe-Linking shifts by PAGE_SHIFT: 13 on alpha/cris/or1k/sparc64, the page size on aarch64/arc, 12 otherwise.
-Since the final version of uclibc (not uclibc-ng) uses the same structure,
-this command should also be usable with uclibc.
 ```
 
 # 05-c. Heap - Chromium/V8
@@ -15562,13 +15478,13 @@ options:
 
 ```text
 Walk the global TEE context list (`tee_ctxes`) and print `struct tee_ta_ctx` currently linked to it.
-- A context is added to this list the first time its TA is successfully loaded.
-  (that is: after `ldelf` has relocated the ELF and handed the entry point back to the OP-TEE core)
-- A TA that has never been loaded will therefore not appear here.
-- For normal user TAs the entry is removed automatically when the last session is closed and the context is freed,
-  so terminated TAs usually vanish from the list.
-- `TA_FLAG_SINGLE_INSTANCE`, `TA_FLAG_INSTANCE_KEEP_ALIVE`, early-TAs and pseudo-TAs stay linked once they
-  have been created because the core keeps them resident.
+- A context is added to this list when its TA starts to be loaded, before `ldelf` runs,
+  and it is removed if the load fails. A TA still being loaded by `ldelf` has no flags (`none`) yet.
+- A TA that has never been opened will therefore not appear here.
+- The entry is removed when the last session is closed and the context is freed,
+  so terminated TAs usually vanish from the list. Early TAs follow the same rule.
+- Only a TA with both `TA_FLAG_SINGLE_INSTANCE` and `TA_FLAG_INSTANCE_KEEP_ALIVE` (e.g., most pseudo-TAs)
+  stays linked. Even then, a panicked TA is removed unless it has `TA_FLAG_INSTANCE_KEEP_CRASHED`.
 - ref_count shows the number of sessions currently open for that TA (the live open-session reference counter),
   not a cumulative load count.
 ```
