@@ -8915,9 +8915,9 @@ options:
   -h, --help            show this help message and exit
   -hh, --help-simple    show help without ASCII diagram.
   --usedpools USEDPOOLS
-                        dump only the specified usedpools (e.g. interp->obmalloc->pools.used).
+                        dump only the specified usedpools (e.g. interp->obmalloc->pools.used, or &interp->obmalloc.pools.used on 3.12).
   -n, --no-pager        do not use the pager.
-  -v, --verbose         also dump empty size classes and all pools of each arena.
+  -v, --verbose         also dump empty size classes and the carved pools of each arena.
   --meta                display offset information.
 ```
 
@@ -8925,7 +8925,7 @@ options:
 
 ```gdb
 obmalloc-heap-dump                             # dump the arenas and the used pools with their free blocks
-obmalloc-heap-dump -v                          # also dump all pools of each arena
+obmalloc-heap-dump -v                          # also dump the carved pools of each arena
 obmalloc-heap-dump --usedpools 0x5555559e64e0  # dump only the specified usedpools
 ```
 
@@ -8954,14 +8954,16 @@ Simplified obmalloc structure:
 +----------------------+     +-------------+   +-------------+
 
 * A small request (up to 512 bytes, 256 bytes in old versions) is a block of a size class, ALIGNMENT bytes apart.
-* A pool (4KiB, 16KiB on 64-bit 3.10~) has blocks of a class, and an arena (256KiB, 1MiB on 64-bit 3.10~) has pools.
+* A pool (4KiB, 16KiB on 64-bit 3.10~) has blocks of a class, and an arena (256KiB, 1MiB on 64-bit 3.10~,
+  2MiB with PYMALLOC_USE_HUGEPAGES) has pools. Pools are carved from the arena in order up to pool_address.
 * usedpools[2*i] links the pools of class i with free blocks, circularly through the fake pool 2 words before it.
   A full pool is unlinked from it, and an empty pool is linked to freepools of its arena.
 * The blocks from nextoffset to maxnextoffset have never been used, and are not linked to freeblock.
 * GEF finds usedpools in .data and .bss, arenas from the arenaindex of the used pools, and the sizes from them,
   so debug symbols are not needed. pool_header and arena_object have not changed since 2.5.
 * Isolated subinterpreters (3.12~) have their own obmalloc on the heap. Use --usedpools for them.
-* The free-threaded build (3.13~) and PYTHONMALLOC=malloc do not use obmalloc.
+* The free-threaded build (3.13~), PYTHONMALLOC=malloc, PYTHONMALLOC=mimalloc (3.13~) and --without-pymalloc
+  do not use obmalloc.
 ```
 
 ## `rpmalloc-heap-dump`
@@ -9141,7 +9143,7 @@ options:
 ```text
 Simplified Scudo structure (64-bit):
 
-+-TSD (thread_local)-----------+
++-TSD (thread_local or shared)-+
 | Cache                        |
 |   PerClassArray[ClassId]     |
 |     Count, MaxCount          |
@@ -9168,10 +9170,13 @@ Simplified Scudo structure (64-bit):
 * The blocks of each size class are carved from its region (64-bit), or from PossibleRegions (32-bit).
 * When Count reaches MaxCount, a half of Chunks are moved to the free list of the primary as a batch.
   Before LLVM 16, the free list is a list of TransferBatch.
-* Since LLVM 17, a block in Chunks and Blocks is (block - RegionBeg) >> CompactPtrScale on 64-bit.
+* On 64-bit, a block in Chunks and Blocks is (block - RegionBeg) >> CompactPtrScale since LLVM 17,
+  or since LLVM 13 with u32 CompactPtrT (e.g., AndroidConfig).
 * malloc() returns the block + 0x10 (64-bit) or + 0x8 (32-bit), just after the chunk header.
 * The quarantine (disabled by default) is not displayed.
-* Symbols are not used. The TSD is found by scanning the TLS for the pointer to Primary.
+* Symbols are not used. The exclusive TSD is found by scanning the TLS for the pointer to Primary,
+  and the shared TSD (e.g., Android) by the TLS slot pointing to TSDs[] of the registry.
+  -a also dumps TSDs[] that no thread uses now.
 * Supported versions are LLVM 11 to 23 and main (2026/10). Officially, Scudo supports x86 and x86_64,
   ARM32, ARM64, MIPS32, MIPS64 and PPC64 (LLVM 13~), LoongArch64 (LLVM 16~), RISC-V64 (LLVM 17~)
   and S390X (LLVM 22~).
@@ -9438,10 +9443,10 @@ usage: supermalloc-heap-dump [-h] [-hh] [--cache CACHE] [-a] [-n] [-v]
 options:
   -h, --help          show this help message and exit
   -hh, --help-simple  show help without ASCII diagram.
-  --cache CACHE       use specific address for cache_for_thread.
+  --cache CACHE       use specific address for cache_for_thread (-a is ignored).
   -a, --all           dump cache_for_thread of all threads.
   -n, --no-pager      do not use the pager.
-  -v, --verbose       display also empty lists.
+  -v, --verbose       display also empty lists, stale lists of global_cache, and full and uncommitted folios.
 ```
 
 ### Notes
@@ -9478,7 +9483,7 @@ Simplified SuperMalloc structure:
 * Frees fill the caches in the same order, and only the overflow returns to folios or free_large_objects.
 * The last list of dsbi holds empty folios released by madvise().
 * Objects larger than 0xff000 bytes use whole chunks. Free ones are linked to free_chunks[log2(chunks)].
-* malloc() of large objects returns the object + a random multiple of 0x40 within a page.
+* malloc() of large and huge objects returns the object (or the chunk) + a random multiple of 0x40 within a page.
 * The official build uses LTO, so static variables are found from `lea` and GOT loads, not from DWARF.
 * Without symbols, they are found by scanning, and empty ones cannot be found. `--cache` overrides the scan.
 * Supported version is the latest commit (2017/10/25) on x86_64 only, as upstream.
