@@ -17132,6 +17132,20 @@ class ProcessMap:
                 writable_ranges.append((int(start, 16), int(end, 16)))
         return writable_ranges
 
+    @staticmethod
+    def lookup_range(address):
+        """Return the (start, end) of the mapping that contains the address, or None."""
+        # the maps of a core file have only the file mappings, so the anonymous ones (e.g., TLS) are its load sections
+        if is_core_file():
+            for start, end in ProcessMap.get_core_writable_ranges():
+                if start <= address < end:
+                    return start, end
+            return None
+        section = ProcessMap.process_lookup_address(address)
+        if section is None:
+            return None
+        return section.page_start, section.page_end
+
     __gef_use_info_proc_mappings__ = None # override automatic capability detection
 
     @staticmethod
@@ -185111,15 +185125,20 @@ class ZigHeapDumpCommand(GenericCommand, BufferingOutput):
 
     def get_typed_allocators(self):
         values = []
+        unlocated = False
         for family in ("DebugAllocator", "GeneralPurposeAllocator"):
             output = gdb.execute("info variables -t " + family, to_string=True)
             for line in output.splitlines():
                 match = re.search(r"\s([^\s;]+);$", line)
                 if match:
                     try:
-                        values.append(gdb.parse_and_eval("'{:s}'".format(match.group(1).lstrip("*"))))
+                        value = gdb.parse_and_eval("'{:s}'".format(match.group(1).lstrip("*")))
                     except gdb.error:
                         continue
+                    # the global variables of 0.11 have no DW_AT_location, so they are left to the heuristic
+                    if value.address is None:
+                        unlocated = True
+                    values.append(value)
         frame = gdb.selected_frame()
         while frame is not None:
             try:
@@ -185160,6 +185179,9 @@ class ZigHeapDumpCommand(GenericCommand, BufferingOutput):
                     allocators[address] = (gdb.Value(address), config)
             except (gdb.error, ValueError):
                 continue
+        if unlocated:
+            for value, config in self.get_allocators_heuristic():
+                allocators.setdefault(int(value), (value, config))
         return list(allocators.values())
 
     def bucket_capacity(self, size_class, frames, safety):
@@ -185688,6 +185710,9 @@ class ZigHeapDumpCommand(GenericCommand, BufferingOutput):
                     continue
                 self.out.append(titlify("Zig allocator @ {:#x} (layout={:s}, page_size={:#x})".format(
                     self.address, self.layout, self.page_size)))
+                # the inferred pages below 4 KiB are the last resort of get_raw_config
+                if config is not None and self.page_size < 0x1000:
+                    self.out.append("Uncertain page_size: pages below 0x1000 have few size classes to check the layout")
                 self.out.extend(messages)
                 for bucket in sorted(buckets, key=lambda entry: (entry["size"], entry["address"])):
                     self.out.append("bucket @ {:#x} [page={:#x} class={:d} chunk_size={:#x} allocated={:d} freed={:d}]".format(
@@ -190059,7 +190084,8 @@ class PartitionAllocDumpCommand(GenericCommand, BufferingOutput):
     parser.add_argument("-r", "--root", type=AddressUtil.parse_address,
                         help="the memory address of target {buffer,array_buffer,fast_malloc}_root_.")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
-    parser.add_argument("-v", "--verbose", action="store_true", help="display also empty slots.")
+    parser.add_argument("-v", "--verbose", action="store_true",
+                        help="display also empty buckets, empty/decommitted slot spans, the sentinel bucket and the ring.")
     parser.add_argument("--debug", action="store_true", help="[FOR DEVELOPER] enable debug print.")
     _syntax_ = parser.format_help()
 
@@ -190120,7 +190146,7 @@ class PartitionAllocDumpCommand(GenericCommand, BufferingOutput):
         "     +-super_page-(2MB)-----+      +-super_page(for meta)-+ +-super_page(for chunk)+",
         "4KB  | Guard Page           |      | Guard Page           | | Guard Page           |",
         "     +----------------------+      +----------------------+ +----------------------+",
-        "4KB  | extent * 1           |      | extend * 1           | | Unused               |",
+        "4KB  | extent * 1           |      | extent * 1           | | Unused               |",
         "     | slot_span * 126      |      | slot_span * 126      | |                      |",
         "     | unused * 1           |      | unused * 1           | |                      |",
         "     +----------------------+      +----------------------+ +----------------------+",
@@ -190132,7 +190158,7 @@ class PartitionAllocDumpCommand(GenericCommand, BufferingOutput):
         "     |   ...                |      |                      | |   ...                |",
         "     +----------------------+      |                      | +----------------------+",
         "     | ...                  |      |                      | | ...                  |",
-        "     +----------------------+      |                      | +----------------------|",
+        "     +----------------------+      |                      | +----------------------+",
         "16KB | Partition Page #126  |      |                      | | Partition Page #126  |",
         "     |   slot               |      |                      | |   slot               |",
         "     |   slot               |      |                      | |   slot               |",
@@ -190176,25 +190202,38 @@ class PartitionAllocDumpCommand(GenericCommand, BufferingOutput):
 
         return True
 
-    def validate_root(self, root):
+    def validate_root(self, root, strict=True):
         if not root.buckets_ or root.sentinel_bucket_.slot_size != 0 or \
                 root.sentinel_bucket_.num_system_pages_per_slot_span != 0:
             raise gdb.error("Unsupported or corrupted root: invalid sentinel bucket")
-        if root.global_empty_slot_span_ring_size_ > len(root.global_empty_slot_span_ring_) or \
-                root.global_empty_slot_span_ring_index_ >= root.global_empty_slot_span_ring_size_:
+        if root.global_empty_slot_span_ring_size_ > len(root.global_empty_slot_span_ring_):
             raise gdb.error("Unsupported or corrupted root: invalid empty slot-span ring")
-        for head in (root.first_extent_, root.current_extent_):
+        # The live values below are inconsistent for a moment while the root is updated, so they reject only the candidates
+        # of the heuristic search. AdjustSlotSpanRing() sets the ring size before resetting the index, and
+        # InitializeSuperPage() sets next_partition_page_ before linking the new extent and counting its super pages.
+        errors = []
+        if root.global_empty_slot_span_ring_index_ >= root.global_empty_slot_span_ring_size_:
+            errors.append("Inconsistent root: empty slot-span ring index out of the size")
+        # the first extent is also the current one until another extent is added
+        for head in dict.fromkeys((root.first_extent_, root.current_extent_)):
             if not head:
                 continue
             extent, _ = self.read_extent(head)
-            if extent.root != root.addr or extent.number_of_consecutive_super_pages == 0:
-                raise gdb.error("Unsupported or corrupted extent @{:#x}: root or page count mismatch".format(head))
+            if extent.root != root.addr:
+                raise gdb.error("Unsupported or corrupted extent @{:#x}: root mismatch".format(head))
+            if extent.number_of_consecutive_super_pages == 0:
+                errors.append("Inconsistent extent @{:#x}: no super pages".format(head))
             if head == root.current_extent_ and root.next_partition_page_ and \
                     not extent.super_page_base <= root.next_partition_page_ <= extent.super_page_end:
-                raise gdb.error("Unsupported or corrupted extent @{:#x}: metadata/data placement mismatch".format(head))
+                errors.append("Inconsistent extent @{:#x}: metadata/data placement mismatch".format(head))
+        if errors and strict:
+            raise gdb.error(errors[0])
+        for error in errors:
+            self.warn_add_out(error)
         return
 
-    @Cache.cache_this_session
+    # a failure is not cached, since the roots are set one by one while initializing
+    @Cache.cache_this_session(cache_None=False, per_inferior=True)
     def get_roots_heuristic(self):
         """Search for fast_malloc_root, array_buffer_root_ and buffer_root_"""
 
@@ -190204,7 +190243,8 @@ class PartitionAllocDumpCommand(GenericCommand, BufferingOutput):
         maps = ProcessMap.get_process_maps()
         image_maps = [p for p in maps if p.path == filepath]
         if not image_maps:
-            return []
+            err("Could not find the mappings of {!s}".format(filepath))
+            return None
         image_start = min(p.page_start for p in image_maps)
         image_end = max(p.page_end for p in image_maps)
         elf = Elf.get_elf(image_start)
@@ -190215,13 +190255,21 @@ class PartitionAllocDumpCommand(GenericCommand, BufferingOutput):
             for phdr in elf.phdrs:
                 if phdr.p_type == Elf.Phdr.PT_LOAD and phdr.p_flags & Elf.Phdr.PF_W:
                     image_end = max(image_end, align_to_pagesize(load_bias + phdr.p_vaddr + phdr.p_memsz))
-        chromium_rw_maps = [p for p in maps if p.permission.value == Permission.READ | Permission.WRITE]
+        # the maps of a core file are all read-only, so its writable load sections are used instead
+        if is_core_file():
+            chromium_rw_ranges = ProcessMap.get_core_writable_ranges()
+        else:
+            chromium_rw_ranges = []
+            for p in maps:
+                if p.permission.value == Permission.READ | Permission.WRITE:
+                    chromium_rw_ranges.append((p.page_start, p.page_end))
         # Include anonymous BSS, including PT_LOAD segments with no file-backed pages.
-        chromium_rw_maps = [p for p in chromium_rw_maps if image_start <= p.page_start <= image_end]
-        if not chromium_rw_maps:
-            return []
-        roots_start = min(p.page_start for p in chromium_rw_maps)
-        roots_end = max(p.page_end for p in chromium_rw_maps)
+        chromium_rw_ranges = [(start, end) for start, end in chromium_rw_ranges if image_start <= start <= image_end]
+        if not chromium_rw_ranges:
+            err("Could not find the writable area of {!s}".format(filepath))
+            return None
+        roots_start = min(start for start, _ in chromium_rw_ranges)
+        roots_end = max(end for _, end in chromium_rw_ranges)
 
         # n_gram([1,2,3,4,5], 3) -> [[1, 2, 3], [2, 3, 4], [3, 4, 5]]
         def n_gram(target, n):
@@ -190230,10 +190278,10 @@ class PartitionAllocDumpCommand(GenericCommand, BufferingOutput):
 
         # Check the RW area
         roots = []
-        for maps in chromium_rw_maps:
+        for start, end in chromium_rw_ranges:
             # explode to each qword (if 64 bit arch) or dword (if 32 bit arch)
-            data_list = slice_unpack(read_memory(maps.page_start, maps.size), current_arch.ptrsize)
-            addr_list = list(range(maps.page_start, maps.page_end, current_arch.ptrsize))
+            data_list = slice_unpack(read_memory(start, end - start), current_arch.ptrsize)
+            addr_list = list(range(start, end, current_arch.ptrsize))
 
             """
             https://source.chromium.org/chromium/chromium/src/+/main:third_party/blink/renderer/  \
@@ -190319,20 +190367,20 @@ class PartitionAllocDumpCommand(GenericCommand, BufferingOutput):
 
         # debug print
         if len(roots) == 0:
-            err("Could not find any roots, try check code")
-            return []
+            err("Could not find any roots; specify the address of the root pointer with -r")
+            return None
 
         if len(roots) == 1:
             for r in roots[0]:
                 info("Found: {:s}: {:#x}".format(r.name, r.address))
             return roots[0]
 
-        err("Candidates for root are found in multiple locates, try check code")
+        err("Candidates for root are found in multiple locations; specify one of them with -r")
         for root in roots:
             for r in root:
                 gef_print("  candidate: {:20s} {:#x}".format(r.name, r.address))
             gef_print()
-        return []
+        return None
 
     def get_roots(self, force_heuristic):
 
@@ -190359,8 +190407,9 @@ class PartitionAllocDumpCommand(GenericCommand, BufferingOutput):
             info("Use heuristic search")
             roots = self.get_roots_heuristic()
         # retry checking
-        if len(roots) == 0:
-            info("Could not find the symbol")
+        if not roots:
+            info("Could not find the root")
+            return []
         return roots
 
     @Cache.cache_until_next
@@ -191037,7 +191086,11 @@ class PartitionAllocDumpCommand(GenericCommand, BufferingOutput):
             if head in sentinel_or_0:
                 # print sentinel (verbose)
                 colored_key = Color.colorify(key, label_inactive_color)
-                self.out.append("        {:s}:{:s} (=sentinel_pages)".format(colored_key, self.C(head)))
+                # only the active list uses the sentinel, and the other empty lists are NULL
+                if head == 0:
+                    self.out.append("        {:s}:{:s} (empty)".format(colored_key, self.C(head)))
+                else:
+                    self.out.append("        {:s}:{:s} (=sentinel_pages)".format(colored_key, self.C(head)))
                 continue
             else:
                 # default
@@ -191121,8 +191174,11 @@ class PartitionAllocDumpCommand(GenericCommand, BufferingOutput):
 
             try:
                 next_chunk = byteswap(read_int_from_memory(chunk))
+                # EncodedPoolOffset keeps only the offset in the pool. The next slot is in the same super page, so the pool
+                # base comes from this slot. A pool can be smaller than 4 GiB (e.g., the shrunk configurable pool of V8),
+                # but not than 256 MiB (the thread isolated pool).
                 if is_64bit() and next_chunk:
-                    next_chunk |= chunk & 0xffff_ffff_0000_0000
+                    next_chunk |= chunk & ~0xfff_ffff
             except gdb.MemoryError:
                 text += Color.colorify("-> {:#x} (corrupted: invalid address) ".format(chunk), corrupted_msg_color)
                 break
@@ -191185,7 +191241,7 @@ class PartitionAllocDumpCommand(GenericCommand, BufferingOutput):
                     continue
                 root, _ = self.read_root(r.address, r.name)
                 self.root = root
-                self.validate_root(root)
+                self.validate_root(root, strict=False)
             except gdb.error as e:
                 self.err_add_out("Parse error {:s} @{:#x}: {!s}".format(r.name, r.address, e))
                 continue
@@ -191223,9 +191279,8 @@ class ScallocHeapDumpCommand(GenericCommand, BufferingOutput):
         "                             |",
         "  +--------------------------+",
         "  v",
-        "+-Span[0]-------------+                +-Span[1]-------------+",
-        "| span_link_.next_    |--------------->| span_link_.next_    |---->...",
-        "| span_link_.prev_    |<---------------| span_link_.prev_    |<----...",
+        "+-Span[0]-------------+  (+0x200000)   +-Span[1]-------------+  (+0x200000) ...",
+        "| span_link_          |                | span_link_          |",
         "| owner_              |                | owner_              |",
         "| epoch_              |                | epoch_              |",
         "| size_class_         |                | size_class_         |",
@@ -191246,7 +191301,8 @@ class ScallocHeapDumpCommand(GenericCommand, BufferingOutput):
         "         +--------+   +--------+                +--------+   +--------+",
         "",
         "* `object_space` is used as the default arena pointer.",
-        "* Spans are walked from `Arena.start_` to `Arena.current_` by `kVirtualSpanSize`.",
+        "* Spans are walked from `Arena.start_` to `Arena.current_` by `kVirtualSpanSize`, not by `span_link_`.",
+        "* Spans in `span_pool` are shown without their stale free-lists.",
         "* `size_class_` is converted to object size and capacity by fixed tables.",
         "* `local_free_list_.list_` points to the local free-list.",
         "* `local_free_list_.bump_pointer_` points to the next unused object area (top).",
@@ -191288,6 +191344,14 @@ class ScallocHeapDumpCommand(GenericCommand, BufferingOutput):
                 self.freelist_offsets[member] = offset
             else:
                 self.freelist_offsets[member] = actual
+
+        self.span_pool_offsets = {}
+        for member, offset in (("limit_", 4), ("spans_", 0x40)):
+            actual = GefUtil.member_offset("scalloc::SpanPool", member)
+            if actual is None:
+                self.span_pool_offsets[member] = offset
+            else:
+                self.span_pool_offsets[member] = actual
         return
 
     def class_to_objects(self, cl):
@@ -191466,12 +191530,38 @@ class ScallocHeapDumpCommand(GenericCommand, BufferingOutput):
 
     def dump_spans(self, arena):
         self.out.append(titlify("Arena ({:s}) @{:#x}".format(arena.name, arena.addr)))
+        # the arena is zero until ScallocInit() runs
+        if arena.start == 0:
+            self.out.append("{:s} is not initialized.".format(arena.name))
+            return None
+        if arena.name_ != "object":
+            self.err_add_out("Not object_space at {:#x} (name_: {!s})".format(arena.addr, arena.name_))
+            return None
         if (
             not arena.start <= arena.current <= arena.end or arena.end - arena.start != arena.len
             or (arena.current - arena.start) % 0x20_0000
         ):
             self.err_add_out("Corrupted Arena at {:#x}".format(arena.addr))
             return None
+
+        # A span whose objects are all freed is pushed to a stack of span_pool, which links the spans by the first word.
+        # The header keeps the old lists (and the pages after it may be released), so they are not walked.
+        # The Full bit of epoch_ cannot tell such spans, since it is also left on the reused hot spans.
+        pooled = set()
+        span_pool = Symbol.resolve_address("_ZN7scalloc9span_poolE")
+        if span_pool is not None:
+            try:
+                limit = read_int32_from_memory(span_pool + self.span_pool_offsets["limit_"])
+                for slot in range(13): # kSizeClassSlots
+                    backends = read_int_from_memory(span_pool + self.span_pool_offsets["spans_"] + slot * current_arch.ptrsize)
+                    for i in range(limit):
+                        current = self.decode_top(read_int64_from_memory(backends + i * 0x40)) # sizeof(Stack<64>)
+                        while arena.start <= current < arena.current and current not in pooled:
+                            pooled.add(current)
+                            current = read_int_from_memory(current)
+            except gdb.MemoryError:
+                self.err_add_out("Cannot read span_pool at {:#x}".format(span_pool))
+
         current = arena.start
         span = None
         while current < arena.current:
@@ -191480,7 +191570,9 @@ class ScallocHeapDumpCommand(GenericCommand, BufferingOutput):
             except (gdb.MemoryError, AssertionError):
                 self.err_add_out("Corrupted span at {:#x}".format(current))
                 break
-            if span.object_size != 0:
+            if span.addr in pooled:
+                self.out.append(titlify("Span @{:#x} (size: {:#x}, in span_pool)".format(span.addr, span.object_size)))
+            elif span.object_size != 0:
                 self.out.append(titlify("Span @{:#x} (size: {:#x}, capacity: {:#x}, available: {:#x})".format(
                     span.addr, span.object_size, span.object_num, span.freelist_len,
                 )))
@@ -191650,15 +191742,14 @@ class SsmallocHeapDumpCommand(GenericCommand, BufferingOutput):
             if name.startswith(("offset_", "sizeof_")) or name in ("DEFAULT_BLOCK_CLASS", "MAX_CORE_ID", "BLOCK_BUF_CNT"):
                 setattr(self, name, value)
 
+        # The typedef names such as LinkedList and Queue may be found in another objfile (e.g., the main executable),
+        # so the sizes come from the structs and the element types of the arrays.
         if global_only:
             structures = {"gpool": "gpool_s"}
-            sizes = {"sizeof_queue": "Queue"}
+            sizes = {}
         else:
             structures = {"dchunk": "dchunk_s", "lheap": "lheap_s", "obj_buf": "obj_buf_s"}
-            sizes = {
-                "sizeof_linked_list": "LinkedList", "sizeof_queue": "FastQueue",
-                "sizeof_obj_buf": "obj_buf_t", "sizeof_dchunk": "dchunk_t",
-            }
+            sizes = {"sizeof_dchunk": "dchunk_s"}
         if global_only:
             queue_size = "sizeof_queue"
         else:
@@ -191696,7 +191787,7 @@ class SsmallocHeapDumpCommand(GenericCommand, BufferingOutput):
                 setattr(self, name, offset)
 
         for name, type_name in sizes.items():
-            size = GefUtil.type_size(type_name)
+            size = GefUtil.type_size("struct " + type_name)
             if size:
                 setattr(self, name, size)
             if size:
@@ -191823,11 +191914,15 @@ class SsmallocHeapDumpCommand(GenericCommand, BufferingOutput):
         tls = current_arch.get_tls()
         if tls is None:
             return None
-        for i in range(-0x40, 0x41):
-            addr = tls + (current_arch.ptrsize * i)
-            val = read_int_from_memory(addr, safe=True)
-            if val is None:
-                continue
+        # local_heap (initial-exec TLS model) is placed in the static TLS below the thread pointer (x86_64),
+        # after the TLS block of the main executable when preloaded, so the window is as large as its mapping allows
+        tls_range = ProcessMap.lookup_range(tls - 1)
+        if tls_range is None:
+            return None
+        start, _ = tls_range
+        start = max(start, tls - 0x10000)
+        values = slice_unpack(read_memory(start, tls - start), current_arch.ptrsize)
+        for val in reversed(values):
             if self.is_lheap_candidate(val):
                 return val
         return None
@@ -192282,7 +192377,7 @@ class SsmallocHeapDumpCommand(GenericCommand, BufferingOutput):
             try:
                 local_heap_list = self.get_local_heap_list(args.all)
                 if not local_heap_list:
-                    self.err_add_out("Could not find local_heap")
+                    self.err_add_out("Could not find local_heap; specify --local_heap")
                 for thread_num, local_heap in local_heap_list or []:
                     if not self.is_lheap_candidate(local_heap):
                         self.err_add_out("Invalid local_heap: {:#x}".format(local_heap))
@@ -192522,9 +192617,9 @@ class SfmallocHeapDumpCommand(GenericCommand, BufferingOutput):
             return False
         if tlh.sp_list and not (self.is_sph(tlh.sp_list) and self.read_sph(tlh.sp_list).owner_id == tlh.thread_id):
             return False
-        for free_blk_list, ptr_to_unused, cnt_free, cnt_unused, pbh_list in tlh.blk_list:
-            if (free_blk_list == 0) != (cnt_free == 0) or (ptr_to_unused == 0) != (cnt_unused == 0):
-                return False
+        # the free lists and their counts are not checked: malloc stores cnt_free before free_blk_list,
+        # and a free list can be corrupted
+        for _, _, _, _, pbh_list in tlh.blk_list:
             if pbh_list and not self.is_pbh(pbh_list):
                 return False
         return all(pbh == 0 or self.is_pbh(pbh) for pbh in tlh.free_pb_list)
@@ -192534,10 +192629,11 @@ class SfmallocHeapDumpCommand(GenericCommand, BufferingOutput):
         if not tls:
             return None
         # l_tlh (initial-exec TLS model) is placed in the static TLS below the thread pointer
-        section = ProcessMap.process_lookup_address(tls - 1)
-        if section is None:
+        tls_range = ProcessMap.lookup_range(tls - 1)
+        if tls_range is None:
             return None
-        start = max(section.page_start, tls - 0x10000)
+        start, _ = tls_range
+        start = max(start, tls - 0x10000)
         data = read_memory(start, tls - start)
         for addr in range((tls - self.sizeof_tlh) & ~0x3f, start - 1, -0x40):
             offset = addr - start
@@ -192549,7 +192645,8 @@ class SfmallocHeapDumpCommand(GenericCommand, BufferingOutput):
     def get_tlh(self):
         try:
             tlh = self.read_tlh(AddressUtil.parse_address("&l_tlh"))
-            if self.is_tlh(tlh):
+            # thread_id is set when the thread initializes l_tlh
+            if tlh.thread_id:
                 return tlh
         except gdb.error:
             pass
@@ -192718,7 +192815,7 @@ class SfmallocHeapDumpCommand(GenericCommand, BufferingOutput):
                 err("Cannot read l_tlh at {:#x}".format(args.tlh))
             return
         if not tlh_list:
-            err("Could not find l_tlh")
+            err("Could not find l_tlh; specify --tlh")
             return
 
         self.out = []

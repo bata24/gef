@@ -7956,7 +7956,7 @@ options:
                         use heuristic roots detection.
   -r, --root ROOT       the memory address of target {buffer,array_buffer,fast_malloc}_root_.
   -n, --no-pager        do not use the pager.
-  -v, --verbose         display also empty slots.
+  -v, --verbose         display also empty buckets, empty/decommitted slot spans, the sentinel bucket and the ring.
   --debug               [FOR DEVELOPER] enable debug print.
 ```
 
@@ -8021,7 +8021,7 @@ Simplified partition alloc structure:
      +-super_page-(2MB)-----+      +-super_page(for meta)-+ +-super_page(for chunk)+
 4KB  | Guard Page           |      | Guard Page           | | Guard Page           |
      +----------------------+      +----------------------+ +----------------------+
-4KB  | extent * 1           |      | extend * 1           | | Unused               |
+4KB  | extent * 1           |      | extent * 1           | | Unused               |
      | slot_span * 126      |      | slot_span * 126      | |                      |
      | unused * 1           |      | unused * 1           | |                      |
      +----------------------+      +----------------------+ +----------------------+
@@ -8033,7 +8033,7 @@ Simplified partition alloc structure:
      |   ...                |      |                      | |   ...                |
      +----------------------+      |                      | +----------------------+
      | ...                  |      |                      | | ...                  |
-     +----------------------+      |                      | +----------------------|
+     +----------------------+      |                      | +----------------------+
 16KB | Partition Page #126  |      |                      | | Partition Page #126  |
      |   slot               |      |                      | |   slot               |
      |   slot               |      |                      | |   slot               |
@@ -9084,9 +9084,8 @@ Simplified scalloc structure:
                              |
   +--------------------------+
   v
-+-Span[0]-------------+                +-Span[1]-------------+
-| span_link_.next_    |--------------->| span_link_.next_    |---->...
-| span_link_.prev_    |<---------------| span_link_.prev_    |<----...
++-Span[0]-------------+  (+0x200000)   +-Span[1]-------------+  (+0x200000) ...
+| span_link_          |                | span_link_          |
 | owner_              |                | owner_              |
 | epoch_              |                | epoch_              |
 | size_class_         |                | size_class_         |
@@ -9107,7 +9106,8 @@ Simplified scalloc structure:
          +--------+   +--------+                +--------+   +--------+
 
 * `object_space` is used as the default arena pointer.
-* Spans are walked from `Arena.start_` to `Arena.current_` by `kVirtualSpanSize`.
+* Spans are walked from `Arena.start_` to `Arena.current_` by `kVirtualSpanSize`, not by `span_link_`.
+* Spans in `span_pool` are shown without their stale free-lists.
 * `size_class_` is converted to object size and capacity by fixed tables.
 * `local_free_list_.list_` points to the local free-list.
 * `local_free_list_.bump_pointer_` points to the next unused object area (top).
