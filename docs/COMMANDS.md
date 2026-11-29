@@ -8219,7 +8219,7 @@ options:
   -hh, --help-simple  show help without ASCII diagram.
   --mstate MSTATE     use specific address for malloc_state (e.g. the return value of create_mspace()).
   -n, --no-pager      do not use the pager.
-  -v, --verbose       display also empty bins.
+  -v, --verbose       display also empty bins, trim_check and release_checks.
 ```
 
 ### Notes
@@ -8597,7 +8597,7 @@ Simplified Mesh structure:
 | _clean[span_class]                 |---> Span, Span, ... (free spans)
 | _dirty[span_class]                 |---> Span, Span, ... (free spans not yet returned to the OS)
 | _emptyFreelist[cl]                 |---> MiniHeap <-> MiniHeap <-> ... (no object is used)
-| _partialFreelist[cl]               |---> MiniHeap <-> MiniHeap <-> ... (less than 80% is used)
+| _partialFreelist[cl]               |---> MiniHeap <-> MiniHeap <-> ... (partly used, less than 80% since 158afda)
 | _pendingPartialHead[cl]            |---> MiniHeap --> MiniHeap --> ... (by _pendingNext, 2025/12-)
 | _fullList[cl]                      |---> MiniHeap <-> MiniHeap <-> ... (no object is free, -2024/07)
 +------------------------------------+
@@ -8608,6 +8608,7 @@ Simplified Mesh structure:
 * Supported versions are Mesh 07b83f6 (2020/03/11) - d2bed33 (2024/07/06) with 4KB pages,
   and cb40600 (2025/12/01) - fa1542b (2026/10/21) with 4KB or 16KB pages. Mesh does not support 32-bit.
 * `_fullList` (-2024/07) is displayed only with `-v`.
+* Since 158afda (after cb40600), a detached miniheap 80% or more used is on no list, so it is not displayed.
 ```
 
 ## `mimalloc-heap-dump`

@@ -193039,12 +193039,10 @@ class RpmallocHeapDumpCommand(GenericCommand, BufferingOutput):
         heap = GefUtil.dict_to_namedtuple("HeapV1", dic)
         return heap
 
-    def is_heap_v1(self, heap):
+    def is_heap_v1(self, heap, strict):
         # heaps are carved after the span_t header of a mapped span
         sizeof_span = current_arch.ptrsize * 5 + 0x30
         if heap.id <= 0 or not 0 <= heap.finalize < 0x100 or (heap.addr - sizeof_span) % 0x10:
-            return False
-        if heap.master_heap and (heap.master_heap - sizeof_span) % self.V1_SPAN_SIZE:
             return False
         count, spans = heap.span_cache
         if count > heap.max_cache:
@@ -193054,11 +193052,24 @@ class RpmallocHeapDumpCommand(GenericCommand, BufferingOutput):
             if count > heap.max_large_cache:
                 return False
             spans += large_spans[:count]
+        # the pointers are checked only while scanning, since a heap_t at a known address is shown with corrupted ones
+        if not strict:
+            return True
+        if heap.master_heap and (heap.master_heap - sizeof_span) % self.V1_SPAN_SIZE:
+            return False
         for free_list, partial_span, cache in heap.size_class:
             if free_list and free_list % self.V1_SPAN_SIZE < self.V1_SPAN_HEADER_SIZE:
                 return False
             spans += [partial_span, cache]
         return all(span % self.V1_SPAN_SIZE == 0 for span in spans)
+
+    def get_page_v2_fmt(self):
+        # the 13-bit flags take 2 bytes on m68k and CRIS, where uint32_t is aligned to 2 bytes or less
+        if is_m68k() or is_cris():
+            flags = "H"
+        else:
+            flags = "I"
+        return "6I" + flags + "I" + AddressUtil.pack_str() * 4 + "Q"
 
     def read_page_v2(self, addr):
         """
@@ -193076,10 +193087,9 @@ class RpmallocHeapDumpCommand(GenericCommand, BufferingOutput):
             page_t* next;
             page_t* prev;
             atomic_ullong thread_free; // block index in the low 32 bits, list count in the high 32 bits
-        }; // total: 0x48 bytes (x64), 0x38 bytes (x86)
+        }; // total: 0x48 bytes (x64), 0x38 bytes (x86), 0x36 bytes (m68k)
         """
-        p = AddressUtil.pack_str()
-        fmt = Endian.arrow_str() + "8I" + p * 4 + "Q"
+        fmt = Endian.arrow_str() + self.get_page_v2_fmt()
         values = struct.unpack(fmt, read_memory(addr, struct.calcsize(fmt)))
         names = [
             "size_class", "block_size", "block_count", "block_initialized", "block_used", "page_type", "flags",
@@ -193102,15 +193112,17 @@ class RpmallocHeapDumpCommand(GenericCommand, BufferingOutput):
             uint32_t offset;
             uint64_t mapped_size;
             span_t* next;
-        }; // total: 0x80 bytes (x64), 0x60 bytes (x86), 0x68 bytes (ARM)
+        }; // total: 0x80 bytes (x64), 0x60 bytes (x86), 0x68 bytes (ARM), 0x5e bytes (m68k)
         """
         p = AddressUtil.pack_str()
-        # uint64_t is aligned to 4 bytes only on x86-32
-        if is_x86_32():
-            padding = ""
+        # uint64_t is aligned to less than 8 bytes on some architectures (offsetof by each cross compiler)
+        if is_x86_32() or is_sh4() or is_csky() or is_microblaze() or is_nios2() or is_or1k() or is_arc32():
+            padding = "" # 4 bytes
+        elif is_m68k() or is_cris():
+            padding = "" # 2 bytes or 1 byte
         else:
             padding = "4x"
-        fmt = Endian.arrow_str() + "8I" + p * 4 + "Q" + p * 2 + "5I" + padding + "Q" + p
+        fmt = Endian.arrow_str() + self.get_page_v2_fmt() + p * 2 + "5I" + padding + "Q" + p
         values = struct.unpack(fmt, read_memory(addr, struct.calcsize(fmt)))
         names = ["heap", "page_address_mask", "page_initialized", "page_count", "page_size", "page_type", "offset"]
         dic = {"addr": addr, **dict(zip(names, values[13:20]))}
@@ -193158,27 +193170,30 @@ class RpmallocHeapDumpCommand(GenericCommand, BufferingOutput):
         heap = GefUtil.dict_to_namedtuple("HeapV2", dic)
         return heap
 
-    def is_heap_v2(self, heap):
+    def is_heap_v2(self, heap, strict):
         # heaps are carved from a page aligned mapping by HEAP_ALIGNMENT
         if heap.id == 0 or heap.finalize >= 0x100 or heap.addr % self.V2_HEAP_ALIGNMENT:
             return False
+        # the pointers are checked only while scanning, since a heap_t at a known address is shown with corrupted ones
+        if not strict:
+            return True
         if any(x % self.V2_HEAP_ALIGNMENT for x in (heap.next, heap.prev)):
             return False
         if any(page % 0x10000 for page in heap.page_available + heap.page_free):
             return False
         return all(span % self.V2_SPAN_SIZE == 0 for span in heap.span_partial + heap.span_used)
 
-    def read_heap(self, addr):
+    def read_heap(self, addr, strict=True):
         try:
             heap = self.read_heap_v2(addr)
-            if self.is_heap_v2(heap):
+            if self.is_heap_v2(heap, strict):
                 return heap
         except gdb.MemoryError:
             pass
         for layout in self.V1_LAYOUTS:
             try:
                 heap = self.read_heap_v1(addr, layout)
-                if self.is_heap_v1(heap):
+                if self.is_heap_v1(heap, strict):
                     return heap
             except gdb.MemoryError:
                 pass
@@ -193200,7 +193215,8 @@ class RpmallocHeapDumpCommand(GenericCommand, BufferingOutput):
         else:
             end = tls
         ptrsize = current_arch.ptrsize
-        words = slice_unpack(read_memory(start, end - start), ptrsize)
+        # the window may hold the guard pages of an adjacent thread stack (MADV_GUARD_INSTALL), which are read as zero
+        words = slice_unpack(GefUtil.read_memory_padded(start, end - start), ptrsize)
         for addr in sorted(range(start, end, ptrsize), key=lambda x: abs(x - tls)):
             value = words[(addr - start) // ptrsize]
             if value == 0 or value == tls or value % ptrsize:
@@ -193216,7 +193232,9 @@ class RpmallocHeapDumpCommand(GenericCommand, BufferingOutput):
     def get_heap(self):
         for name in ("global_thread_heap", "_memory_thread_heap"):
             try:
-                heap = self.read_heap(read_int_from_memory(AddressUtil.parse_address("&" + name)))
+                addr = read_int_from_memory(AddressUtil.parse_address("&" + name))
+                # the strict check tells the layout, and the loose one accepts a heap_t with corrupted lists
+                heap = self.read_heap(addr) or self.read_heap(addr, strict=False)
                 if heap:
                     return heap
             except gdb.error:
@@ -193300,6 +193318,10 @@ class RpmallocHeapDumpCommand(GenericCommand, BufferingOutput):
 
         self.out.append(title)
         for addr in spans:
+            # the spans are elements of an array, so a corrupted one does not hide the others
+            if addr % self.V1_SPAN_SIZE or not is_valid_addr(addr):
+                self.dump_error("{:#x} (corrupted)".format(addr))
+                continue
             span = self.read_span_v1(addr)
             self.out.append(" -> span @{:s} (size_class: {:#x}, span_count: {:#x})".format(
                 Color.colorify_hex(addr, freed_address_color), span.size_class, span.span_count,
@@ -193381,6 +193403,7 @@ class RpmallocHeapDumpCommand(GenericCommand, BufferingOutput):
 
     def dump_heap_v2(self, heap):
         freed_address_color = Config.get("theme.heap_chunk_address_freed")
+        corrupted_msg_color = Config.get("theme.heap_corrupted_msg")
         ptrsize = current_arch.ptrsize
 
         self.out.append("version: {:s}, owner_thread: {:#x}, id: {:#x}, finalize: {:#x}".format(
@@ -193425,13 +193448,16 @@ class RpmallocHeapDumpCommand(GenericCommand, BufferingOutput):
                 self.out.append(" -> page @{:s}".format(Color.colorify_hex(addr, freed_address_color)))
             self.dump_error(error)
             self.dump_freelist("thread_free:", thread_free)
-            if span_partial:
+            if not span_partial:
+                self.out.append("span_partial: 0x0")
+            elif span_partial % self.V2_SPAN_SIZE or not is_valid_addr(span_partial):
+                msg = Color.colorify("{:#x} (corrupted)".format(span_partial), corrupted_msg_color)
+                self.out.append("span_partial: {:s}".format(msg))
+            else:
                 span = self.read_span_v2(span_partial)
                 self.out.append("span_partial: {:#x} (page_initialized: {:#x}, page_count: {:#x})".format(
                     span_partial, span.page_initialized, span.page_count,
                 ))
-            else:
-                self.out.append("span_partial: 0x0")
             self.out.append("span_used:")
             nodes, error = self.get_list(span_used, self.V2_SPAN_SIZE, lambda x: self.read_span_v2(x).next)
             for addr in nodes:
@@ -193453,7 +193479,7 @@ class RpmallocHeapDumpCommand(GenericCommand, BufferingOutput):
     @Decorator.exclude_specific_arch(arch=("x86_16", "ARM32M"))
     def do_invoke(self, args):
         if args.heap is not None:
-            heap = self.read_heap(args.heap)
+            heap = self.read_heap(args.heap) or self.read_heap(args.heap, strict=False)
             if heap is None:
                 if is_valid_addr(args.heap):
                     err("Failed to parse heap_t at {:#x}".format(args.heap))
@@ -193551,6 +193577,18 @@ class TbbmallocHeapDumpCommand(GenericCommand, BufferingOutput):
         ("2017_U7-2019_U6", 242, False, True, False, True),
         ("4.4.1-2017_U6", 242, False, True, False, False),
     ]
+
+    def initialize(self):
+        ptrsize = current_arch.ptrsize
+        # pointers are aligned to 2 bytes on m68k, so the 1-byte MallocMutex after a pointer takes 2 bytes
+        if is_m68k():
+            self.pointer_align = 2
+        else:
+            self.pointer_align = ptrsize
+        # Bin and Backend::Bin hold 2 pointers and a lock, and LifoList, AllLocalCaches and AllLargeBlocksList hold one
+        self.sizeof_bin = ptrsize * 2 + self.pointer_align
+        self.sizeof_lifo_list = ptrsize + self.pointer_align
+        return
 
     def get_cache_line_size(self):
         # estimatedCacheLineSize
@@ -193677,11 +193715,12 @@ class TbbmallocHeapDumpCommand(GenericCommand, BufferingOutput):
             return (n + ptrsize * 8 - 1) // (ptrsize * 8) * ptrsize
 
         cache_bin_size = ptrsize * 11
-        indexed_bins_size = bit_mask_size(self.BACKEND_BINS) + self.BACKEND_BINS * ptrsize * 3
+        indexed_bins_size = bit_mask_size(self.BACKEND_BINS) + self.BACKEND_BINS * self.sizeof_bin
         for name, huge_bins, has_clean_cnt, has_last_access_miss, lloc_tail_first, orphaned_in_ext in self.POOL_LAYOUTS:
             dic = {"addr": addr, "version": name, "next": next_pool, "prev": prev_pool}
             dic["has_last_access_miss"] = has_last_access_miss
             dic["lloc_tail_first"] = lloc_tail_first
+            # Backend has 18 words before the bins also on m68k, where std::atomic members (oneTBB) pad its 2-byte locks
             dic["freeLargeBlockBins"] = ext_addr + ptrsize * 18 + bit_mask_size(self.BACKEND_BINS)
             dic["freeSlabAlignedBins"] = dic["freeLargeBlockBins"] + indexed_bins_size
             loc = dic["freeSlabAlignedBins"] + indexed_bins_size + ptrsize * has_clean_cnt
@@ -193701,17 +193740,18 @@ class TbbmallocHeapDumpCommand(GenericCommand, BufferingOutput):
             # LargeObjectCache::extMemPool is placed just before allLocalCaches
             if read_int_from_memory(alc - ptrsize, safe=True) != ext_addr:
                 continue
-            orphaned_size = self.NUM_BLOCK_BIN_LIMIT * ptrsize * 2
+            orphaned_size = self.NUM_BLOCK_BIN_LIMIT * self.sizeof_lifo_list
             if orphaned_in_ext:
-                dic["orphanedBlocks"] = alc + ptrsize * 2
+                dic["orphanedBlocks"] = alc + self.sizeof_lifo_list
                 pool_id = dic["orphanedBlocks"] + orphaned_size
+                # the 2 bytes that lmbList loses on m68k are padded back by std::atomic aligned to 4 bytes
                 dic["bootStrapBlocks"] = pool_id + ptrsize * 6 + 8 + 8 * has_clean_cnt
             else:
-                pool_id = alc + ptrsize * 2
+                pool_id = alc + self.sizeof_lifo_list
                 dic["orphanedBlocks"] = pool_id + ptrsize * 6 + 8
                 dic["bootStrapBlocks"] = dic["orphanedBlocks"] + orphaned_size
-            # granularity is non-zero in a valid pool
-            if not read_int_from_memory(pool_id + ptrsize * 5):
+            # granularity is non-zero in a valid pool (poolId, lmbList, rawAlloc, rawFree, granularity)
+            if not read_int_from_memory(pool_id + ptrsize * 3 + self.sizeof_lifo_list):
                 continue
             tls_list, error = self.get_list(read_int_from_memory(alc), 0x40, read_int_from_memory)
             if tls_addr not in tls_list:
@@ -193754,13 +193794,15 @@ class TbbmallocHeapDumpCommand(GenericCommand, BufferingOutput):
         else:
             padding = ""
         n = self.NUM_BLOCK_BIN_LIMIT
-        fmt = Endian.arrow_str() + p * (3 + n * 3) + p + "i" + padding + p
+        # Bin: activeBlk, mailbox and mailLock
+        bin_fmt = p * 2 + "{:d}x".format(self.pointer_align)
+        fmt = Endian.arrow_str() + p * 3 + bin_fmt * n + p + "i" + padding + p
         values = struct.unpack(fmt, read_memory(addr, struct.calcsize(fmt)))
         dic = {"addr": addr}
         dic["next"], dic["prev"], dic["memPool"] = values[:3]
-        dic["bin"] = [values[3 + i * 3:5 + i * 3] for i in range(n)]
-        dic["freeSlabBlocks"] = addr + ptrsize * (3 + n * 3)
-        dic["freeSlabBlocks_head"], dic["freeSlabBlocks_size"], fsb_backend = values[3 + n * 3:]
+        dic["bin"] = [values[3 + i * 2:5 + i * 2] for i in range(n)]
+        dic["freeSlabBlocks"] = addr + ptrsize * 3 + self.sizeof_bin * n
+        dic["freeSlabBlocks_head"], dic["freeSlabBlocks_size"], fsb_backend = values[3 + n * 2:]
         # FreeBlockPool::backend points to the backend at the head of the ExtMemoryPool
         if not dic["memPool"] or fsb_backend != dic["memPool"] + ptrsize * 2:
             return None
@@ -193773,7 +193815,7 @@ class TbbmallocHeapDumpCommand(GenericCommand, BufferingOutput):
             return None
         dic["pool"] = pool
 
-        dic["lloc"] = addr + struct.calcsize(fmt) + ptrsize * pool.has_last_access_miss
+        dic["lloc"] = addr + struct.calcsize(fmt) + self.pointer_align * pool.has_last_access_miss
         fmt = Endian.arrow_str() + p * 3 + "i" + padding + "I"
         lloc0, lloc1, dic["lloc_totalSize"], dic["lloc_numOfBlocks"], dic["currCacheIdx"] = struct.unpack(
             fmt, read_memory(dic["lloc"], struct.calcsize(fmt)),
@@ -193797,7 +193839,7 @@ class TbbmallocHeapDumpCommand(GenericCommand, BufferingOutput):
         tp = current_arch.get_tls()
         if not tp:
             return None
-        # pthread_getspecific() data is placed in the struct pthread, below (x86) or above (others) the thread pointer
+        # pthread_getspecific() data is placed in the struct pthread, above (x86) or below (others) the thread pointer
         lower = ProcessMap.process_lookup_address(tp - 1)
         upper = ProcessMap.process_lookup_address(tp)
         if lower:
@@ -193809,9 +193851,24 @@ class TbbmallocHeapDumpCommand(GenericCommand, BufferingOutput):
         else:
             end = tp
         ptrsize = current_arch.ptrsize
-        words = slice_unpack(read_memory(start, end - start), ptrsize)
+        # the window may hold the guard pages of an adjacent thread stack (MADV_GUARD_INSTALL), which are read as zero
+        words = slice_unpack(GefUtil.read_memory_padded(start, end - start), ptrsize)
+        candidates = []
         for addr in sorted(range(start, end, ptrsize), key=lambda x: abs(x - tp)):
-            value = words[(addr - start) // ptrsize]
+            candidates.append(words[(addr - start) // ptrsize])
+        # glibc places the data of keys from 32 in the arrays pointed by struct pthread.specific[1:32],
+        # where specific[0] points to specific_1stblock[32] ({seq, data}) just before specific[]
+        for i, value in enumerate(words):
+            if value != start + ptrsize * (i - 64):
+                continue
+            for second in words[i + 1:i + 32]:
+                if not second:
+                    continue
+                data = read_memory(second, ptrsize * 64, safe=True)
+                if data is not None:
+                    candidates.extend(slice_unpack(data, ptrsize)[1::2])
+            break
+        for value in candidates:
             # TLSData objects are 0x40 aligned and are not in the block header
             if value % 0x40 or value % self.SLAB_SIZE < self.get_cache_line_size() * 2:
                 continue
@@ -193923,7 +193980,7 @@ class TbbmallocHeapDumpCommand(GenericCommand, BufferingOutput):
             if not self.args.verbose and not (active or mailbox):
                 continue
             self.out.append(titlify("bin[{:#x}] (size: {:#x}) @ {:#x}".format(
-                index, self.bin_to_size(index), tls.addr + ptrsize * (3 + index * 3),
+                index, self.bin_to_size(index), tls.addr + ptrsize * 3 + self.sizeof_bin * index,
             )))
             if mailbox or self.args.verbose:
                 self.out.append("mailbox:")
@@ -193990,7 +194047,9 @@ class TbbmallocHeapDumpCommand(GenericCommand, BufferingOutput):
         ptrsize = current_arch.ptrsize
         # IndexedBins: BitMaskMin<512> bitMask, Bin freeBins[512] (head, tail, tLock)
         addr += self.BACKEND_BINS // 8
-        heads = slice_unpack(read_memory(addr, self.BACKEND_BINS * ptrsize * 3), ptrsize)[::3]
+        bin_fmt = AddressUtil.pack_str() + "{:d}x".format(self.sizeof_bin - ptrsize)
+        fmt = Endian.arrow_str() + bin_fmt * self.BACKEND_BINS
+        heads = struct.unpack(fmt, read_memory(addr, struct.calcsize(fmt)))
         for index, head in enumerate(heads):
             if not head:
                 continue
@@ -193999,7 +194058,7 @@ class TbbmallocHeapDumpCommand(GenericCommand, BufferingOutput):
             else:
                 size = "{:#x}-{:#x}".format(0x2000 * (index + 1), 0x2000 * (index + 2) - 1)
             self.out.append(titlify("backend.{:s}[{:#x}] (size: {:s}) @ {:#x}".format(
-                name, index, size, addr + ptrsize * 3 * index,
+                name, index, size, addr + self.sizeof_bin * index,
             )))
             # FreeBlock: GuardedSize myL, leftL, FreeBlock* prev, next, ...
             nodes, error = self.get_list(head, ptrsize, lambda x: read_int_from_memory(x + ptrsize * 3))
@@ -194023,12 +194082,15 @@ class TbbmallocHeapDumpCommand(GenericCommand, BufferingOutput):
             self.out.append(" -> TLSData @{:#x}".format(addr))
         self.dump_error(pool.tls_list_error)
 
-        tops = slice_unpack(read_memory(pool.orphanedBlocks, self.NUM_BLOCK_BIN_LIMIT * ptrsize * 2), ptrsize)[::2]
+        # LifoList: top and lock
+        lifo_fmt = AddressUtil.pack_str() + "{:d}x".format(self.pointer_align)
+        fmt = Endian.arrow_str() + lifo_fmt * self.NUM_BLOCK_BIN_LIMIT
+        tops = struct.unpack(fmt, read_memory(pool.orphanedBlocks, struct.calcsize(fmt)))
         for index in range(self.NUM_BLOCK_BINS):
             if not self.args.verbose and not tops[index]:
                 continue
             self.out.append(titlify("orphanedBlocks.bins[{:#x}] (size: {:#x}) @ {:#x}".format(
-                index, self.bin_to_size(index), pool.orphanedBlocks + ptrsize * 2 * index,
+                index, self.bin_to_size(index), pool.orphanedBlocks + self.sizeof_lifo_list * index,
             )))
             self.out.append("top:")
             nodes, error = self.get_list(tops[index], self.SLAB_SIZE, lambda x: self.read_block(x).next)
@@ -194041,7 +194103,8 @@ class TbbmallocHeapDumpCommand(GenericCommand, BufferingOutput):
         self.dump_backend_bins("freeSlabAlignedBins", pool.freeSlabAlignedBins)
         self.dump_backend_bins("freeLargeBlockBins", pool.freeLargeBlockBins)
 
-        head = read_int_from_memory(pool.bootStrapBlocks + ptrsize * 3)
+        # BootStrapBlocks: bootStrapLock, bootStrapBlock, bootStrapBlockUsed, bootStrapObjectList
+        head = read_int_from_memory(pool.bootStrapBlocks + self.pointer_align + ptrsize * 2)
         if head or self.args.verbose:
             self.out.append(titlify("bootStrapBlocks @ {:#x}".format(pool.bootStrapBlocks)))
             self.dump_freelist("bootStrapObjectList:", head)
@@ -194050,8 +194113,9 @@ class TbbmallocHeapDumpCommand(GenericCommand, BufferingOutput):
     @Decorator.parse_args
     @Decorator.only_if_gdb_running
     @Decorator.exclude_specific_gdb_mode(mode=("qemu-system", "kgdb", "vmware", "wine"))
-    @Decorator.exclude_specific_arch(arch=("x86_16", "ARM32M"))
+    @Decorator.exclude_specific_arch(arch=("CRIS", "x86_16", "ARM32M"))
     def do_invoke(self, args):
+        self.initialize()
         if args.tls is not None:
             try:
                 tls = self.read_tls(args.tls)
@@ -195491,7 +195555,7 @@ class MeshHeapDumpCommand(GenericCommand, BufferingOutput):
         "| _clean[span_class]                 |---> Span, Span, ... (free spans)",
         "| _dirty[span_class]                 |---> Span, Span, ... (free spans not yet returned to the OS)",
         "| _emptyFreelist[cl]                 |---> MiniHeap <-> MiniHeap <-> ... (no object is used)",
-        "| _partialFreelist[cl]               |---> MiniHeap <-> MiniHeap <-> ... (less than 80% is used)",
+        "| _partialFreelist[cl]               |---> MiniHeap <-> MiniHeap <-> ... (partly used, less than 80% since 158afda)",
         "| _pendingPartialHead[cl]            |---> MiniHeap --> MiniHeap --> ... (by _pendingNext, 2025/12-)",
         "| _fullList[cl]                      |---> MiniHeap <-> MiniHeap <-> ... (no object is free, -2024/07)",
         "+------------------------------------+",
@@ -195502,6 +195566,7 @@ class MeshHeapDumpCommand(GenericCommand, BufferingOutput):
         "* Supported versions are Mesh 07b83f6 (2020/03/11) - d2bed33 (2024/07/06) with 4KB pages,",
         "  and cb40600 (2025/12/01) - fa1542b (2026/10/21) with 4KB or 16KB pages. Mesh does not support 32-bit.",
         "* `_fullList` (-2024/07) is displayed only with `-v`.",
+        "* Since 158afda (after cb40600), a detached miniheap 80% or more used is on no list, so it is not displayed.",
     ])
 
     # src/runtime.cc
@@ -195738,7 +195803,8 @@ class MeshHeapDumpCommand(GenericCommand, BufferingOutput):
         else:
             end = tls
         ptrsize = current_arch.ptrsize
-        words = slice_unpack(read_memory(start, end - start), ptrsize)
+        # the window may hold the guard pages of an adjacent thread stack (MADV_GUARD_INSTALL), which are read as zero
+        words = slice_unpack(GefUtil.read_memory_padded(start, end - start), ptrsize)
         for addr in sorted(range(start, end, ptrsize), key=lambda x: abs(x - tls)):
             value = words[(addr - start) // ptrsize]
             if value == 0 or value % 0x40:
@@ -195749,14 +195815,22 @@ class MeshHeapDumpCommand(GenericCommand, BufferingOutput):
         return None
 
     def get_heap(self):
+        is_null = False
         for name in ("ThreadLocalHeap<4096ul>", "ThreadLocalHeap<16384ul>", "ThreadLocalHeap"):
             try:
                 addr = AddressUtil.parse_address("&'mesh::{:s}::_threadLocalHeap'".format(name))
-                heap = self.read_heap(read_int_from_memory(addr))
-                if heap:
-                    return heap
+                value = read_int_from_memory(addr)
             except gdb.error:
-                pass
+                continue
+            # _threadLocalHeap is NULL until the thread allocates
+            if value == 0:
+                is_null = True
+                continue
+            heap = self.read_heap(value)
+            if heap:
+                return heap
+        if is_null:
+            return None
         return self.get_heap_heuristic()
 
     def get_heap_list(self):
@@ -196291,18 +196365,21 @@ class StreamflowHeapDumpCommand(GenericCommand, BufferingOutput):
         if not tls:
             return None
         # local_heap is placed in the static TLS, below (x86) or above (PPC64) the thread pointer
-        lower = ProcessMap.process_lookup_address(tls - 1)
-        upper = ProcessMap.process_lookup_address(tls)
+        lower = ProcessMap.lookup_range(tls - 1)
+        upper = ProcessMap.lookup_range(tls)
         if lower:
-            start = max(lower.page_start, tls - 0x10000)
+            lower_start, _ = lower
+            start = max(lower_start, tls - 0x10000)
         else:
             start = tls
         if upper:
-            end = min(upper.page_end, tls + 0x10000)
+            _, upper_end = upper
+            end = min(upper_end, tls + 0x10000)
         else:
             end = tls
         ptrsize = current_arch.ptrsize
-        words = slice_unpack(read_memory(start, end - start), ptrsize)
+        # the window may hold the guard pages of an adjacent thread stack (MADV_GUARD_INSTALL), which are read as zero
+        words = slice_unpack(GefUtil.read_memory_padded(start, end - start), ptrsize)
         for addr in sorted(range(start, end, ptrsize), key=lambda x: abs(x - tls)):
             value = words[(addr - start) // ptrsize]
             if not self.is_pageblock(value):
@@ -196315,10 +196392,9 @@ class StreamflowHeapDumpCommand(GenericCommand, BufferingOutput):
         return None
 
     def get_local_heap(self):
+        # the symbol is used without the check, so that a corrupted pageblock is shown as corrupted
         try:
-            local_heap = AddressUtil.parse_address("&local_heap")
-            if self.is_local_heap(local_heap):
-                return local_heap
+            return AddressUtil.parse_address("&local_heap")
         except gdb.error:
             pass
         return self.get_local_heap_heuristic()
@@ -196358,34 +196434,61 @@ class StreamflowHeapDumpCommand(GenericCommand, BufferingOutput):
             return candidates[0]
         return None
 
-    def get_superpage_list(self):
+    def get_superpage_list(self, heap_list):
         try:
             return AddressUtil.parse_address("&superpage_list")
         except gdb.error:
             pass
-        # superpage headers point to superpage_list, and pageblocks point to their superpage header
-        for _, local_heap in self.get_local_heap_list(all_threads=True):
-            for head, _ in self.read_local_heap(local_heap):
-                if self.is_pageblock(head):
-                    return self.read_superpage(self.read_pageblock(head).sph).list
-        return None
+
+        def find_superpage_list(heap_list):
+            # superpage headers point to superpage_list, and pageblocks point to their superpage header
+            for _, local_heap in heap_list:
+                pageblocks = [head for head, _ in self.read_local_heap(local_heap)]
+                local_inactive = self.get_local_inactive(local_heap)
+                if local_inactive is not None:
+                    pageblocks.extend(queue for queue, _ in self.read_local_inactive(local_inactive))
+                for pageblock in pageblocks:
+                    if self.is_pageblock(pageblock):
+                        return self.read_superpage(self.read_pageblock(pageblock).sph).list
+            return None
+
+        superpage_list = find_superpage_list(heap_list)
+        if superpage_list is not None:
+            return superpage_list
+        # the other threads may hold pageblocks even if the selected one does not
+        if self.args.all or self.args.heap is not None:
+            return None
+        return find_superpage_list(self.get_local_heap_list(all_threads=True))
 
     def get_global_partial_heuristic(self, superpage_list, superpages):
         # it is placed in the .data/.bss of the module holding superpage_list
-        maps = ProcessMap.get_process_maps()
-        index = next((i for i, m in enumerate(maps) if m.page_start <= superpage_list < m.page_end), None)
-        if index is None:
-            return None
-        start = end = index
-        while start > 0 and maps[start - 1].page_end == maps[start].page_start:
-            if not maps[start - 1].is_writable() or maps[start - 1].path.startswith("["):
-                break
-            start -= 1
-        while end + 1 < len(maps) and maps[end + 1].page_start == maps[end].page_end:
-            if not maps[end + 1].is_writable() or maps[end + 1].path.startswith("["):
-                break
-            end += 1
-        start, end = maps[start].page_start, maps[end].page_end
+        if is_core_file():
+            # the maps of a core file have only the file mappings, so its adjacent writable load sections are used instead
+            regions = []
+            for range_start, range_end in ProcessMap.get_core_writable_ranges():
+                if regions and regions[-1][1] == range_start:
+                    regions[-1][1] = range_end
+                else:
+                    regions.append([range_start, range_end])
+            region = next((x for x in regions if x[0] <= superpage_list < x[1]), None)
+            if region is None:
+                return None
+            start, end = region
+        else:
+            maps = ProcessMap.get_process_maps()
+            index = next((i for i, m in enumerate(maps) if m.page_start <= superpage_list < m.page_end), None)
+            if index is None:
+                return None
+            start = end = index
+            while start > 0 and maps[start - 1].page_end == maps[start].page_start:
+                if not maps[start - 1].is_writable() or maps[start - 1].path.startswith("["):
+                    break
+                start -= 1
+            while end + 1 < len(maps) and maps[end + 1].page_start == maps[end].page_end:
+                if not maps[end + 1].is_writable() or maps[end + 1].path.startswith("["):
+                    break
+                end += 1
+            start, end = maps[start].page_start, maps[end].page_end
         data = read_memory(start, end - start)
         page_pools = [read_int_from_memory(superpage) for superpage in superpages]
         zero_page = bytes(self.PAGE_SIZE)
@@ -196460,7 +196563,8 @@ class StreamflowHeapDumpCommand(GenericCommand, BufferingOutput):
         ))
         unallocated, unallocated_num = 0, 0
         expected = pageblock.num_free_objects
-        if pageblock.unallocated > capacity + 1:
+        # malloc() resets unallocated to 0 when it passes the last object
+        if pageblock.unallocated > capacity:
             unallocated_num = None
             expected = None
         elif pageblock.unallocated:
@@ -196564,8 +196668,8 @@ class StreamflowHeapDumpCommand(GenericCommand, BufferingOutput):
         self.dump_error(error)
         return
 
-    def dump_global(self):
-        superpage_list = self.get_superpage_list()
+    def dump_global(self, heap_list):
+        superpage_list = self.get_superpage_list(heap_list)
         if superpage_list is None:
             self.err_add_out("Could not find superpage_list")
             return
@@ -196600,7 +196704,7 @@ class StreamflowHeapDumpCommand(GenericCommand, BufferingOutput):
                 err("Cannot read local_heap")
                 return
             if not heap_list:
-                self.err_add_out("Could not find local_heap")
+                self.err_add_out("Could not find local_heap; specify --heap")
 
         for thread_num, local_heap in heap_list:
             try:
@@ -196609,7 +196713,7 @@ class StreamflowHeapDumpCommand(GenericCommand, BufferingOutput):
                 self.err_add_out("Cannot read local_heap at {:#x}".format(local_heap))
 
         try:
-            self.dump_global()
+            self.dump_global(heap_list)
         except gdb.error as exception:
             self.err_add_out("Cannot read the global data: {!s}".format(exception))
         self.print_output()
@@ -197284,7 +197388,8 @@ class DlmallocHeapDumpCommand(GenericCommand, BufferingOutput):
     parser.add_argument("--mstate", type=AddressUtil.parse_address,
                         help="use specific address for malloc_state (e.g. the return value of create_mspace()).")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
-    parser.add_argument("-v", "--verbose", action="store_true", help="display also empty bins.")
+    parser.add_argument("-v", "--verbose", action="store_true",
+                        help="display also empty bins, trim_check and release_checks.")
     _syntax_ = parser.format_help()
 
     _note_ = "\n".join([
@@ -197433,15 +197538,24 @@ class DlmallocHeapDumpCommand(GenericCommand, BufferingOutput):
 
     def find_mstate(self):
         ptrsize = current_arch.ptrsize
-        # .data and .bss of each module are a writable file mapping and the following anonymous mappings
+        # .data and .bss of each module are the writable file mappings and the mappings that follow the module
+        # (.bss may have no file mapping before it, may hold the static TLS, may be named [anon:.bss] on Android,
+        # or may be merged with [heap] while ASLR is off)
         regions = []
+        module_end = None
         for m in ProcessMap.get_process_maps():
+            # a mapping without a file belongs to the module only if it follows the module and is not too large
+            if not m.path.startswith("/") and m.page_start != module_end:
+                continue
+            if not m.path.startswith("/") and m.size >= 0x1000000:
+                continue
+            module_end = m.page_end
             if not m.is_writable():
                 continue
-            if m.path.startswith("/"):
-                regions.append([m.page_start, m.page_end])
-            elif m.path == "" and regions and regions[-1][1] == m.page_start and m.size < 0x1000000:
+            if regions and regions[-1][1] == m.page_start:
                 regions[-1][1] = m.page_end
+            else:
+                regions.append([m.page_start, m.page_end])
         for start, end in regions:
             try:
                 words = slice_unpack(read_memory(start, end - start), ptrsize)
