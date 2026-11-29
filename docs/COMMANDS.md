@@ -8271,7 +8271,7 @@ options:
   --mspan MSPAN       the address of the target mspan.
   -d, --dump          with hexdump.
   -n, --no-pager      do not use the pager.
-  -v, --verbose       display also empty slots.
+  -v, --verbose       display also spans not in use (dead, stack, etc.).
 ```
 
 ### Notes
@@ -8364,25 +8364,33 @@ Simplified Hoard structure:
       | reapableObjects  |          | ...         |   | ...         |
       | objectsFree      |          |             |   |             |
       | start            |--+       +-------------+   +-------------+
-      | position         |  |
-      | freeList         |-----+     [free object freelist]
-      +------------------+  |  |     +-object--+   +-object--+
-                            |  +---->| next    |-->| next    |-->NULL
-                            |        +---------+   +---------+
-                            |
-                            |        [unused objects]
-                            |        +-object--+
-                            +------->|         |
-                                     +---------+
-                                     | ...     |
-                                     +---------+
-                                     |         |
-                                     +---------+
+      | position         |--|--+
+      | freeList         |--|--|--+   [free object freelist]
+      | delayedFreeList  |  |  |  |   +-object--+   +-object--+
+      +------------------+  |  |  +-->| next    |-->| next    |-->NULL
+                            |  |      +---------+   +---------+
+                            |  |
+                            |  |      [used or freed objects]
+                            +-------->+---------+
+                               |      | ...     |
+                               |      +---------+
+                               |      [unused objects]
+                               +----->+---------+
+                                      | ...     |
+                                      +---------+
+
+      +-TLS---------+   +-ThreadLocalAllocationBuffer-+
+      | theTLAB     |-->| _pad[] (v3.11~)             |
+      | ...         |   | _parentHeap                 |
+      +-------------+   | _localHeapBytes             |   +-object--+   +-object--+
+                        | _localHeap[i]               |-->| next    |-->| next    |-->NULL
+                        +-----------------------------+   +---------+   +---------+
 
 * This command scans anonymous writable mappings and detects superblocks by vtable and magic.
 * `--superblock` can be used to specify superblocks manually.
-* `_freeList` is used first; if it is empty, TLS-held freelist heads are searched as candidates.
-* Cross-thread frees waiting in `_delayedFreeList` (v3.2 only) are displayed separately.
+* A freed object goes to `_localHeap[]` of the TLAB of the thread first, which is found from TLS.
+* The TLAB passes the frees over its limit, and all of them at the thread exit, to `_freeList`.
+* `_delayedFreeList` (v3.2 only) holds the frees that do not go to the TLAB, from any thread.
 * Before allocating from the freelist, Hoard consumes unused objects from `position`.
 * `reapableObjects` is displayed as the number of unused objects left.
 ```
@@ -8616,10 +8624,10 @@ options:
   -h, --help            show this help message and exit
   -hh, --help-simple    show help without ASCII diagram.
   -m, --mi-heap-main MI_HEAP_MAIN
-                        address of a mi_heap_t (default: resolve the main heap).
+                        address of a mi_heap_t (default: the default heap of the thread, or the main heap).
   -f, --force-heuristic
                         use heuristic detection.
-  -D, --dump-chunk      dump each chunks.
+  -D, --dump-chunk      dump each block.
   --meta                display offset information.
   -n, --no-pager        do not use the pager.
 ```
@@ -8655,7 +8663,7 @@ Simplified mimalloc structure:
 | capacity              |       +------>| next  |->| next  |->...
 | used                  |       |       +-------+  +-------+
 | block_size/xblock_size|       |
-| page_start (v2.1.3~)  |---+   |       [page blocks]
+| page_start (*)        |---+   |       [page blocks]
 | keys[0]               |   |   |       +-block-+  +-block-+
 | keys[1]               |   +---------->|       |  |       | ...
 | free                  |-------+       +-------+  +-------+
@@ -8669,7 +8677,10 @@ Simplified mimalloc structure:
 * In mimalloc, the member offsets of important structures vary depending on the version.
 * You should be able to check the version with a command like `strings libmimalloc.so | grep git`.
 
-* GEF resolves `_mi_heap_main`, `heap_main`, or `mi_process_heap_main` from symbols when available.
+* `page_start` exists since v1.8.4 and v2.1.4.
+* GEF starts from `_mi_heap_default` of the selected thread (v1.x/v2.x/v3.0/v3.1, whose heaps belong to a thread),
+  or from the main heap (`_mi_heap_main`, `heap_main`, `mi_process_heap_main` or `_mi_process`) when available.
+* All heaps of the list are dumped from its head, since mi_heap_new() pushes a heap to the head.
 * If symbols are not available, GEF scans the TLS area for automatic detection.
 * Use -m with stripped binaries when automatic TLS detection is unavailable.
 * All size-class queues, including huge and full pages, are visited once per page owner.
@@ -9555,7 +9566,7 @@ options:
 ### Examples
 
 ```gdb
-tcmalloc-heap-dump            # print freelist of thread cache for all thread
+tcmalloc-heap-dump            # print freelist of thread cache for all threads
 tcmalloc-heap-dump --central  # print freelist of central cache
 ```
 
@@ -9590,7 +9601,7 @@ Thread cache list
 | ThreadCache::thread_heaps_ |--+   | list_[N]            |    +->| list_[N]            |    +-> ...
 +----------------------------+      |  FreeList::list_    |--+ |  |  FreeList::list_    |--+ |
                                     |  FreeList::length_  |  | |  |  FreeList::length_  |  | |
-                                    |  SizeMap[class]     |  | |  |  SizeMap[class ]    |  | |
+                                    |  FreeList::size_    |  | |  |  FreeList::size_    |  | |
                                     | next_               |----+  | next_               |----+
                                     | prev_               |  |    | prev_               |  |
                                     +---------------------+  |    +---------------------+  |
@@ -9626,8 +9637,8 @@ Simplified TLSF structure:
 | lock             |
 | used_size        |
 | max_size         |     +-area_info_t-+    +-area_info_t-+
-| area_head        |---->| next        |--->| next        |->...
-| fl_bitmap        |     | end         |    | end         |
+| area_head        |---->| end         | +->| end         |
+| fl_bitmap        |     | next        |-+  | next        |->...
 | sl_bitmap[]      |     +-------------+    +-------------+
 | matrix[][]       |---+
 +------------------+   |
@@ -9641,7 +9652,7 @@ Simplified TLSF structure:
                             +-------------+    +-------------+
 
 * `mp` is used as the default pool pointer.
-* `--pool` can be used to specify a TLSF pool (arena_info_t) manually.
+* `--pool` can be used to specify a TLSF pool (tlsf_t) manually.
 * `fl_bitmap` and `sl_bitmap[]` show which free-list classes are non-empty.
 * `matrix[fl][sl]` points to a doubly linked free-list of `bhdr_t` chunks.
 * Allocated chunks are not linked from `matrix[][]`, so this command dumps free chunks only.
@@ -10970,20 +10981,20 @@ Resolve kernel symbols from kallsyms table.
 usage: ksymaddr-remote [-h] [-t TYPE] [-e] [-r] [-s] [-V FILE | -M FILE] [-I] [-C] [-n] [-v] [-q] [KEYWORD ...]
 
 positional arguments:
-  KEYWORD               filter by specific symbol name.
+  KEYWORD               filter by a substring of the line (address, type or symbol name), or by name with -e.
 
 options:
   -h, --help            show this help message and exit
-  -t, --type TYPE       filter by symbol type.
+  -t, --type TYPE       filter by symbol type (case-insensitive).
   -e, --exact           use exact match.
   -r, --rescan          do not use cache.
-  -s, --smart           filter __pfx_*, __ksymtab_*, etc.
+  -s, --smart           filter out __pfx_*, __ksymtab_*, etc.
   -V, --vmlinux-file FILE
-                        force use your vmlinux file which includes symbols.
+                        use this vmlinux file with symbols.
   -M, --system-map FILE
                         read and relocate symbols from a System.map file.
   -I, --ignore-loaded-vmlinux
-                        force skip parsing loaded vmlinux.
+                        do not use the loaded vmlinux.
   -C, --print-saved-config
                         print saved (cached) config contents.
   -n, --no-pager        do not use the pager.
@@ -11076,7 +11087,7 @@ CONFIG_KALLSYMS_ALL=y is not required.
 
 ## `vmlinux-to-elf-apply`
 
-Apply symbol from kallsyms in memory using vmlinux-to-elf.
+Apply symbols from kallsyms in memory using vmlinux-to-elf.
 
 
 ### Syntax
@@ -15069,6 +15080,7 @@ vmalloc-dump -q
 
 ```text
 Simplified vmalloc structure:
+
                                        +-vmap_area--+
                                        | va_start   |
                                        | va_end     |
