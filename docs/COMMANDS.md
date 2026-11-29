@@ -11030,7 +11030,7 @@ options:
 
 ## `ktypes`
 
-Display kernel type information from /sys/kernel/btf/vmlinux.
+Display kernel type information from scanning kernel memory.
 
 
 ### Syntax
@@ -11047,13 +11047,13 @@ options:
 ### Notes
 
 ```text
-This command requires CONFIG_DEBUG_INFO_BTF=y.
+This command requires CONFIG_DEBUG_INFO_BTF=y and v5.4 or later, which loads .BTF into the memory.
 CONFIG_KALLSYMS_ALL=y is not required.
 ```
 
 ## `ktypes-load`
 
-Load kernel type information from /sys/kernel/btf/vmlinux.
+Load kernel type information from scanning kernel memory.
 
 - Alias: `kt-load`
 
@@ -11070,7 +11070,7 @@ options:
 ### Notes
 
 ```text
-This command requires CONFIG_DEBUG_INFO_BTF=y.
+This command requires CONFIG_DEBUG_INFO_BTF=y and v5.4 or later, which loads .BTF into the memory.
 CONFIG_KALLSYMS_ALL=y is not required.
 ```
 
@@ -11880,15 +11880,22 @@ Dump I/O-port and I/O-memory information.
 ### Syntax
 
 ```text
-usage: kdevio [-h] [-hh] [--meta] [--resource RESOURCE] [-n] [-q]
+usage: kdevio [-h] [-hh] [--meta] [--resource ADDRESS] [-n] [-q]
 
 options:
-  -h, --help           show this help message and exit
-  -hh, --help-simple   show help without ASCII diagram.
-  --meta               display resource layout information.
-  --resource RESOURCE  walk a resource tree at ADDRESS.
-  -n, --no-pager       do not use the pager.
-  -q, --quiet          show result only.
+  -h, --help          show this help message and exit
+  -hh, --help-simple  show help without ASCII diagram.
+  --meta              display resource layout information.
+  --resource ADDRESS  walk a resource tree at ADDRESS.
+  -n, --no-pager      do not use the pager.
+  -q, --quiet         show result only.
+```
+
+### Examples
+
+```gdb
+kdevio -q
+kdevio --resource 0xffff888003c1e800
 ```
 
 ### Notes
@@ -11896,29 +11903,33 @@ options:
 ```text
 Simplified ioport structure:
 
-+-ioport_resource-+       +-------->+-resource--------+
-| start           |       |         | start           |
-| end             |       |         | end             |
-| name            |       |         | name            |
-| flags           |       |         | flags           |
-| desc            |       |         | desc            |
-| parent          |-------+         | parent          |
-| sibling         |--> resource     | sibling         |
-| child           |--> resource     | child           |
-+-----------------+                 +-----------------+
+         +---------------------------------------+---------------------------+
+         v                                       |                           |
++-ioport_resource-+     +-->+-resource--------+  |  +-->+-resource--------+  |
+| start           |     |   | start           |  |  |   | start           |  |
+| end             |     |   | end             |  |  |   | end             |  |
+| name            |     |   | name            |  |  |   | name            |  |
+| flags           |     |   | flags           |  |  |   | flags           |  |
+| desc (v4.5~)    |     |   | desc (v4.5~)    |  |  |   | desc (v4.5~)    |  |
+| parent (NULL)   |     |   | parent          |--+  |   | parent          |--+
+| sibling (NULL)  |     |   | sibling         |-----+   | sibling         |--> ...
+| child           |-----+   | child           |--> ...  | child           |--> ...
++-----------------+         +-----------------+         +-----------------+
 
 Simplified iomem structure:
 
-+-iomem_resource--+       +-------->+-resource--------+
-| start           |       |         | start           |
-| end             |       |         | end             |
-| name            |       |         | name            |
-| flags           |       |         | flags           |
-| desc            |       |         | desc            |
-| parent          |-------+         | parent          |
-| sibling         |--> resource     | sibling         |
-| child           |--> resource     | child           |
-+-----------------+                 +-----------------+
+         +---------------------------------------+---------------------------+
+         v                                       |                           |
++-iomem_resource--+     +-->+-resource--------+  |  +-->+-resource--------+  |
+| start           |     |   | start           |  |  |   | start           |  |
+| end             |     |   | end             |  |  |   | end             |  |
+| name            |     |   | name            |  |  |   | name            |  |
+| flags           |     |   | flags           |  |  |   | flags           |  |
+| desc (v4.5~)    |     |   | desc (v4.5~)    |  |  |   | desc (v4.5~)    |  |
+| parent (NULL)   |     |   | parent          |--+  |   | parent          |--+
+| sibling (NULL)  |     |   | sibling         |-----+   | sibling         |--> ...
+| child           |-----+   | child           |--> ...  | child           |--> ...
++-----------------+         +-----------------+         +-----------------+
 ```
 
 ## `kdmabuf`
@@ -13630,13 +13641,12 @@ Simplified sk_buff structure:
 | ...        |
 +------------+
 
-head       data          tail       head+end
+head       data          head+tail  head+end
 |          |             |          |
 v          v             v          v
 +----------+-------------+----------+-----------------+
 | headroom | packet data | tailroom | skb_shared_info |
 +----------+-------------+----------+-----------------+
-|<- data ->|             |          |
 |<------- tail --------->|          |
 |<--------------- end ------------->|
 
@@ -13691,28 +13701,28 @@ This command requires CONFIG_RANDSTRUCT=n unless vmlinux with debug information 
 
 Simplified socket structure:
 
-+-file------+  +->+-socket----+  +->+-sock--------------------+
-| ...       |  |  | state     |  |  | (sock_common)           |
-| private   |--+  | type      |  |  |   skc_daddr             |
-| ...       |     | flags     |  |  |   skc_rcv_saddr         |
-+-----------+     | file      |  |  |   skc_dport, skc_num    |
-                  | sk        |--+  |   skc_family            |
-                  | ops       |     |   skc_state             |
-                  | ...       |     |   skc_prot              |--->struct proto (name)
-                  +-----------+     |   ...                   |
-                                    |   skc_v6_daddr          |
-                                    |   skc_v6_rcv_saddr      |
-                                    | ...                     |
-                                    | sk_receive_queue        |--->skb->skb->...
-                                    | sk_write_queue          |--->skb->skb->...
-                                    | sk_error_queue          |--->skb->skb->...
-                                    | sk_state_change         |
-                                    | sk_data_ready           |
-                                    | sk_write_space          |
-                                    | sk_error_report         |
-                                    | ...                     |
-                                    | sk_destruct             |
-                                    +-------------------------+
++-file---------+  +->+-socket----+  +->+-sock--------------------+
+| ...          |  |  | state     |  |  | (sock_common)           |
+| private_data |--+  | type      |  |  |   skc_daddr             |
+| ...          |     | flags     |  |  |   skc_rcv_saddr         |
++--------------+     | file      |  |  |   skc_dport, skc_num    |
+                     | sk        |--+  |   skc_family            |
+                     | ops       |     |   skc_state             |
+                     | ...       |     |   skc_prot              |--->struct proto (name)
+                     +-----------+     |   ...                   |
+                                       |   skc_v6_daddr          |
+                                       |   skc_v6_rcv_saddr      |
+                                       | ...                     |
+                                       | sk_receive_queue        |--->skb->skb->...
+                                       | sk_write_queue          |--->skb->skb->...
+                                       | sk_error_queue          |--->skb->skb->...
+                                       | sk_state_change         |
+                                       | sk_data_ready           |
+                                       | sk_write_space          |
+                                       | sk_error_report         |
+                                       | ...                     |
+                                       | sk_destruct             |
+                                       +-------------------------+
 
 The skc_state value is protocol-dependent; TCP_* names are shown only when the
 resolved protocol is TCP-like. The offsets are taken from the debug information if available,

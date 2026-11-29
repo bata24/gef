@@ -7838,6 +7838,9 @@ class Disasm:
             capstone.CS_ARCH_MIPS, capstone.CS_ARCH_PPC, capstone.CS_ARCH_SPARC
         ):
             instruction_length = 4
+        elif arch == getattr(capstone, "CS_ARCH_BPF", None):
+            # lddw takes two of the 8-byte instructions (capstone v5.x~)
+            instruction_length = 8
 
         # fix location by nb_prev
         nb_prev = kwargs.get("nb_prev", 0)
@@ -87818,7 +87821,13 @@ class KernelAddressHeuristicFinder:
                         KernelAddressHeuristicFinderUtil.aarch64_adrp_add(res),
                     )
                 elif is_arm32():
-                    g = KernelAddressHeuristicFinderUtil.arm32_movw_movt(res)
+                    # cut at the return or the tail call, as get_sparse_irqs() does.
+                    # ARMv5/v6 without movw/movt load &irq_desc_tree from the literal pool.
+                    res = re.split(r"\bb\s+0x|\bbx\s+lr\b|\b(?:pop|ldm)\w*\b[^\n]*\bpc\b", res, maxsplit=1)[0]
+                    g = itertools.chain(
+                        KernelAddressHeuristicFinderUtil.arm32_movw_movt(res),
+                        KernelAddressHeuristicFinderUtil.arm32_ldr_pc_relative(res),
+                    )
                 elif is_riscv():
                     g = KernelAddressHeuristicFinderUtil.riscv_auipc_addi(res, include_lui=is_riscv32())
                 elif is_mips():
@@ -96611,12 +96620,16 @@ class KernelSocket:
                 # not attached to a socket (e.g., orphaned)
                 return None, None
             self.warn_dwarf_mismatch("struct sock")
-        # sk->sk_socket lives a few hundred bytes into struct sock.
-        for i in range(4, 0x80):
-            socket = read_int_from_memory(sk + ptr * i)
+        # sk->sk_socket lives a few hundred bytes into struct sock, and the lock debugging moves it further
+        # (e.g., +0x320 of mips32el v6.1 and +0x470 of loongarch64 v6.6 with lockdep), so the same area as
+        # find_callbacks() is scanned. The socket->sk back pointer rejects the next object.
+        for off in range(ptr * 4, 0x800, ptr):
+            socket = read_int_from_memory(sk + off, safe=True)
+            if socket is None:
+                break
             ret = self.validate_socket(socket, sk=sk)
             if ret:
-                self.add_meta("offsetof(sock, sk_socket)", ptr * i, "heuristic")
+                self.add_meta("offsetof(sock, sk_socket)", off, "heuristic")
                 return socket, ret
         return None, None
 
@@ -96808,7 +96821,8 @@ class KernelSocket:
             offsets.update({"skc_daddr": 0, "skc_rcv_saddr": 4, "skc_dport": 0xc, "skc_num": 0xe})
             source = "heuristic"
             # the older kernels than v3.13 have the IPv6 addresses in ipv6_pinfo
-            if offset_prot is not None and Kernel.version() >= "3.13":
+            kversion = Kernel.version()
+            if offset_prot is not None and kversion and kversion >= "3.13":
                 offset_v6 = offset_prot + ptrsize
                 # skc_net points to struct net, while an IPv6 address does not look like a kernel address
                 net = read_int_from_memory(sk + offset_v6, safe=True)
@@ -97028,7 +97042,9 @@ class KernelSkbuff:
         return layout
 
     @staticmethod
-    def resolve_shared_info_layout(shinfo):
+    def resolve_shared_info_layout(shinfo, trust_dwarf=False):
+        """If `trust_dwarf` (the sk_buff matches the debug info), the values that fail the check are returned as they are
+        (e.g., a freed skb), instead of probing the live layout."""
         dwarf = KernelSkbuff.get_shared_info_dwarf_layout()
         if dwarf is not None:
             nr_offset, nr_size, frag_list_offset, max_frags = dwarf
@@ -97042,6 +97058,8 @@ class KernelSkbuff:
             except gdb.MemoryError:
                 return None
             if nr_frags <= max_frags and (frag_list == 0 or is_valid_addr(frag_list)):
+                return nr_frags, frag_list, nr_offset, max_frags, "DWARF"
+            if trust_dwarf:
                 return nr_frags, frag_list, nr_offset, max_frags, "DWARF"
 
         # nr_frags layouts used by supported kernels:
@@ -97245,7 +97263,8 @@ class KernelSkbuff:
                 head = read_int_from_memory(skb + off_head)
                 data = read_int_from_memory(skb + off_head + ptr)
             except gdb.MemoryError:
-                return None
+                # the scan reaches a guard page after the object (e.g., KFENCE), so the candidates so far are used
+                break
             if not is_valid_addr(head) or not is_valid_addr(data) or head > data:
                 continue
             for te_tail, te_end in te_layouts:
@@ -97402,6 +97421,13 @@ class KernelIpcs:
         self.sysvipc_uninitialized = False
         if not init_ipc_ns:
             self.meta.append(("err", "Could not find valid ipc_ns (maybe CONFIG_SYSVIPC=n)"))
+            return None
+
+        # CONFIG_SYSVIPC=n keeps ipc_namespace for POSIX mqueue (e.g., Android GKI ~v5.10), and its debug info too.
+        # ipc/sem.c defines sem_init() only with CONFIG_SYSVIPC=y.
+        if not Ksym.get_addr("sem_init"):
+            self.sysvipc_disabled = True
+            self.meta.append(("info", "SYSVIPC is disabled"))
             return None
 
         # ipc_namespace
@@ -97650,16 +97676,13 @@ class KernelIpcs:
                 break
 
         if offset_xa_head is None:
+            # ~v5.10 starts ipc_namespace with the count, so ids[] is checked
             if all(
-                read_int_from_memory(init_ipc_ns + current_arch.ptrsize * i) == 0
+                read_int_from_memory(init_ipc_ns + self.offset_ids + current_arch.ptrsize * i) == 0
                 for i in range(32)
             ):
-                if Ksym.get_addr("sem_init"):
-                    self.sysvipc_uninitialized = True
-                    self.meta.append(("info", "SYSVIPC is enabled, but ipc_ids is not initialized"))
-                    return None
-                self.sysvipc_disabled = True
-                self.meta.append(("info", "SYSVIPC is disabled"))
+                self.sysvipc_uninitialized = True
+                self.meta.append(("info", "SYSVIPC is enabled, but ipc_ids is not initialized"))
                 return None
             self.meta.append(("err", "Could not find ipc_namespace->ids[0].ipcs_idr.idr_rt.xa_head"))
             self.meta.append(("err", "Not recognized sizeof(struct ipc_ids)"))
@@ -97669,6 +97692,14 @@ class KernelIpcs:
         self.sizeof_ipc_ids = sizeof_ipc_ids
         self.meta.append(("info", "offsetof(ipc_ids, {:s}): {:#x} ({:s})".format(member, self.offset_xa_head, source)))
         self.meta.append(("info", "sizeof(struct ipc_ids): {:#x} ({:s})".format(self.sizeof_ipc_ids, source)))
+
+        # kern_ipc_perm.mode is mode_t until v3.2, which is u32 on MIPS, PPC and s390x (umode_t since v3.3)
+        self.sizeof_mode = GefUtil.sizeof("((struct kern_ipc_perm *)0)->mode")
+        if self.sizeof_mode is None:
+            if kversion < "3.3" and (is_mips() or is_ppc() or is_s390x()):
+                self.sizeof_mode = 4
+            else:
+                self.sizeof_mode = 2
 
         # ipc_namespace->ns.ns_tree_node (v6.18~)
         if Ksym.get_addr("__ns_tree_add_raw"):
@@ -97814,7 +97845,8 @@ class KernelIpcs:
             ...
         } __randomize_layout;
         """
-        elems, incomplete = self.get_entries(ipc_ids_ptr)
+        # shm_perm.mode also has SHM_DEST (removed, but still attached) and SHM_LOCKED
+        elems, incomplete = self.get_entries(ipc_ids_ptr, 0o777 | 0o1000 | 0o2000)
         self.shm_elems_temp = elems
         offsets = self.get_offset_shm()
         del self.shm_elems_temp
@@ -97848,17 +97880,19 @@ class KernelIpcs:
             incomplete.append("the message list {:#x} has {:d} messages, but q_qnum is {:d}".format(head, len(entries), q_qnum))
         return entries, incomplete
 
-    def get_entries(self, ipc_ids_ptr):
-        """Return ([entry, ...], [reason, ...]) of the IPC objects, and resolve the kern_ipc_perm layout with them."""
+    def get_entries(self, ipc_ids_ptr, mode_mask=0o777):
+        """Return ([entry, ...], [reason, ...]) of the IPC objects, and resolve the kern_ipc_perm layout with them.
+        `mode_mask` has the bits that kern_ipc_perm.mode of the objects may have."""
         try:
-            entries = self.get_ipc_entries(ipc_ids_ptr)
+            entries, incomplete = self.get_ipc_entries(ipc_ids_ptr)
         except gdb.MemoryError:
             return [], ["the IDR of ipc_ids {:#x} is unreadable".format(ipc_ids_ptr)]
         self.perm_elems_temp = entries
+        self.perm_mode_mask_temp = mode_mask
         offsets = self.get_offsets_perm()
         del self.perm_elems_temp
+        del self.perm_mode_mask_temp
         self.offset_id, self.offset_key, self.offset_uid, self.offset_gid, self.offset_mode = offsets or (None,) * 5
-        incomplete = []
         if entries and offsets is None:
             incomplete.append("the layout of kern_ipc_perm is not determined, so id, key, uid, gid and perms are unknown")
         return [entry for _index, entry in entries], incomplete
@@ -97873,32 +97907,53 @@ class KernelIpcs:
 
         if read_int_from_memory(address, safe=True) is None:
             return None
+        if self.sizeof_mode == 4:
+            read_mode = read_int32_from_memory
+        else:
+            read_mode = read_int16_from_memory
         return {
             "address": address,
             "id": read(self.offset_id),
             "key": read(self.offset_key),
             "uid": read(self.offset_uid),
             "gid": read(self.offset_gid),
-            "mode": read(self.offset_mode, read_int16_from_memory),
+            "mode": read(self.offset_mode, read_mode),
         }
 
     def get_ipc_entries(self, ipc_ids):
-        """Return [(index, entry), ...] of the IPC objects in the IDR of `ipc_ids`."""
+        """Return ([(index, entry), ...], [reason, ...]) of the IPC objects in the IDR of `ipc_ids`."""
         head = read_int_from_memory(ipc_ids + self.offset_xa_head)
         if head and not self.is_ipc_pointer(head & ~3):
-            self.meta.append(("err", "Invalid IPC IDR head: {:#x}".format(head)))
-            return []
+            return [], ["the IDR head {:#x} of ipc_ids {:#x} is invalid".format(head, ipc_ids)]
         if self.tree_kind == "idr":
             entries = self.get_legacy_entries(head)
+            broken = {}
         elif self.tree_kind == "radix":
-            entries = KernelRadixTree(ipc_ids, self.offset_xa_head).parse_indexed()
+            tree = KernelRadixTree(ipc_ids, self.offset_xa_head)
+            entries = tree.parse_indexed()
+            broken = tree.broken
         else:
-            entries = KernelXArray(ipc_ids, self.offset_xa_head).parse_indexed()
-        return [(index, entry) for index, entry in entries if self.is_ipc_pointer(entry)]
+            tree = KernelXArray(ipc_ids, self.offset_xa_head)
+            entries = tree.parse_indexed()
+            broken = tree.broken
+        # the walk skips the broken nodes, so the objects under them are missing
+        incomplete = []
+        for node, reason in broken.items():
+            incomplete.append("the IDR node {:#x} of ipc_ids {:#x} is {:s}".format(node, ipc_ids, reason))
+        ipc_entries = []
+        for index, entry in entries:
+            if self.is_ipc_pointer(entry):
+                ipc_entries.append((index, entry))
+            else:
+                incomplete.append("the IDR entry {:#x} of index {:d} is invalid".format(entry, index))
+        return ipc_entries, incomplete
 
     def is_ipc_pointer(self, address):
         if not address or not is_valid_addr(address):
             return False
+        # the heap reuses the freed init region in the image (e.g., RISC-V v5.4 places .init before .text)
+        if KernelAddressHeuristicFinderUtil.is_in_freed_init_region(address):
+            return True
         layout = Kernel.layout()
         return not (layout.text_base and layout.text_end and layout.text_base <= address < layout.text_end)
 
@@ -98021,6 +98076,9 @@ class KernelIpcs:
                 pattern = r"ldr\s+(w\d+), \[x0, #(\d+)\].*?str\s+\1, \[x1\]"
             elif is_arm32():
                 pattern = r"ldr\s+(r\d+), \[r0, #(\d+)\].*?str\s+\1, \[r1\]"
+            elif is_loongarch64():
+                # e.g., `ldptr.w $t0, $a0, 72` and `stptr.w $t0, $a1, 0`
+                pattern = r"(?:ldptr|ld)\.w\s+(\$\w+),\s*\$a0,\s*(\d+).*?(?:stptr|st)\.w\s+\1,\s*\$a1,\s*0\b"
             else:
                 pattern = r"lw\s+(\w+),\s*(\d+)\(a0\).*?sw\s+\1,\s*0\(a1\)"
             match = re.search(pattern, res, re.DOTALL)
@@ -98037,15 +98095,18 @@ class KernelIpcs:
         samples = [(index, KernelNamespace.read_object(entry, ptr * 24 + 0x30)) for index, entry in self.perm_elems_temp[:0x10]]
 
         def check(offset_id):
-            offset_seq = align(offset_id + 26, ptr)
+            offset_seq = align(offset_id + 24 + self.sizeof_mode, ptr)
             mode_found = id_found = False
             for index, data in samples:
                 if len(data) < offset_seq + ptr:
                     return None
                 ipc_id = u32(data[offset_id:offset_id + 4])
-                mode = u16(data[offset_id + 24:offset_id + 26])
+                if self.sizeof_mode == 4:
+                    mode = u32(data[offset_id + 24:offset_id + 28])
+                else:
+                    mode = u16(data[offset_id + 24:offset_id + 26])
                 seq = slice_unpack(data[offset_seq:offset_seq + ptr], ptr)[0]
-                if mode & ~0o777:
+                if mode & ~self.perm_mode_mask_temp:
                     return None
                 if not any(index < 1 << shift and ipc_id == (seq << shift) + index for shift in (15, 24)):
                     return None
@@ -98352,12 +98413,16 @@ class KernelDmabuf:
                 exp_name_p = read_int_from_memory(dma_buf + self.offset_exp_name, safe=True)
                 if exp_name_p:
                     exp_name = read_cstring_from_memory(exp_name_p, safe=True) or exp_name
-            # name
-            name = "<none>"
-            if self.offset_name is not None:
+            # name, which DMA_BUF_SET_NAME takes as any bytes (an empty name is shown as it is)
+            if self.offset_name is None:
+                name = "<unknown>"
+            else:
+                name = "<none>"
                 name_p = read_int_from_memory(dma_buf + self.offset_name, safe=True)
                 if name_p:
-                    name = read_cstring_from_memory(name_p, safe=True) or "<unreadable>"
+                    name = read_cstring_from_memory(name_p, safe=True, allow_non_ascii=True)
+                    if name is None:
+                        name = "<unreadable>"
 
             # dump sgl
             if priv is not None:
@@ -98728,7 +98793,6 @@ class KernelBpf:
         self.offset_union_array = None
         self.offset_prog_name = None
         self.offset_map_name = None
-        self.seccomp_tools_command = None
         return
 
     @Cache.cache_this_session(cache_None=False)
@@ -98824,28 +98888,10 @@ class KernelBpf:
         self.offset_aux = offsets["aux"]
         self.offset_bpf_func = offsets["bpf_func"]
         self.offset_orig_prog = offsets["orig_prog"]
+        self.offset_insnsi = offsets["insnsi"]
         for member, offset in offsets.items():
             if offset is not None:
                 self.meta.append(("info", "offsetof(bpf_prog, {:s}): {:#x}".format(member, offset)))
-
-        try:
-            self.seccomp_tools_command = [GefUtil.which("ceccomp"), "disasm", "-c", "always"]
-            self.meta.append(("info", "ceccomp is found"))
-        except FileNotFoundError:
-            try:
-                self.seccomp_tools_command = [GefUtil.which("seccomp-tools"), "disasm"]
-                self.meta.append(("info", "seccomp-tools is found"))
-                if is_arm32():
-                    self.meta.append((
-                        "warn", "`seccomp-tools` is not supported on ARM32. "
-                        "Consider using `ceccomp` instead, as it supports ARM32."
-                    ))
-                    self.meta.append(("info", "GEF uses `capstone-disassemble bpf_func`"))
-                    self.seccomp_tools_command = None
-            except FileNotFoundError:
-                self.meta.append(("info", "Could not find ceccomp or seccomp-tools, GEF uses `capstone-disassemble bpf_func`"))
-                self.seccomp_tools_command = None
-
         return True
 
     @staticmethod
@@ -98857,7 +98903,9 @@ class KernelBpf:
             return {}
 
         ptrsize = current_arch.ptrsize
-        offsets = dict.fromkeys(["type", "expected_attach_type", "len", "jited_len", "tag", "aux", "orig_prog", "bpf_func"])
+        offsets = dict.fromkeys([
+            "type", "expected_attach_type", "len", "jited_len", "tag", "aux", "orig_prog", "bpf_func", "insnsi",
+        ])
         if kversion < "3.17":
             offsets.update(len=4, orig_prog=8, bpf_func=8 + ptrsize * 3)
         elif kversion < "3.18":
@@ -98890,6 +98938,8 @@ class KernelBpf:
             if "5.12" <= kversion:
                 offsets["aux"] += ptrsize * 3
             offsets["orig_prog"] = offsets["aux"] + ptrsize
+        # the instructions for the interpreter are at the end
+        offsets["insnsi"] = max(offsets["orig_prog"], offsets["bpf_func"]) + ptrsize
 
         if kversion < "3.17":
             type_name = "struct sk_filter"
@@ -98913,6 +98963,8 @@ class KernelBpf:
                 "id": prog_id,
                 "type": read_int32_from_memory(prog + self.offset_prog_type),
                 "expected_attach_type": expected_attach_type,
+                "len": read_int32_from_memory(prog + self.offset_len),
+                "insnsi": prog + self.offset_insnsi,
                 "jited_len": read_int32_from_memory(prog + self.offset_jited_len),
                 "orig_prog": read_int_from_memory(prog + self.offset_orig_prog),
                 "tag": read_memory(prog + self.offset_tag, 8).hex(), # the byte order is kept, as /proc/PID/fdinfo shows
@@ -98952,7 +99004,8 @@ class KernelBpf:
     def disassemble_prog(orig_prog, bpf_func, jited_len, tools_command=None):
         """Return disassembly lines for a BPF program, or None on an invalid target."""
         try:
-            if tools_command and is_valid_addr(orig_prog):
+            # orig_prog is NULL without CONFIG_CHECKPOINT_RESTORE, and 0 is a valid address on s390x
+            if tools_command and orig_prog and is_valid_addr(orig_prog):
                 count = read_int16_from_memory(orig_prog)
                 prog = read_int_from_memory(orig_prog + current_arch.ptrsize)
                 data = read_memory(prog, count * 8)
@@ -98962,10 +99015,18 @@ class KernelBpf:
                 return None
             if not jited_len:
                 return [gdb.execute("x/40i {:#x}".format(bpf_func), to_string=True).rstrip(), "..."]
+            # ELFv1 of PPC64 puts the function descriptor (the entry and TOC) at the head of the image
+            if is_ppc64() and jited_len > 24 and read_int_from_memory(bpf_func) == bpf_func + 24:
+                bpf_func += 24
+                jited_len -= 24
             __import__("capstone")
             data = read_memory(bpf_func, jited_len)
             # the call (not the iteration) of the generator updates `capstone_support`
-            insns = Disasm.capstone_disassemble(bpf_func, jited_len, code=data.hex())
+            if is_arm32():
+                # the JIT emits A32 even if the kernel or the stopped code is Thumb
+                insns = Disasm.capstone_disassemble(bpf_func, jited_len, code=data.hex(), mode="ARM")
+            else:
+                insns = Disasm.capstone_disassemble(bpf_func, jited_len, code=data.hex())
             # e.g., LoongArch needs capstone v6.x~
             if not current_arch.capstone_support:
                 return [gdb.execute("x/40i {:#x}".format(bpf_func), to_string=True).rstrip(), "..."]
@@ -99164,6 +99225,7 @@ class KernelBpf:
         arrays = [m for m in maps if read_int32_from_memory(m + self.offset_map_type) in self.array_map_types]
         if self.offset_union_array is None and arrays:
             self.offset_union_array = self.get_legacy_array_offset(arrays)
+        candidates = []
         for m in arrays:
             if self.offset_union_array is not None:
                 break
@@ -99181,11 +99243,28 @@ class KernelBpf:
                 base = m + align_to_ptrsize(self.offset_map_name + 16)
             else:
                 base = m + align_to_ptrsize(self.offset_max_entries + 4)
-            data = read_memory(base, 0x400 + 4)
+            # a small map may be at the end of a page before the guard (e.g., KFENCE), so it is skipped
+            data = read_memory(base, 0x400 + 4, safe=True)
+            if data is None:
+                continue
+            offsets = []
             for i in range(0, 0x400, current_arch.ptrsize):
                 x, y = struct.unpack_from(Endian.arrow_str() + "II", data, i)
                 if x == value_size_aligned_8 and y == index_mask:
-                    self.offset_union_array = align((base + i - m) + 4 * 2 + current_arch.ptrsize, 8)
+                    offsets.append(base + i - m)
+            if not offsets:
+                continue
+            # The atomic64 counters after map->name (refcnt, usercnt, ... since v5.15) read (count, 0) on
+            # little-endian, which looks like the pair of a map with max_entries 1 (index_mask 0).
+            # So the maps with index_mask are tried first, and the offset must hold the pair of every other map.
+            if index_mask:
+                candidates.insert(0, offsets)
+            else:
+                candidates.append(offsets)
+        if candidates:
+            for offset in candidates[0]:
+                if all(offset in offsets for offsets in candidates[1:]):
+                    self.offset_union_array = align(offset + 4 * 2 + current_arch.ptrsize, 8)
                     break
         if self.offset_union_array is not None:
             self.meta.append(("info", "offsetof(bpf_array, union_array): {:#x}".format(self.offset_union_array)))
@@ -118806,6 +118885,9 @@ class KernelResourceLayout:
             parent = read_int_from_memory(addr + layout["parent"], safe=True)
             sibling = read_int_from_memory(addr + layout["sibling"], safe=True)
             child = read_int_from_memory(addr + layout["child"], safe=True)
+            # the siblings of the start point (e.g., `kdevio --resource` of a PCI bus) are not in its tree
+            if addr == root:
+                sibling = 0
             if None in (start, end, name_ptr, flags, parent, sibling, child):
                 incomplete.append("unreadable resource at {:#x}".format(addr))
                 if sibling and sibling != root and sibling != addr:
@@ -176553,7 +176635,7 @@ class KernelBuddy:
             return None
 
         # CONFIG_HUGETLB_PAGE_SIZE_VARIABLE (PPC64 Book3S) makes pageblock_order a variable set from hpage_shift,
-        # e.g., 12 (16MB) on Hash with 4KB pages while PMD_SHIFT gives 9. PMD_SHIFT is used if it is not found.
+        # e.g., 12 (16MB) on Hash with 4KB pages while PMD_SHIFT gives 9. hpage_shift is used if it is not found.
         pageblock_order = Ksym.get_addr("pageblock_order")
         if pageblock_order:
             return read_int32_from_memory(pageblock_order)
@@ -176565,7 +176647,14 @@ class KernelBuddy:
         else:
             PMD_SHIFT = KernelAddressHeuristicFinder.consts().PMD_SHIFT
         PAGE_SHIFT = Kernel.slab_page_size().bit_length() - 1
-        HPAGE_SHIFT = PMD_SHIFT
+        if is_ppc64() and KernelAddressHeuristicFinder.consts().is_radix:
+            # hpage_shift of Radix is 2MB
+            HPAGE_SHIFT = 21
+        elif is_ppc64():
+            # hpage_shift of Hash is 16MB
+            HPAGE_SHIFT = 24
+        else:
+            HPAGE_SHIFT = PMD_SHIFT
         HUGETLB_PAGE_ORDER = HPAGE_SHIFT - PAGE_SHIFT
 
         CONFIG_HUGETLB_PAGE = bool(
@@ -177378,15 +177467,18 @@ class BuddyDumpCommand(GenericCommand, BufferingOutput):
     def make_output_for_sort(self, nodes):
         entries = self.kbuddy.get_sorted_entries(nodes)
 
-        # the used area before the first free block starts at the lowest System RAM (0 if it is not found)
-        ram_start = 0
+        # the used area before the first free block starts at the lowest System RAM (not shown if it is not found)
+        ram_start = None
         if self.args.sort_verbose:
             root = KernelAddressHeuristicFinder.get_iomem_resource()
             if root:
                 layout = KernelResourceLayout.get_layout(root, "PCI mem", 0x200)
                 if layout:
                     resources, _ = KernelResourceLayout.walk(root, layout)
-                    ram_start = min((start for _, start, _, name, _ in resources if name == "System RAM"), default=0)
+                    ram_start = min((start for _, start, _, name, _ in resources if name == "System RAM"), default=None)
+            # RISC-V v5.4 registers no System RAM, and the RAM of the kernel starts at the phys of PAGE_OFFSET (pfn_base)
+            if ram_start is None and is_riscv():
+                ram_start = KernelAddressHeuristicFinder.consts().resolve_phys_offset_from_maps()
 
         prev_phys = None
         prev_size = None
@@ -177399,7 +177491,7 @@ class BuddyDumpCommand(GenericCommand, BufferingOutput):
             # the used area is measured by phys, which the HighMem pages without virt also have
             phys = Kernel.page2phys(entry["page"])
             if first:
-                if phys is not None and phys != ram_start and not self.kbuddy.list_scan_incomplete:
+                if None not in (phys, ram_start) and phys != ram_start and not self.kbuddy.list_scan_incomplete:
                     self.out.append("    used:{:{:d}s}  size:{:#08x}".format("", align, phys - ram_start))
                 first = False
             elif (
@@ -178359,28 +178451,28 @@ class KernelSocketCommand(GenericCommand, BufferingOutput):
         "",
         "Simplified socket structure:",
         "",
-        "+-file------+  +->+-socket----+  +->+-sock--------------------+",
-        "| ...       |  |  | state     |  |  | (sock_common)           |",
-        "| private   |--+  | type      |  |  |   skc_daddr             |",
-        "| ...       |     | flags     |  |  |   skc_rcv_saddr         |",
-        "+-----------+     | file      |  |  |   skc_dport, skc_num    |",
-        "                  | sk        |--+  |   skc_family            |",
-        "                  | ops       |     |   skc_state             |",
-        "                  | ...       |     |   skc_prot              |--->struct proto (name)",
-        "                  +-----------+     |   ...                   |",
-        "                                    |   skc_v6_daddr          |",
-        "                                    |   skc_v6_rcv_saddr      |",
-        "                                    | ...                     |",
-        "                                    | sk_receive_queue        |--->skb->skb->...",
-        "                                    | sk_write_queue          |--->skb->skb->...",
-        "                                    | sk_error_queue          |--->skb->skb->...",
-        "                                    | sk_state_change         |",
-        "                                    | sk_data_ready           |",
-        "                                    | sk_write_space          |",
-        "                                    | sk_error_report         |",
-        "                                    | ...                     |",
-        "                                    | sk_destruct             |",
-        "                                    +-------------------------+",
+        "+-file---------+  +->+-socket----+  +->+-sock--------------------+",
+        "| ...          |  |  | state     |  |  | (sock_common)           |",
+        "| private_data |--+  | type      |  |  |   skc_daddr             |",
+        "| ...          |     | flags     |  |  |   skc_rcv_saddr         |",
+        "+--------------+     | file      |  |  |   skc_dport, skc_num    |",
+        "                     | sk        |--+  |   skc_family            |",
+        "                     | ops       |     |   skc_state             |",
+        "                     | ...       |     |   skc_prot              |--->struct proto (name)",
+        "                     +-----------+     |   ...                   |",
+        "                                       |   skc_v6_daddr          |",
+        "                                       |   skc_v6_rcv_saddr      |",
+        "                                       | ...                     |",
+        "                                       | sk_receive_queue        |--->skb->skb->...",
+        "                                       | sk_write_queue          |--->skb->skb->...",
+        "                                       | sk_error_queue          |--->skb->skb->...",
+        "                                       | sk_state_change         |",
+        "                                       | sk_data_ready           |",
+        "                                       | sk_write_space          |",
+        "                                       | sk_error_report         |",
+        "                                       | ...                     |",
+        "                                       | sk_destruct             |",
+        "                                       +-------------------------+",
         "",
         "The skc_state value is protocol-dependent; TCP_* names are shown only when the",
         "resolved protocol is TCP-like. The offsets are taken from the debug information if available,",
@@ -178621,13 +178713,12 @@ class KernelSkbCommand(GenericCommand, BufferingOutput):
         "| ...        |",
         "+------------+",
         "",
-        "head       data          tail       head+end",
+        "head       data          head+tail  head+end",
         "|          |             |          |",
         "v          v             v          v",
         "+----------+-------------+----------+-----------------+",
         "| headroom | packet data | tailroom | skb_shared_info |",
         "+----------+-------------+----------+-----------------+",
-        "|<- data ->|             |          |",
         "|<------- tail --------->|          |",
         "|<--------------- end ------------->|",
         "",
@@ -178652,10 +178743,10 @@ class KernelSkbCommand(GenericCommand, BufferingOutput):
             self.out.append(out)
         return
 
-    def dump_shared_info(self, head, end):
+    def dump_shared_info(self, head, end, source_skb):
         shinfo = head + end
         self.out.append("  skb_shared_info: {:#018x}".format(shinfo))
-        layout = self.kskb.resolve_shared_info_layout(shinfo)
+        layout = self.kskb.resolve_shared_info_layout(shinfo, trust_dwarf=source_skb == "DWARF")
         if layout is None:
             self.out.append("    nr_frags: ??? (layout could not be resolved)")
             return
@@ -178663,16 +178754,21 @@ class KernelSkbCommand(GenericCommand, BufferingOutput):
         if max_frags is None:
             limit = ""
         else:
-            limit = ", CONFIG_MAX_SKB_FRAGS={:d}".format(max_frags)
+            # the older kernels (e.g., v6.1) have no CONFIG_MAX_SKB_FRAGS, so the macro name is used
+            limit = ", MAX_SKB_FRAGS={:d}".format(max_frags)
         self.out.append("    nr_frags: {:d}  (offset +{:#x}, {:s}{:s})".format(
             nr_frags, nr_offset, source, limit,
         ))
-        if source == "DWARF":
+        if source == "DWARF" and nr_frags > max_frags:
+            self.out.append("    [!] nr_frags exceeds the size of frags[] (broken or freed?)")
+        elif source == "DWARF":
             self.dump_frags(shinfo, nr_frags)
         if frag_list == 0:
             self.out.append("    frag_list: (none)")
         elif is_valid_addr(frag_list):
             self.out.append("    frag_list: {:#018x}".format(frag_list))
+        else:
+            self.out.append("    frag_list: {:#018x} (invalid)".format(frag_list))
         return
 
     def dump_skb(self, skb, layout):
@@ -178688,8 +178784,13 @@ class KernelSkbCommand(GenericCommand, BufferingOutput):
         self.out.append("  next: {:#018x}  prev: {:#018x}".format(nxt, prv))
         self.out.append("  head: {:#018x}".format(head))
         self.out.append("  data: {:#018x}  (headroom: {:#x})".format(data, data - head))
-        self.out.append("  tail: {:#x}  (-> {:#018x})".format(tail, head + tail))
-        self.out.append("  end:  {:#x}  (-> {:#018x})".format(end, head + end))
+        if layout["tail_is_offset"]:
+            self.out.append("  tail: {:#x}  (-> {:#018x})".format(tail, head + tail))
+            self.out.append("  end:  {:#x}  (-> {:#018x})".format(end, head + end))
+        else:
+            # the pointers of 32-bit are held as the offsets from head by read_layout()
+            self.out.append("  tail: {:#018x}  (head+{:#x})".format(head + tail, tail))
+            self.out.append("  end:  {:#018x}  (head+{:#x})".format(head + end, end))
 
         # headlen from the buffer geometry (skb->len - skb->data_len)
         headlen = tail - (data - head)
@@ -178721,7 +178822,7 @@ class KernelSkbCommand(GenericCommand, BufferingOutput):
             else:
                 self.out.append("  destructor: {:#018x} (at +{:#x})".format(p, off))
 
-        self.dump_shared_info(head, end)
+        self.dump_shared_info(head, end, layout["source"])
 
         if self.args.dump:
             for line in self.kskb.get_data_dump(self.kskb.get_data(layout)):
@@ -178835,12 +178936,36 @@ class KernelBpfCommand(GenericCommand, BufferingOutput):
         "                                                         +----------------------+",
     ])
 
-    def dump_bpf_progs_func(self, orig_prog, bpf_func, jited_len):
-        lines = self.kbpf.disassemble_prog(orig_prog, bpf_func, jited_len, self.kbpf.seccomp_tools_command)
-        if lines is None:
+    def dump_bpf_progs_func(self, prog):
+        # the progs of prog_idr are eBPF, whose orig_prog (the classic BPF for ceccomp or seccomp-tools) is NULL
+        if prog["jited_len"]:
+            lines = self.kbpf.disassemble_prog(prog["orig_prog"], prog["bpf_func"], prog["jited_len"])
+            if lines is None:
+                self.err_add_out("Memory read error")
+            else:
+                self.out.extend(lines)
+            return
+
+        # not JITed (e.g., bpf_jit_enable=0, or SPARC32 without the eBPF JIT), so bpf_func is the interpreter
+        insnsi, count = prog["insnsi"], prog["len"]
+        self.out.append("Not JITed; {:s} runs insnsi[{:d}] at {:#x}".format(
+            Symbol.format(prog["bpf_func"], missing="NO_SYMBOL", show_address=True, nocolor=True), count, insnsi,
+        ))
+        data = read_memory(insnsi, count * 8, safe=True)
+        if data is None:
             self.err_add_out("Memory read error")
-        else:
-            self.out.extend(lines)
+            return
+        try:
+            capstone = __import__("capstone")
+        except ImportError:
+            capstone = None
+        # CS_ARCH_BPF is supported since capstone v5.x
+        if capstone is None or not hasattr(capstone, "CS_ARCH_BPF"):
+            self.out.extend(hexdump(data, 0x10, show_symbol=False, base=insnsi, unit=1).splitlines())
+            return
+        insns = Disasm.capstone_disassemble(insnsi, count, code=data.hex(), arch="BPF", mode="BPF_EXTENDED")
+        for insn in insns:
+            self.out.append(insn.colored_text(8))
         return
 
     def dump_bpf_progs(self, progs):
@@ -178875,7 +179000,7 @@ class KernelBpfCommand(GenericCommand, BufferingOutput):
             self.out.append(fmt.format(i, prog["id"], prog["address"], name, t1, t2, tag, aux, bpf_func, jited_len, orig_prog))
 
             if self.args.verbose:
-                self.dump_bpf_progs_func(orig_prog, bpf_func, jited_len)
+                self.dump_bpf_progs_func(prog)
                 self.out.append(titlify(""))
         return
 
@@ -179138,7 +179263,7 @@ class KernelIpcsCommand(GenericCommand, BufferingOutput):
         self.meta = []
         try:
             task_command = Kernel.task()
-            task_ready = task_command.initialize(namespaces=True)
+            task_ready = task_command.initialize(namespaces=True, threads=True)
             self.meta.extend(Kernel.export_meta(self, task_command.meta))
             if not task_ready:
                 task_command = None
@@ -179148,6 +179273,9 @@ class KernelIpcsCommand(GenericCommand, BufferingOutput):
         task_addrs = []
         if task_command is not None and offset_nsproxy is not None:
             task_addrs = KernelTask.get_task_list(task_command.init_task, task_command.offset_tasks)
+            # a thread may unshare(CLONE_NEWIPC) alone, and the nsproxy of an exited leader is NULL
+            if task_command.lwp_available():
+                task_addrs = task_command.add_lwp_task(task_addrs)
         else:
             offset_nsproxy = None
         result = self.kipcs.get_all_ipc_ns(task_addrs, offset_nsproxy)
@@ -179212,37 +179340,47 @@ class KernelDeviceIOCommand(GenericCommand, BufferingOutput):
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("-hh", "--help-simple", action="store_true", help="show help without ASCII diagram.")
     parser.add_argument("--meta", action="store_true", help="display resource layout information.")
-    parser.add_argument("--resource", type=lambda value: int(value, 0), help="walk a resource tree at ADDRESS.")
+    parser.add_argument("--resource", type=AddressUtil.parse_address, metavar="ADDRESS",
+                        help="walk a resource tree at ADDRESS.")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     parser.add_argument("-q", "--quiet", action="store_true", help="show result only.")
     _syntax_ = parser.format_help()
 
+    _example_ = "\n".join([
+        "{0:s} -q",
+        "{0:s} --resource 0xffff888003c1e800",
+    ]).format(_cmdline_)
+
     _note_ = "\n".join([
         "Simplified ioport structure:",
         "",
-        "+-ioport_resource-+       +-------->+-resource--------+",
-        "| start           |       |         | start           |",
-        "| end             |       |         | end             |",
-        "| name            |       |         | name            |",
-        "| flags           |       |         | flags           |",
-        "| desc            |       |         | desc            |",
-        "| parent          |-------+         | parent          |",
-        "| sibling         |--> resource     | sibling         |",
-        "| child           |--> resource     | child           |",
-        "+-----------------+                 +-----------------+",
+        "         +---------------------------------------+---------------------------+",
+        "         v                                       |                           |",
+        "+-ioport_resource-+     +-->+-resource--------+  |  +-->+-resource--------+  |",
+        "| start           |     |   | start           |  |  |   | start           |  |",
+        "| end             |     |   | end             |  |  |   | end             |  |",
+        "| name            |     |   | name            |  |  |   | name            |  |",
+        "| flags           |     |   | flags           |  |  |   | flags           |  |",
+        "| desc (v4.5~)    |     |   | desc (v4.5~)    |  |  |   | desc (v4.5~)    |  |",
+        "| parent (NULL)   |     |   | parent          |--+  |   | parent          |--+",
+        "| sibling (NULL)  |     |   | sibling         |-----+   | sibling         |--> ...",
+        "| child           |-----+   | child           |--> ...  | child           |--> ...",
+        "+-----------------+         +-----------------+         +-----------------+",
         "",
         "Simplified iomem structure:",
         "",
-        "+-iomem_resource--+       +-------->+-resource--------+",
-        "| start           |       |         | start           |",
-        "| end             |       |         | end             |",
-        "| name            |       |         | name            |",
-        "| flags           |       |         | flags           |",
-        "| desc            |       |         | desc            |",
-        "| parent          |-------+         | parent          |",
-        "| sibling         |--> resource     | sibling         |",
-        "| child           |--> resource     | child           |",
-        "+-----------------+                 +-----------------+",
+        "         +---------------------------------------+---------------------------+",
+        "         v                                       |                           |",
+        "+-iomem_resource--+     +-->+-resource--------+  |  +-->+-resource--------+  |",
+        "| start           |     |   | start           |  |  |   | start           |  |",
+        "| end             |     |   | end             |  |  |   | end             |  |",
+        "| name            |     |   | name            |  |  |   | name            |  |",
+        "| flags           |     |   | flags           |  |  |   | flags           |  |",
+        "| desc (v4.5~)    |     |   | desc (v4.5~)    |  |  |   | desc (v4.5~)    |  |",
+        "| parent (NULL)   |     |   | parent          |--+  |   | parent          |--+",
+        "| sibling (NULL)  |     |   | sibling         |-----+   | sibling         |--> ...",
+        "| child           |-----+   | child           |--> ...  | child           |--> ...",
+        "+-----------------+         +-----------------+         +-----------------+",
     ])
 
     def get_resources(self, addr, expected_name=None, expected_flag=None):
@@ -179282,7 +179420,6 @@ class KernelDeviceIOCommand(GenericCommand, BufferingOutput):
             if self.layout is None:
                 err("Could not recognize struct resource at {:#x}".format(root))
                 continue
-            info("{:s}: {:#x}".format(title, root))
             if args.meta:
                 self.out.append("{:s}: {:#x}".format(title, root))
                 self.out.append("struct resource: source={:s}, size={:#x}, resource_size_t={:d}".format(
@@ -179299,6 +179436,7 @@ class KernelDeviceIOCommand(GenericCommand, BufferingOutput):
                 self.out.extend("Incomplete: {:s}".format(reason) for reason in self.incomplete)
                 continue
 
+            self.quiet_info("{:s}: {:#x}".format(title, root))
             name_width = max((len(res[3]) for res in resources), default=4)
             if title == "I/O-port":
                 fmt = "{:18s} {:17s} {:{:d}s} {:s}"
@@ -179798,7 +179936,7 @@ class KernelIrq:
             #endif
             } irq_common_data;
             struct irq_data {
-                u32 mask;                        // v4.3~
+                u32 mask;                        // v3.11~
                 unsigned int irq;
                 unsigned long hwirq;             // v3.1~
                 struct irq_common_data *common;  // v4.2~
@@ -180053,11 +180191,10 @@ class KernelIrqCommand(GenericCommand, BufferingOutput):
 
         if self.args.verbose:
             irqs = range(max(entries) + 1)
-        elif layout["kind"] == "array":
-            # every descriptor of the static array exists, so list only the requested ones
-            irqs = sorted(irq for irq, e in entries.items() if e["actions"])
         else:
-            irqs = sorted(entries)
+            # list only the requested ones as /proc/interrupts does, whether the container is a tree or
+            # the static array (where every descriptor exists)
+            irqs = sorted(irq for irq, e in entries.items() if e["actions"])
 
         for irq in irqs:
             entry = entries.get(irq)
@@ -180212,19 +180349,21 @@ class KernelNetDevice:
             if not nodes:
                 continue
             for candidate_distance in dict.fromkeys(name_distances):
+                # dev_valid_name() rejects only "/", ":" and the spaces, so a name may have non-ASCII bytes,
+                # each of which is checked as a char here
                 try:
-                    names = [read_cstring_from_memory(node - candidate_distance, 0x10) for node in nodes]
+                    names = [read_cstring_from_memory(node - candidate_distance, 0x10, raw=True) for node in nodes]
                 except gdb.MemoryError:
                     continue
                 if any(
                     not name
                     or len(name) >= 0x10
-                    or name in (".", "..")
-                    or any(c.isspace() or c in "/:" for c in name)
+                    or name in (b".", b"..")
+                    or any(c.isspace() or c in "/:" for c in String.bytes2str(name))
                     for name in names
                 ):
                     continue
-                if "lo" not in names:
+                if b"lo" not in names:
                     continue
 
                 self.offset_dev_base_head = candidate_offset
@@ -180265,7 +180404,7 @@ class KernelNetDevice:
             offsets = self.infer_offsets(entries)
         devices = []
         for name_addr in entries:
-            name = read_cstring_from_memory(name_addr, 0x10, safe=True)
+            name = read_cstring_from_memory(name_addr, 0x10, safe=True, allow_non_ascii=True)
             if self.offset_name is not None:
                 netdev = name_addr - self.offset_name
                 device = GefUtil.typed_struct(netdev, "struct net_device")
@@ -180307,7 +180446,7 @@ class KernelNetDevice:
         ptrsize = current_arch.ptrsize
         lo = None
         for entry in entries:
-            if read_cstring_from_memory(entry, 0x10) == "lo":
+            if read_cstring_from_memory(entry, 0x10, allow_non_ascii=True) == "lo":
                 lo = entry
                 break
         if lo is None or len(entries) < 2:
@@ -181144,7 +181283,7 @@ class VmallocDumpCommand(GenericCommand, BufferingOutput):
 
 @register_command
 class KtypesCommand(GenericCommand, BufferingOutput):
-    """Display kernel type information from /sys/kernel/btf/vmlinux."""
+    """Display kernel type information from scanning kernel memory."""
 
     _cmdline_ = "ktypes"
     _category_ = "06-e. Qemu-system/KGDB Cooperation - Linux Symbol/Type"
@@ -181155,7 +181294,7 @@ class KtypesCommand(GenericCommand, BufferingOutput):
     _syntax_ = parser.format_help()
 
     _note_ = "\n".join([
-        "This command requires CONFIG_DEBUG_INFO_BTF=y.",
+        "This command requires CONFIG_DEBUG_INFO_BTF=y and v5.4 or later, which loads .BTF into the memory.",
         "CONFIG_KALLSYMS_ALL=y is not required.",
     ])
 
@@ -181175,6 +181314,7 @@ class KtypesCommand(GenericCommand, BufferingOutput):
     def build_header_file(self):
         addr_size = Kernel.get_btf_addr()
         if addr_size is None:
+            # v5.2~v5.3 have .BTF only in the vmlinux file (SHF_ALLOC and __start_BTF are since v5.4)
             warn("Could not find a valid BTF range; this kernel may be CONFIG_DEBUG_INFO_BTF=n")
             return None
 
@@ -181235,7 +181375,7 @@ class KtypesCommand(GenericCommand, BufferingOutput):
 
 @register_command
 class KtypesLoadCommand(KtypesCommand):
-    """Load kernel type information from /sys/kernel/btf/vmlinux."""
+    """Load kernel type information from scanning kernel memory."""
 
     _cmdline_ = "ktypes-load"
     _category_ = "06-e. Qemu-system/KGDB Cooperation - Linux Symbol/Type"
@@ -181345,7 +181485,17 @@ class KtypesLoadCommand(KtypesCommand):
             return
 
         info(obj_path)
-        gdb.execute("file {:s}".format(GefUtil.quote_gdb_argument(obj_path)), to_string=True)
+        # `file` replaces the main symbol file (e.g., vmlinux whose debug info is stripped), so the types are added to it
+        main_path = gdb.current_progspace().filename
+        if main_path is None or os.path.basename(main_path).startswith("ktypes-"):
+            gdb.execute("file {:s}".format(GefUtil.quote_gdb_argument(obj_path)), to_string=True)
+        else:
+            # gdb looks up the objfiles in order, so the types of the previous one win
+            for objfile in gdb.objfiles():
+                if not os.path.basename(objfile.filename or "").startswith("ktypes-"):
+                    continue
+                gdb.execute("remove-symbol-file {:s}".format(GefUtil.quote_gdb_argument(objfile.filename)), to_string=True)
+            gdb.execute("add-symbol-file {:s}".format(GefUtil.quote_gdb_argument(obj_path)), to_string=True)
         info("Kernel types are loaded successfully")
         return
 
