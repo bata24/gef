@@ -14732,10 +14732,22 @@ class QemuMonitor:
         return objects
 
     @staticmethod
+    def gva2gpa(address):
+        """Translate a virtual address by the page table of the CPU of the selected thread, or return None."""
+        try:
+            res = PageTable.execute_monitor("gva2gpa {:#x}".format(address))
+        except gdb.error:
+            return None
+        match = re.search(r"gpa: (0x[0-9a-fA-F]+|0)\b", res)
+        if match:
+            return int(match.group(1), 16)
+        return None
+
+    @staticmethod
     @Cache.cache_until_next(per_cpu=True, per_inferior=True)
     def get_x86_segments():
         try:
-            res = gdb.execute("monitor info registers", to_string=True)
+            res = PageTable.execute_monitor("info registers")
         except gdb.error:
             return {}
         segments = {}
@@ -14930,13 +14942,43 @@ class SystemManagementMemory:
 
         candidates = []
         rank = {"tseg": 4, "smram": 4, "hseg": 3, "abseg": 3}
-        for base, end, _, region_name in QemuMonitor.get_mtree_regions():
+        regions = QemuMonitor.get_mtree_regions()
+        for base, end, _, region_name in regions:
             label = region_name.split(" ")[0]
             words = re.split(r"[^a-z0-9]+", label.lower())
             kind = next((name for name in rank if name in words), None)
             if kind is None or end <= base:
                 continue
             candidates.append((rank[kind], end - base, base, label))
+
+        if not candidates and regions:
+            # The flat view names an alias by its target (e.g., `pc.ram @00000000000a0000`), so the ABSEG of SeaBIOS
+            # is found only as an enabled window (e.g., `alias smram-low @pc.ram`) of the `smram` container,
+            # which is under `memory-region: smram` with TCG, or under `mem-container-smram` with KVM.
+            try:
+                res = gdb.execute("monitor info mtree", to_string=True)
+            except gdb.error:
+                res = ""
+            windows = []
+            container_indent = None
+            for line in res.splitlines():
+                match = re.match(r"^( *)([0-9a-f]+)-([0-9a-f]+) \([^)]*\): (.*?)\s*$", line)
+                if match is None:
+                    container_indent = None
+                    continue
+                indent, start, end, name = len(match.group(1)), match.group(2), match.group(3), match.group(4)
+                if name == "smram":
+                    container_indent = indent
+                    continue
+                if container_indent is None or indent <= container_indent:
+                    container_indent = None
+                    continue
+                alias = re.match(r"alias (\S+) @", name)
+                if alias and "[disabled]" not in name:
+                    windows.append((int(start, 16), int(end, 16) + 1, alias.group(1))) # the end is inclusive
+            if windows:
+                base, end, label = min(windows) # prefer the low window to its alias at HSEG
+                candidates.append((rank["smram"], end - base, base, label))
 
         if candidates:
             _, size, base, label = max(candidates)
@@ -14952,7 +14994,7 @@ class SystemManagementMemory:
         if not is_qemu_system() or not is_x86():
             return None, None
         try:
-            output = gdb.execute("monitor info registers", to_string=True)
+            output = PageTable.execute_monitor("info registers")
         except gdb.error:
             return None, None
 
@@ -14991,7 +15033,8 @@ class SystemManagementMemory:
                     linear = pc
                 else:
                     linear = (cs[1] + pc) & 0xffff_ffff
-                pc_phys = AddrMap.v2p(linear)
+                # Do not fall back to a pagewalk, since its PageTable.read_memory calls is_in_smm(), which calls this
+                pc_phys = QemuMonitor.gva2gpa(linear)
         if smram is not None and pc_phys is not None:
             base, size, _ = smram
             pc_in_smram = base <= pc_phys < base + size
@@ -15031,14 +15074,14 @@ class SystemManagementMemory:
         if qemu_pid is None:
             return None
 
-        # TSEG overlays pc.ram with tseg-blackhole. Resolve pc.ram at address zero,
-        # then apply the guest-physical offset ourselves.
+        # TSEG overlays the RAM with tseg-blackhole. Resolve the RAM just below SMRAM,
+        # then apply the guest-physical offset ourselves (each NUMA node of memdev has its own backing).
         try:
-            output = gdb.execute("monitor gpa2hva 0", to_string=True)
+            output = gdb.execute("monitor gpa2hva {:#x}".format(smram_base - 0x1000), to_string=True)
             match = re.search(r"is\s+(0x[0-9a-f]+)", output, re.IGNORECASE)
             if not match:
                 return None
-            host_address = int(match.group(1), 16) + base
+            host_address = int(match.group(1), 16) + 0x1000 + base - smram_base
             with open("/proc/{:d}/mem".format(qemu_pid), "rb") as file:
                 file.seek(host_address)
                 data = file.read(size)
@@ -15061,9 +15104,7 @@ class SystemManagementMemory:
                 current = base + offset
                 chunk_size = min(0x1000 - (current & 0xfff), size - offset)
                 try:
-                    output = gdb.execute("monitor gva2gpa {:#x}".format(current), to_string=True)
-                    match = re.search(r"gpa:\s*(0x[0-9a-f]+)", output, re.IGNORECASE)
-                    if match and int(match.group(1), 16) == current:
+                    if QemuMonitor.gva2gpa(current) == current:
                         chunk = read_memory(current, chunk_size)
                         if len(chunk) == chunk_size:
                             chunks.append((offset, chunk))
@@ -15075,18 +15116,21 @@ class SystemManagementMemory:
     @staticmethod
     def read_smram(base, size, in_smm=False, return_stats=False):
         """Read SMRAM through the current CPU's SMM address space when possible."""
-        stats = {"smm_chunks": 0, "fallback_chunks": 0, "read_bytes": 0, "unreadable_ranges": []}
+        stats = {"smm_chunks": 0, "fallback_chunks": 0, "read_bytes": 0, "unreadable_ranges": [], "masked": False}
         if size == 0:
             if return_stats:
                 return (b"", stats)
             return b""
         result = SystemManagementMemory.read_smram_backing(base, size)
 
+        physmem_fallback = False
         if result is None:
             try:
                 result = read_physmem(base, size)
             except Exception:
                 result = None
+            # the system address space returns the overlay (e.g., 0xff of tseg-blackhole) instead of SMRAM
+            physmem_fallback = result is not None
 
         if result is not None:
             fallback_size = min(len(result), size)
@@ -15114,6 +15158,7 @@ class SystemManagementMemory:
             total_chunks = align((base & 0xfff) + fallback_size, 0x1000) // 0x1000
             stats["fallback_chunks"] = total_chunks - sum(offset < fallback_size for offset, chunk in chunks)
         stats["read_bytes"] = size - sum(end - start for start, end in stats["unreadable_ranges"])
+        stats["masked"] = physmem_fallback and (not in_smm or stats["fallback_chunks"] > 0)
         if stats["unreadable_ranges"]:
             result = None
         else:
@@ -15876,7 +15921,7 @@ def get_register(regname, use_mbed_exec=False, use_monitor=False, full_width=Fal
     if use_monitor and is_qemu_system() and is_x86():
         regname = regname.lstrip("$").upper()
         try:
-            res = gdb.execute("monitor info registers", to_string=True)
+            res = PageTable.execute_monitor("info registers")
         except gdb.error:
             res = ""
         r = re.search(r"{:s}=(\S+)".format(regname), res)
@@ -77452,11 +77497,20 @@ class KernelConstsX86(KernelConstsBase):
         return None
 
     @property
+    def CONFIG_MEMCG(self):
+        # page_cgroup_init exists with SPARSEMEM until page_ext replaces it in v3.19 (CGROUP_MEM_RES_CTLR before v3.6)
+        if self.kversion < "3.19":
+            addr = Ksym.get_addr("page_cgroup_init")
+            return bool(addr)
+        return None
+
+    @property
     def sizeof_mem_section(self):
         if not self.CONFIG_SPARSEMEM:
             return None
 
-        if self.CONFIG_PAGE_EXTENSION:
+        # page_ext (v3.19~) or page_cgroup with pad (~v3.18) follows pageblock_flags
+        if self.CONFIG_PAGE_EXTENSION or self.CONFIG_MEMCG:
             return current_arch.ptrsize * 4
         return current_arch.ptrsize * 2
 
@@ -78011,6 +78065,9 @@ class KernelConstsX64(KernelConstsBase):
         if "3.0" <= self.kversion < "3.16":
             vsyscall_end = (-2 << 20)
             return AddressUtil.normalize_address(vsyscall_end)
+        elif "3.16" <= self.kversion:
+            # a page at VSYSCALL_ADDR
+            return self.VSYSCALL_ADDR + self.PAGE_SIZE
         return None
 
     @property
@@ -78445,11 +78502,20 @@ class KernelConstsArm32(KernelConstsBase):
         return None
 
     @property
+    def CONFIG_MEMCG(self):
+        # page_cgroup_init exists with SPARSEMEM until page_ext replaces it in v3.19 (CGROUP_MEM_RES_CTLR before v3.6)
+        if self.kversion < "3.19":
+            addr = Ksym.get_addr("page_cgroup_init")
+            return bool(addr)
+        return None
+
+    @property
     def sizeof_mem_section(self):
         if not self.CONFIG_SPARSEMEM:
             return None
 
-        if self.CONFIG_PAGE_EXTENSION:
+        # page_ext (v3.19~) or page_cgroup with pad (~v3.18) follows pageblock_flags
+        if self.CONFIG_PAGE_EXTENSION or self.CONFIG_MEMCG:
             return current_arch.ptrsize * 4
         return current_arch.ptrsize * 2
 
@@ -82623,8 +82689,11 @@ class KernelAddressHeuristicFinder:
                     return read_int_from_memory(vmemmap_base)
 
             # plan 3 (from the slab pages of kmalloc caches)
+            # page = vmemmap_base + pfn * sizeof(struct page), and vmemmap_base is aligned to PUD (1GiB)
+            pairs = set()
+            first_valid = None
             for pages in Kernel.get_kmalloc_pages():
-                valid = [page for page, _ in pages if is_valid_addr(page)]
+                valid = [(page, virt) for page, virt in pages if is_valid_addr(page)]
                 if not valid:
                     continue
                 # CONFIG_SLAB_VIRTUAL lists `struct slab` in the slab-meta area, whose `backing_folio` is in vmemmap
@@ -82633,13 +82702,37 @@ class KernelAddressHeuristicFinder:
                     if not kslabv.initialize():
                         return None
                     folios = []
-                    for slab in valid:
+                    for slab, virt in valid:
                         folio, _ = kslabv.slab_to_page(slab)
                         if is_valid_addr(folio):
-                            folios.append(folio)
+                            folios.append((folio, virt))
                     valid = folios
-                if valid:
-                    return min(valid) & 0xffff_ffff_c000_0000 # ~((1 << PUD_SHIFT) - 1)
+                if valid and first_valid is None:
+                    first_valid = valid
+                for page, virt in valid:
+                    if virt is None:
+                        continue
+                    phys = AddrMap.v2p(virt)
+                    if phys is not None:
+                        pairs.add((page, phys >> 12))
+                if len(pairs) >= 32:
+                    break
+            bases = {}
+            for (page1, pfn1), (page2, pfn2) in itertools.combinations(pairs, 2):
+                if pfn1 == pfn2:
+                    continue
+                size, remainder = divmod(page2 - page1, pfn2 - pfn1)
+                if remainder or not 24 <= size <= 256 or size % current_arch.ptrsize:
+                    continue
+                base = page1 - pfn1 * size
+                if base & 0x3fff_ffff:
+                    continue
+                bases[base] = bases.get(base, 0) + 1
+            if bases:
+                return max(bases, key=bases.get)
+            # without two pages of different pfns, assume that a page is in the first 1GiB (pfn < 64GiB / sizeof)
+            if first_valid:
+                return min(page for page, _ in first_valid) & 0xffff_ffff_c000_0000 # ~((1 << PUD_SHIFT) - 1)
         return None
 
     @staticmethod
@@ -82831,7 +82924,11 @@ class KernelAddressHeuristicFinder:
         else:
             section_sizes = [16, 32]
         if not sizeof_section and configs:
+            # page_ext (v3.19~) or page_cgroup of memcg with pad (~v3.18, CGROUP_MEM_RES_CTLR before v3.6) adds 2 words
+            page_cgroup = "y" in (configs.get("CONFIG_MEMCG"), configs.get("CONFIG_CGROUP_MEM_RES_CTLR"))
             if configs.get("CONFIG_PAGE_EXTENSION") == "y":
+                section_size = 32
+            elif consts.kversion < "3.19" and page_cgroup:
                 section_size = 32
             else:
                 section_size = 16
@@ -175464,7 +175561,7 @@ class KobjCommand(GenericCommand):
                 ("CPU_ENTRY_AREA_BASE", "CPU_ENTRY_AREA_END", "cpu_entry_area"),
                 ("VSYSCALL_ADDR", "VSYSCALL_END", "vsyscall"),
                 ("LDT_BASE_ADDR", "LDT_END_ADDR", "ldt"),
-                ("EFI_VA_START", "EFI_VA_END", "efi"),
+                ("EFI_VA_END", "EFI_VA_START", "efi"), # EFI_VA_START is above EFI_VA_END
             ):
                 add(getattr(consts, start_attr, None), getattr(consts, end_attr, None), label, "other")
         except Exception:
@@ -207232,9 +207329,13 @@ class OpteeBgetDumpCommand(GenericCommand, BufferingOutput):
 
             addr = vstart + self.ptrsize * i
 
-            flink_blink = self.read_word(data[i + 2] + self.ptrsize * 3)
-            blink_flink = self.read_word(data[i + 3] + self.ptrsize * 2)
-            if flink_blink != addr or blink_flink != addr:
+            try:
+                flink_blink = self.read_word(data[i + 2] + self.ptrsize * 3)
+                blink_flink = self.read_word(data[i + 3] + self.ptrsize * 2)
+            except gdb.MemoryError:
+                continue
+            # an overflow into the head of a freed chunk breaks one direction, so either is enough
+            if flink_blink != addr and blink_flink != addr:
                 continue
 
             link_list_count = 1
@@ -207253,17 +207354,61 @@ class OpteeBgetDumpCommand(GenericCommand, BufferingOutput):
                     flink_cur = self.read_word(flink_cur + self.ptrsize * 2)
                     blink_cur = self.read_word(blink_cur + self.ptrsize * 3)
                 except gdb.MemoryError:
-                    link_list_count = -1
-                    break
+                    break # a corrupted list keeps the count until there
                 link_list_count += 1
 
             candidate.append((link_list_count, addr))
+
+        # the ctx for TA_NO_SHARE_DATA_SIZE (3.21~) is allocated from the main heap, and a mempool
+        # (e.g., the MPI pool of libutee) places its ctx at the end of its own pool, so drop them
+        pool_ranges = []
+        for _, addr in candidate:
+            _, _, pool_list = self.get_pool(addr)
+            for pool in pool_list:
+                pool_ranges.append((pool.buf, pool.buf + pool.len))
+        candidate_outside_pool = []
+        for link_list_count, addr in candidate:
+            if any(start <= addr <= end for start, end in pool_ranges):
+                continue
+            candidate_outside_pool.append((link_list_count, addr))
+        if candidate_outside_pool:
+            candidate = candidate_outside_pool
 
         if len(candidate) == 0:
             return None
         return sorted(candidate, reverse=True)[0][1] # maybe the longest flink is malloc_ctx
 
-    def parse_flink(self, head):
+    def get_pool(self, malloc_ctx_addr):
+        """Return (pool, pool_len, pool_list) of malloc_ctx, or (None, None, [])."""
+        # pool follows freelist (4 words), and BufStats adds totalloc, numget, numrel (and uint64_t free2_sum on 4.x)
+        if self.ptrsize == 8:
+            pool_indexes = (4, 7, 8)
+        else:
+            pool_indexes = (4, 7, 10) # free2_sum is aligned to 8 bytes
+        for index in pool_indexes:
+            try:
+                pool = self.read_word(malloc_ctx_addr + self.ptrsize * index)
+                pool_len = self.read_word(malloc_ctx_addr + self.ptrsize * (index + 1))
+            except gdb.MemoryError:
+                return None, None, []
+            if self.ptrsize == 8:
+                pool &= (1 << 56) - 1 # CFG_MEMTAG tags the pointer returned by realloc
+            if pool_len == 0 or not self.is_readable_virt_memory(pool):
+                continue
+            if not self.is_readable_virt_memory(pool + self.ptrsize * (pool_len * 2 - 1)):
+                continue
+            pool_list = []
+            try:
+                for i in range(pool_len):
+                    buf = self.read_word(pool + (i * 2) * self.ptrsize)
+                    size = self.read_word(pool + (i * 2 + 1) * self.ptrsize)
+                    pool_list.append(GefUtil.dict_to_namedtuple("Pool", {"buf": buf, "len": size}))
+            except gdb.MemoryError:
+                continue
+            return pool, pool_len, pool_list
+        return None, None, []
+
+    def parse_flink(self, head, malloc_ctx_addr):
         current = head
         flinks = []
         seen = {current}
@@ -207279,7 +207424,11 @@ class OpteeBgetDumpCommand(GenericCommand, BufferingOutput):
             except gdb.MemoryError:
                 flinks.append("memory corrupted")
                 break
-            if any(value % (2 * self.ptrsize) for value in (flink, blink, bsize, next_prevfree, next_bsize)):
+            values = [bsize, next_prevfree, next_bsize]
+            for link in (flink, blink):
+                if link != malloc_ctx_addr: # the first and last chunks link to malloc_ctx, aligned only to a word
+                    values.append(link)
+            if any(value % (2 * self.ptrsize) for value in values):
                 flinks.append("unaligned corrupted")
                 break
             chunk = {
@@ -207295,7 +207444,7 @@ class OpteeBgetDumpCommand(GenericCommand, BufferingOutput):
             current = flink
         return flinks
 
-    def parse_blink(self, head):
+    def parse_blink(self, head, malloc_ctx_addr):
         current = head
         blinks = []
         seen = {current}
@@ -207311,7 +207460,11 @@ class OpteeBgetDumpCommand(GenericCommand, BufferingOutput):
             except gdb.MemoryError:
                 blinks.append("memory corrupted")
                 break
-            if any(value % (2 * self.ptrsize) for value in (flink, blink, bsize, next_prevfree, next_bsize)):
+            values = [bsize, next_prevfree, next_bsize]
+            for link in (flink, blink):
+                if link != malloc_ctx_addr: # the first and last chunks link to malloc_ctx, aligned only to a word
+                    values.append(link)
+            if any(value % (2 * self.ptrsize) for value in values):
                 blinks.append("unaligned corrupted")
                 break
             chunk = {
@@ -207331,37 +207484,29 @@ class OpteeBgetDumpCommand(GenericCommand, BufferingOutput):
         malloc_ctx = {}
         malloc_ctx["addr"] = current = malloc_ctx_addr
 
-        malloc_ctx["prevfree"] = self.read_word(current)
-        current += self.ptrsize
-        malloc_ctx["bsize"] = self.read_word(current)
-        current += self.ptrsize
-        malloc_ctx["flink"] = self.read_word(current)
-        malloc_ctx["flink_list"] = self.parse_flink(malloc_ctx["flink"])
-        current += self.ptrsize
-        malloc_ctx["blink"] = self.read_word(current)
-        malloc_ctx["blink_list"] = self.parse_blink(malloc_ctx["blink"])
-        current += self.ptrsize
-
-        # search for pool
-        for _ in range(14):
-            pool_candidate = self.read_word(current)
+        try:
+            malloc_ctx["prevfree"] = self.read_word(current)
             current += self.ptrsize
-            if self.is_readable_virt_memory(pool_candidate):
-                malloc_ctx["pool"] = pool_candidate
-                break
-        else:
-            err("Could not find malloc_ctx->pool")
+            malloc_ctx["bsize"] = self.read_word(current)
+            current += self.ptrsize
+            malloc_ctx["flink"] = self.read_word(current)
+            current += self.ptrsize
+            malloc_ctx["blink"] = self.read_word(current)
+            current += self.ptrsize
+        except gdb.MemoryError:
+            err("Failed to read malloc_ctx at {:#x}".format(malloc_ctx_addr))
             return None
+        malloc_ctx["flink_list"] = self.parse_flink(malloc_ctx["flink"], malloc_ctx_addr)
+        malloc_ctx["blink_list"] = self.parse_blink(malloc_ctx["blink"], malloc_ctx_addr)
 
-        malloc_ctx["pool_len"] = self.read_word(current)
-        current += self.ptrsize
-
-        malloc_ctx["pool_list"] = []
-        for i in range(malloc_ctx["pool_len"]):
-            buf = self.read_word(malloc_ctx["pool"] + (i * 2) * self.ptrsize)
-            size = self.read_word(malloc_ctx["pool"] + (i * 2 + 1) * self.ptrsize)
-            pool = {"buf": buf, "len": size}
-            malloc_ctx["pool_list"].append(GefUtil.dict_to_namedtuple("Pool", pool))
+        malloc_ctx["pool"], malloc_ctx["pool_len"], malloc_ctx["pool_list"] = self.get_pool(malloc_ctx_addr)
+        if malloc_ctx["pool"] is None:
+            if malloc_ctx["flink"] == malloc_ctx_addr and malloc_ctx["blink"] == malloc_ctx_addr:
+                # malloc_add_pool is called by init_instance after the TA entry point
+                err("malloc_ctx has no pool yet (the TA heap is not initialized)")
+            else:
+                err("Could not find malloc_ctx->pool")
+            return None
 
         return GefUtil.dict_to_namedtuple("MallocCtx", malloc_ctx)
 
@@ -207495,7 +207640,10 @@ class OpteeBgetDumpCommand(GenericCommand, BufferingOutput):
             if is_arm32() and cpsr & 0x1f == 0x10:
                 user_bits = 32
             elif is_arm64():
-                if cpsr & 0x1f == 0x10:
+                # QEMU's gdbstub sends PSTATE without nRW and keeps the mode of EL1 while in AArch32,
+                # but the monitor shows the mode of AArch32 (e.g., "PSR=600f0010 -ZC- A S usr32")
+                aarch32_user = re.search(r"(?m)^PSR=[0-9a-f]+ .* usr32\b", PageTable.execute_monitor("info registers"))
+                if cpsr & 0x1f == 0x10 or aarch32_user:
                     user_bits = 32
                 elif cpsr & 0x1f == 0:
                     user_bits = 64
@@ -207530,7 +207678,7 @@ class OpteeBgetDumpCommand(GenericCommand, BufferingOutput):
             ))
             malloc_ctx_addr = self.get_malloc_ctx(ta_rw_address_map)
             if malloc_ctx_addr is None:
-                err("Could not find malloc_ctx")
+                err("Could not find malloc_ctx; specify the offset with -m")
                 return
         else:
             self.verbose_info("The offset of malloc_ctx: {:#x}".format(args.malloc_ctx))
@@ -207540,7 +207688,6 @@ class OpteeBgetDumpCommand(GenericCommand, BufferingOutput):
 
         malloc_ctx = self.parse_malloc_ctx(malloc_ctx_addr)
         if malloc_ctx is None:
-            err("Failed to parse")
             return
 
         self.dump_malloc_ctx(malloc_ctx)
@@ -207613,6 +207760,11 @@ class CpuidCommand(GenericCommand, BufferingOutput):
             else:
                 return msg
 
+        # the bases of the hypervisors are searched in 0x100 steps, and their leaves depend on the signature
+        hv_leaf = None
+        if (id & 0xffff_0000) == 0x4000_0000:
+            hv_leaf = id & 0xff
+
         if id == 0:
             vid = String.bytes2str(p32(ebx) + p32(edx) + p32(ecx))
             o("eax: Maximum Input Value for Basic CPUID Information")
@@ -207659,7 +207811,7 @@ class CpuidCommand(GenericCommand, BufferingOutput):
             o(c(edx, 23, 1,           "EDX    23: MMX (Intel MMX technology)"))
             o(c(edx, 24, 1,           "EDX    24: FXSR (FXSAVE and FXRSTOR instructions)"))
             o(c(edx, 25, 1,           "EDX    25: SSE (Streaming SIMD Extension)"))
-            o(c(edx, 26, 1,           "EDX    26: SSE2 (STreaming SIMD Extension 2)"))
+            o(c(edx, 26, 1,           "EDX    26: SSE2 (Streaming SIMD Extension 2)"))
             o(c(edx, 27, 1,           "EDX    27: SS (Self Snoop)"))
             o(c(edx, 28, 1,           "EDX    28: HTT (Max APIC IDs reserved field is Valid)"))
             o(c(edx, 29, 1,           "EDX    29: TM (Thermal Monitor)"))
@@ -207692,7 +207844,7 @@ class CpuidCommand(GenericCommand, BufferingOutput):
             o(c(ecx, 24, 1,           "ECX    24: TSC-Deadline"))
             o(c(ecx, 25, 1,           "ECX    25: AESNI (AESNI Instruction)"))
             o(c(ecx, 26, 1,           "ECX    26: XSAVE (XSAVE instruction)"))
-            o(c(ecx, 27, 1,           "ECX    27: OSXSAVE (OSXSAVE instruction)"))
+            o(c(ecx, 27, 1,           "ECX    27: OSXSAVE (OS has Enabled XSAVE (CR4.OSXSAVE))"))
             o(c(ecx, 28, 1,           "ECX    28: AVX (Intel Advanced Vector eXtensions)"))
             o(c(ecx, 29, 1,           "ECX    29: F16C (16-bit Floating-point Conversion instructions)"))
             o(c(ecx, 30, 1,           "ECX    30: RDRAND (RDRAND instruction)"))
@@ -207730,17 +207882,20 @@ class CpuidCommand(GenericCommand, BufferingOutput):
             o(c(eax, 19, 1,           "EAX    19: Hardware feedback MSRs"))
             o(c(eax, 20, 1,           "EAX    20: Ignoring Idle Logical Processor HWP request"))
             o(c(eax, 21, 1,           "EAX    21: Reserved"))
-            o(c(eax, 22, 1,           "EAX    22: Reserved"))
+            o(c(eax, 22, 1,           "EAX    22: HWP control MSR"))
             o(c(eax, 23, 1,           "EAX    23: Enhanced hardware feedback MSRs"))
-            o(c(eax, 24, 0x7f,        "EAX 30-24: Reserved"))
-            o(c(eax, 31, 1,           "EAX    31: IP payloads are LIP"))
-            o(c(ebx,  0, 0xf,         "EBX  3- 0: Number of interrupted thresholds of digital temperature sensor"))
+            o(c(eax, 24, 1,           "EAX    24: Bit 25 of IA32_THERM_INTERRUPT and IA32_THERM_STATUS MSRs"))
+            o(c(eax, 25, 1,           "EAX    25: Bit 3 of IA32_HW_FEEDBACK_CONFIG MSR"))
+            o(c(eax, 26, 0x3f,        "EAX 31-26: Reserved"))
+            o(c(ebx,  0, 0xf,         "EBX  3- 0: Number of interrupt thresholds of digital temperature sensor"))
             o(c(ebx,  4, 0xfff_ffff,  "EBX 31- 4: Reserved"))
             o(c(ecx,  0, 1,           "ECX     0: Hardware Coordination Feedback Capability (APERF and MPERF)"))
             o(c(ecx,  1, 1,           "ECX     1: Reserved"))
             o(c(ecx,  2, 1,           "ECX     2: Reserved"))
             o(c(ecx,  3, 1,           "ECX     3: Performance-energy bias preference"))
-            o(c(ecx,  4, 0xfff_ffff,  "ECX 31- 4: Reserved"))
+            o(c(ecx,  4, 0xf,         "ECX  7- 4: Reserved"))
+            o(c(ecx,  8, 0xff,        "ECX 15- 8: Number of Intel Thread Director classes"))
+            o(c(ecx, 16, 0xffff,      "ECX 31-16: Reserved"))
             o(c(edx,  0, 1,           "EDX     0: Performance feature report"))
             o(c(edx,  1, 1,           "EDX     1: Energy efficiency capacity report"))
             o(c(edx,  2, 0x3f,        "EDX  7- 2: Reserved"))
@@ -207748,8 +207903,8 @@ class CpuidCommand(GenericCommand, BufferingOutput):
             o(c(edx, 12, 0xf,         "EDX 15-12: Reserved"))
             o(c(edx, 16, 0xffff,      "EDX 31-16: Index of rows for the hardware feedback interface structure"))
         elif id == 7 and subid == 0:
-            o("eax: Maximum Input Value for Extended CPUID Information")
-            o("ebx,edx,edx: Extended Feature Information")
+            o("eax: Maximum Input Value for Leaf 7 Sub-leaves")
+            o("ebx,ecx,edx: Extended Feature Information")
             o(c(ebx,  0, 1,           "EBX     0: FSGSBASE (FSGSBASE instructions)"))
             o(c(ebx,  1, 1,           "EBX     1: TSC_ADJUST (IA32_TSC_ADJUST MSR supported)"))
             o(c(ebx,  2, 1,           "EBX     2: SGX (Software Guard Extensions)"))
@@ -207773,7 +207928,7 @@ class CpuidCommand(GenericCommand, BufferingOutput):
             o(c(ebx, 20, 1,           "EBX    20: SMAP (Supervisor Mode Access Prevention)"))
             o(c(ebx, 21, 1,           "EBX    21: AVX512IFMA (AVX512 Integer FMA instructions)"))
             o(c(ebx, 22, 1,           "EBX    22: (Intel) PCOMMIT (Persistent Commit instruction)"))
-            o(c(ebx, 22, 1,           "EBX    22: (AMD) RDPID (RDPID instruction and TSC_AUX MSR iupport)"))
+            o(c(ebx, 22, 1,           "EBX    22: (AMD) RDPID (RDPID instruction and TSC_AUX MSR support)"))
             o(c(ebx, 23, 1,           "EBX    23: CLFLUSHOPT (CLFLUSHOPT instruction)"))
             o(c(ebx, 24, 1,           "EBX    24: CLWB (Cache Line Write-Back instruction)"))
             o(c(ebx, 25, 1,           "EBX    25: PT (Intel Processor Trace)"))
@@ -207803,16 +207958,16 @@ class CpuidCommand(GenericCommand, BufferingOutput):
             o(c(ecx, 17, 0x1f,        "ECX 21-17: MAWAU (MPX Address-Width Adjust for CPL=3)"))
             o(c(ecx, 22, 1,           "ECX    22: RDPID (Read Processor ID)"))
             o(c(ecx, 23, 1,           "ECX    23: KL (Key Locker)"))
-            o(c(ecx, 24, 1,           "ECX    24: Reserved"))
+            o(c(ecx, 24, 1,           "ECX    24: BUS_LOCK_DETECT (OS bus-lock detection)"))
             o(c(ecx, 25, 1,           "ECX    25: CLDEMOTE (Cache Line Demote)"))
             o(c(ecx, 26, 1,           "ECX    26: Reserved"))
             o(c(ecx, 27, 1,           "ECX    27: MOVDIRI (32-bit Direct Stores)"))
-            o(c(ecx, 28, 1,           "ECX    28: MOVDIRI64B (64-bit Direct Stores)"))
+            o(c(ecx, 28, 1,           "ECX    28: MOVDIR64B (64-byte Direct Stores)"))
             o(c(ecx, 29, 1,           "ECX    29: ENQCMD (ENQueue Stores)"))
             o(c(ecx, 30, 1,           "ECX    30: SGX_LC (SGX Launch Configuration)"))
             o(c(ecx, 31, 1,           "ECX    31: PKS (Protection Keys for Supervisor-mode pages)"))
             o(c(edx,  0, 1,           "EDX     0: Reserved"))
-            o(c(edx,  1, 1,           "EDX     1: Reserved"))
+            o(c(edx,  1, 1,           "EDX     1: SGX-KEYS (Attestation Services for Intel SGX)"))
             o(c(edx,  2, 1,           "EDX     2: AVX512_4VNNIW"))
             o(c(edx,  3, 1,           "EDX     3: AVX512_4FMAPS"))
             o(c(edx,  4, 1,           "EDX     4: Fast Short REP MOV"))
@@ -207820,9 +207975,9 @@ class CpuidCommand(GenericCommand, BufferingOutput):
             o(c(edx,  6, 1,           "EDX     6: Reserved"))
             o(c(edx,  7, 1,           "EDX     7: Reserved"))
             o(c(edx,  8, 1,           "EDX     8: AVX512_VP2INTERSECT"))
-            o(c(edx,  9, 1,           "EDX     9: Reserved"))
+            o(c(edx,  9, 1,           "EDX     9: SRBDS_CTRL (SRBDS mitigation MSR)"))
             o(c(edx, 10, 1,           "EDX    10: MD_CLEAR"))
-            o(c(edx, 11, 1,           "EDX    11: Reserved"))
+            o(c(edx, 11, 1,           "EDX    11: RTM_ALWAYS_ABORT (RTM transaction always aborts)"))
             o(c(edx, 12, 1,           "EDX    12: Reserved"))
             o(c(edx, 13, 1,           "EDX    13: TSX force abort MSR"))
             o(c(edx, 14, 1,           "EDX    14: SERIALIZE"))
@@ -207830,7 +207985,7 @@ class CpuidCommand(GenericCommand, BufferingOutput):
             o(c(edx, 16, 1,           "EDX    16: TSX suspend load address tracking"))
             o(c(edx, 17, 1,           "EDX    17: Reserved"))
             o(c(edx, 18, 1,           "EDX    18: PCONFIG"))
-            o(c(edx, 19, 1,           "EDX    19: Reserved"))
+            o(c(edx, 19, 1,           "EDX    19: Arch LBR (Architectural Last Branch Records)"))
             o(c(edx, 20, 1,           "EDX    20: CET_IBT (CET Indirect Branch Tracking)"))
             o(c(edx, 21, 1,           "EDX    21: Reserved"))
             o(c(edx, 22, 1,           "EDX    22: AMX-BF16 (Tile computation on bfloat16)"))
@@ -207844,14 +207999,14 @@ class CpuidCommand(GenericCommand, BufferingOutput):
             o(c(edx, 30, 1,           "EDX    30: IA32_CORE_CAPABILITIES MSR"))
             o(c(edx, 31, 1,           "EDX    31: SSBD (Speculative Store Bypass Disable)"))
         elif id == 7 and subid != 0:
-            o("ebx,edx,edx: Extended Feature Information")
+            o("ebx,ecx,edx: Extended Feature Information")
         elif id == 8:
             o("Reserved")
         elif id == 9:
             o("eax: PLATFORM_DCA_CAP MSR")
             o("ebx,ecx,edx: Reserved")
         elif id == 10:
-            o("DCA parameters")
+            o("Information of architectural performance monitoring")
             o(c(eax,  0, 0xff,        "EAX  7- 0: Revision"))
             o(c(eax,  8, 0xff,        "EAX 15- 8: Number of PeMo counters per logical processor"))
             o(c(eax, 16, 0xff,        "EAX 23-16: Bit width of PeMo counter"))
@@ -207863,8 +208018,14 @@ class CpuidCommand(GenericCommand, BufferingOutput):
             o(c(ebx,  4, 1,           "EBX     4: Last level cache misses event unavailable"))
             o(c(ebx,  5, 1,           "EBX     5: Branch instructions retired event unavailable"))
             o(c(ebx,  6, 1,           "EBX     6: Branch mispredicts retired event unavailable"))
-            o(c(ebx,  7, 0x1ff_ffff,  "EBX 31- 7: Reserved"))
-            o(c(ecx,  0, 0xffff_ffff, "ECX 31- 0: Reserved"))
+            o(c(ebx,  7, 1,           "EBX     7: Topdown slots event unavailable"))
+            o(c(ebx,  8, 1,           "EBX     8: Topdown backend bound event unavailable"))
+            o(c(ebx,  9, 1,           "EBX     9: Topdown bad speculation event unavailable"))
+            o(c(ebx, 10, 1,           "EBX    10: Topdown frontend bound event unavailable"))
+            o(c(ebx, 11, 1,           "EBX    11: Topdown retiring event unavailable"))
+            o(c(ebx, 12, 1,           "EBX    12: LBR inserts event unavailable"))
+            o(c(ebx, 13, 0x7_ffff,    "EBX 31-13: Reserved"))
+            o(c(ecx,  0, 0xffff_ffff, "ECX 31- 0: Supported fixed counters bitmask"))
             o(c(edx,  0, 0x1f,        "EDX  4- 0: Number of fixed function PeMo counters"))
             o(c(edx,  5, 0xff,        "EDX 12- 5: Bit width of fixed function PeMo counter"))
             o(c(edx, 13, 1,           "EDX    13: Reserved"))
@@ -207880,10 +208041,14 @@ class CpuidCommand(GenericCommand, BufferingOutput):
                 m = "main"
             elif subid == 1:
                 m = "sub"
+            elif ecx & 1:
+                m = "IA32_XSS.{:d}".format(subid)
             else:
                 m = "XCR0.{:d}".format(subid)
             o("Information of extended state enumeration ({:s})".format(m))
-        elif id in [15, 16]:
+        elif id == 15:
+            o("Intel Resource Director Technology (Intel RDT) Monitoring Enumeration")
+        elif id == 16:
             o("Intel Resource Director Technology (Intel RDT), Cache, Memory Bandwidth Allocation Enumeration")
         elif id == 18:
             o("Information of Intel SGX")
@@ -207896,7 +208061,9 @@ class CpuidCommand(GenericCommand, BufferingOutput):
             o(c(ebx,  4, 1,           "EBX     4: PTWRITE"))
             o(c(ebx,  5, 1,           "EBX     5: Power Event Trace"))
             o(c(ebx,  6, 1,           "EBX     6: PSB and PMI preservation MSRs"))
-            o(c(ebx,  7, 0x1ff_ffff,  "EBX 31- 7: Reserved"))
+            o(c(ebx,  7, 1,           "EBX     7: Event Trace"))
+            o(c(ebx,  8, 1,           "EBX     8: TNT disable"))
+            o(c(ebx,  9, 0x7f_ffff,   "EBX 31- 9: Reserved"))
             o(c(ecx,  0, 1,           "ECX     0: ToPA output scheme"))
             o(c(ecx,  1, 1,           "ECX     1: ToPA tables hold multiple output entries"))
             o(c(ecx,  2, 1,           "ECX     2: Single-range output scheme"))
@@ -207922,11 +208089,11 @@ class CpuidCommand(GenericCommand, BufferingOutput):
             o("Information of Hybrid Information Enumeration")
         elif id == 31:
             o("Information of V2 Extended Topology Enumeration")
-        elif id == 0x4000_0000:
+        elif hv_leaf == 0x00:
             vid = String.bytes2str(p32(ebx) + p32(ecx) + p32(edx))
             o("eax: Maximum Input Value for Hypervisor Function CPUID Information")
             o("ebx+ecx+edx: Hypervisor Brand String (={!r})".format(vid))
-        elif id == 0x4000_0001:
+        elif hv_leaf == 0x01 and self.hypervisor == b"KVMKVMKVM\0\0\0": # asm/kvm_para.h
             o("Hypervisor")
             o(c(eax,  0, 1,           "EAX     0: Clocksource"))
             o(c(eax,  1, 1,           "EAX     1: NOP IO Delay"))
@@ -207945,14 +208112,14 @@ class CpuidCommand(GenericCommand, BufferingOutput):
             o(c(eax, 14, 1,           "EAX    14: Async PF INT"))
             o(c(eax, 15, 1,           "EAX    15: MSI extended destination ID"))
             o(c(eax, 16, 1,           "EAX    16: Hypercall map GPA range"))
-            o(c(eax, 17, 1,           "EAX    17: Hypercall map GPA range"))
-            o(c(eax, 18, 1,           "EAX    18: Migration control"))
-            o(c(eax, 19, 0x3f,        "EAX 24-19: Reserved"))
-            o(c(eax, 25, 1,           "EAX    25: Clocksource Stable"))
-            o(c(eax, 26, 0x3f,        "EAX 31-26: Reserved"))
+            o(c(eax, 17, 1,           "EAX    17: Migration control"))
+            o(c(eax, 18, 1,           "EAX    18: Reserved"))
+            o(c(eax, 19, 0x1f,        "EAX 23-19: Reserved"))
+            o(c(eax, 24, 1,           "EAX    24: Clocksource Stable"))
+            o(c(eax, 25, 0x7f,        "EAX 31-25: Reserved"))
             o(c(edx,  0, 1,           "EDX     0: vCPUs realtime, never preempted"))
             o(c(edx,  1, 0x7fff_ffff, "EDX 31- 1: Reserved"))
-        elif id == 0x4000_0003:
+        elif hv_leaf == 0x03 and self.hypervisor == b"Microsoft Hv":
             o("Hypervisor")
             o(c(eax,  0, 1,           "EAX     0: VP_RUNTIME"))
             o(c(eax,  1, 1,           "EAX     1: TIME_REF_COUNT"))
@@ -207968,7 +208135,9 @@ class CpuidCommand(GenericCommand, BufferingOutput):
             o(c(eax, 11, 1,           "EAX    11: Timer Frequency MSRs"))
             o(c(eax, 12, 1,           "EAX    12: Debug MSRs"))
             o(c(eax, 13, 1,           "EAX    13: Reenlightenment controls"))
-            o(c(eax, 14, 0x3_ffff,    "EAX 31-14: Reserved"))
+            o(c(eax, 14, 1,           "EAX    14: Reserved"))
+            o(c(eax, 15, 1,           "EAX    15: TSC invariant controls"))
+            o(c(eax, 16, 0xffff,      "EAX 31-16: Reserved"))
             o(c(ebx,  0, 1,           "EBX     0: CreatePartitions"))
             o(c(ebx,  1, 1,           "EBX     1: AccessPartitionId"))
             o(c(ebx,  2, 1,           "EBX     2: AccessMemoryPool"))
@@ -207991,7 +208160,8 @@ class CpuidCommand(GenericCommand, BufferingOutput):
             o(c(ebx, 19, 1,           "EBX    19: Reserved"))
             o(c(ebx, 20, 1,           "EBX    20: EnableExtendedHypercalls"))
             o(c(ebx, 21, 1,           "EBX    21: StartVirtualProcessor"))
-            o(c(ebx, 22, 0x3ff,       "EBX 31-22: Reserved"))
+            o(c(ebx, 22, 1,           "EBX    22: Isolation"))
+            o(c(ebx, 23, 0x1ff,       "EBX 31-23: Reserved"))
             o(c(edx,  0, 1,           "EDX     0: MWAIT instruction support (deprecated)"))
             o(c(edx,  1, 1,           "EDX     1: Guest debugging support"))
             o(c(edx,  2, 1,           "EDX     2: Performance Monitor support"))
@@ -208019,8 +208189,8 @@ class CpuidCommand(GenericCommand, BufferingOutput):
             o(c(edx, 24, 1,           "EDX    24: Reserved"))
             o(c(edx, 25, 1,           "EDX    25: Reserved"))
             o(c(edx, 26, 1,           "EDX    26: Intel Last Branch Record (LBR) feature"))
-            o(c(edx, 27, 1,           "EDX 31-27: Reserved"))
-        elif id == 0x4000_0004:
+            o(c(edx, 27, 0x1f,        "EDX 31-27: Reserved"))
+        elif hv_leaf == 0x04 and self.hypervisor == b"Microsoft Hv":
             o("Hypervisor implementation recommendations")
             o(c(eax,  0, 1,           "EAX     0: Hypercall for address space switches"))
             o(c(eax,  1, 1,           "EAX     1: Hypercall for local TLB flushes"))
@@ -208041,8 +208211,10 @@ class CpuidCommand(GenericCommand, BufferingOutput):
             o(c(eax, 16, 1,           "EAX    16: Reserved"))
             o(c(eax, 17, 1,           "EAX    17: Direct local flush entire"))
             o(c(eax, 18, 1,           "EAX    18: No architectural core sharing"))
-            o(c(eax, 19, 0x1fff,      "EAX 31-19: Reserved"))
-        elif id == 0x4000_0006:
+            o(c(eax, 19, 0b11,        "EAX 20-19: Reserved"))
+            o(c(eax, 21, 1,           "EAX    21: Use MMIO hypercalls"))
+            o(c(eax, 22, 0x3ff,       "EAX 31-22: Reserved"))
+        elif hv_leaf == 0x06 and self.hypervisor == b"Microsoft Hv":
             o("Hypervisor hardware features enable")
             o(c(eax,  0, 1,           "EAX     0: APIC overlay assist"))
             o(c(eax,  1, 1,           "EAX     1: MSR bitmaps"))
@@ -208055,7 +208227,7 @@ class CpuidCommand(GenericCommand, BufferingOutput):
             o(c(eax,  8, 1,           "EAX     8: HPET"))
             o(c(eax,  9, 1,           "EAX     9: Volatile synthetic timers"))
             o(c(eax, 10, 0x3f_ffff,   "EAX 31-10: Reserved"))
-        elif id == 0x4000_0007:
+        elif hv_leaf == 0x07 and self.hypervisor == b"Microsoft Hv":
             o("Hypervisor CPU management features")
             o(c(eax,  0, 1,           "EAX     0: Start logical processor"))
             o(c(eax,  1, 1,           "EAX     1: Create root virtual processor"))
@@ -208067,11 +208239,11 @@ class CpuidCommand(GenericCommand, BufferingOutput):
             o(c(ebx,  3, 0x1fff_ffff, "EBX 31- 3: Reserved"))
             o(c(ecx,  0, 1,           "ECX     0: Remap guest uncached"))
             o(c(ecx,  1, 0x7fff_ffff, "ECX 31- 1: Reserved"))
-        elif id == 0x4000_0008:
+        elif hv_leaf == 0x08 and self.hypervisor == b"Microsoft Hv":
             o("Hypervisor shared virtual memory (SVM) features")
             o(c(eax,  0, 1,           "EAX     0: SVM (Shared Virtual Memory)"))
             o(c(eax,  1, 0x7fff_ffff, "EAX 31- 1: Reserved"))
-        elif id == 0x4000_0009:
+        elif hv_leaf == 0x09 and self.hypervisor == b"Microsoft Hv":
             o("Nested hypervisor feature identification")
             o(c(eax,  0, 1,           "EAX     0: Reserved"))
             o(c(eax,  1, 1,           "EAX     1: Reserved"))
@@ -208090,7 +208262,7 @@ class CpuidCommand(GenericCommand, BufferingOutput):
             o(c(edx, 16, 1,           "EDX    16: Reserved"))
             o(c(edx, 17, 1,           "EDX    17: Soft interrupt polling mode available"))
             o(c(edx, 18, 0x3fff,      "EDX 31-18: Reserved"))
-        elif id == 0x4000_000a:
+        elif hv_leaf == 0x0a and self.hypervisor == b"Microsoft Hv":
             o("Nested hypervisor feature identification")
             o(c(eax,  0, 0x1_ffff,    "EAX 16- 0: Reserved"))
             o(c(eax, 17, 1,           "EAX    17: Direct virtual flush hypercalls"))
@@ -208098,14 +208270,18 @@ class CpuidCommand(GenericCommand, BufferingOutput):
             o(c(eax, 19, 1,           "EAX    19: Enlightened MSR bitmaps"))
             o(c(eax, 20, 1,           "EAX    20: Combining virtualization exceptions in page fault exception class"))
             o(c(eax, 21, 0x7ff,       "EAX 31-21: Reserved"))
-        elif id == 0x4000_0010:
+        elif hv_leaf == 0x10:
             o("Hypervisor timing information")
             o("eax: (Virtual) TSC frequency in kHz")
             o("ebx: (Virtual) Bus (local apic timer) frequency in kHz")
             o("ecx,edx: Reserved")
         elif id == 0x8000_0000:
+            vid = String.bytes2str(p32(ebx) + p32(edx) + p32(ecx))
             o("eax: Maximum Input Value for Extended Function CPUID Information")
-            o("ebx,ecx,edx: Reserved")
+            if ebx == ecx == edx == 0:
+                o("ebx,ecx,edx: Reserved")
+            else:
+                o("ebx+edx+ecx: Vendor ID (={!r})".format(vid))
         elif id == 0x8000_0001:
             o("eax,ebx: Extended Processor Signature")
             o("edx,ecx: Extended Processor Feature")
@@ -208120,8 +208296,7 @@ class CpuidCommand(GenericCommand, BufferingOutput):
             o(c(edx,  8, 1,           "EDX     8: CX8 (CMPXCHG8B instruction)"))
             o(c(edx,  9, 1,           "EDX     9: APIC (APIC on-chip)"))
             o(c(edx, 10, 1,           "EDX    10: Reserved"))
-            o(c(edx, 11, 1,           "EDX    11: (Intel) SEP (SYSENTER and SYSEXIT instructions)"))
-            o(c(edx, 11, 1,           "EDX    11: (AMD) SYSCALL (SYSCALL and SYSRET instructions)"))
+            o(c(edx, 11, 1,           "EDX    11: SYSCALL (SYSCALL and SYSRET instructions)"))
             o(c(edx, 12, 1,           "EDX    12: MTRR (Memory Type Range Registers)"))
             o(c(edx, 13, 1,           "EDX    13: PGE (Page Global Bit)"))
             o(c(edx, 14, 1,           "EDX    14: MCA (Machine Check Architecture)"))
@@ -208162,12 +208337,12 @@ class CpuidCommand(GenericCommand, BufferingOutput):
             o(c(ecx, 16, 1,           "ECX    16: FMA4 (4-operands FMA instructions)"))
             o(c(ecx, 17, 1,           "ECX    17: TCE (Translation Cache Extension)"))
             o(c(ecx, 18, 1,           "ECX    18: Reserved"))
-            o(c(ecx, 19, 1,           "ECX    19: MSR (Node ID MSR"))
+            o(c(ecx, 19, 1,           "ECX    19: MSR (Node ID MSR)"))
             o(c(ecx, 20, 1,           "ECX    20: Reserved"))
             o(c(ecx, 21, 1,           "ECX    21: TBM (Trailing Bit Manipulation instructions)"))
             o(c(ecx, 22, 1,           "ECX    22: TOPOEXT (TOPology EXTensions)"))
             o(c(ecx, 23, 1,           "ECX    23: PERFCTR_CORE (CORE PERFormance CounTeR extensions)"))
-            o(c(ecx, 24, 1,           "ECX    24: PERFCTR_NB (NB PERFormance CounTeR extensions"))
+            o(c(ecx, 24, 1,           "ECX    24: PERFCTR_NB (NB PERFormance CounTeR extensions)"))
             o(c(ecx, 25, 1,           "ECX    25: Streaming performance monitor architecture"))
             o(c(ecx, 26, 1,           "ECX    26: DBX (Data breakpoint eXtensions)"))
             o(c(ecx, 27, 1,           "ECX    27: PERFTSC (PERFormance Time Stamp Counter)"))
@@ -208238,11 +208413,11 @@ class CpuidCommand(GenericCommand, BufferingOutput):
             o(c(ebx, 13, 1,           "EBX    13: WBINVD (Write Back and INValiDate cache)"))
             o(c(ebx, 14, 1,           "EBX    14: IBRS (Indirect Branch Restricted Speculation)"))
             o(c(ebx, 15, 1,           "EBX    15: STIBP (Single Thread Indirect Branch Predictor)"))
-            o(c(ebx, 16, 1,           "EBX    16: Reserved"))
+            o(c(ebx, 16, 1,           "EBX    16: IBRS always on"))
             o(c(ebx, 17, 1,           "EBX    17: STIBP always on"))
             o(c(ebx, 18, 1,           "EBX    18: IBRS preferred over software solution"))
             o(c(ebx, 19, 1,           "EBX    19: IBRS provides Same Mode Protection"))
-            o(c(ebx, 20, 1,           "EBX    20: EFER.LMLSE is unsupported"))
+            o(c(ebx, 20, 1,           "EBX    20: EFER.LMSLE is unsupported"))
             o(c(ebx, 21, 1,           "EBX    21: INVLPGB for guest nested translations"))
             o(c(ebx, 22, 1,           "EBX    22: Reserved"))
             o(c(ebx, 23, 1,           "EBX    23: PPIN (Protected Processor Inventory Number)"))
@@ -208251,14 +208426,15 @@ class CpuidCommand(GenericCommand, BufferingOutput):
             o(c(ebx, 26, 1,           "EBX    26: SSBD no longer needed"))
             o(c(ebx, 27, 1,           "EBX    27: CPPC (Collaborative Processor Performance Control)"))
             o(c(ebx, 28, 1,           "EBX    28: PSFD (Predictive Store Forward Disable)"))
-            o(c(ebx, 29, 1,           "EBX    29: Reserved"))
-            o(c(ebx, 30, 1,           "EBX    30: Reserved"))
-            o(c(ebx, 31, 1,           "EBX    31: Reserved"))
+            o(c(ebx, 29, 1,           "EBX    29: BTC_NO (Not vulnerable to Branch Type Confusion)"))
+            o(c(ebx, 30, 1,           "EBX    30: IBPB_RET (IBPB clears return address predictor)"))
+            o(c(ebx, 31, 1,           "EBX    31: BRS (Branch Sampling)"))
             o("ecx: Extended Core Information")
-            o(c(ecx,  0, 0xff,        "ECX  7- 0: Number of cores per (number of dies-1)"))
+            o(c(ecx,  0, 0xff,        "ECX  7- 0: Number of physical threads in the package - 1"))
             o(c(ecx,  8, 0xf,         "ECX 11- 8: Reserved"))
             o(c(ecx, 12, 0xf,         "ECX 15-12: Number of LSBs in APIC ID that indicate core ID"))
-            o(c(ecx, 16, 0xffff,      "ECX 31-16: Reserved"))
+            o(c(ecx, 16, 0b11,        "ECX 17-16: Performance time-stamp counter size"))
+            o(c(ecx, 18, 0x3fff,      "ECX 31-18: Reserved"))
         elif id == 0x8000_000a:
             o("SVM Revision and Feature Identification")
             o(c(edx,  0, 1,           "EDX     0: Nested paging"))
@@ -208278,15 +208454,21 @@ class CpuidCommand(GenericCommand, BufferingOutput):
             o(c(edx, 14, 1,           "EDX    14: Reserved"))
             o(c(edx, 15, 1,           "EDX    15: Virtualized VMLOAD/VMSAVE"))
             o(c(edx, 16, 1,           "EDX    16: Virtualized GIF"))
-            o(c(edx, 17, 1,           "EDX    17: GMET (Guest Mode Execution Trap"))
-            o(c(edx, 18, 1,           "EDX    18: Reserved"))
+            o(c(edx, 17, 1,           "EDX    17: GMET (Guest Mode Execution Trap)"))
+            o(c(edx, 18, 1,           "EDX    18: x2AVIC (AMD virtual x2APIC)"))
             o(c(edx, 19, 1,           "EDX    19: SVM supervisor shadow stack restrictions"))
             o(c(edx, 20, 1,           "EDX    20: SPEC_CTRL virtualization"))
-            o(c(edx, 21, 1,           "EDX    21: Reserved"))
+            o(c(edx, 21, 1,           "EDX    21: Read-only guest page table"))
             o(c(edx, 22, 1,           "EDX    22: Reserved"))
             o(c(edx, 23, 1,           "EDX    23: Host MCE override"))
             o(c(edx, 24, 1,           "EDX    24: INVLPGB/TLBSYNC hypervisor enable"))
-            o(c(edx, 25, 0x7f,        "EDX 31-25: Reserved"))
+            o(c(edx, 25, 1,           "EDX    25: VNMI (NMI virtualization)"))
+            o(c(edx, 26, 1,           "EDX    26: IBS virtualization"))
+            o(c(edx, 27, 1,           "EDX    27: Extended LVT offset fault change"))
+            o(c(edx, 28, 1,           "EDX    28: Guest SVME address check"))
+            o(c(edx, 29, 1,           "EDX    29: Bus lock threshold"))
+            o(c(edx, 30, 1,           "EDX    30: Idle HLT intercept"))
+            o(c(edx, 31, 1,           "EDX    31: Reserved"))
         elif id == 0x8000_0019:
             o("TLB Configuration Descriptors")
         elif id == 0x8000_001a:
@@ -208313,7 +208495,7 @@ class CpuidCommand(GenericCommand, BufferingOutput):
             vid = String.bytes2str(p32(eax) + p32(ebx) + p32(ecx) + p32(edx))
             o("eax+ebx+ecx+edx: Easter egg (={!r})".format(vid))
         elif id == 0xc000_0000:
-            o("eax: Maximum Input Value for Extended Function CPUID Information")
+            o("eax: Maximum Input Value for Centaur Function CPUID Information")
             o("ebx,ecx,edx: Reserved")
         elif id == 0xc000_0001:
             o("Centaur features")
@@ -208336,8 +208518,11 @@ class CpuidCommand(GenericCommand, BufferingOutput):
 
     def dump_cpuid(self):
         # Basic Information
-        eax, _, _, _ = self.execute_cpuid(0)
-        valid_max_cpuid = min(eax, 0x20)
+        max_cpuid, ebx, ecx, edx = self.execute_cpuid(0)
+        vendor = p32(ebx) + p32(edx) + p32(ecx)
+        valid_max_cpuid = min(max_cpuid, 0x20)
+        _, ebx, _, _ = self.execute_cpuid(1)
+        apic_id = ebx >> 24
 
         for id in range(valid_max_cpuid + 1):
             if id == 4:
@@ -208365,19 +208550,26 @@ class CpuidCommand(GenericCommand, BufferingOutput):
                 self.make_out(id, None, eax, ebx, ecx, edx)
 
         # Hypervisor Information
-        valid_max_cpuid, _, _, _ = self.execute_cpuid(0x4000_0000)
-        for id in range(0x4000_0000, valid_max_cpuid + 1):
-            eax, ebx, ecx, edx = self.execute_cpuid(id)
-            self.make_out(id, None, eax, ebx, ecx, edx)
+        # like cpuid_base_hypervisor() of Linux; e.g., KVM moves to 0x40000100 when Hyper-V enlightenments are enabled
+        for base in range(0x4000_0000, 0x4001_0000, 0x100):
+            valid_max_cpuid, ebx, ecx, edx = self.execute_cpuid(base)
+            if not base <= valid_max_cpuid <= base + 0xff:
+                break
+            self.hypervisor = p32(ebx) + p32(ecx) + p32(edx)
+            for id in range(base, valid_max_cpuid + 1):
+                eax, ebx, ecx, edx = self.execute_cpuid(id)
+                self.make_out(id, None, eax, ebx, ecx, edx)
 
         # Extended Information
         valid_max_cpuid, _, _, _ = self.execute_cpuid(0x8000_0000)
         for id in range(0x8000_0000, valid_max_cpuid + 1):
             eax, ebx, ecx, edx = self.execute_cpuid(id)
             self.make_out(id, None, eax, ebx, ecx, edx)
-        for id in [0x8fff_ffff]:
-            eax, ebx, ecx, edx = self.execute_cpuid(id)
-            self.make_out(id, None, eax, ebx, ecx, edx)
+        # Easter egg of AMD; Intel and QEMU return the values of the maximum basic leaf for out-of-range leaves
+        if vendor == b"AuthenticAMD":
+            eax, ebx, ecx, edx = self.execute_cpuid(0x8fff_ffff)
+            if (eax, ebx, ecx, edx) != self.execute_cpuid(max_cpuid):
+                self.make_out(0x8fff_ffff, None, eax, ebx, ecx, edx)
 
         # Transmeta Specific Information
         valid_max_cpuid, _, _, _ = self.execute_cpuid(0x8086_0000)
@@ -208390,6 +208582,11 @@ class CpuidCommand(GenericCommand, BufferingOutput):
         for id in range(0xc000_0000, valid_max_cpuid + 1):
             eax, ebx, ecx, edx = self.execute_cpuid(id)
             self.make_out(id, None, eax, ebx, ecx, edx)
+
+        # the thread is not pinned to the CPU on remote targets (e.g., gdbserver)
+        _, ebx, _, _ = self.execute_cpuid(1)
+        if ebx >> 24 != apic_id:
+            self.warn_add_out("The APIC ID changed during the run; the values of different CPUs may be mixed")
         return
 
     @Decorator.parse_args
@@ -208399,10 +208596,26 @@ class CpuidCommand(GenericCommand, BufferingOutput):
     @Decorator.only_if_kvm_disabled
     def do_invoke(self, args):
         self.out = []
+
+        # each leaf is executed by a separate ExecAsm, so pin the thread to the current CPU not to mix other CPUs
+        tid = Pid.get_tid()
+        affinity = None
+        if is_remote_debug() is False and Pid.get_pid():
+            stat = open("/proc/{:d}/stat".format(tid)).read()
+            cpu = int(stat.rsplit(")", 1)[1].split()[36]) # the CPU number last executed on
+            affinity = os.sched_getaffinity(tid)
+            try:
+                os.sched_setaffinity(tid, [cpu])
+            except PermissionError: # e.g., another user's process without CAP_SYS_NICE
+                affinity = None
+
         try:
             self.dump_cpuid()
         except gdb.error as e:
             self.err_add_out("{}".format(e))
+        finally:
+            if affinity:
+                os.sched_setaffinity(tid, affinity)
         self.print_output()
         return
 
@@ -208759,13 +208972,13 @@ class MteTagsCommand(GenericCommand):
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("address", metavar="ADDRESS", type=AddressUtil.parse_address,
                         help="the start address to display the MTE tag.")
-    parser.add_argument("count", metavar="COUNT", nargs="?", type=AddressUtil.parse_address,
+    parser.add_argument("count", metavar="COUNT", nargs="?", type=AddressUtil.parse_address, default=1,
                         help="repeat count for MTE tag displaying (every 16 bytes).")
     _syntax_ = parser.format_help()
 
     @Decorator.parse_args
     @Decorator.only_if_gdb_running
-    @Decorator.exclude_specific_gdb_mode(mode=("rr",))
+    @Decorator.exclude_specific_gdb_mode(mode=("core", "rr", "kgdb"))
     @Decorator.only_if_specific_arch(arch=("ARM64",))
     @Decorator.only_if_kvm_disabled
     def do_invoke(self, args):
@@ -208775,12 +208988,17 @@ class MteTagsCommand(GenericCommand):
             err("MTE is unsupported")
             return
 
+        if args.count < 1:
+            err("COUNT must be positive")
+            return
+
         codes = [b"\x00\x00\x60\xD9"] # ldg x0, [x0]
-        count = args.count or 1
-        for i in range(count):
-            address = args.address + 16 * i
+        granule = args.address & ~0xf # LDG reads the tag of the 16-byte granule
+        for i in range(args.count):
+            address = granule + 16 * i
             if not is_valid_addr(address):
-                break
+                err("Invalid address: {:#x}".format(address))
+                return
             ret = ExecAsm(codes, regs={"$x0": address}).exec_code(check_complete=True)
             if ret is None:
                 err("Failed to read MTE tag at {:#x}".format(address))
@@ -208879,7 +209097,12 @@ class VBARCommand(GenericCommand, BufferingOutput):
             vbar = get_register("$VBAR")
             if vbar is None:
                 vbar = get_register("$VBAR_EL1")
-            vbars.append(("$VBAR ($SCTLR.V==0)", vbar))
+            if vbar is None:
+                # QEMU defines VBAR only with the Security Extensions (not ARM926, ARM1136, etc.)
+                # Their low vectors are fixed at 0x00000000.
+                vbars.append(("$VBAR ($SCTLR.V==0, no VBAR)", 0))
+            else:
+                vbars.append(("$VBAR ($SCTLR.V==0)", vbar))
 
         # VBAR_S
         sctlr_s = get_register("$SCTLR_S")
@@ -208916,17 +209139,31 @@ class VBARCommand(GenericCommand, BufferingOutput):
 
             # address check
             if vbar is None:
-                self.err_add_out("Invalid VBAR address: None")
+                self.info_add_out("Register is unavailable (not exposed by the target)")
+                continue
+            if vbar & 0x1f:
+                self.err_add_out("Invalid VBAR address: {:#x}".format(vbar))
                 continue
 
+            # gdbstub translates a virtual address with the tables of the current security state
             if "$VBAR_S" in regname and not is_in_secure():
+                force_secure = True
+            elif regname.startswith("$VBAR ") and is_in_secure():
+                force_secure = False
+            else:
+                force_secure = None
+
+            if force_secure is not None:
                 # The secure page table lives in the secure memory, which is invisible from
                 # the non-secure world. Walking it needs the memory of qemu-system itself,
                 # so it fails without the privilege to read /proc/<qemu-system>/mem.
-                vbar_phys = AddrMap.v2p(vbar, force_secure=True)
+                vbar_phys = AddrMap.v2p(vbar, force_secure=force_secure)
                 if vbar_phys is None:
-                    self.err_add_out("Could not translate {:#x} ({:s})".format(
-                        vbar, SecureMemory.PRIVILEGE_HINT))
+                    if force_secure:
+                        self.err_add_out("Could not translate {:#x} ({:s})".format(
+                            vbar, SecureMemory.PRIVILEGE_HINT))
+                    else:
+                        self.err_add_out("Could not translate {:#x}".format(vbar))
                     continue
             else:
                 if not is_valid_addr(vbar):
@@ -208936,31 +209173,36 @@ class VBARCommand(GenericCommand, BufferingOutput):
             # read each entry
             for ofs, _sz, s in self.A32_VECTOR_NAMES:
                 s = Color.colorify(s.ljust(max_width), "bold")
-                if "$VBAR_S" in regname and not is_in_secure():
+                if force_secure is not None:
                     try:
-                        code = SecureMemory.read_phys(vbar_phys + ofs, 4)
+                        if force_secure:
+                            code = SecureMemory.read_phys(vbar_phys + ofs, 4)
+                        else:
+                            code = read_physmem(vbar_phys + ofs, 4)
                     except gdb.MemoryError:
                         code = None
                     if not code:
                         self.out.append("[{:+#05x}] {:s}: {:s}".format(ofs, s, "Memory access error"))
                         continue
                     try:
-                        insn_str = gdb.execute("pdisas {:#x} code={:s} mode={:s} -l 1".format(
-                            vbar + ofs, code.hex(), mode), to_string=True)
-                        insn_str = insn_str.replace("            ", "")
-                    except gdb.error:
+                        insn = next(Disasm.capstone_disassemble(vbar + ofs, 1, mode=mode, code=code), None)
+                    except ImportWarning:
                         self.out.append("[{:+#05x}] {:s}: {:s}".format(ofs, s, "Capstone not found"))
                         continue
                 else:
                     try:
                         if Config.get("context_code.use_capstone"):
-                            insn = next(Disasm.capstone_disassemble(vbar + ofs, 1, mode=mode))
+                            insn = next(Disasm.capstone_disassemble(vbar + ofs, 1, mode=mode), None)
                         else:
-                            insn = get_insn(vbar + ofs)
+                            # gdb follows CPSR.T for an address without symbols, but the vectors follow SCTLR.TE
+                            with ContextManager.gdb_parameter("arm force-mode", mode.lower()):
+                                insn = get_insn(vbar + ofs)
                     except gdb.MemoryError:
-                        self.out.append("[{:+#05x}] {:s}: {:s}".format(ofs, s, "Memory access error"))
-                        continue
-                    insn_str = insn.colored_text(4)
+                        insn = None
+                if insn is None:
+                    self.out.append("[{:+#05x}] {:s}: {:s}".format(ofs, s, "Memory access error"))
+                    continue
+                insn_str = insn.colored_text(4)
                 self.out.append("[{:+#05x}] {:s}: {:s}".format(ofs, s, insn_str.strip()))
         return
 
@@ -209205,7 +209447,7 @@ class QemuRegistersCommand(GenericCommand, BufferingOutput):
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     _syntax_ = parser.format_help()
 
-    def qregisters_x86_x64(self):
+    def qregisters_x86_x64(self, res):
         red = lambda x: Color.colorify(x, "bold red")
         yellow = lambda x: Color.colorify(x, "bold yellow")
 
@@ -209226,7 +209468,7 @@ class QemuRegistersCommand(GenericCommand, BufferingOutput):
             [5, "NE", "Numeric error",
              "If 1, enable internal x87 FPU error reporting, else enable PC style x87 error detection"],
             [4, "ET", "Extension type",
-             "x64: always 1. i386: if 1, x87 DX math coprosessor instructions is supported"],
+             "x64: always 1. i386: if 1, Intel 387 DX math coprocessor instructions are supported"],
             [3, "TS", "Task switched",
              "If 1, allow the saving x87 task context upon a task switch only after x87 instruction used"],
             [2, "EM", "Emulation",
@@ -209292,7 +209534,7 @@ class QemuRegistersCommand(GenericCommand, BufferingOutput):
 
         # CR4
         self.out.append(titlify("CR4 (Control Register 4)"))
-        desc = "It contains flags that architectural extensions, indicate OS or executive support"
+        desc = "It contains flags that enable several architectural extensions, and indicate OS or executive support"
         bit_info = [
             [28, "LAM_SUP", "Supervisor LAM enable",
              "If 1, enables LAM for supervisor pointers (kernel addresses)"],
@@ -209352,19 +209594,18 @@ class QemuRegistersCommand(GenericCommand, BufferingOutput):
         self.out.extend(BitInfo("CR4", bit_info=bit_info, desc=desc).make_out(cr4))
 
         # CR8
-        self.out.append(titlify("CR8 (Control Register 8)"))
-        desc = "Contain task priority level"
+        desc = "Contains task priority level"
         bit_info = [
             [range(0, 4), "TPL", "Task Priority Class"],
         ]
         cr8 = get_register("cr8", use_monitor=True)
-        if cr8 is not None: # only access x86 64-bit mode
+        if cr8 is not None and long_mode: # only access x86 64-bit mode
+            self.out.append(titlify("CR8 (Control Register 8)"))
             self.out.extend(BitInfo("CR8", bit_info=bit_info, desc=desc).make_out(cr8))
 
         # XCR0
         # QEMU's monitor does not currently support displaying XCR0. Therefore, this code will not be executed.
-        self.out.append(titlify("XCR0 (Extended Control Register 0)"))
-        desc = "Contain the processor extended state components that are enabled by the OS via XSAVE/XRSTOR"
+        desc = "Contains the processor extended state components that are enabled by the OS via XSAVE/XRSTOR"
         bit_info = [
             [19, "APX", "Intel APX",
              "Enables Intel APX; EGPR (R16-R31) state is managed via XSAVE"],
@@ -209393,19 +209634,20 @@ class QemuRegistersCommand(GenericCommand, BufferingOutput):
         ]
         xcr0 = get_register("xcr0", use_monitor=True)
         if xcr0 is not None:
+            self.out.append(titlify("XCR0 (Extended Control Register 0)"))
             self.out.extend(BitInfo("XCR0", bit_info=bit_info, desc=desc).make_out(xcr0))
 
         # DR0-DR3
         self.out.append(titlify("DR0-DR3 (Debug Address Register 0-3)"))
-        desc = "Up to 4 HW breakpoint linear addresses, translated to physical addresses when paging is enabled."
-        dr0 = get_register("dr0", use_monitor=True)
-        dr1 = get_register("dr1", use_monitor=True)
-        dr2 = get_register("dr2", use_monitor=True)
-        dr3 = get_register("dr3", use_monitor=True)
-        self.out.extend(BitInfo("DR0").make_out(dr0))
-        self.out.extend(BitInfo("DR1").make_out(dr1))
-        self.out.extend(BitInfo("DR2").make_out(dr2))
-        self.out.extend(BitInfo("DR3", desc=desc).make_out(dr3))
+        desc = "Up to 4 HW breakpoint linear addresses, compared before linear-to-physical address translation"
+        # DR0-DR7 are not in gdbstub, so read them from the same monitor output as TR and GDTR
+        dr = {}
+        for name, value in re.findall(r"\b(DR[0-7])=([0-9a-f]+)", res, re.I):
+            dr[name.upper()] = int(value, 16)
+        self.out.extend(BitInfo("DR0").make_out(dr.get("DR0")))
+        self.out.extend(BitInfo("DR1").make_out(dr.get("DR1")))
+        self.out.extend(BitInfo("DR2").make_out(dr.get("DR2")))
+        self.out.extend(BitInfo("DR3", desc=desc).make_out(dr.get("DR3")))
 
         # DR4-DR5
         self.out.append(titlify("DR4-DR5 (Debug Register 4-5)"))
@@ -209418,7 +209660,7 @@ class QemuRegistersCommand(GenericCommand, BufferingOutput):
             [16, "RTM", "restricted transactional memory",
              "If 0, the debug exception or breakpoint exception occurred inside an RTM region"],
             [15, "BT", "task switch",
-             "If 1, the debug instruction resulted from a task switch where TSS.T of target task was set"],
+             "If 1, the debug exception resulted from a task switch where TSS.T of target task was set"],
             [14, "BS", "single step",
              "If 1, the debug exception was triggered by the single-step execution mode (enabled with EFLAGS.TF)"],
             [13, "BD", "debug register access detected",
@@ -209432,8 +209674,7 @@ class QemuRegistersCommand(GenericCommand, BufferingOutput):
             [0, "B0", "breakpoint condition detected",
              "If 1, breakpoint condition was met when a debug exception for DR0"],
         ]
-        dr6 = get_register("dr6", use_monitor=True)
-        self.out.extend(BitInfo("DR6", 32, bit_info, desc).make_out(dr6))
+        self.out.extend(BitInfo("DR6", 32, bit_info, desc).make_out(dr.get("DR6")))
 
         # DR7
         self.out.append(titlify("DR7 (Debug Control Register 7)"))
@@ -209460,11 +209701,9 @@ class QemuRegistersCommand(GenericCommand, BufferingOutput):
             [1, "G0", "Global DR0 breakpoint"],
             [0, "L0", "Local DR0 breakpoint"],
         ]
-        dr7 = get_register("dr7", use_monitor=True)
-        self.out.extend(BitInfo("DR7", bit_info=bit_info, desc=desc).make_out(dr7))
+        self.out.extend(BitInfo("DR7", bit_info=bit_info, desc=desc).make_out(dr.get("DR7")))
 
         # EFER
-        self.out.append(titlify("EFER (Extended Feature Enable Register; MSR_EFER:0xc0000080)"))
         bit_info = [
             [21, "AIBRSE", "Automatic IBRS Enable"],
             [20, "UAIE", "Upper Address Ignore Enable"],
@@ -209484,10 +209723,10 @@ class QemuRegistersCommand(GenericCommand, BufferingOutput):
             [0, "SCE", "System Call Extensions"],
         ]
         if efer is not None:
+            self.out.append(titlify("EFER (Extended Feature Enable Register; MSR_EFER:0xc0000080)"))
             self.out.extend(BitInfo("EFER", bit_info=bit_info).make_out(efer))
 
         # TR
-        res = gdb.execute("monitor info registers", to_string=True)
         self.out.append(titlify("TR (Task Register)"))
         tr = QemuMonitor.parse_x86_system_segment(res, "TR")
         if tr is None:
@@ -209505,9 +209744,8 @@ class QemuRegistersCommand(GenericCommand, BufferingOutput):
         else:
             base_text = Color.colorify_hex(base, "bold")
         self.out.append("  base : {:s}: starting address of TSS".format(base_text))
-        self.out.append("  limit: {:s}: segment limit or fixed value(={:s})".format(
+        self.out.append("  limit: {:s}: segment limit".format(
             Color.colorify_hex(limit, "bold"),
-            "=__KERNEL_TSS_LIMIT x64:0x206f/x86:0x206b",
         ))
         self.out.append("  attr : {:s}: attribute".format(Color.colorify_hex(attr, "bold")))
 
@@ -209579,7 +209817,7 @@ class QemuRegistersCommand(GenericCommand, BufferingOutput):
         return
 
     def qregisters(self):
-        res = gdb.execute("monitor info registers", to_string=True).strip()
+        res = PageTable.execute_monitor("info registers").strip()
         self.out.append(titlify("info registers"))
         for line in res.splitlines():
             self.out.append(line.rstrip())
@@ -209590,10 +209828,10 @@ class QemuRegistersCommand(GenericCommand, BufferingOutput):
                 if segment and segment["base_truncated"]:
                     self.warn_add_out("QEMU truncated the cached {:s} base to 32 bits".format(name))
             if not self.args.verbose:
-                self.info_add_out("use `-v` for print Additional info")
+                self.info_add_out("for additional info, use `-v`")
             else:
                 self.info_add_out("Additional info")
-                self.qregisters_x86_x64()
+                self.qregisters_x86_x64(res)
         return
 
     @Decorator.parse_args
@@ -209691,6 +209929,8 @@ class SmmStatusCommand(GenericCommand, BufferingOutput):
         )
         if data is not None:
             self.out.append(hexdump(data, base=preview, show_symbol=False))
+            if stats["masked"]:
+                self.warn_add_out("Read through the system address space; chipset masking may have hidden the contents")
         else:
             self.warn_add_out("Could not read all of SMRAM at {:#x} ({:#x}/{:#x} bytes); preview skipped".format(
                 preview, stats["read_bytes"], preview_size,
@@ -209759,7 +209999,12 @@ class SmmDumpCommand(GenericCommand):
 
         if stats["fallback_chunks"]:
             warn("{:d} SMRAM page(s) were not mapped in the current SMM page tables;".format(stats["fallback_chunks"]))
-            warn("their bytes came from QEMU's pc.ram backing or the physical-memory fallback")
+            if stats["masked"]:
+                warn("their bytes came from the system address space, where chipset masking may hide the contents")
+            else:
+                warn("their bytes came from QEMU's pc.ram backing")
+        elif stats["masked"]:
+            warn("SMRAM was read through the system address space; chipset masking may have hidden the contents")
 
         if data and (data.count(0) == len(data) or data.count(0xff) == len(data)):
             if data[0] == 0:
@@ -209882,7 +210127,8 @@ class AddrMap:
             if is_x86() or is_riscv() or is_mips() or is_ppc() or is_s390x() or is_loongarch64() or is_sparc32():
                 return "USER" in self.flags
             if is_arm32():
-                return "PL0/---" not in self.flags and self.vstart != 0xffff_0000
+                # PL2 has no PL0 field
+                return "PL0/" in self.flags and "PL0/---" not in self.flags and self.vstart != 0xffff_0000
             if is_arm64():
                 return not AddressUtil.is_msb_on(self.vstart)
             return False
@@ -210075,7 +210321,11 @@ class AddrMap:
             selected_command = command
             if selected_command is None:
                 if is_arm64():
-                    selected_command = "pagewalk 1 --quiet --no-pager --no-merge --disable-color"
+                    # a VHE host runs the kernel at EL2 (KGDB reads its registers by those of EL1)
+                    if PageTableArm64.is_vhe_host():
+                        selected_command = "pagewalk 2 --quiet --no-pager --no-merge --disable-color"
+                    else:
+                        selected_command = "pagewalk 1 --quiet --no-pager --no-merge --disable-color"
                 elif force_secure is None:
                     selected_command = "pagewalk --quiet --no-pager --no-merge --disable-color"
                 elif force_secure is True:
@@ -210222,13 +210472,9 @@ class AddrMap:
         # On RISC-V, the monitor CPU can differ from the selected GDB thread.
         # Secure-world translations and explicitly supplied maps must use their selected tables.
         if maps is None and force_secure is None and not is_riscv():
-            try:
-                ret = gdb.execute("monitor gva2gpa {:#x}".format(address), to_string=True)
-                match = re.search(r"gpa: (0x[0-9a-fA-F]+|0)\b", ret)
-                if match:
-                    return int(match.group(1), 16)
-            except (gdb.error, ValueError):
-                pass
+            paddr = QemuMonitor.gva2gpa(address)
+            if paddr is not None:
+                return paddr
 
         if maps is None:
             maps = AddrMap.get_maps(force_secure=force_secure)
@@ -210353,6 +210599,19 @@ class Virt2PhysCommand(GenericCommand):
         "S390X", "LOONGARCH64", "SPARC32",
     ))
     def do_invoke(self, args):
+        # pagewalk supports KGDB only on x86 and ARM64, and x86_32 reads the physical memory through the given physmap
+        # (or `mdp` of KDB)
+        if is_kgdb():
+            if is_x86_64() or is_arm64():
+                pass
+            elif is_x86_32():
+                if not is_kdb() and not Config.get("gef.physmap_base_for_read_physmem_kgdb_work_around"):
+                    err("Set gef.physmap_base_for_read_physmem_kgdb_work_around to read the physical memory")
+                    return
+            else:
+                err("KGDB mode is supported only on x86 and ARM64")
+                return
+
         force_secure = None
         if is_arm():
             if args.force_normal:
@@ -210361,8 +210620,10 @@ class Virt2PhysCommand(GenericCommand):
                 force_secure = True
 
         paddr = AddrMap.v2p(args.address, force_secure=force_secure)
-        if paddr is not None:
-            gef_print("Virt: {:#x} -> Phys: {:#x}".format(args.address, paddr))
+        if paddr is None:
+            err("Not mapped")
+            return
+        gef_print("Virt: {:#x} -> Phys: {:#x}".format(args.address, paddr))
         return
 
 
@@ -210380,7 +210641,8 @@ class Phys2VirtCommand(GenericCommand):
                        help="ARMv7: use TTBRn_ELm_S to parse start. ARMv8: heuristic search the memory of qemu-system.")
     group.add_argument("-s", dest="force_normal", action="store_true",
                        help="ARMv7/v8: use TTBRn_ELm to parse start.")
-    parser.add_argument("address", metavar="ADDRESS", type=AddressUtil.parse_address,
+    # a physical address may exceed the width of a virtual address (e.g., PAE), so do not mask it
+    parser.add_argument("address", metavar="ADDRESS", type=lambda x: AddressUtil.parse_address(x, signed=True),
                         help="the address of data to translate.")
     parser.add_argument("-v", "--verbose", action="store_true",
                         help="verbose output and a full alias walk in KGDB.")
@@ -210398,6 +210660,19 @@ class Phys2VirtCommand(GenericCommand):
         "S390X", "LOONGARCH64", "SPARC32",
     ))
     def do_invoke(self, args):
+        # pagewalk supports KGDB only on x86 and ARM64, and x86_32 reads the physical memory through the given physmap
+        # (or `mdp` of KDB)
+        if is_kgdb():
+            if is_x86_64() or is_arm64():
+                pass
+            elif is_x86_32():
+                if not is_kdb() and not Config.get("gef.physmap_base_for_read_physmem_kgdb_work_around"):
+                    err("Set gef.physmap_base_for_read_physmem_kgdb_work_around to read the physical memory")
+                    return
+            else:
+                err("KGDB mode is supported only on x86 and ARM64")
+                return
+
         force_secure = None
         if is_arm():
             if args.force_normal:
@@ -210607,13 +210882,15 @@ class PageTable(BufferingOutput):
             """Apply the address theme selected by this entry's permissions."""
             color = None
             if is_x86():
-                if self.flags.startswith("R-- "):
+                # EPT and -Q may leave only the permission (e.g., "RWX")
+                perm = self.flags[:3]
+                if perm == "R--":
                     color = Config.get("theme.address_readonly")
-                elif re.search(r"^..X ", self.flags):
+                elif perm.endswith("X"):
                     color = Config.get("theme.address_code")
-                elif self.flags.startswith("RW- "):
+                elif perm == "RW-":
                     color = Config.get("theme.address_writable")
-                if self.flags.startswith("RWX "):
+                if perm == "RWX":
                     color += " " + Config.get("theme.address_rwx")
             elif is_riscv() or is_mips() or is_ppc() or is_s390x() or is_loongarch64() or is_sparc32():
                 match = re.search(r"KERN/([RWX-]{3})", self.flags)
@@ -210661,6 +210938,7 @@ class PageTable(BufferingOutput):
         self.physical_mode_context = None
         self.physical = False
         self.trace_only = False
+        self.secure_read_warned = False
         cached = PageTable.mapping_cache.get(type(self), {})
         self.mapping_sources = cached.get("sources", {}).copy()
         for field in self.mapping_cache_fields:
@@ -210739,6 +211017,20 @@ class PageTable(BufferingOutput):
             out = SecureMemory.read(paddr - secure.sm_base, size)
             if out is not None and len(out) == size:
                 return out
+            secure_unreadable = True
+        elif is_qemu_system() and (is_arm32() or is_arm64()):
+            # get_area() fails when qemu-system is not found (e.g., on another host)
+            secure_unreadable = False
+            for start, end, _, name in QemuMonitor.get_mtree_regions():
+                if ".secure-ram" in name and start <= paddr < end:
+                    secure_unreadable = True
+                    break
+        else:
+            secure_unreadable = False
+        # the normal physical read answers unrelated bytes (e.g., 0) for the secure memory
+        if secure_unreadable and not self.secure_read_warned:
+            self.warn_add_out("Could not read the secure memory at {:#x} ({:s})".format(paddr, SecureMemory.PRIVILEGE_HINT))
+            self.secure_read_warned = True
 
         # In SMM, QEMU can expose SMRAM through the current CPU address space.
         in_smm = is_x86() and is_in_smm()
@@ -210814,10 +211106,17 @@ class PageTable(BufferingOutput):
         self.mappings = sorted(self.mappings)
 
         if not self.args.no_merge:
-            if is_x86_64():
+            if is_x86_64() and self.LMA:
                 self.mappings = self.merge_virtual_aliases(self.mappings)
-                if not self.args.include_aliased_pages:
-                    self.mappings = [entry for entry in self.mappings if not entry.has_wildcard]
+                # EPT maps many guest-physical addresses to the same page as they are, so keep them
+                if not self.args.include_aliased_pages and not self.args.ept:
+                    mappings = []
+                    for entry in self.mappings:
+                        # keep the aliases of an address of -t or -v
+                        if not entry.has_wildcard or any(entry.contains_virtual(address) for address in self.vrange):
+                            mappings.append(entry)
+                    self.quiet_info_add_out("Aliased pages (skipped): {:d}".format(len(self.mappings) - len(mappings)))
+                    self.mappings = mappings
                 self.quiet_info_add_out("PT Entry (merged similar pages that refer the same physpage): {:d}".format(
                     len(self.mappings),
                 ))
@@ -211458,6 +211757,11 @@ class PageTableRiscv(PageTable):
 
                 # calc ppn
                 ppn = (entry >> 10) & ppn_mask
+                # Svnapot: a NAPOT PTE (N=1) replaces the low bits of PPN up to its lowest set bit (e.g., 0b1000 for 64KB),
+                # which are taken from VA (see pte_mknapot and pte_pfn of Linux)
+                if is_riscv64() and is_bit_set(entry, 63) and ppn:
+                    napot_mask = ((ppn & -ppn) << 1) - 1
+                    ppn = (ppn & ~napot_mask) | ((new_va >> 12) & napot_mask)
 
                 # calc flags
                 flags = parent_flags.copy()
@@ -211821,6 +212125,8 @@ class PageTableMips(PageTable):
         """Must be called in virtual memory mode, unlike pagewalk()."""
         self.pgd = self.swapper_pgd = self.vmalloc_path = None
         self.kseg0_cca = None
+        # $pc and $sr are restored to the innermost frame, so do not read them from an outer frame selected by `up`
+        gdb.newest_frame().select()
         pc = current_arch.pc
         sr = get_register("$sr")
         try:
@@ -211831,7 +212137,6 @@ class PageTableMips(PageTable):
         # gdb cannot access kseg0 in user mode, and cannot write to $pc if its page is not in the TLB at the moment.
         # So work at the unused cache error vector with Status.EXL, which means kernel mode, no interrupts, and EPC left as is.
         # Setting only Status.CU0 hangs qemu-system at (d)mfc0.
-        gdb.newest_frame().select()
         gdb.execute("set $pc = {:#x}".format(self.kseg0_base() + 0x100), to_string=True)
         try:
             # A CPU halted by `wait` needs an enabled interrupt to wake up.
@@ -212581,10 +212886,12 @@ class PageTablePpc(PageTable):
         Linux clears Kp of the segments of the user since v5.2. Before it, Kp is set on all of them,
         and _PAGE_USER tells the user instead, whose bit is _PAGE_READ since v6.9."""
         user_segments = [i for i, sr in enumerate(self.segment_registers) if (sr >> 29) & 1 == 0] # Kp
+        no_exec_segments = [i for i, sr in enumerate(self.segment_registers) if (sr >> 28) & 1] # N
         try:
             pgd_entries = struct.unpack(">1024I", self.read_memory(pgd, 0x1000))
         except gdb.MemoryError:
             return
+        leaves = []
         for i, pde in enumerate(pgd_entries):
             # a PGD entry is the physical address of the PTE table
             if pde == 0 or pde & 0xfff or not self.in_ram(pde):
@@ -212598,23 +212905,34 @@ class PageTablePpc(PageTable):
             for j, pte in enumerate(ptes):
                 if pte & 1 == 0: # _PAGE_PRESENT
                     continue
-                page_va = va | (j << 12)
-                if user_segments:
-                    is_user = page_va >> 28 in user_segments
-                else:
-                    is_user = (pte >> 2) & 1 # _PAGE_USER
-                kern_perm = "R" + ["-", "W"][(pte >> 10) & 1] + ["-", "X"][(pte >> 9) & 1] # _PAGE_RW, _PAGE_EXEC
-                user_perm = "---"
-                if is_user:
-                    user_perm = kern_perm
-                extra = []
-                if pte & 0x100:
-                    extra.append("ACCESSED")
-                if pte & 0x80:
-                    extra.append("DIRTY")
-                extra.append("WIMG={:04b}".format((pte >> 3) & 0xf))
-                flags = self.format_flags_book3s32(user_perm, kern_perm, extra)
-                self.add_leaf(1, pde + j * 4, pte, page_va, pte & 0xffff_f000, 0x1000, flags)
+                leaves.append((pde + j * 4, pte, va | (j << 12)))
+
+        # _PAGE_EXEC (0x200) is unused before v5.4, where the segment (SR.N) and the guarded page (WIMG.G) decide it
+        has_exec_bit = any(pte & 0x200 for _, pte, _ in leaves)
+        for addr, pte, page_va in leaves:
+            if user_segments:
+                is_user = page_va >> 28 in user_segments
+            else:
+                is_user = (pte >> 2) & 1 # _PAGE_USER
+            if has_exec_bit:
+                executable = (pte >> 9) & 1 # _PAGE_EXEC
+            else:
+                executable = page_va >> 28 not in no_exec_segments and not pte & 0x8
+            kern_perm = "R" + ["-", "W"][(pte >> 10) & 1] + ["-", "X"][executable] # _PAGE_RW
+            # hash_page requires _PAGE_USER (_PAGE_READ since v6.9) for an address of the user, which PROT_NONE does not have
+            if user_segments and is_user and not (pte >> 2) & 1:
+                kern_perm = "---"
+            user_perm = "---"
+            if is_user:
+                user_perm = kern_perm
+            extra = []
+            if pte & 0x100:
+                extra.append("ACCESSED")
+            if pte & 0x80:
+                extra.append("DIRTY")
+            extra.append("WIMG={:04b}".format((pte >> 3) & 0xf))
+            flags = self.format_flags_book3s32(user_perm, kern_perm, extra)
+            self.add_leaf(1, addr, pte, page_va, pte & 0xffff_f000, 0x1000, flags)
         return
 
     def pagewalk_book3s32(self):
@@ -212847,7 +213165,15 @@ class PageTablePpc(PageTable):
         rpn_shift = page_shift
         if self.is_e500 and handler["pte_entry_size"] == 8:
             rpn_shift = 24
-            size = 1 << (((pte & 0xf00) >> 7) + 10)
+            tsize = (pte >> 8) & 0xf
+            # 6.6 and before have 2^n KB (_PAGE_PSIZE_4K is 0x200) and later 4^n KB (_PAGE_TSIZE_4K is 0x100).
+            # Almost all PTEs are 4KB, so the first one tells the encoding.
+            if self.e500_tsize_4k is None:
+                self.e500_tsize_4k = tsize
+            if self.e500_tsize_4k == 2:
+                size = 1 << (tsize + 10)
+            else:
+                size = 1 << (tsize * 2 + 10)
         # All PTEs of a huge page are the same
         if va & (size - 1):
             return
@@ -212857,6 +213183,7 @@ class PageTablePpc(PageTable):
 
     def pagewalk_booke(self):
         self.is_e500 = get_register("$mas0") is not None
+        self.e500_tsize_4k = None
         pgd = self.args.user_specified_pgd
         self.tlb = self.parse_booke_tlb()
         self.handler = self.parse_booke_tlb_handler()
@@ -213420,12 +213747,13 @@ class PageTableX64(PageTable):
         return (entry & 1) != 0
 
     def is_aliased_table(self, va_base, entries, bit_shift):
-        if self.args.include_aliased_pages or self.args.ept or not is_x86_64():
+        if self.args.include_aliased_pages or self.args.ept or not self.LMA:
             return False
         if len({entry & 0x000f_ffff_ffff_f001 for entry in entries}) != 1 or not entries[0] & 1:
             return False
         va_end = va_base + (len(entries) << bit_shift)
-        return not any(va_base <= address < va_end for address in self.args.trace)
+        # keep the table of an address of -t or -v
+        return not any(va_base <= address < va_end for address in self.vrange)
 
     def is_user_pgd(self, pgd):
         user_pgd = pgd + get_pagesize()
@@ -213493,14 +213821,15 @@ class PageTableX64(PageTable):
                         flags.append("NO_US")
                     if is_bit_set(entry, 5):
                         flags.append("A")
-                    if is_bit_set(entry, 63):
+                    if self.NXE and is_bit_set(entry, 63):
                         flags.append("XD")
 
                 # calc next table (drop the flag bits)
                 next_level_table = entry & 0x000f_ffff_ffff_f000
 
                 # make entry
-                PML5E.append([new_va, next_level_table, flags])
+                # A of a table is not that of the pages under it
+                PML5E.append([new_va, next_level_table, [x for x in flags if x != "A"]])
                 entry_type = "TABLE"
 
                 # dump
@@ -213509,7 +213838,7 @@ class PageTableX64(PageTable):
                         continue
                     addr = table_base + i * self.bits["ENTRY_SIZE"]
                     line = "{:#018x}: {:#018x} (virt:{:#018x}-{:#018x},type:{:s}) {:s}".format(
-                        addr, entry, new_va, new_va_end, entry_type, " ".join(flags),
+                        addr, entry, new_va, new_va_end, entry_type, " ".join(flags[len(parent_flags):]),
                     )
                     if self.is_not_filter_target(line):
                         continue
@@ -213585,14 +213914,15 @@ class PageTableX64(PageTable):
                         flags.append("NO_US")
                     if is_bit_set(entry, 5):
                         flags.append("A")
-                    if is_bit_set(entry, 63):
+                    if self.NXE and is_bit_set(entry, 63):
                         flags.append("XD")
 
                 # calc next table (drop the flag bits)
                 next_level_table = entry & 0x000f_ffff_ffff_f000
 
                 # make entry
-                PML4E.append([new_va, next_level_table, flags])
+                # A of a table is not that of the pages under it
+                PML4E.append([new_va, next_level_table, [x for x in flags if x != "A"]])
                 entry_type = "TABLE"
 
                 # dump
@@ -213601,7 +213931,7 @@ class PageTableX64(PageTable):
                         continue
                     addr = table_base + i * self.bits["ENTRY_SIZE"]
                     line = "{:#018x}: {:#018x} (virt:{:#018x}-{:#018x},type:{:s}) {:s}".format(
-                        addr, entry, new_va, new_va_end, entry_type, " ".join(flags),
+                        addr, entry, new_va, new_va_end, entry_type, " ".join(flags[len(parent_flags):]),
                     )
                     if self.is_not_filter_target(line):
                         continue
@@ -213632,7 +213962,7 @@ class PageTableX64(PageTable):
             self.bits["PT_BITS"],
             self.bits["OFFSET"],
         ])
-        is_64bit = self.args.ept or is_x86_64() # not 32bit PAE
+        is_64bit = self.args.ept or self.LMA # not 32bit PAE
         for va_base, table_base, parent_flags in ProgressBar(self.TABLES, desc="PDPE", disable=self.args.quiet):
             indices, entries = self.read_table_entries(
                 table_base, 2 ** self.bits["PDPT_BITS"], self.bits["ENTRY_SIZE"], va_base, bit_shift, self.read_memory,
@@ -213681,7 +214011,7 @@ class PageTableX64(PageTable):
                             flags.append("D")
                         if PS and is_bit_set(entry, 8):
                             flags.append("G")
-                        if is_bit_set(entry, 63):
+                        if self.NXE and is_bit_set(entry, 63):
                             flags.append("XD")
                 else: # x86_32 and PAE
                     pass
@@ -213701,7 +214031,8 @@ class PageTableX64(PageTable):
                     PTE.append(PageTable.Entry(virt_addr, phys_addr, page_size, page_count, self.format_flags(flags)))
                     entry_type = "1GB-PAGE"
                 else:
-                    PDPTE.append([new_va, next_level_table, flags])
+                    # A of a table is not that of the pages under it
+                    PDPTE.append([new_va, next_level_table, [x for x in flags if x != "A"]])
                     entry_type = "TABLE"
 
                 # dump
@@ -213710,7 +214041,7 @@ class PageTableX64(PageTable):
                         continue
                     addr = table_base + i * self.bits["ENTRY_SIZE"]
                     line = "{:#018x}: {:#018x} (virt:{:#018x}-{:#018x},type:{:s}) {:s}".format(
-                        addr, entry, new_va, new_va_end, entry_type, " ".join(flags),
+                        addr, entry, new_va, new_va_end, entry_type, " ".join(flags[len(parent_flags):]),
                     )
                     if self.is_not_filter_target(line):
                         continue
@@ -213763,8 +214094,8 @@ class PageTableX64(PageTable):
                 if self.trace_only and self.is_not_trace_target(new_va, new_va_end):
                     continue
 
-                # PS flag (the entry maps a page)
-                PS = is_bit_set(entry, 7)
+                # PS flag (the entry maps a page), which non-PAE paging ignores without CR4.PSE
+                PS = is_bit_set(entry, 7) and (self.PAE or self.PSE)
 
                 # calc flags
                 flags = parent_flags.copy()
@@ -213790,14 +214121,15 @@ class PageTableX64(PageTable):
                         flags.append("D")
                     if PS and is_bit_set(entry, 8):
                         flags.append("G")
-                    if self.PAE and is_bit_set(entry, 63):
+                    if self.PAE and self.NXE and is_bit_set(entry, 63):
                         flags.append("XD")
 
                 # calc next table (drop the flag bits)
                 if self.PAE and PS:
                     next_level_table = entry & 0x000f_ffff_ffff_e000
-                elif PS and is_x86_32():
-                    high = (entry >> 13) & 0xf
+                elif PS:
+                    # PSE-36 (and PSE-40 of MAXPHYADDR 40) puts PA[39:32] in bits 20:13, as QEMU uses `pde & 0x1fe000`
+                    high = (entry >> 13) & 0xff
                     low = (entry >> 22) & 0x3ff
                     next_level_table = ((high << 10) | low) << 22
                 else:
@@ -213816,7 +214148,8 @@ class PageTableX64(PageTable):
                     page_count = 1
                     PTE.append(PageTable.Entry(virt_addr, phys_addr, page_size, page_count, self.format_flags(flags)))
                 else:
-                    PDE.append([new_va, next_level_table, flags])
+                    # A of a table is not that of the pages under it
+                    PDE.append([new_va, next_level_table, [x for x in flags if x != "A"]])
                     entry_type = "TABLE"
 
                 # dump
@@ -213825,7 +214158,7 @@ class PageTableX64(PageTable):
                         continue
                     addr = table_base + i * self.bits["ENTRY_SIZE"]
                     line = "{:#018x}: {:#018x} (virt:{:#018x}-{:#018x},type:{:s}) {:s}".format(
-                        addr, entry, new_va, new_va_end, entry_type, " ".join(flags),
+                        addr, entry, new_va, new_va_end, entry_type, " ".join(flags[len(parent_flags):]),
                     )
                     if self.is_not_filter_target(line):
                         continue
@@ -213910,7 +214243,7 @@ class PageTableX64(PageTable):
                             flags_tmp.append("D")
                         if is_bit_set(entry, 8):
                             flags_tmp.append("G")
-                        if self.PAE and is_bit_set(entry, 63):
+                        if self.PAE and self.NXE and is_bit_set(entry, 63):
                             flags_tmp.append("XD")
                         flag_cache[entry_flags_key] = flags_tmp
                         flags.extend(flags_tmp)
@@ -213930,7 +214263,7 @@ class PageTableX64(PageTable):
                         continue
                     addr = table_base + i * self.bits["ENTRY_SIZE"]
                     line = "{:#018x}: {:#018x} (virt:{:#018x}-{:#018x},type:{:s}) {:s}".format(
-                        addr, entry, virt_addr, virt_addr_end, entry_type, " ".join(flags),
+                        addr, entry, virt_addr, virt_addr_end, entry_type, " ".join(flags[len(parent_flags):]),
                     )
                     if self.is_not_filter_target(line):
                         continue
@@ -213974,12 +214307,35 @@ class PageTableX64(PageTable):
                 self.err_add_out("Failed to resolve cr4")
             return
 
-        if is_x86_64() and self.args.user_pt and not self.args.ept:
-            if not self.is_user_pgd(cr3 & 0x000f_ffff_ffff_f000):
+        # The gdbstub of qemu-system-x86_64 sends the registers of x86-64 even for a 32-bit guest,
+        # so the walk follows EFER.LMA unless --cr4 is given (e.g., a walk of a handmade table).
+        efer = None
+        if not self.args.ept and self.args.user_specified_cr4 is None:
+            efer = get_register("efer", use_monitor=True)
+        if efer is not None:
+            self.LMA = bool(efer & (1 << 10))
+            self.NXE = bool(efer & (1 << 11)) # bit 63 is reserved without EFER.NXE
+        else:
+            self.LMA = is_x86_64()
+            self.NXE = True
+        self.PSE = bool(cr4 & (1 << 4))
+
+        if self.args.user_specified_cr3 is None and not self.args.ept:
+            cr0 = get_register("cr0", use_monitor=True, use_mbed_exec=True)
+            if cr0 is not None and not cr0 & (1 << 31):
+                self.quiet_info_add_out("Paging is disabled (CR0.PG=0)")
+                return
+
+        if self.LMA and self.args.user_pt and not self.args.ept:
+            if self.is_user_pgd(cr3 & 0x000f_ffff_ffff_f000):
+                cr3 += get_pagesize()
+            elif cr3 & get_pagesize() and self.is_user_pgd((cr3 & 0x000f_ffff_ffff_f000) - get_pagesize()):
+                # e.g., stopped at the head of entry_SYSCALL_64
+                self.quiet_info_add_out("cr3 already points to the KPTI user page table")
+            else:
                 if not self.args.quiet:
                     self.err_add_out("Could not find the KPTI user page table next to cr3")
                 return
-            cr3 += get_pagesize()
         self.quiet_info_add_out("cr3: {:#018x}".format(cr3))
         if self.args.ept:
             self.quiet_info_add_out("EPT walk length: {:d}".format(self.args.ept_levels))
@@ -213990,7 +214346,7 @@ class PageTableX64(PageTable):
         va_base = 0
 
         # pagewalk base is from CR3 register
-        if is_x86_64(): # 64bit
+        if self.args.ept or self.LMA: # 64bit
             pagewalk_base = cr3 & 0x000f_ffff_ffff_f000
         elif ((cr4 >> 5) & 1) == 1: # 32bit PAE
             pagewalk_base = cr3 & ~0x1f
@@ -214004,7 +214360,7 @@ class PageTableX64(PageTable):
         self.PTE = []
         self.TABLES = [(va_base, pagewalk_base, flags)]
         self.flags_strings_cache = {}
-        if self.args.ept or is_x86_64():
+        if self.args.ept or self.LMA:
             if (self.args.ept and self.args.ept_levels == 5) or (not self.args.ept and (cr4 >> 12) & 1): # PML5T check
                 # 64bit 5-level(4KB): 9,9,9,9,9,12
                 # 64bit 5-level(2MB): 9,9,9,9,0,21
@@ -214040,7 +214396,7 @@ class PageTableX64(PageTable):
                     self.pagewalk_PDT()
                     self.pagewalk_PT()
                     self.merge_mappings()
-        elif is_x86_32() or is_x86_16():
+        elif is_x86_64() or is_x86_32() or is_x86_16():
             if (cr4 >> 5) & 1: # PAE check
                 # 32bit PAE(4KB): 2,9,9,12 (PTE Size: 64bit)
                 # 32bit PAE(2MB): 2,9,0,21 (PTE Size: 64bit)
@@ -214092,6 +214448,12 @@ class PageTableArm32(PageTable):
         value = get_register("${}{}".format(name, self.suffix))
         if value is None and name in aliases:
             value = get_register("${}{}".format(aliases[name], self.suffix))
+        # old qemu-system-arm has no system registers in gdbstub, so read them by MRC, which needs PL1 or higher.
+        # MRC reads the bank of the current security state, so it is not for `_S`.
+        if value is None and self.suffix == "":
+            cpsr = get_register("$cpsr")
+            if cpsr is not None and (cpsr & 0x1f) != 0x10:
+                value = get_register("${}".format(name), use_mbed_exec=True)
         return value
 
     def format_flags_short(self, flag_info):
@@ -214360,13 +214722,28 @@ class PageTableArm32(PageTable):
             return (entry & 0b11) in [0b10, 0b11] and ((entry >> 18) & 1) == 0
 
         def is_super_section(entry):
-            return self.XP and (entry & 0b11) in [0b10, 0b11] and ((entry >> 18) & 1) == 1
+            # XP=0 also has it on ARMv6 and XScale3
+            return (entry & 0b11) in [0b10, 0b11] and ((entry >> 18) & 1) == 1
+
+        def subpage_ap_flag(ap):
+            # XP=0 (ARMv5, ARMv6 subpages) has no APX, and AP=00 follows SCTLR.S and SCTLR.R.
+            # So express each AP by the code of the AP[2:0] model of the same permission.
+            if ap == 0b00:
+                return {(0, 0): "AP=000", (1, 0): "AP=101", (0, 1): "AP=111", (1, 1): "AP=100"}[(self.SCTLR_S, self.SCTLR_R)]
+            return "AP={:03b}".format(ap)
 
         def is_large_page(entry):
             return (entry & 0b11) == 0b01
 
         def is_small_page(entry):
             return (entry & 0b11) in [0b10, 0b11]
+
+        def add_subpages(subpages, virt_addr, phys_addr, page_size, flags, aps):
+            size = page_size // 4
+            for j, ap in enumerate(aps):
+                subpage_flags = self.format_flags_short(flags + [subpage_ap_flag(ap)])
+                subpages.append(PageTable.Entry(virt_addr + size * j, phys_addr + size * j, size, 1, subpage_flags))
+            return
 
         # 1st level parse
         self.quiet_add_out(titlify("LEVEL 1"))
@@ -214408,7 +214785,9 @@ class PageTableArm32(PageTable):
                     flags.append("XN")
                 flags.append("domain={:#x}".format((entry >> 5) & 0b1111))
                 ap = (((entry >> 15) & 1) << 2) + ((entry >> 10) & 0b11)
-                if self.AFE: # AP[2:1] access permissions model # codespell:ignore
+                if not self.XP:
+                    flags.append(subpage_ap_flag(ap & 0b11))
+                elif self.AFE: # AP[2:1] access permissions model # codespell:ignore
                     flags.append("AP={:02b}".format(ap >> 1))
                 else: # AP[2:0] access permissions model
                     flags.append("AP={:03b}".format(ap))
@@ -214426,19 +214805,21 @@ class PageTableArm32(PageTable):
                     flags.append("B")
                 if ((entry >> 3) & 1) == 1:
                     flags.append("C")
-                if ((entry >> 4) & 1) == 1:
+                if self.XP and ((entry >> 4) & 1) == 1:
                     flags.append("XN")
                 ap = (((entry >> 15) & 1) << 2) + ((entry >> 10) & 0b11)
-                if self.AFE: # AP[2:1] access permissions model # codespell:ignore
+                if not self.XP:
+                    flags.append(subpage_ap_flag(ap & 0b11))
+                elif self.AFE: # AP[2:1] access permissions model # codespell:ignore
                     flags.append("AP={:02b}".format(ap >> 1))
                 else: # AP[2:0] access permissions model
                     flags.append("AP={:03b}".format(ap))
                 flags.append("TEX={:#x}".format((entry >> 12) & 0b111))
-                if ((entry >> 16) & 1) == 1:
+                if self.XP and ((entry >> 16) & 1) == 1:
                     flags.append("S")
-                if ((entry >> 17) & 1) == 1:
+                if self.XP and ((entry >> 17) & 1) == 1:
                     flags.append("nG")
-                if ((entry >> 19) & 1) == 1:
+                if self.XP and ((entry >> 19) & 1) == 1:
                     flags.append("NS")
             else:
                 raise ValueError("Unsupported descriptor: {:#x}".format(entry))
@@ -214515,6 +214896,7 @@ class PageTableArm32(PageTable):
         self.quiet_add_out(titlify("LEVEL 2"))
         LARGE = []
         SMALL = []
+        SUBPAGE = []
         COUNT = 0
 
         for va_base, table_base, parent_flags in ProgressBar(LEVEL1, desc="LEVEL 2", disable=self.args.quiet):
@@ -214532,7 +214914,22 @@ class PageTableArm32(PageTable):
 
                 # calc flags
                 flags = parent_flags.copy()
-                if is_large_page(entry):
+                subpage_aps = None
+                if not self.XP:
+                    # XP=0 has AP3-AP0 in bits[11:4] (one per 1/4 page) without APX, S, nG and XN,
+                    # and the extended small page (0b11) has one AP in bits[5:4] and TEX in bits[8:6]
+                    if ((entry >> 2) & 1) == 1:
+                        flags.append("B")
+                    if ((entry >> 3) & 1) == 1:
+                        flags.append("C")
+                    if (entry & 0b11) == 0b11:
+                        flags.append("TEX={:#x}".format((entry >> 6) & 0b111))
+                        subpage_aps = [(entry >> 4) & 0b11] * 4
+                    else:
+                        if is_large_page(entry):
+                            flags.append("TEX={:#x}".format((entry >> 12) & 0b111))
+                        subpage_aps = [(entry >> (4 + 2 * j)) & 0b11 for j in range(4)]
+                elif is_large_page(entry):
                     if ((entry >> 2) & 1) == 1:
                         flags.append("B")
                     if ((entry >> 3) & 1) == 1:
@@ -214574,6 +214971,10 @@ class PageTableArm32(PageTable):
                     phys_addr = entry & 0xffff_f000
 
                 # make entry
+                # XP=0 lets each 1/4 of the page have its own AP
+                split_subpages = subpage_aps is not None and len(set(subpage_aps)) > 1
+                if subpage_aps is not None and not split_subpages:
+                    flags.append(subpage_ap_flag(subpage_aps[0]))
                 if is_large_page(entry):
                     group_start = i & ~15
                     repeated = all(value == entry for value in entries[group_start:group_start + 16])
@@ -214586,7 +214987,12 @@ class PageTableArm32(PageTable):
                         virt_addr &= ~0xffff
                     else:
                         phys_addr += virt_addr & 0xffff
-                    if not repeated or i == group_start:
+                    if split_subpages and not repeated:
+                        # this 4KB of a broken large page is in one subpage
+                        flags.append(subpage_ap_flag(subpage_aps[(i & 15) >> 2]))
+                    if split_subpages and repeated and i == group_start:
+                        add_subpages(SUBPAGE, virt_addr, phys_addr, page_size, flags, subpage_aps)
+                    elif not repeated or i == group_start:
                         LARGE.append(PageTable.Entry(
                             virt_addr, phys_addr, page_size, page_count, self.format_flags_short(flags),
                         ))
@@ -214594,7 +215000,12 @@ class PageTableArm32(PageTable):
                 elif is_small_page(entry):
                     page_size = 4 * 1024
                     page_count = 1
-                    SMALL.append(PageTable.Entry(virt_addr, phys_addr, page_size, page_count, self.format_flags_short(flags)))
+                    if split_subpages:
+                        add_subpages(SUBPAGE, virt_addr, phys_addr, page_size, flags, subpage_aps)
+                    else:
+                        SMALL.append(PageTable.Entry(
+                            virt_addr, phys_addr, page_size, page_count, self.format_flags_short(flags),
+                        ))
                     entry_type = "SMALL"
 
                 virt_addr_end = virt_addr + page_size
@@ -214617,17 +215028,19 @@ class PageTableArm32(PageTable):
         self.quiet_info_add_out("Number of entries: {:d}".format(COUNT))
         self.quiet_info_add_out("PT Entry (large; 64KB): {:d}".format(len(LARGE)))
         self.quiet_info_add_out("PT Entry (small; 4KB): {:d}".format(len(SMALL)))
+        if SUBPAGE:
+            self.quiet_info_add_out("PT Entry (subpage; 16KB/1KB): {:d}".format(len(SUBPAGE)))
         self.quiet_info_add_out("Invalid entries: {:d}".format(
-            COUNT - sum(entry.total_size >> 12 for entry in LARGE) - len(SMALL),
+            COUNT - sum(entry.total_size >> 12 for entry in LARGE) - len(SMALL) - (sum(e.total_size for e in SUBPAGE) >> 12),
         ))
-        self.mappings += LARGE + SMALL
+        self.mappings += LARGE + SMALL + SUBPAGE
 
         self.quiet_add_out(titlify("Total"))
         self.quiet_info_add_out("PT Entry (Total): {:d}".format(len(self.mappings)))
         self.mappings = sorted(self.mappings)
         return
 
-    def do_pagewalk_long(self, table_base, va_base=0):
+    def do_pagewalk_long(self, table_base, va_base=0, range_end=None):
         self.mappings = []
 
         def has_next_level(entry):
@@ -214657,6 +215070,9 @@ class PageTableArm32(PageTable):
                 # calc virtual address
                 new_va = va_base | (i << 30)
                 new_va_end = new_va + (1 << 30)
+
+                if range_end is not None and new_va >= range_end:
+                    continue
 
                 # calc flags
                 flags = []
@@ -214749,6 +215165,9 @@ class PageTableArm32(PageTable):
                 # calc virtual address
                 new_va = va_base | (i << 21)
                 new_va_end = new_va + (1 << 21)
+
+                if range_end is not None and new_va >= range_end:
+                    continue
 
                 # calc flags
                 flags = parent_flags.copy()
@@ -214893,15 +215312,13 @@ class PageTableArm32(PageTable):
             TTBR0_EL1 = self.args.user_specified_ttbr0
         else:
             TTBR0_EL1 = get_register("$TTBR0_EL1{}".format(self.suffix))
-        if TTBR0_EL1 is None:
+        if TTBR0_EL1 is None and self.suffix == "":
             TTBR0_EL1 = get_register("$TTBR0", use_mbed_exec=True)
         if TTBR0_EL1 is None:
             self.err_add_out("Could not find $TTBR0_EL1{}".format(self.suffix))
             return
 
         TTBCR = self.get_system_register("TTBCR")
-        if TTBCR is None:
-            TTBCR = get_register("$TTBCR", use_mbed_exec=True)
         if TTBCR is None:
             self.err_add_out("Could not find $TTBCR{}".format(self.suffix))
             return
@@ -214931,7 +215348,7 @@ class PageTableArm32(PageTable):
         self.out.append(titlify("$TTBR1_EL1{}".format(self.suffix), color="bold", msg_color="bold"))
 
         TTBR1_EL1 = get_register("$TTBR1_EL1{}".format(self.suffix))
-        if TTBR1_EL1 is None:
+        if TTBR1_EL1 is None and self.suffix == "":
             TTBR1_EL1 = get_register("$TTBR1", use_mbed_exec=True)
         if TTBR1_EL1 is None:
             self.err_add_out("Could not find $TTBR1_EL1{}".format(self.suffix))
@@ -214970,19 +215387,20 @@ class PageTableArm32(PageTable):
     def pagewalk_long(self):
         self.out.append(titlify("$TTBR0_EL1{}".format(self.suffix), color="bold", msg_color="bold"))
 
+        # TTBR of LPAE is 64-bit (BADDR[39:x] and ASID[55:48]), and `$TTBR0_EL1` is its low 32 bits read by MRC
         if self.args.user_specified_ttbr0 is not None:
             TTBR0_EL1 = self.args.user_specified_ttbr0
         else:
-            TTBR0_EL1 = get_register("$TTBR0_EL1{}".format(self.suffix))
-        if TTBR0_EL1 is None:
-            TTBR0_EL1 = get_register("$TTBR0", use_mbed_exec=True)
+            TTBR0_EL1 = get_register("$TTBR0{}".format(self.suffix), full_width=True)
+            if TTBR0_EL1 is None:
+                TTBR0_EL1 = get_register("$TTBR0_EL1{}".format(self.suffix))
+        if TTBR0_EL1 is None and self.suffix == "":
+            TTBR0_EL1 = get_register("$TTBR0", use_mbed_exec=True, full_width=True)
         if TTBR0_EL1 is None:
             self.err_add_out("Could not find $TTBR0_EL1{}".format(self.suffix))
             return
 
         TTBCR = self.get_system_register("TTBCR")
-        if TTBCR is None:
-            TTBCR = get_register("$TTBCR", use_mbed_exec=True)
         if TTBCR is None:
             self.err_add_out("Could not find $TTBCR{}".format(self.suffix))
             return
@@ -215012,8 +215430,13 @@ class PageTableArm32(PageTable):
             "ttbr0_mappings", TTBR0_EL1=TTBR0_EL1, TTBCR=TTBCR, suffix=self.suffix,
             SCTLR=self.get_system_register("SCTLR"),
         ):
+            # With T0SZ=0 and T1SZ>0, TTBR1 translates the top 2^(32-T1SZ) bytes (e.g., the kernel of Linux)
+            if T0SZ == 0 and T1SZ != 0:
+                pl0_range_end = (2 ** 32) - (2 ** (32 - T1SZ))
+            else:
+                pl0_range_end = None
             self.flags_strings_cache = {}
-            self.do_pagewalk_long(pl0_base)
+            self.do_pagewalk_long(pl0_base, range_end=pl0_range_end)
             self.flags_strings_cache = None
             self.merge_mappings()
             self.ttbr0_mappings = self.mappings.copy()
@@ -215022,9 +215445,11 @@ class PageTableArm32(PageTable):
         # pagewalk TTBR1_EL1
         self.out.append(titlify("$TTBR1_EL1{}".format(self.suffix), color="bold", msg_color="bold"))
 
-        TTBR1_EL1 = get_register("$TTBR1_EL1{}".format(self.suffix))
+        TTBR1_EL1 = get_register("$TTBR1{}".format(self.suffix), full_width=True)
         if TTBR1_EL1 is None:
-            TTBR1_EL1 = get_register("$TTBR1", use_mbed_exec=True)
+            TTBR1_EL1 = get_register("$TTBR1_EL1{}".format(self.suffix))
+        if TTBR1_EL1 is None and self.suffix == "":
+            TTBR1_EL1 = get_register("$TTBR1", use_mbed_exec=True, full_width=True)
         if TTBR1_EL1 is None:
             self.err_add_out("Could not find $TTBR1_EL1{}".format(self.suffix))
             return
@@ -215116,7 +215541,8 @@ class PageTableArm32(PageTable):
         target_pl = getattr(args, "target_pl", None)
         if target_pl is None:
             cpsr = get_register("$cpsr")
-            if cpsr is not None and cpsr & 31 == 0x1a:
+            # -S and -s are for PL1 (e.g., the internal walks of --optee and AddrMap.get_maps(force_secure=...))
+            if cpsr is not None and cpsr & 31 == 0x1a and self.args.force_prefix_s is None:
                 target_pl = 2
             else:
                 target_pl = 1
@@ -215179,12 +215605,24 @@ class PageTableArm32(PageTable):
 
         # check XP, AFE # codespell:ignore
         SCTLR = self.get_system_register("SCTLR")
-        if SCTLR is not None:
-            self.XP = ((SCTLR >> 23) & 0x1) == 1
-            self.AFE = ((SCTLR >> 29) & 0x1) == 1 # codespell:ignore
-        else:
-            self.XP = False
-            self.AFE = False # codespell:ignore
+        if SCTLR is None:
+            # guessing the format walks the long descriptors as the short ones
+            self.err_add_out("Could not find $SCTLR{}".format(self.suffix))
+            return
+        self.XP = ((SCTLR >> 23) & 0x1) == 1
+        self.AFE = ((SCTLR >> 29) & 0x1) == 1 # codespell:ignore
+        self.SCTLR_S = (SCTLR >> 8) & 0x1
+        self.SCTLR_R = (SCTLR >> 9) & 0x1
+
+        # the MMU is disabled, so the tables (e.g., the reset value 0 of TTBR0) are not used
+        HCR = get_register("$HCR")
+        if (SCTLR & 1) == 0 and self.args.user_specified_ttbr0 is None:
+            if HCR is None or (HCR & ((1 << 12) | 1)) == 0: # HCR.DC, HCR.VM
+                self.quiet_info_add_out("PL1 translation is unused")
+                self.ttbr0_mappings = []
+                self.ttbr1_mappings = []
+                self.save_mapping_cache()
+                return
 
         if not self.XP:
             self.quiet_info_add_out("VMSAv6 subpages is enabled")
@@ -215224,8 +215662,12 @@ class PageTableArm32(PageTable):
 
     def arm32_optee_exact_pagewalk(self, args):
         self.prepare_pagewalk(args)
-        entries = AddrMap.get_maps(command="pagewalk arm -S --quiet --no-pager --disable-color")
+        if not is_support_secure_world():
+            err("Could not find the secure memory (OP-TEE is not used)")
+            return
+        entries = AddrMap.get_maps(command="pagewalk arm 1 -S --quiet --no-pager --disable-color")
         if not entries:
+            err("Could not find secure memory maps ({:s})".format(SecureMemory.PRIVILEGE_HINT))
             return
 
         flags_width = max(20, *[len(e.flags) for e in entries])
@@ -215311,6 +215753,20 @@ class PageTableArm64(PageTable):
         "ttbr0el2_mappings", "ttbr1el2_mappings",
         "vttbrel2_mappings", "vsttbrel2_mappings", "ttbr0el3_mappings",
     )
+
+    @staticmethod
+    def is_vhe_host():
+        """Return whether EL0 is in the EL2&0 regime of a VHE host (HCR_EL2.{E2H,TGE}={1,1})."""
+        HCR_EL2 = get_register("$HCR_EL2")
+        if HCR_EL2 is None:
+            return False
+        # the secure state has EL2 only with SCR_EL3.EEL2
+        SCR_EL3 = get_register("$SCR_EL3")
+        if is_in_secure() and SCR_EL3 is not None and ((SCR_EL3 >> 18) & 1) == 0:
+            return False
+        E2H = (HCR_EL2 >> 34) & 1
+        TGE = (HCR_EL2 >> 27) & 1
+        return (E2H, TGE) == (1, 1)
 
     # If you want to dump the secure world memory map, you need to break in the secure world.
     # This is because unlike ARMv7, TTBR0_EL1_S and TTBR1_EL1_S do not exist.
@@ -215419,12 +215875,18 @@ class PageTableArm64(PageTable):
         return translated
 
     def format_flags_stage2(self, flag_info):
-        flag_info_key = tuple(flag_info)
+        flag_info_key = (tuple(flag_info), self.TCR_ELx_HD)
         x = self.flags_strings_cache.get(flag_info_key, None)
         if x is not None:
             return x
 
         flags = []
+
+        # DBM marks a writable entry, which is dirty once S2AP[1] (write) is set
+        dirty = "DBM" in flag_info and ("S2AP=10" in flag_info or "S2AP=11" in flag_info)
+        if "DBM" in flag_info and self.TCR_ELx_HD:
+            # VTCR_EL2.HD makes the hardware set S2AP[1] at the first write
+            flag_info = [info.replace("S2AP=0", "S2AP=1") for info in flag_info]
 
         if "S2AP=00" in flag_info:
             if "XN=00" in flag_info:
@@ -215467,6 +215929,8 @@ class PageTableArm64(PageTable):
             if "AF" in flag_info:
                 flags.append("ACCESSED")
             if "DBM" in flag_info:
+                flags.append("DBM")
+            if dirty:
                 flags.append("DIRTY")
             # stage2 has no `nG` bit
 
@@ -215475,10 +215939,13 @@ class PageTableArm64(PageTable):
         return flag_string
 
     def format_flags(self, flag_info):
-        return self.__format_flags(flag_info, self.args.target_el, self.EL1_WXN, self.EL2_WXN, self.EL2_M20, self.EL3_WXN)
+        return self.__format_flags(
+            flag_info, self.args.target_el, self.EL1_WXN, self.EL2_WXN, self.EL2_E2H, self.EL2_M20, self.EL3_WXN,
+            self.TCR_ELx_HD,
+        )
 
-    def __format_flags(self, flag_info, TargetEL, EL1_WXN, EL2_WXN, EL2_M20, EL3_WXN):
-        flag_info_key = (tuple(flag_info), TargetEL, EL1_WXN, EL2_WXN, EL2_M20, EL3_WXN)
+    def __format_flags(self, flag_info, TargetEL, EL1_WXN, EL2_WXN, EL2_E2H, EL2_M20, EL3_WXN, HD):
+        flag_info_key = (tuple(flag_info), TargetEL, EL1_WXN, EL2_WXN, EL2_E2H, EL2_M20, EL3_WXN, HD)
         x = self.flags_strings_cache.get(flag_info_key, None)
         if x is not None:
             return x
@@ -215498,6 +215965,11 @@ class PageTableArm64(PageTable):
         elif "AP=11" in flag_info:
             disable_write_access = 1
             enable_unpriv_access = 1
+        # DBM marks a writable entry, which is dirty once AP[2] (read-only) is cleared
+        dirty = "DBM" in flag_info and disable_write_access == 0
+        if "DBM" in flag_info and HD:
+            # TCR_ELx.HD makes the hardware clear AP[2] at the first write
+            disable_write_access = 0
         if "APTable2=00" in flag_info:
             pass
         elif "APTable2=01" in flag_info:
@@ -215608,8 +216080,8 @@ class PageTableArm64(PageTable):
                 elif disable_write_access == 1 and enable_unpriv_access == 1:
                     flags.extend(["EL0/R--", "EL1/R--"])
         elif TargetEL == 2:
-            if EL2_M20:
-                # support 2VA ranges if HCR_EL2.{TGE,E2H} == {1,1} # codespell:ignore
+            if EL2_E2H:
+                # support 2VA ranges if HCR_EL2.E2H == 1 (EL2&0 translation regime)
                 if UXN is False and PXN is False:
                     if disable_write_access == 0 and enable_unpriv_access == 0:
                         if not EL2_WXN:
@@ -215658,8 +216130,11 @@ class PageTableArm64(PageTable):
                         flags.extend(["EL0/---", "EL2/R--"])
                     elif disable_write_access == 1 and enable_unpriv_access == 1:
                         flags.extend(["EL0/R--", "EL2/R--"])
+                # EL0 uses this regime only if HCR_EL2.{TGE,E2H} == {1,1} # codespell:ignore
+                if not EL2_M20:
+                    flags = [flag for flag in flags if not flag.startswith("EL0/")]
             else:
-                # not support 2VA ranges if HCR_EL2.{TGE,E2H} != {1,1} # codespell:ignore
+                # not support 2VA ranges if HCR_EL2.E2H == 0
                 if XN is False:
                     if disable_write_access == 0:
                         if not EL2_WXN:
@@ -215694,6 +216169,8 @@ class PageTableArm64(PageTable):
             if "AF" in flag_info:
                 flags.append("ACCESSED")
             if "DBM" in flag_info:
+                flags.append("DBM")
+            if dirty:
                 flags.append("DIRTY")
             if "nG" not in flag_info:
                 flags.append("GLOBAL")
@@ -215871,10 +216348,16 @@ class PageTableArm64(PageTable):
             COUNT = 0
             bit_shift = self.LEVELM1_BIT_RANGE[0]
             for va_base, table_base, parent_flags in ProgressBar(TABLE_BASE, desc="LEVEL -1", disable=self.args.quiet):
-                indices, entries = self.read_table_entries(
-                    table_base, entries_per_table, 8, va_base, bit_shift,
-                    functools.partial(read_table, parent_flags=parent_flags),
-                )
+                try:
+                    indices, entries = self.read_table_entries(
+                        table_base, entries_per_table, 8, va_base, bit_shift,
+                        functools.partial(read_table, parent_flags=parent_flags),
+                    )
+                except gdb.MemoryError:
+                    # e.g., an IPA out of the stage2, or a virtual address given to --ttbr0
+                    if not self.silent:
+                        self.warn_add_out("Could not read the table at {:#x}; skipped".format(table_base))
+                    continue
                 COUNT += len(entries)
                 for i, entry in zip(indices, entries):
                     # present flag
@@ -215889,6 +216372,9 @@ class PageTableArm64(PageTable):
                         continue
 
                     is_table = has_next_level(entry)
+                    # level -1 has no block descriptors, so it is an invalid entry
+                    if not is_table:
+                        continue
 
                     # calc flags
                     flags = parent_flags.copy()
@@ -215968,10 +216454,16 @@ class PageTableArm64(PageTable):
             COUNT = 0
             bit_shift = self.LEVEL0_BIT_RANGE[0]
             for va_base, table_base, parent_flags in ProgressBar(LEVELM1, desc="LEVEL 0", disable=self.args.quiet):
-                indices, entries = self.read_table_entries(
-                    table_base, entries_per_table, 8, va_base, bit_shift,
-                    functools.partial(read_table, parent_flags=parent_flags),
-                )
+                try:
+                    indices, entries = self.read_table_entries(
+                        table_base, entries_per_table, 8, va_base, bit_shift,
+                        functools.partial(read_table, parent_flags=parent_flags),
+                    )
+                except gdb.MemoryError:
+                    # e.g., an IPA out of the stage2, or a virtual address given to --ttbr0
+                    if not self.silent:
+                        self.warn_add_out("Could not read the table at {:#x}; skipped".format(table_base))
+                    continue
                 COUNT += len(entries)
                 for i, entry in zip(indices, entries):
                     # present flag
@@ -215986,6 +216478,9 @@ class PageTableArm64(PageTable):
                         continue
 
                     is_table = has_next_level(entry)
+                    # level 0 has a block descriptor only with the 4KB granule and FEAT_LPA, otherwise it is an invalid entry
+                    if not is_table and not (is_4k_granule and self.FEAT_LPA):
+                        continue
 
                     # calc flags
                     flags = parent_flags.copy()
@@ -216011,7 +216506,8 @@ class PageTableArm64(PageTable):
                         if is_stage2:
                             flags.append("MemAttr={:#x}".format((entry >> 2) & 0b1111))
                             flags.append("S2AP={:02b}".format((entry >> 6) & 0b11))
-                            flags.append("SH={:02b}".format((entry >> 8) & 0b11))
+                            if not self.TCR_ELx_DS: # bits[9:8] are OA[51:50] with DS=1
+                                flags.append("SH={:02b}".format((entry >> 8) & 0b11))
                             if is_bit_set(entry, 10):
                                 flags.append("AF")
                             if is_bit_set(entry, 51):
@@ -216025,7 +216521,8 @@ class PageTableArm64(PageTable):
                             if is_bit_set(entry, 5):
                                 flags.append("NS")
                             flags.append("AP={:02b}".format((entry >> 6) & 0b11))
-                            flags.append("SH={:02b}".format((entry >> 8) & 0b11))
+                            if not self.TCR_ELx_DS: # bits[9:8] are OA[51:50] with DS=1
+                                flags.append("SH={:02b}".format((entry >> 8) & 0b11))
                             if is_bit_set(entry, 10):
                                 flags.append("AF")
                             if is_bit_set(entry, 11):
@@ -216048,7 +216545,8 @@ class PageTableArm64(PageTable):
                             if is_bit_set(entry, 5):
                                 flags.append("NS")
                             flags.append("AP={:02b}".format((entry >> 6) & 0b11 & 0b10)) # AP[0] must be 0
-                            flags.append("SH={:02b}".format((entry >> 8) & 0b11))
+                            if not self.TCR_ELx_DS: # bits[9:8] are OA[51:50] with DS=1
+                                flags.append("SH={:02b}".format((entry >> 8) & 0b11))
                             if is_bit_set(entry, 10):
                                 flags.append("AF")
                             if is_bit_set(entry, 11):
@@ -216143,10 +216641,16 @@ class PageTableArm64(PageTable):
             COUNT = 0
             bit_shift = self.LEVEL1_BIT_RANGE[0]
             for va_base, table_base, parent_flags in ProgressBar(LEVEL0, desc="LEVEL 1", disable=self.args.quiet):
-                indices, entries = self.read_table_entries(
-                    table_base, entries_per_table, 8, va_base, bit_shift,
-                    functools.partial(read_table, parent_flags=parent_flags),
-                )
+                try:
+                    indices, entries = self.read_table_entries(
+                        table_base, entries_per_table, 8, va_base, bit_shift,
+                        functools.partial(read_table, parent_flags=parent_flags),
+                    )
+                except gdb.MemoryError:
+                    # e.g., an IPA out of the stage2, or a virtual address given to --ttbr0
+                    if not self.silent:
+                        self.warn_add_out("Could not read the table at {:#x}; skipped".format(table_base))
+                    continue
                 COUNT += len(entries)
                 for i, entry in zip(indices, entries):
                     # present flag
@@ -216186,7 +216690,8 @@ class PageTableArm64(PageTable):
                         if is_stage2:
                             flags.append("MemAttr={:#x}".format((entry >> 2) & 0b1111))
                             flags.append("S2AP={:02b}".format((entry >> 6) & 0b11))
-                            flags.append("SH={:02b}".format((entry >> 8) & 0b11))
+                            if not self.TCR_ELx_DS: # bits[9:8] are OA[51:50] with DS=1
+                                flags.append("SH={:02b}".format((entry >> 8) & 0b11))
                             if is_bit_set(entry, 10):
                                 flags.append("AF")
                             if is_bit_set(entry, 51):
@@ -216200,7 +216705,8 @@ class PageTableArm64(PageTable):
                             if is_bit_set(entry, 5):
                                 flags.append("NS")
                             flags.append("AP={:02b}".format((entry >> 6) & 0b11))
-                            flags.append("SH={:02b}".format((entry >> 8) & 0b11))
+                            if not self.TCR_ELx_DS: # bits[9:8] are OA[51:50] with DS=1
+                                flags.append("SH={:02b}".format((entry >> 8) & 0b11))
                             if is_bit_set(entry, 10):
                                 flags.append("AF")
                             if is_bit_set(entry, 11):
@@ -216223,7 +216729,8 @@ class PageTableArm64(PageTable):
                             if is_bit_set(entry, 5):
                                 flags.append("NS")
                             flags.append("AP={:02b}".format((entry >> 6) & 0b11 & 0b10)) # AP[0] must be 0
-                            flags.append("SH={:02b}".format((entry >> 8) & 0b11))
+                            if not self.TCR_ELx_DS: # bits[9:8] are OA[51:50] with DS=1
+                                flags.append("SH={:02b}".format((entry >> 8) & 0b11))
                             if is_bit_set(entry, 10):
                                 flags.append("AF")
                             if is_bit_set(entry, 11):
@@ -216329,10 +216836,16 @@ class PageTableArm64(PageTable):
             COUNT = 0
             bit_shift = self.LEVEL2_BIT_RANGE[0]
             for va_base, table_base, parent_flags in ProgressBar(LEVEL1, desc="LEVEL 2", disable=self.args.quiet):
-                indices, entries = self.read_table_entries(
-                    table_base, entries_per_table, 8, va_base, bit_shift,
-                    functools.partial(read_table, parent_flags=parent_flags),
-                )
+                try:
+                    indices, entries = self.read_table_entries(
+                        table_base, entries_per_table, 8, va_base, bit_shift,
+                        functools.partial(read_table, parent_flags=parent_flags),
+                    )
+                except gdb.MemoryError:
+                    # e.g., an IPA out of the stage2, or a virtual address given to --ttbr0
+                    if not self.silent:
+                        self.warn_add_out("Could not read the table at {:#x}; skipped".format(table_base))
+                    continue
                 COUNT += len(entries)
                 for i, entry in zip(indices, entries):
                     # present flag
@@ -216372,7 +216885,8 @@ class PageTableArm64(PageTable):
                         if is_stage2:
                             flags.append("MemAttr={:#x}".format((entry >> 2) & 0b1111))
                             flags.append("S2AP={:02b}".format((entry >> 6) & 0b11))
-                            flags.append("SH={:02b}".format((entry >> 8) & 0b11))
+                            if not self.TCR_ELx_DS: # bits[9:8] are OA[51:50] with DS=1
+                                flags.append("SH={:02b}".format((entry >> 8) & 0b11))
                             if is_bit_set(entry, 10):
                                 flags.append("AF")
                             if is_bit_set(entry, 51):
@@ -216386,7 +216900,8 @@ class PageTableArm64(PageTable):
                             if is_bit_set(entry, 5):
                                 flags.append("NS")
                             flags.append("AP={:02b}".format((entry >> 6) & 0b11))
-                            flags.append("SH={:02b}".format((entry >> 8) & 0b11))
+                            if not self.TCR_ELx_DS: # bits[9:8] are OA[51:50] with DS=1
+                                flags.append("SH={:02b}".format((entry >> 8) & 0b11))
                             if is_bit_set(entry, 10):
                                 flags.append("AF")
                             if is_bit_set(entry, 11):
@@ -216409,7 +216924,8 @@ class PageTableArm64(PageTable):
                             if is_bit_set(entry, 5):
                                 flags.append("NS")
                             flags.append("AP={:02b}".format((entry >> 6) & 0b11 & 0b10)) # AP[0] must be 0
-                            flags.append("SH={:02b}".format((entry >> 8) & 0b11))
+                            if not self.TCR_ELx_DS: # bits[9:8] are OA[51:50] with DS=1
+                                flags.append("SH={:02b}".format((entry >> 8) & 0b11))
                             if is_bit_set(entry, 10):
                                 flags.append("AF")
                             if is_bit_set(entry, 11):
@@ -216516,10 +217032,16 @@ class PageTableArm64(PageTable):
 
             bit_shift = self.LEVEL3_BIT_RANGE[0]
             for va_base, table_base, parent_flags in ProgressBar(LEVEL2, desc="LEVEL 3", disable=self.args.quiet):
-                indices, entries = self.read_table_entries(
-                    table_base, entries_per_table, 8, va_base, bit_shift,
-                    functools.partial(read_table, parent_flags=parent_flags),
-                )
+                try:
+                    indices, entries = self.read_table_entries(
+                        table_base, entries_per_table, 8, va_base, bit_shift,
+                        functools.partial(read_table, parent_flags=parent_flags),
+                    )
+                except gdb.MemoryError:
+                    # e.g., an IPA out of the stage2, or a virtual address given to --ttbr0
+                    if not self.silent:
+                        self.warn_add_out("Could not read the table at {:#x}; skipped".format(table_base))
+                    continue
                 COUNT += len(entries)
                 for i, entry in zip(indices, entries):
                     # present flag
@@ -216533,13 +217055,18 @@ class PageTableArm64(PageTable):
                     if self.trace_only and self.is_not_trace_target(virt_addr, virt_addr_end):
                         continue
 
+                    # level 3 has no table descriptors, and 0b01 is reserved, so it is an invalid entry
+                    if (entry & 0b11) != 0b11:
+                        continue
+
                     # calc flags
                     flags = parent_flags.copy()
                     if (entry & 0b11) == 0b11:
                         if is_stage2:
                             flags.append("MemAttr={:#x}".format((entry >> 2) & 0b1111))
                             flags.append("S2AP={:02b}".format((entry >> 6) & 0b11))
-                            flags.append("SH={:02b}".format((entry >> 8) & 0b11))
+                            if not self.TCR_ELx_DS: # bits[9:8] are OA[51:50] with DS=1
+                                flags.append("SH={:02b}".format((entry >> 8) & 0b11))
                             if is_bit_set(entry, 10):
                                 flags.append("AF")
                             if is_bit_set(entry, 51):
@@ -216550,7 +217077,7 @@ class PageTableArm64(PageTable):
                             flags.append("PBHA={:#x}".format((entry >> 59) & 0b1111))
                         elif is_2VAranges:
                             # This route passes many times, so make a memo
-                            entry_flags_key = entry & 0x787c_0000_0001_0ffc
+                            entry_flags_key = entry & 0x787c_0000_0000_0ffc
                             x = flag_cache.get(entry_flags_key, None)
                             if x is not None:
                                 flags.extend(x)
@@ -216560,13 +217087,13 @@ class PageTableArm64(PageTable):
                                 if is_bit_set(entry, 5):
                                     flags_tmp.append("NS")
                                 flags_tmp.append("AP={:02b}".format((entry >> 6) & 0b11))
-                                flags_tmp.append("SH={:02b}".format((entry >> 8) & 0b11))
+                                if not self.TCR_ELx_DS: # bits[9:8] are OA[51:50] with DS=1
+                                    flags_tmp.append("SH={:02b}".format((entry >> 8) & 0b11))
                                 if is_bit_set(entry, 10):
                                     flags_tmp.append("AF")
                                 if is_bit_set(entry, 11):
                                     flags_tmp.append("nG")
-                                if is_bit_set(entry, 16):
-                                    flags_tmp.append("nT")
+                                # nT (bit 16) is only for a block, and a part of OA in a page
                                 if is_bit_set(entry, 50):
                                     flags_tmp.append("GP")
                                 if is_bit_set(entry, 51):
@@ -216585,13 +217112,13 @@ class PageTableArm64(PageTable):
                             if is_bit_set(entry, 5):
                                 flags.append("NS")
                             flags.append("AP={:02b}".format((entry >> 6) & 0b11 & 0b10)) # AP[0] must be 0
-                            flags.append("SH={:02b}".format((entry >> 8) & 0b11))
+                            if not self.TCR_ELx_DS: # bits[9:8] are OA[51:50] with DS=1
+                                flags.append("SH={:02b}".format((entry >> 8) & 0b11))
                             if is_bit_set(entry, 10):
                                 flags.append("AF")
                             if is_bit_set(entry, 11):
                                 flags.append("nG")
-                            if is_bit_set(entry, 16):
-                                flags.append("nT")
+                            # nT (bit 16) is only for a block, and a part of OA in a page
                             if is_bit_set(entry, 50):
                                 flags.append("GP")
                             if is_bit_set(entry, 51):
@@ -216751,6 +217278,7 @@ class PageTableArm64(PageTable):
             return
 
         self.TCR_ELx_DS = ((TCR_EL1 >> 59) & 1) == 1
+        self.TCR_ELx_HD = ((TCR_EL1 >> 40) & 1) == 1
         IPS = (TCR_EL1 >> 32) & 0b111
         TG0 = (TCR_EL1 >> 14) & 0b11
         T0SZ = TCR_EL1 & 0b111111
@@ -216804,6 +217332,7 @@ class PageTableArm64(PageTable):
             return
 
         self.TCR_ELx_DS = ((TCR_EL1 >> 59) & 1) == 1
+        self.TCR_ELx_HD = ((TCR_EL1 >> 40) & 1) == 1
         IPS = (TCR_EL1 >> 32) & 0b111
         TG1 = (TCR_EL1 >> 30) & 0b11
         T1SZ = (TCR_EL1 >> 16) & 0b111111
@@ -216868,6 +217397,7 @@ class PageTableArm64(PageTable):
             return
 
         self.TCR_ELx_DS = ((VTCR_EL2 >> 32) & 1) == 1
+        self.TCR_ELx_HD = ((VTCR_EL2 >> 22) & 1) == 1
         SL2 = (control >> 33) & 0b1
         PS = (VTCR_EL2 >> 16) & 0b111
         TG0 = (control >> 14) & 0b11
@@ -216954,7 +217484,7 @@ class PageTableArm64(PageTable):
             if secure:
                 self.quiet_info_add_out("$VTCR_EL2: {:#x}".format(VTCR_EL2))
             self.quiet_info_add_out("Physical Address Size: {:d} bits".format(pa_size))
-            self.quiet_info_add_out("EL2 Starting Level: {:d}".format(SL0))
+            self.quiet_info_add_out("EL2 Starting Level: {:d}".format(stage2_start_level))
             self.quiet_info_add_out("EL2 Region: {:#018x} - {:#018x} ({:d} bits)".format(va_start, va_end - 1, va_bits))
             self.quiet_info_add_out("EL2 Page Size: {:d}KB (per page)".format(page_size))
 
@@ -216990,9 +217520,12 @@ class PageTableArm64(PageTable):
 
         if self.EL2_E2H:
             ds_shift = 59
+            hd_shift = 40
         else:
             ds_shift = 32
+            hd_shift = 24
         self.TCR_ELx_DS = ((TCR_EL2 >> ds_shift) & 1) == 1
+        self.TCR_ELx_HD = ((TCR_EL2 >> hd_shift) & 1) == 1
         if self.EL2_E2H:
             PS = (TCR_EL2 >> 32) & 0b111
         else:
@@ -217021,7 +217554,7 @@ class PageTableArm64(PageTable):
             self.quiet_info_add_out("Intermediate Physical Address Size: {:d} bits".format(pa_size))
         else:
             self.quiet_info_add_out("Physical Address Size: {:d} bits".format(pa_size))
-        if self.EL2_M20:
+        if self.EL2_E2H:
             self.quiet_info_add_out("EL2 User Region: {:#018x} - {:#018x} ({:d} bits)".format(va_start, va_end - 1, va_bits))
             self.quiet_info_add_out("EL2 USer Page Size: {:d}KB (per page)".format(page_size))
         else:
@@ -217039,7 +217572,7 @@ class PageTableArm64(PageTable):
             VTCR_EL2=get_register("$VTCR_EL2"),
         ):
             self.flags_strings_cache = {}
-            self.do_pagewalk(translation_base_addr, granule_bits, va_start, va_bits, start_level, is_2VAranges=self.EL2_M20)
+            self.do_pagewalk(translation_base_addr, granule_bits, va_start, va_bits, start_level, is_2VAranges=self.EL2_E2H)
             self.flags_strings_cache = None
             self.merge_mappings()
             self.ttbr0el2_mappings = self.mappings.copy()
@@ -217057,9 +217590,12 @@ class PageTableArm64(PageTable):
 
         if self.EL2_E2H:
             ds_shift = 59
+            hd_shift = 40
         else:
             ds_shift = 32
+            hd_shift = 24
         self.TCR_ELx_DS = ((TCR_EL2 >> ds_shift) & 1) == 1
+        self.TCR_ELx_HD = ((TCR_EL2 >> hd_shift) & 1) == 1
         IPS = (TCR_EL2 >> 32) & 0b111
         TG1 = (TCR_EL2 >> 30) & 0b11
         T1SZ = (TCR_EL2 >> 16) & 0b111111
@@ -217096,7 +217632,7 @@ class PageTableArm64(PageTable):
             VTCR_EL2=get_register("$VTCR_EL2"),
         ):
             self.flags_strings_cache = {}
-            self.do_pagewalk(translation_base_addr, granule_bits, va_start, va_bits, start_level, is_2VAranges=self.EL2_M20)
+            self.do_pagewalk(translation_base_addr, granule_bits, va_start, va_bits, start_level, is_2VAranges=self.EL2_E2H)
             self.flags_strings_cache = None
             self.merge_mappings()
             self.ttbr1el2_mappings = self.mappings.copy()
@@ -217113,6 +217649,7 @@ class PageTableArm64(PageTable):
             return
 
         self.TCR_ELx_DS = ((TCR_EL3 >> 32) & 1) == 1
+        self.TCR_ELx_HD = ((TCR_EL3 >> 24) & 1) == 1
         PS = (TCR_EL3 >> 16) & 0b111
         TG0 = (TCR_EL3 >> 14) & 0b11
         T0SZ = TCR_EL3 & 0b111111
@@ -217234,8 +217771,14 @@ class PageTableArm64(PageTable):
             cpsr = get_register("$cpsr")
             self.args.target_el = (cpsr >> 2) & 0b11
             if self.args.target_el == 0:
-                # EL0 cannot inspect its translation tables directly. Use EL1,
-                # which owns TTBR0_EL1 and TTBR1_EL1.
+                # EL0 cannot inspect its translation tables directly. Use EL1, which owns TTBR0_EL1 and TTBR1_EL1,
+                # or EL2 of a VHE host, which owns TTBR0_EL2 and TTBR1_EL2.
+                if self.is_vhe_host():
+                    self.args.target_el = 2
+                else:
+                    self.args.target_el = 1
+            elif self.args.target_el == 2 and is_kgdb():
+                # A VHE kernel runs at EL2, where `mrs` of the registers of EL1 accesses those of EL2 (HCR_EL2.E2H=1).
                 self.args.target_el = 1
 
         if is_kgdb() and self.args.target_el != 1:
@@ -217251,6 +217794,14 @@ class PageTableArm64(PageTable):
         self.el2_mappings = None
         self.el2_secure_mappings = None
         self.EL2_SECURE = bool(is_in_secure())
+        SCR_EL3 = get_register("$SCR_EL3")
+        if self.args.target_el == 1 and SCR_EL3 is not None:
+            # EL3 has the EL1&0 regime of the security state selected by SCR_EL3.NS
+            if ((get_register("$cpsr") >> 2) & 0b11) == 3 and SCR_EL3 & 1:
+                self.EL2_SECURE = False
+            # the secure state has EL2 (and its stage2) only with SCR_EL3.EEL2, so HCR_EL2.VM does not apply
+            if self.EL2_SECURE and ((SCR_EL3 >> 18) & 1) == 0:
+                self.EL2_VM = False
 
         # do pagewalk
         if self.args.target_el < 1 or 3 < self.args.target_el:
@@ -217295,9 +217846,10 @@ class PageTableArm64(PageTable):
             self.quiet_info_add_out("EL2(as stage2) translation is unused")
         if self.args.target_el == 2 and self.EL2_M:
             self.pagewalk_TTBR0_EL2()
-            if self.EL2_M20:
+            # the EL2&0 regime has TTBR1_EL2 with HCR_EL2.E2H, regardless of TGE
+            if self.EL2_E2H:
                 self.pagewalk_TTBR1_EL2()
-        if self.args.target_el == 2 and self.EL2_VM:
+        if self.args.target_el == 2 and not self.EL2_M:
             self.quiet_info_add_out("EL2(as stage1) translation is unused")
         if self.args.target_el == 3 and self.EL3_M:
             with ContextManager.exception_level(3, info=self.quiet_info_add_out, error=self.err_add_out) as switched:
@@ -217769,13 +218321,21 @@ class PagewalkX64Command(PagewalkCommand):
     @Decorator.only_if_specific_gdb_mode(mode=("qemu-system", "vmware", "kgdb"))
     @Decorator.only_if_specific_arch(arch=("x86_32", "x86_64", "x86_16"))
     def do_invoke(self, args):
+        # x86_32 reads the physical memory through the given physmap (or `mdp` of KDB)
+        if is_kgdb() and is_x86_32():
+            if not is_kdb() and not Config.get("gef.physmap_base_for_read_physmem_kgdb_work_around"):
+                err("Set gef.physmap_base_for_read_physmem_kgdb_work_around to read the physical memory")
+                return
+
         self.page_table = PageTableX64()
         if args.include_aliased_pages and not is_x86_64():
             err("Unsupported --include-aliased-pages option in this arch")
             return
 
-        if not is_x86_64() or not is_in_kernel():
-            args.user_pt = False
+        # the KPTI user page table next to the current cr3 is used only in the kernel, but --cr3 is not the current one
+        if args.user_specified_cr3 is None:
+            if not is_x86_64() or not is_in_kernel():
+                args.user_pt = False
         if args.ept and args.user_specified_cr3 is None:
             err("Unsupported --ept option without --cr3 option")
             return
@@ -217832,6 +218392,9 @@ class PagewalkArmCommand(PagewalkCommand):
     @Decorator.only_if_specific_arch(arch=("ARM32",))
     def do_invoke(self, args):
         self.page_table = PageTableArm32()
+        if args.target_pl == 2 and args.force_prefix_s is not None:
+            err("Unsupported -S and -s options for PL2")
+            return
         if args.optee and is_qemu_system():
             if args.target_pl == 2:
                 err("Unsupported --optee option for PL2")
@@ -217856,7 +218419,7 @@ class PagewalkArm64Command(PagewalkCommand):
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("target_el", metavar="TARGET_EL", nargs="?", type=int, choices=range(4),
-                        help="target Exception Level. (default: current EL)")
+                        help="target Exception Level. (default: current EL, or EL1 (EL2 of a VHE host) for EL0)")
     parser.add_argument("-L", "--print-each-level", action="store_true", help="show all level pagetables.")
     parser.add_argument("-N", "--no-merge", action="store_true", help="do not merge similar/consecutive address.")
     parser.add_argument("-P", "--sort-by-phys", action="store_true", help="sort by physical address.")
@@ -217886,7 +218449,18 @@ class PagewalkArm64Command(PagewalkCommand):
     @Decorator.only_if_specific_arch(arch=("ARM64",))
     def do_invoke(self, args):
         self.page_table = PageTableArm64()
-        if args.optee and is_qemu_system():
+        if args.optee:
+            if is_kgdb():
+                err("Unsupported --optee option in KGDB mode")
+                return
+            options = [
+                args.target_el is not None, args.print_each_level, args.sort_by_phys, args.simple, args.filter,
+                args.vrange, args.prange, args.trace, args.only_TTBR0_EL1, args.only_TTBR1_EL1,
+                args.user_specified_ttbr0 is not None, args.use_cache, args.no_merge,
+            ]
+            if any(options):
+                err("--optee can be used only with -n, -q and -D")
+                return
             self.page_table.aarch64_optee_pseudo_pagewalk(args)
             return
         if args.only_TTBR0_EL1 and args.only_TTBR1_EL1:
@@ -217936,10 +218510,19 @@ class SwitchELCommand(GenericCommand):
                 error("EL{:d} is not implemented on this CPU".format(target_el))
                 return False
 
+        if target_el == 2:
+            # The secure state (SCR_EL3.NS=0) has EL2 only with SCR_EL3.EEL2, but QEMU accepts $cpsr as it is
+            SCR_EL3 = get_register("$SCR_EL3")
+            if SCR_EL3 is not None and (SCR_EL3 & 1) == 0 and ((SCR_EL3 >> 18) & 1) == 0:
+                error("EL2 does not exist in the secure state without SCR_EL3.EEL2")
+                return False
+
         cpsr = cpsr & ~(0b11 << 2) # clear EL
         cpsr |= target_el << 2 # set desired EL
         if target_el == 0:
             cpsr &= ~1 # EL0 only supports SP_EL0
+        else:
+            cpsr |= 1 # use SP_ELx (ELxh), since EL1t panics Linux at the next exception after `switch-el 0`
         try:
             gdb.parse_and_eval("$cpsr = {:#x}".format(cpsr))
         except gdb.error:
@@ -218003,9 +218586,9 @@ class KernelVMMapCommand(GenericCommand, BufferingOutput):
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("-U", "--exclude-user", action="store_true", help="exclude userland memory.")
     parser.add_argument("-i", "--include-aliased-pages", action="store_true",
-                        help="include aliased pages such as espfix stacks and KASAN shadow (heavy memory use; x64 only).")
+                        help="include aliased pages such as espfix stacks and KASAN shadow (heavy memory; x64/LoongArch only).")
     parser.add_argument("-v", "--verbose", action="count", default=0,
-                        help="increase output verbosity. (-v, -vv, -vvv)")
+                        help="-v: also resolve buddy, slab, vdso and zero pages. -vv: also full slabs and device physmem.")
     parser.add_argument("address_filter", metavar="ADDRESS", nargs="*", type=AddressUtil.parse_address,
                         help="filtering by specified address.")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
@@ -218027,6 +218610,7 @@ class KernelVMMapCommand(GenericCommand, BufferingOutput):
             self.addr_start_str = addr_start_str
             self.addr_end_str = addr_end_str
             self.size_str = size_str
+            self.alias_starts = [] # the start of each alias of an aliased region
             return
 
         def add_description(self, description):
@@ -218085,7 +218669,7 @@ class KernelVMMapCommand(GenericCommand, BufferingOutput):
 
         updated = False
         for _key, r in sorted(self.regions.items()):
-            # no overwrap
+            # no overlap
             if r.addr_end <= target_address_start:
                 continue
             if target_address_end <= r.addr_start:
@@ -218133,10 +218717,13 @@ class KernelVMMapCommand(GenericCommand, BufferingOutput):
             size_3rd = max(r.addr_end - target_address_end, 0)
 
             # then insert (old one is overwritten)
+            # the 1st and 3rd are the rest of the original one, so they keep its merge flag
             if size_1st > 0:
                 addr_start_1st = r.addr_start
                 addr_end_1st = addr_start_1st + size_1st
-                self.regions[addr_start_1st] = self.Region(addr_start_1st, addr_end_1st, r.perm, r.description, merge)
+                self.regions[addr_start_1st] = self.Region(
+                    addr_start_1st, addr_end_1st, r.perm, r.description, r.merge, addr_start_str=r.addr_start_str,
+                )
                 updated = True
             if size_2nd > 0:
                 addr_start_2nd = max(target_address_start, r.addr_start)
@@ -218153,7 +218740,9 @@ class KernelVMMapCommand(GenericCommand, BufferingOutput):
             if size_3rd > 0:
                 addr_start_3rd = target_address_end
                 addr_end_3rd = addr_start_3rd + size_3rd
-                self.regions[addr_start_3rd] = self.Region(addr_start_3rd, addr_end_3rd, r.perm, r.description, merge)
+                self.regions[addr_start_3rd] = self.Region(
+                    addr_start_3rd, addr_end_3rd, r.perm, r.description, r.merge, addr_end_str=r.addr_end_str,
+                )
                 updated = True
 
             if r.addr_end < target_address_end:
@@ -218215,10 +218804,13 @@ class KernelVMMapCommand(GenericCommand, BufferingOutput):
             return
 
         # filtering
-        self.regions = {
-            key: r for key, r in self.regions.items()
-            if any(r.addr_start <= a < r.addr_end for a in self.args.address_filter)
-        }
+        regions = {}
+        for key, r in self.regions.items():
+            # an aliased region also matches with the addresses of the other aliases
+            starts = r.alias_starts or [r.addr_start]
+            if any(start <= a < start + r.size for start in starts for a in self.args.address_filter):
+                regions[key] = r
+        self.regions = regions
         return
 
     def get_regions(self):
@@ -218229,7 +218821,11 @@ class KernelVMMapCommand(GenericCommand, BufferingOutput):
         maps = AddrMap.get_maps(command="pagewalk --quiet --no-pager --disable-color" + option)
 
         regions = {} # {addr_start: Region(), ...}
-        for entry in maps:
+        # s390x walks the kernel (CR13) and the user (CR1 or lowcore user_asce) address spaces, which share addresses
+        user_regions = {}
+        overlaps = []
+        prev_end = None
+        for entry in sorted(maps, key=lambda e: (e.vstart, -e.vsize)):
             # userland filter
             if self.args.exclude_user and entry.is_userland():
                 continue
@@ -218237,23 +218833,49 @@ class KernelVMMapCommand(GenericCommand, BufferingOutput):
             # add region
             if entry.has_wildcard:
                 vstart = int(entry.vstart_text.replace("*", "0"), 16)
-                if vstart in regions:
-                    continue
-                regions[vstart] = self.Region(
-                    vstart, vstart + entry.vsize, str(entry.permission), merge=False,
-                    description="aliased pages (={:#x}*N)".format(entry.vsize),
-                    addr_start_str=entry.vstart_text, addr_end_str=entry.vend_text,
-                    size_str="{:#018x}".format(entry.vsize),
+                if vstart not in regions:
+                    regions[vstart] = self.Region(
+                        vstart, vstart + entry.vsize, str(entry.permission), merge=False,
+                        description="aliased pages (={:#x}*N)".format(entry.vsize),
+                        addr_start_str=entry.vstart_text, addr_end_str=entry.vend_text,
+                        size_str="{:#018x}".format(entry.vsize),
+                    )
+                # parse_pagewalk_output gives an entry for each alias
+                regions[vstart].alias_starts.append(entry.vstart)
+            elif entry.is_userland() and is_s390x():
+                user_regions[entry.vstart] = self.Region(
+                    entry.vstart, entry.vend, str(entry.permission), description="userland",
                 )
+            elif prev_end is not None and entry.vstart < prev_end:
+                # Book3S 32 maps a range by both IBAT and DBAT (e.g., the kernel .text by IBAT in the RAM of DBAT)
+                overlaps.append(entry)
             elif entry.is_userland():
                 regions[entry.vstart] = self.Region(
                     entry.vstart, entry.vend, str(entry.permission), description="userland",
                 )
+                prev_end = entry.vend
             else:
                 regions[entry.vstart] = self.Region(
                     entry.vstart, entry.vend, str(entry.permission),
                 )
-        return regions
+                prev_end = entry.vend
+
+        # split the regions at the boundaries of an overlapping mapping, and join its permission to them
+        self.regions = regions
+        for entry in overlaps:
+            self.insert_region(entry.vstart, entry.vsize, "")
+            perm = str(entry.permission)
+            for r in self.regions.values():
+                if r.addr_start < entry.vstart or entry.vend < r.addr_end:
+                    continue
+                joined = ""
+                for x, y in zip(r.perm, perm):
+                    if x == "-":
+                        joined += y
+                    else:
+                        joined += x
+                r.perm = joined
+        return self.regions, user_regions
 
     def resolve_kbase(self):
         self.quiet_info("Resolving kbase")
@@ -218292,7 +218914,7 @@ class KernelVMMapCommand(GenericCommand, BufferingOutput):
             edata = self.page_end_align(edata)
             self.insert_region(sdata, edata - sdata, "kernel .data")
         else:
-            # In a 32-bit environment, the range of rodata may not be measured correctly, so it is not used.
+            # In a 32-bit environment, the range of data may not be measured correctly, so it is not used.
             if is_64bit():
                 if klayout.rw_base in self.regions:
                     self.regions[klayout.rw_base].add_description("maybe kernel .data")
@@ -218329,6 +218951,10 @@ class KernelVMMapCommand(GenericCommand, BufferingOutput):
                 self.quiet_info("Resolving mem_map")
                 mem_map = KernelAddressHeuristicFinder.consts().mem_map
                 mem_map = self.page_start_align(mem_map)
+                size = self.get_mem_map_size(mem_map)
+                if size is not None:
+                    self.insert_region(mem_map, size, "mem_map(=page[])")
+                    return
                 # already there
                 if mem_map in self.regions:
                     self.regions[mem_map].add_description("mem_map(=page[])")
@@ -218381,6 +219007,10 @@ class KernelVMMapCommand(GenericCommand, BufferingOutput):
             if mem_map is None:
                 return
             mem_map = self.page_start_align(mem_map)
+            size = self.get_mem_map_size(mem_map)
+            if size is not None:
+                self.insert_region(mem_map, size, "mem_map(=page[])")
+                return
             # already there
             if mem_map in self.regions:
                 self.regions[mem_map].add_description("mem_map(=page[])")
@@ -218392,6 +219022,15 @@ class KernelVMMapCommand(GenericCommand, BufferingOutput):
                     self.insert_region(mem_map, size, "mem_map(=page[])")
                     return
         return
+
+    def get_mem_map_size(self, mem_map):
+        """Return the size of mem_map from the number of pfns (needs max_pfn and min_low_pfn in kallsyms), or None.
+        The region that has mem_map (e.g., the lowmem) continues after it."""
+        resolver = Kernel.page()
+        if not resolver.initialize() or resolver.max_pfn is None:
+            return None
+        mem_map_end = mem_map + (resolver.max_pfn - resolver.min_pfn) * resolver.sizeof_struct_page
+        return self.page_end_align(mem_map_end) - mem_map
 
     def resolve_ldt(self):
         if not is_x86():
@@ -218434,7 +219073,8 @@ class KernelVMMapCommand(GenericCommand, BufferingOutput):
             EFI_VA_START = KernelAddressHeuristicFinder.consts().EFI_VA_START
             EFI_VA_END = KernelAddressHeuristicFinder.consts().EFI_VA_END
             if EFI_VA_START and EFI_VA_END:
-                self.insert_region_range(EFI_VA_START, EFI_VA_END, "efi")
+                # EFI_VA_START (-4GB) is above EFI_VA_END (-68GB), since the region grows down
+                self.insert_region_range(EFI_VA_END, EFI_VA_START, "efi")
         return
 
     def resolve_dtb(self):
@@ -218528,7 +219168,7 @@ class KernelVMMapCommand(GenericCommand, BufferingOutput):
             return
 
         for virt, size, cpu_num in free_pages:
-            if virt is None: # maybe x86 highmem
+            if virt is None: # HighMem (x86_32, ARM32, MIPS32, PPC32) has no virt
                 continue
 
             if cpu_num is not None:
@@ -218575,16 +219215,22 @@ class KernelVMMapCommand(GenericCommand, BufferingOutput):
         ktask = Kernel.task()
         if not ktask.initialize(maps=True) or "maps" in ktask.disabled:
             return
-        tasks = ktask.get_tasks(task_filter=[curr_task], user_only=True)
-        if not tasks:
+        # current may be a thread other than the group leader, which the tasks of init_task do not have
+        task = ktask.get_task_info(curr_task, user_only=True)
+        if not task:
             return
-        pid, comm = tasks[0]["pid"], tasks[0]["comm"]
+        pid, comm = task["pid"], task["comm"]
         maps = ktask.kmm.get_task_maps(curr_task)
         for message in ktask.kmm.pop_warnings():
             self.quiet_warn(message)
+        # s390x has the user regions apart from the kernel ones
+        if is_s390x():
+            kernel_regions, self.regions = self.regions, self.user_regions
         for vm_area in maps:
             description = "PID:{:d} ({:s}) {:s}".format(pid, comm, vm_area.file)
             self.insert_region(vm_area.start, vm_area.end - vm_area.start, description.rstrip())
+        if is_s390x():
+            self.user_regions, self.regions = self.regions, kernel_regions
         return
 
     def resolve_full_slub(self):
@@ -218597,17 +219243,19 @@ class KernelVMMapCommand(GenericCommand, BufferingOutput):
         for _region_addr, region in ProgressBar(old_regions):
             if "slab cache" in region.description:
                 continue
-            if region.perm != "rw-":
+            # x86_32 without PAE and ARMv5 have no XN, so the writable region may be executable
+            if "w" not in region.perm:
                 continue
             if region.size >= 0x20_0000: # heuristic threshold
                 continue
             current = region.addr_start
             while current < region.addr_end:
                 try:
-                    obj = Kernel.get_slab_object(current, allow_unaligned=False)
+                    obj = Kernel.slab_contains().get_slab_object(current)
                 except gdb.error:
                     break
-                if not obj:
+                # only the head page of a slab, whose first object may be after red_left_pad (e.g., slub_debug=Z)
+                if obj.get("base") != current or obj["error"] not in (None, "before first object"):
                     current += KernelAddressHeuristicFinder.consts().PAGE_SIZE
                     continue
 
@@ -218891,9 +219539,13 @@ class KernelVMMapCommand(GenericCommand, BufferingOutput):
     ))
     @Decorator.only_if_in_kernel_or_kpti_disabled
     def do_invoke(self, args):
-        if self.args.include_aliased_pages and not is_x86_64():
-            err("Unsupported --include-aliased-pages option in this arch")
-            return
+        if self.args.include_aliased_pages:
+            # the arches whose pagewalk has --include-aliased-pages
+            if is_x86_64() or is_loongarch64():
+                pass
+            else:
+                err("Unsupported --include-aliased-pages option in this arch")
+                return
 
         if Kernel.version() is None:
             err("Could not find Linux kernel")
@@ -218905,7 +219557,7 @@ class KernelVMMapCommand(GenericCommand, BufferingOutput):
             return
 
         # initial regions
-        self.regions = self.get_regions()
+        self.regions, self.user_regions = self.get_regions()
 
         # add info
         self.out = []
@@ -218940,6 +219592,13 @@ class KernelVMMapCommand(GenericCommand, BufferingOutput):
         # make output
         for _, r in sorted(self.regions.items()):
             self.out.append(str(r))
+        # s390x has the user regions in another address space
+        if self.user_regions:
+            self.regions = self.user_regions
+            self.merge_region()
+            self.filter_region()
+            for _, r in sorted(self.regions.items()):
+                self.out.append(str(r))
         self.print_output()
         return
 
@@ -218959,6 +219618,16 @@ class KernelPage:
     @Cache.cache_this_session(cache_None=False)
     def initialize(self):
         self.meta = []
+
+        # the range of pfn (in kallsyms with KALLSYMS_ALL), which rejects an address out of the page array
+        self.min_pfn = self.max_pfn = None
+        min_low_pfn = Ksym.get_addr("min_low_pfn")
+        max_pfn = Ksym.get_addr("max_pfn")
+        if min_low_pfn and max_pfn:
+            self.min_pfn = read_int_from_memory(min_low_pfn, safe=True)
+            self.max_pfn = read_int_from_memory(max_pfn, safe=True)
+            if self.min_pfn is None or not self.max_pfn or self.max_pfn <= self.min_pfn:
+                self.min_pfn = self.max_pfn = None
 
         # FLATMEM and SPARSEMEM_VMEMMAP place the page array linearly by PFN
         if is_riscv() or is_mips() or is_ppc() or is_s390x() or is_loongarch64() or is_sparc32():
@@ -219035,6 +219704,8 @@ class KernelPage:
             if self.VMEMMAP_START is None:
                 self.meta.append(("err", "Could not find VMEMMAP_START"))
                 return None
+            # e.g., the linear map is above vmemmap before v5.4
+            self.VMEMMAP_END = KernelAddressHeuristicFinder.get_VMEMMAP_END()
 
             self.sizeof_struct_page = KernelAddressHeuristicFinder.consts().sizeof_struct_page
             if self.sizeof_struct_page is None:
@@ -219169,7 +219840,8 @@ class KernelPage:
 
         if is_x86_64():
             delta = page - self.VMEMMAP_START
-            if delta < 0:
+            # the vmemmap region is 1TiB, above which the kernel text, modules and fixmap are
+            if delta < 0 or delta >= 1 << 40:
                 return None
             if delta % self.sizeof_struct_page != 0:
                 return None
@@ -219194,6 +219866,8 @@ class KernelPage:
                 return self.sparse_page2phys(page)
             delta = page - self.VMEMMAP_START
             if delta < 0:
+                return None
+            if self.VMEMMAP_END is not None and page >= self.VMEMMAP_END:
                 return None
             if delta % self.sizeof_struct_page != 0:
                 return None
@@ -219225,6 +219899,8 @@ class KernelPage:
 
         if pfn < 0:
             return None
+        if self.max_pfn is not None and not self.min_pfn <= pfn < self.max_pfn:
+            return None
         return pfn << self.PAGE_SHIFT
 
     def sparse_page2phys(self, page):
@@ -219248,8 +219924,13 @@ class KernelPage:
             return None
 
         pfn = phys >> self.PAGE_SHIFT
+        if self.max_pfn is not None and not self.min_pfn <= pfn < self.max_pfn:
+            return None
 
         if is_x86_64():
+            # the vmemmap region is 1TiB
+            if pfn * self.sizeof_struct_page >= 1 << 40:
+                return None
             page = self.VMEMMAP_START + (pfn * self.sizeof_struct_page)
 
         elif is_x86_32():
@@ -219277,6 +219958,8 @@ class KernelPage:
                 if pfn < memstart_pfn:
                     return None
                 page = self.VMEMMAP_START + ((pfn - memstart_pfn) * self.sizeof_struct_page)
+                if self.VMEMMAP_END is not None and page >= self.VMEMMAP_END:
+                    return None
 
         elif is_arm32():
             if self.mode == "FLATMEM":
@@ -220085,9 +220768,10 @@ class PageCommand(GenericCommand):
         return
 
     def prepare(self, rescan):
-        resolver = Kernel.page()
+        # the page array is resolved from the constants (e.g., vmemmap_base) and the slab pages cached for the session
         if rescan:
-            Cache.clear_cache_for(resolver.initialize)
+            Cache.reset_gef_caches(all=True)
+        resolver = Kernel.page()
         info("Wait for memory scan")
         if not resolver.initialize():
             for printer, line in Kernel.export_meta(self, resolver.meta):
@@ -220271,7 +220955,8 @@ class PhysToPageCommand(PageCommand, BufferingOutput):
     _aliases_ = ["phys2page"]
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
-    parser.add_argument("phys", metavar="ADDRESS", type=AddressUtil.parse_address,
+    # a physical address may exceed the width of a virtual address (e.g., PAE), so do not mask it
+    parser.add_argument("phys", metavar="ADDRESS", type=lambda x: AddressUtil.parse_address(x, signed=True),
                         help="the physical address to translate.")
     parser.add_argument("-r", "--rescan", action="store_true", help="do not use cache.")
     _syntax_ = parser.format_help()
@@ -220463,7 +221148,9 @@ class KernelSlabVirtual:
         if page_size is not None:
             self.sizeof_struct_page = page_size
         if entry_size is not None:
-            self.slab_meta_entry_size = entry_size
+            # v6.1~v6.1.55 places the slab meta at intervals of STRUCT_SLAB_SIZE, not sizeof(struct slab)
+            if "6.1.56" <= kversion:
+                self.slab_meta_entry_size = entry_size
             self.slab_offset_compound_slab_head = compound
             self.slab_offset_backing_folio = backing
         if kversion < "6.1.56":
@@ -220710,12 +221397,12 @@ class SlabVirtualCommand(GenericCommand):
         "           |         | slab       |",
         "           |         +------------+",
         "    SLAB_META_SIZE   | slab       | <-- meta entry size: STRUCT_SLAB_SIZE               # v6.1~v6.1.55",
-        "           |         +------------+                      or sizeof(struct slab)         # v6.1.56~v6.6, v6.12~",
-        "           |         | ...        |                      or sizeof(struct virtual_slab) # v6.6~v6.12",
+        "           |         +------------+                      or sizeof(struct slab)         # v6.1.56~v6.5, v6.12~",
+        "           |         | ...        |                      or sizeof(struct virtual_slab) # v6.6~v6.11",
         "           v         +------------+ ",
         "  [slab_data area]",
-        "                     +------------+ SLAB_DATA_BASE_ADDR (=0xfffffe8800000000)",
-        "                     | virt       | ",
+        "                     +------------+ SLAB_DATA_BASE_ADDR (=0xfffffe8800000000, or 0xfffffe8600000000 on v6.1~v6.1.55)",
+        "                     | virt       | <-- the index of v6.1~v6.1.55 is counted from SLAB_BASE_ADDR",
         "                     +------------+",
         "                     | virt       | <-- size: 0x1000",
         "                     +------------+",
@@ -221077,7 +221764,21 @@ class QemuDeviceInfoCommand(GenericCommand, BufferingOutput):
             "argument": "driver=NAME,prop=value,id=ID",
         }
         """
-        fields = argument.split(",")
+        # QEMU 6.2 and later also accept JSON, e.g. -device '{"driver":"NAME","id":"ID"}'
+        if argument.startswith("{"):
+            try:
+                properties = json.loads(argument)
+            except ValueError: # QEMU also accepts single-quoted strings
+                properties = {}
+            return {
+                "driver": properties.pop("driver", None),
+                "id": properties.pop("id", None),
+                "properties": properties,
+                "argument": argument,
+            }
+
+        # ",," is a literal ","
+        fields = [field.replace(",,", ",") for field in re.findall(r"(?:[^,]|,,)+", argument)]
         driver = None
         device_id = None
         properties = {}
@@ -221112,18 +221813,18 @@ class QemuDeviceInfoCommand(GenericCommand, BufferingOutput):
         except OSError as e:
             return None, "Failed to read {:s}: {}".format(qemu_cmdline_path, e)
 
+        # Pid.get_pid() has already found QEMU by its exe, which may be qemu-kvm
         cmdline = String.bytes2str(content).split("\0")
-        if "qemu-system" not in " ".join(cmdline):
-            return None, "Could not find `qemu-system` in {:s}".format(qemu_cmdline_path)
-
         devices = [
             self.parse_device_spec(cmdline[index + 1]) for index, option in enumerate(cmdline[:-1])
-            if option == "-device"
+            if option in ("-device", "--device")
         ]
         return devices, None
 
     def get_device(self, pid):
         devices, error = self.get_device_specs(pid)
+        if error is not None:
+            self.warn_add_out(error)
         if self.args.device:
             matches = []
             if devices:
@@ -221144,7 +221845,7 @@ class QemuDeviceInfoCommand(GenericCommand, BufferingOutput):
                     "argument": None,
                 }
         else:
-            if error is not None or not devices or len(devices) != 1:
+            if not devices or len(devices) != 1:
                 return None
             device = devices[0]
 
@@ -221244,8 +221945,20 @@ class QemuDeviceInfoCommand(GenericCommand, BufferingOutput):
             objects = QemuMonitor.parse_qom_tree(qom_tree)
         else:
             objects = []
-        instances = []
+
+        # qtree has only the devices on the buses, so take the QOM objects of the device models too
+        try:
+            qdm = gdb.execute("monitor info qdm", to_string=True)
+        except gdb.error:
+            qdm = ""
         device_types = {device["driver"] for device in devices}
+        aliases = {}
+        for name, alias in re.findall(r'^\s*name\s+"([^"]+)"(?:, bus [^,\n]+)?(?:, alias "([^"]+)")?', qdm, re.MULTILINE):
+            device_types.add(name)
+            if alias:
+                aliases[alias] = name
+
+        instances = []
         for obj in objects:
             if obj["type"] not in device_types:
                 continue
@@ -221255,6 +221968,9 @@ class QemuDeviceInfoCommand(GenericCommand, BufferingOutput):
             ]
             if len(qtree_matches) == 1:
                 instance_id = qtree_matches[0]["id"]
+            elif obj["path"] == "/machine/peripheral/" + obj["name"]:
+                # qdev puts the device that has an id at /machine/peripheral/ID
+                instance_id = obj["name"]
             else:
                 instance_id = None
             instance = {
@@ -221266,7 +221982,7 @@ class QemuDeviceInfoCommand(GenericCommand, BufferingOutput):
             }
             self.attach_qom_info(instance, obj, objects)
 
-            if instance["id"] is not None:
+            if len(qtree_matches) == 1:
                 instance["bars"] = qtree_matches[0]["bars"]
             else:
                 no_id_devices = [
@@ -221298,21 +222014,25 @@ class QemuDeviceInfoCommand(GenericCommand, BufferingOutput):
         return {
             "devices": instances,
             "qom_available": bool(objects),
+            "aliases": aliases,
         }, None
 
-    def resolve_device_instance(self, device, instances):
+    def resolve_device_instance(self, device, instances, aliases):
         query = self.args.device
         if query:
+            # QEMU resolves an alias like virtio-net with qdev_alias_table
+            driver = aliases.get(query, query)
             matches = [
                 instance for instance in instances
-                if query == instance["driver"]
+                if driver == instance["driver"]
                 or query == instance["id"]
                 or query == instance["qom_path"]
             ]
         else:
+            driver = aliases.get(device["driver"], device["driver"])
             matches = [
                 instance for instance in instances
-                if instance["driver"] == device["driver"]
+                if instance["driver"] == driver
                 and (device["id"] is None or instance["id"] == device["id"])
             ]
 
@@ -221361,7 +222081,11 @@ class QemuDeviceInfoCommand(GenericCommand, BufferingOutput):
 
     def dump_qdm(self, device_name):
         """Filter and display the target device from the list of devices recognized by qemu."""
-        res = gdb.execute("monitor info qdm", to_string=True)
+        try:
+            res = gdb.execute("monitor info qdm", to_string=True)
+        except gdb.error as e:
+            self.err_add_out("Could not read QEMU device model catalog: {}".format(e))
+            return
         model = re.compile(r'^\s*name\s+"{:s}"(?:,|\s*$)'.format(re.escape(device_name)))
         matches = [line for line in res.splitlines() if model.match(line)]
         if matches:
@@ -221373,33 +222097,43 @@ class QemuDeviceInfoCommand(GenericCommand, BufferingOutput):
 
     def get_memmap_output(self, owner_linked=False):
         if owner_linked:
-            option = " -o"
+            # the flat views have only the effective ranges, under the names of their address spaces
+            option = " -f -o"
         else:
             option = ""
         try:
             res = gdb.execute("monitor info mtree{:s}".format(option), to_string=True)
         except gdb.error as e:
             return None, str(e)
-        if owner_linked and re.search(r"(?:unknown|invalid) (?:option|parameter)", res, re.IGNORECASE):
-            return None, res.strip()
+        # QEMU 2.11 says "mtree: unsupported option -o", and QEMU 2.5 says "mtree: extraneous characters at the end of line"
+        if owner_linked and "FlatView" not in res:
+            return None, res.strip().split("\n")[0]
         return res, None
 
     def get_owner_linked_memmap_entries(self, device, output):
         maps = []
+        address_spaces = []
         for line in output.splitlines():
+            if line.startswith("FlatView"):
+                address_spaces = []
+                continue
+            match = re.match(r'^ (AS ".*"), root: ', line)
+            if match is not None:
+                address_spaces.append(match.group(1))
+                continue
             if not line.strip().startswith("0"):
                 continue
             for match in re.finditer(r"(?:owner|parent):\{dev ([^}]+)\}", line):
                 relation = match.group(1)
                 if relation.startswith("id=") and device["id"] == relation[3:]:
-                    maps.append((line.strip(), match.group(0)))
+                    maps.append((", ".join(address_spaces), line.strip(), match.group(0)))
                     break
                 if relation.startswith("path=") and device["qom_path"] is not None:
                     owner_path = relation[5:]
                     if owner_path == device["qom_path"] or owner_path.startswith(device["qom_path"] + "/"):
-                        maps.append((line.strip(), match.group(0)))
+                        maps.append((", ".join(address_spaces), line.strip(), match.group(0)))
                         break
-        return sorted(set(maps))
+        return maps
 
     def dump_memmap(self, device):
         """Display information related to the target device from the memory managed by qemu."""
@@ -221410,15 +222144,17 @@ class QemuDeviceInfoCommand(GenericCommand, BufferingOutput):
 
         maps = self.get_owner_linked_memmap_entries(device, res)
 
-        self.info_add_out("Owner-linked mtree ranges (info mtree -o):")
+        self.info_add_out("Owner-linked mtree ranges (info mtree -f -o):")
         if maps:
             grouped_maps = {}
-            for line, relation in maps:
+            for address_spaces, line, relation in maps:
                 map_entry = re.sub(r"\s+(?:owner|parent):\{dev [^}]+\}", "", line).strip()
-                grouped_maps.setdefault(relation, set()).add(map_entry)
+                grouped_maps.setdefault(relation, {}).setdefault(address_spaces, set()).add(map_entry)
             for relation in sorted(grouped_maps):
                 self.out.append("    {:s}".format(relation))
-                self.out.extend("      {:s}".format(line) for line in sorted(grouped_maps[relation]))
+                for address_spaces, lines in grouped_maps[relation].items():
+                    self.out.append("      {:s}".format(address_spaces))
+                    self.out.extend("        {:s}".format(line) for line in sorted(lines))
         elif device["memory_regions"]:
             self.info_add_out("QOM memory regions exist, but no mapped range is owned by this instance")
         else:
@@ -221426,28 +222162,36 @@ class QemuDeviceInfoCommand(GenericCommand, BufferingOutput):
         return
 
     def dump_memmap_by_name(self, device, reason):
-        self.warn_add_out("`info mtree -o` is unavailable: {}; using region-name search".format(reason))
+        self.warn_add_out("`info mtree -f -o` is unavailable: {}; using region-name search".format(reason))
         res, error = self.get_memmap_output()
         if res is None:
             self.err_add_out("Could not read QEMU memory tree: {}".format(error))
             return
 
-        names = [device["driver"]]
+        names = [re.escape(device["driver"])]
         if device["id"] is not None:
-            names.append(device["id"])
-        maps = [
-            line.strip() for line in res.splitlines()
-            if any(name in line for name in names) and line.strip().startswith("0")
-        ]
+            names.append(re.escape(device["id"]))
+        # e1000 does not match e1000e-mmio
+        name_pattern = re.compile(r"(?<!\w)(?:{:s})(?!\w)".format("|".join(names)))
+        maps = {}
+        header = ""
+        for line in res.splitlines():
+            if line.startswith(("address-space:", "memory-region:")):
+                header = line.strip()
+            elif name_pattern.search(line) and line.strip().startswith("0"):
+                maps.setdefault(header, set()).add(line.strip())
         self.info_add_out("Related memory regions (name fallback):")
         if maps:
-            self.out.extend("    {:s}".format(line) for line in sorted(set(maps)))
+            for header, lines in maps.items():
+                self.out.append("    {:s}".format(header))
+                self.out.extend("      {:s}".format(line) for line in sorted(lines))
         else:
             self.info_add_out("No region labels matched the device name or id")
         return
 
     def get_qemu_binary_path(self, pid, qemu_binary):
         if qemu_binary:
+            self.info_add_out("qemu path: {:s}".format(qemu_binary))
             return qemu_binary
         if pid is None:
             self.warn_add_out("QEMU binary symbol information is unavailable without a local QEMU PID")
@@ -221455,12 +222199,14 @@ class QemuDeviceInfoCommand(GenericCommand, BufferingOutput):
 
         qemu_exe_path = "/proc/{:d}/exe".format(pid)
         try:
-            return os.readlink(qemu_exe_path)
+            self.info_add_out("qemu path: {:s}".format(os.readlink(qemu_exe_path)))
         except OSError as e:
             self.warn_add_out("QEMU binary symbol information is unavailable: {:s}: {}".format(
                 qemu_exe_path, e,
             ))
             return None
+        # the link may be in another mount namespace or deleted, but /proc/PID/exe itself can be read
+        return qemu_exe_path
 
     def dump_symbol_related_device(self, device_name, qemu_path, all_nm):
         """Show QEMU symbols from the binary using nm."""
@@ -221484,9 +222230,12 @@ class QemuDeviceInfoCommand(GenericCommand, BufferingOutput):
         if all_nm:
             matches = result
         else:
+            # the handlers of ICH9-LPC are ich9_lpc_*, and those of e1000 are not e1000e_*
+            symbol_name = re.escape(device_name.replace("-", "_").lower())
+            symbol_pattern = re.compile(r"(?<![0-9a-z]){:s}(?![0-9a-z])".format(symbol_name))
             matches = [
                 line for line in result
-                if device_name in line and line.endswith(("read", "write"))
+                if symbol_pattern.search(line.lower()) and line.endswith(("read", "write"))
             ]
         if not matches:
             if all_nm:
@@ -221517,8 +222266,6 @@ class QemuDeviceInfoCommand(GenericCommand, BufferingOutput):
         self.out = []
         qemu_pid = Pid.get_pid()
         qemu_path = self.get_qemu_binary_path(qemu_pid, args.qemu_binary)
-        if qemu_path is not None:
-            self.info_add_out("qemu path: {:s}".format(qemu_path))
 
         if args.list:
             inventory, error = self.get_device_instances()
@@ -221531,7 +222278,7 @@ class QemuDeviceInfoCommand(GenericCommand, BufferingOutput):
                 entry_counts = None
                 if output is not None:
                     entry_counts = [
-                        len({line for line, relation in self.get_owner_linked_memmap_entries(device, output)})
+                        len({line for _, line, _ in self.get_owner_linked_memmap_entries(device, output)})
                         for device in inventory["devices"]
                     ]
                 self.dump_device_candidates(inventory, entry_counts, count_error)
@@ -221552,7 +222299,7 @@ class QemuDeviceInfoCommand(GenericCommand, BufferingOutput):
             device["qom_path"] = None
             device["memory_regions"] = []
         else:
-            device = self.resolve_device_instance(device, inventory["devices"])
+            device = self.resolve_device_instance(device, inventory["devices"], inventory["aliases"])
             if device is None:
                 return
             if not inventory["qom_available"]:

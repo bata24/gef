@@ -9712,8 +9712,8 @@ options:
   -h, --help            show this help message and exit
   -U, --exclude-user    exclude userland memory.
   -i, --include-aliased-pages
-                        include aliased pages such as espfix stacks and KASAN shadow (heavy memory use; x64 only).
-  -v, --verbose         increase output verbosity. (-v, -vv, -vvv)
+                        include aliased pages such as espfix stacks and KASAN shadow (heavy memory; x64/LoongArch only).
+  -v, --verbose         -v: also resolve buddy, slab, vdso and zero pages. -vv: also full slabs and device physmem.
   -n, --no-pager        do not use the pager.
   -q, --quiet           quiet execution.
 ```
@@ -9786,7 +9786,7 @@ Dump page tables for ARM64 Cortex-A (ARM v8.7 base).
 usage: pagewalk arm64 [-h] [-L] [-N] [-P] [-Q] [-f REGEX] [-v VADDR] [-p PADDR] [-t VADDR] [--optee] [-0] [-1] [--ttbr0 USER_SPECIFIED_TTBR0] [-D] [-c] [-n] [-q] [TARGET_EL]
 
 positional arguments:
-  TARGET_EL             target Exception Level. (default: current EL)
+  TARGET_EL             target Exception Level. (default: current EL, or EL1 (EL2 of a VHE host) for EL0)
 
 options:
   -h, --help            show this help message and exit
@@ -10751,12 +10751,12 @@ CONFIG_SLAB_VIRTUAL=y (mitigated kernel):
            |         | slab       |
            |         +------------+
     SLAB_META_SIZE   | slab       | <-- meta entry size: STRUCT_SLAB_SIZE               # v6.1~v6.1.55
-           |         +------------+                      or sizeof(struct slab)         # v6.1.56~v6.6, v6.12~
-           |         | ...        |                      or sizeof(struct virtual_slab) # v6.6~v6.12
+           |         +------------+                      or sizeof(struct slab)         # v6.1.56~v6.5, v6.12~
+           |         | ...        |                      or sizeof(struct virtual_slab) # v6.6~v6.11
            v         +------------+ 
   [slab_data area]
-                     +------------+ SLAB_DATA_BASE_ADDR (=0xfffffe8800000000)
-                     | virt       | 
+                     +------------+ SLAB_DATA_BASE_ADDR (=0xfffffe8800000000, or 0xfffffe8600000000 on v6.1~v6.1.55)
+                     | virt       | <-- the index of v6.1~v6.1.55 is counted from SLAB_BASE_ADDR
                      +------------+
                      | virt       | <-- size: 0x1000
                      +------------+
