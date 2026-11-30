@@ -418,12 +418,12 @@ For the usage and options of each command, see [docs/COMMANDS.md](docs/COMMANDS.
 
 - `ktrace`: traces arguments and returns of the specified kernel functions.
     - ![](images/ktrace.png)
-- `thunk-tracer`: collects and displays the thunk function addresses that are called automatically (x64/x86 only).
+- `thunk-tracer`: collects and displays the callers and targets of the indirect call thunks (x64/x86 only).
     - If this address comes from RW area, this is useful for getting RIP.
     - ![](images/thunk-tracer.png)
-- `usermodehelper-tracer`: collects and displays the information that is executed by `call_usermodehelper_setup`.
+- `usermodehelper-tracer`: collects and displays the usermode helpers (path and argv) started via `call_usermodehelper_setup`.
     - ![](images/usermodehelper-tracer.png)
-- `kmalloc-tracer`: collects and displays information when `kmalloc`/`kfree`.
+- `kmalloc-tracer`: collects and displays information when `kmalloc`/`kfree` is called.
     - ![](images/kmalloc-tracer.png)
 - `kmalloc-allocated-by`: calls a predefined set of system calls and prints structures allocated by `kmalloc` or freed by `kfree`.
     - ![](images/kmalloc-allocated-by.png)
