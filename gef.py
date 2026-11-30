@@ -12993,7 +12993,7 @@ class CRIS(Architecture):
             return False
 
     def is_call(self, insn):
-        return insn.mnemonic in ["bsr", "jsr", "jsrc"]
+        return insn.mnemonic in ["bsr", "jsr", "bsrc", "jsrc"]
 
     def is_jump(self, insn):
         if self.is_conditional_branch(insn):
@@ -90847,7 +90847,8 @@ class KernelMapleTree:
             if is_valid_addr(self.ma_root):
                 yield self.ma_root
             return
-        yield from self.parse_node(self.ma_root, 1)
+        # the root covers the indices up to ULONG_MAX
+        yield from self.parse_node(self.ma_root, 1, (1 << (type(self).ptrsize * 8)) - 1)
         return
 
     def find_root_offset(self, max_offset):
@@ -90936,8 +90937,8 @@ class KernelMapleTree:
             self.walker = self.iter_entries()
         return next(self.walker, None)
 
-    def parse_node(self, entry, depth):
-        """Iterate the leaf entries under `entry` recursively."""
+    def parse_node(self, entry, depth, node_max):
+        """Iterate the leaf entries under `entry` recursively. `node_max` is the last index that the node covers."""
         cls = type(self)
         pointer = entry & ~cls.MAPLE_NODE_POINTER_MASK
         if pointer in self.seen:
@@ -90963,6 +90964,30 @@ class KernelMapleTree:
             self.broken[pointer] = "invalid node type"
             return
 
+        # maple_range_64 and maple_leaf_64 put maple_metadata {u8 end; u8 gap;} in the last slot if the node is not full.
+        # It is skipped as a small value only on 64-bit LE, but it is `end << 56` on BE and end can be 16~30 on 32-bit.
+        # So the used slots are counted from the last pivot as ma_data_end() does: 0 means meta.end is valid,
+        # the max of the node means the last slot is unused, and any other value means every slot is used.
+        pivot_top = pointer + cls.ptrsize
+        num_pivots = num_slots - 1
+        if node_type in (cls.MAPLE_LEAF_64, cls.MAPLE_RANGE_64):
+            last_pivot = read_int_from_memory(pivot_top + cls.ptrsize * (num_pivots - 1), safe=True)
+            if last_pivot is None:
+                self.broken[pointer] = "unreadable"
+                return
+            if last_pivot == 0:
+                end = read_int8_from_memory(slot_top + cls.ptrsize * num_pivots, safe=True)
+                if end is None:
+                    self.broken[pointer] = "unreadable"
+                    return
+                # the last slot holds the metadata itself
+                if end >= num_pivots:
+                    self.broken[pointer] = "invalid metadata"
+                    return
+                num_slots = end + 1
+            elif last_pivot == node_max:
+                num_slots = num_pivots
+
         for i in range(num_slots):
             slot = read_int_from_memory(slot_top + cls.ptrsize * i, safe=True)
             if slot is None:
@@ -90974,7 +90999,14 @@ class KernelMapleTree:
                 if is_valid_addr(slot):
                     yield slot
             else:
-                yield from self.parse_node(slot, depth + 1)
+                # the child covers the indices up to its pivot, and the last slot up to the max of this node
+                child_max = node_max
+                if i < num_pivots:
+                    child_max = read_int_from_memory(pivot_top + cls.ptrsize * i, safe=True)
+                    if child_max is None:
+                        self.broken[pointer] = "unreadable"
+                        return
+                yield from self.parse_node(slot, depth + 1, child_max)
         return
 
 
@@ -91033,30 +91065,37 @@ class KernelRBTree:
         return self.parse_node(root)
 
     def parse_node(self, rb_node):
-        """Return the list of the rb_nodes under `rb_node` recursively."""
-        if not rb_node:
-            return []
-        if rb_node & (current_arch.ptrsize - 1):
-            self.broken[rb_node] = "unaligned"
-            return []
-        if not is_valid_addr(rb_node):
-            self.broken[rb_node] = "unreadable"
-            return []
-        if rb_node in self.seen: # the tree is broken
-            self.broken[rb_node] = "cyclic"
-            return []
-        self.seen.add(rb_node)
+        """Return the list of the rb_nodes under `rb_node`, in the order of the node, the right and the left sub-tree.
+        A broken tree or a non-rb_root address (e.g., a long list_head) can make a chain deeper than the recursion
+        limit, so it is walked with an explicit stack."""
+        ret = []
+        stack = [rb_node]
+        while stack:
+            rb_node = stack.pop()
+            if not rb_node:
+                continue
+            if rb_node & (current_arch.ptrsize - 1):
+                self.broken[rb_node] = "unaligned"
+                continue
+            if not is_valid_addr(rb_node):
+                self.broken[rb_node] = "unreadable"
+                continue
+            if rb_node in self.seen: # the tree is broken
+                self.broken[rb_node] = "cyclic"
+                continue
+            self.seen.add(rb_node)
 
-        right = read_int_from_memory(rb_node + self.offset_right, safe=True)
-        left = read_int_from_memory(rb_node + self.offset_left, safe=True)
-        if right is None or left is None:
-            self.broken[rb_node] = "unreadable"
+            right = read_int_from_memory(rb_node + self.offset_right, safe=True)
+            left = read_int_from_memory(rb_node + self.offset_left, safe=True)
+            if right is None or left is None:
+                self.broken[rb_node] = "unreadable"
 
-        ret = [rb_node]
-        if right:
-            ret += self.parse_node(right)
-        if left:
-            ret += self.parse_node(left)
+            ret.append(rb_node)
+            # the right sub-tree is popped first
+            if left:
+                stack.append(left)
+            if right:
+                stack.append(right)
         return ret
 
 
@@ -111037,21 +111076,19 @@ class KernelModuleCommand(GenericCommand, BufferingOutput):
         # remove old file
         sym_elf_path = self.remove_symbol_elf(module_name, region_name)
 
-        # make blank ELF
         text_base &= get_pagesize_mask_high()
-        blank_elf = GefUtil.create_blank_elf(text_base, text_end)
-        if blank_elf is None:
-            self.quiet_err("Failed to create blank ELF")
-            return
 
         # modules often contain the same symbols, such as "__this_module".
         # to avoid collisions, register them in the form "module_name.symbol".
         symbols = [(sym_addr, sym_type, "{:s}.{:s}".format(module_name, sym_name)) for sym_addr, sym_type, sym_name in entries]
 
-        # embedding symbols
-        for processed_count in GefUtil.embed_symbols(blank_elf, text_base, symbols):
-            self.quiet_info("{:s} ({:s}): {:d} entries were processed".format(module_name, region_name, processed_count))
-        os.rename(blank_elf, sym_elf_path)
+        # make ELF with symbols
+        sym_elf = GefUtil.create_symbol_elf(text_base, text_end, symbols)
+        if len(symbols) == 1:
+            self.quiet_info("{:s} ({:s}): 1 entry was processed".format(module_name, region_name))
+        else:
+            self.quiet_info("{:s} ({:s}): {:d} entries were processed".format(module_name, region_name, len(symbols)))
+        os.rename(sym_elf, sym_elf_path)
 
         # apply
         cmd = "add-symbol-file {:s} {:#x}".format(GefUtil.quote_gdb_argument(sym_elf_path), text_base)
@@ -219638,22 +219675,42 @@ class KernelPage:
         if min_low_pfn and max_pfn:
             self.min_pfn = read_int_from_memory(min_low_pfn, safe=True)
             self.max_pfn = read_int_from_memory(max_pfn, safe=True)
-        elif (is_qemu_system() or is_vmware()) and KernelAddressHeuristicFinder.consts():
-            # or the System RAM of iomem, which is not walked on KGDB (too slow) as in KernelLayout.refine_by_iomem
+        elif (is_qemu_system() or is_vmware() or is_kgdb()) and KernelAddressHeuristicFinder.consts():
+            # or the System RAM of iomem, whose walk takes a few seconds on KGDB (i386 v3.13), but only without the symbols
+            rams = []
             root = KernelAddressHeuristicFinder.get_iomem_resource()
             if root:
                 layout = KernelResourceLayout.get_layout(root, "PCI mem", 0x200)
                 if layout:
                     resources, _ = KernelResourceLayout.walk(root, layout)
                     rams = [(start, end) for _, start, end, name, _ in resources if name == "System RAM"]
-                    if rams:
-                        page_size = Kernel.slab_page_size()
-                        self.min_pfn = min(start for start, _ in rams) // page_size
-                        # the end is inclusive
-                        self.max_pfn = (max(end for _, end in rams) + page_size) // page_size
-                        # x86 reserves pfn 0 (min_low_pfn is 0), which the page array still has
-                        if is_x86():
-                            self.min_pfn = 0
+            # SPARC32 registers no System RAM, so the RAM of QEMU that has the direct map is used instead.
+            # The top of it reserved by the PROM is not in the page array, but it adds only a few struct pages.
+            if not rams and is_sparc32() and is_qemu_system():
+                PAGE_OFFSET = KernelAddressHeuristicFinder.get_PAGE_OFFSET()
+                if PAGE_OFFSET is not None:
+                    phys = AddrMap.v2p(PAGE_OFFSET)
+                    for start, end, attr, _ in QemuMonitor.get_mtree_regions("memory"):
+                        if not attr.endswith(", ram"):
+                            continue
+                        if phys is not None and start <= phys < end:
+                            rams.append((start, end - 1))
+            if rams:
+                page_size = Kernel.slab_page_size()
+                self.min_pfn = min(start for start, _ in rams) // page_size
+                # the end is inclusive
+                self.max_pfn = (max(end for _, end in rams) + page_size) // page_size
+                # x86 reserves pfn 0 (min_low_pfn is 0), which the page array still has
+                if is_x86():
+                    self.min_pfn = 0
+                # RISC-V has the no-map region (e.g., OpenSBI) before System RAM in the page array, which starts at
+                # phys_ram_base. PAGE_OFFSET corresponds to it even if the region is left unmapped (riscv64 v7.2.7).
+                elif is_riscv():
+                    PAGE_OFFSET = KernelAddressHeuristicFinder.get_PAGE_OFFSET()
+                    if PAGE_OFFSET is not None:
+                        aliases = [v for v in AddrMap.p2v(self.min_pfn * page_size) if v >= PAGE_OFFSET]
+                        if aliases:
+                            self.min_pfn -= (min(aliases) - PAGE_OFFSET) // page_size
         if self.min_pfn is None or not self.max_pfn or self.max_pfn <= self.min_pfn:
             self.min_pfn = self.max_pfn = None
 
@@ -222383,6 +222440,7 @@ class QemuMemoryRegionDumpCommand(GenericCommand, BufferingOutput):
     def get_rw_map(self):
         filepath = Path.get_binary_map_path()
         RW = Permission.READ | Permission.WRITE
+        bss_end = None
         if is_core_file():
             # the maps of a core file are all r-- and have no anonymous regions, so its writable load sections are used instead
             maps = []
@@ -222396,6 +222454,20 @@ class QemuMemoryRegionDumpCommand(GenericCommand, BufferingOutput):
                     page_start=start, page_end=end,
                     offset=0, permission=Permission(value=RW), inode=None, path=path,
                 ))
+            # nor do they name [heap] following .bss without ASLR, so the concatenation stops at the end of the writable PT_LOAD
+            codebase = ProcessMap.get_codebase()
+            if codebase is not None:
+                elf = Elf.get_elf(codebase)
+                if elf is not None and elf.is_valid():
+                    for phdr in elf.phdrs:
+                        if phdr.p_type != Elf.Phdr.PT_LOAD:
+                            continue
+                        if not phdr.p_flags & Elf.Phdr.PF_W:
+                            continue
+                        end = phdr.p_vaddr + phdr.p_memsz
+                        if elf.is_pie():
+                            end += codebase
+                        bss_end = max(bss_end or 0, align_to_pagesize(end))
         else:
             maps = ProcessMap.get_process_maps()
         rw_maps = []
@@ -222403,10 +222475,14 @@ class QemuMemoryRegionDumpCommand(GenericCommand, BufferingOutput):
             if m.permission.value != RW:
                 continue
             if m.path == filepath:
-                rw_maps.append(m)
+                # the explored maps (e.g., of a core file under GDB 12 and earlier) also give the path to the anonymous .bss
+                if len(rw_maps) == 0 or m.page_start != rw_maps[-1].page_end:
+                    rw_maps.append(m)
+                    continue
+            elif m.path:
+                # only the anonymous .bss, since [heap] follows it without ASLR
                 continue
-            # only the anonymous .bss, since [heap] follows it without ASLR (but a core file does not name [heap])
-            if m.path:
+            if bss_end is not None and m.page_start >= bss_end:
                 continue
             if len(rw_maps) > 0:
                 if m.page_start == rw_maps[-1].page_end:
@@ -222578,7 +222654,7 @@ class QemuMemoryRegionDumpCommand(GenericCommand, BufferingOutput):
         else:
             layout_source = "inferred; name-relative QTAILQ layout"
         self.meta.append((self.quiet_info, "MemoryRegion layout: {:s}".format(layout_source)))
-        # the maps of a core file, and of rr with GDB 11 and earlier, have no permissions (all r--)
+        # the maps of a core file from NT_FILE have no permissions (all r--), while rr serves /proc/PID/maps with them
         self.permission_known = any(m.is_executable() for m in ProcessMap.get_process_maps())
 
         self.system_memory = self.get_system_memory()
@@ -223119,8 +223195,12 @@ class XUntilCommand(GenericCommand):
         try:
             if args.address is None:
                 # the next of a branch with the delay slot is after the slot (e.g., the return address of `jal` of MIPS)
-                if self.is_delayed_branch(get_insn()):
+                insn = get_insn()
+                if self.is_delayed_branch(insn):
                     stop_addr = Disasm.gef_instruction_n(current_arch.pc, 2).address
+                    # `bsrc` and `jsrc` of CRISv32 return over the 32-bit context word after the delay slot
+                    if is_cris() and insn.mnemonic in ["bsrc", "jsrc"]:
+                        stop_addr += 4
                 else:
                     stop_addr = Disasm.gef_instruction_n(current_arch.pc, 1).address
                 # gdb warns about the LSB of Thumb, and finds the mode from the symbols or the current frame
@@ -224435,9 +224515,11 @@ class CallTraceCommand(ExecUntilCommand):
         next_should_print = False # flag to dump instructions to which calls and rets are jumped
         pending_syscall_ret_indent = None
         pending_syscall_ret_regs = []
+        pending_syscall_ret_skip = [] # the stops before the syscall returns, if it is not the next stop
+        pending_syscall_ret_addr = None # the address the syscall returns to, if the handler is traced
         pending_regs = None # (registers, indent) to dump after the delay slot
         delay_slot_addr = None
-        call_sps = [] # the sp at the entry of each callee whose stack is not released, for the depth
+        call_sps = [] # (the sp at the entry of each callee whose stack is not released, the link register), for the depth
         called = False
         returned = False
         with ContextManager.redirect_output() as write_stdout, ContextManager.suspend_stop_handler():
@@ -224459,7 +224541,9 @@ class CallTraceCommand(ExecUntilCommand):
                             continue
 
                         # print syscall ret
-                        if pending_syscall_ret_indent is not None:
+                        if current_arch.pc in pending_syscall_ret_skip:
+                            pass
+                        elif pending_syscall_ret_indent is not None and pending_syscall_ret_addr in (None, current_arch.pc):
                             if self.args.print_args:
                                 indent = pending_syscall_ret_indent
                                 write_trace(" " * indent + "[+] Syscall return\n")
@@ -224483,17 +224567,35 @@ class CallTraceCommand(ExecUntilCommand):
                             sp = get_register("$r1")
                         # the delay slot of a call may change sp (e.g., `jsr @r0; add #-4,r15` of SH4)
                         if called:
-                            call_sps.append(sp)
+                            if is_arm64():
+                                call_sps.append((sp, get_register("$x30")))
+                            elif is_mips():
+                                call_sps.append((sp, get_register("$ra")))
+                            else:
+                                call_sps.append((sp, None))
                         called = False
-                        while call_sps and call_sps[-1] < sp:
+                        released = False
+                        while call_sps and call_sps[-1][0] < sp:
                             call_sps.pop()
+                            released = True
                         # x86 and m68k pop the return address by a ret, so the caller runs above the sp at the entry
                         # (the ret of `_dl_runtime_resolve` of i386 goes to the resolved one with the same sp).
                         # The others return with the same sp.
                         if is_x86() or is_m68k():
                             pass
-                        elif returned and call_sps and call_sps[-1] == sp:
+                        elif returned and call_sps and call_sps[-1][0] == sp:
                             call_sps.pop()
+                        elif released and (is_arm64() or is_mips()):
+                            # longjmp of AArch64 and MIPS branches (not by a ret) to the caller of setjmp, whose sp is the
+                            # same as at the entry of the callee called after setjmp. The link register there does not
+                            # have the return address of the callee (the PAC of AArch64 is ignored).
+                            if call_sps and call_sps[-1][0] == sp:
+                                if is_arm64():
+                                    link = get_register("$x30")
+                                else:
+                                    link = get_register("$ra")
+                                if (link ^ call_sps[-1][1]) & 0xffff_ffff_ffff:
+                                    call_sps.pop()
                         returned = False
                         print_indent = len(call_sps) * 2
 
@@ -224535,6 +224637,14 @@ class CallTraceCommand(ExecUntilCommand):
                                     pending_syscall_ret_regs = [current_arch.return_register]
                                 else:
                                     pending_syscall_ret_regs = []
+                                # the syscall of HPPA (`be,l 0x100(%sr2,%r0)`) stops at its delay slot and the gateway page,
+                                # and `int` of x86_16 on qemu-system runs the handler, before returning
+                                pending_syscall_ret_skip = []
+                                pending_syscall_ret_addr = None
+                                if XUntilCommand.is_delayed_branch(insn):
+                                    pending_syscall_ret_skip = [Disasm.gef_instruction_n(insn.address, 1).address, 0x100]
+                                elif is_x86_16():
+                                    pending_syscall_ret_addr = Disasm.gef_instruction_n(insn.address, 1).address
                             next_should_print = False
                         else:
                             if next_should_print:
@@ -229147,8 +229257,12 @@ class UefiOvmfInfoCommand(GenericCommand):
 
     def get_search_ranges(self):
         ranges = [(start, end) for start, end, attr, _ in QemuMonitor.get_mtree_regions("memory") if attr.endswith(", ram")]
-        if self.args.start is not None and self.args.end is not None:
-            return [(self.args.start, self.args.end)]
+        if not ranges:
+            # mtree is unavailable, so the given range is read as is even if it includes MMIO
+            if self.args.start is not None and self.args.end is not None:
+                return [(self.args.start, self.args.end)]
+            warn("Could not determine RAM ranges; specify --start and --end")
+            return []
         selected = set()
         for start, end in ranges:
             if end <= (self.args.start or 0):
@@ -229156,6 +229270,8 @@ class UefiOvmfInfoCommand(GenericCommand):
             if self.args.end is not None and start >= self.args.end:
                 continue
             selected.add((max(start, self.args.start or 0), min(end, self.args.end or end)))
+        if not selected:
+            warn("No RAM in the specified range")
         return sorted(selected)
 
     def search_mem_backward_iter(self, keyword):
@@ -229171,8 +229287,6 @@ class UefiOvmfInfoCommand(GenericCommand):
     def scan_memory_iter(self):
         keywords = (b"PEI SERV", b"BOOTSERV", b"DXE_SERV", b"IBI SYST", b"RUNTSERV", b"mmap")
         ranges = self.get_search_ranges()
-        if not ranges:
-            warn("Could not determine RAM ranges; specify --start and --end")
         for start, end in sorted(ranges, reverse=True):
             tail = b""
             while end > start:
@@ -229206,6 +229320,8 @@ class UefiOvmfInfoCommand(GenericCommand):
         else:
             phase = "dxe"
         bits = getattr(self.args, phase + "_bits")
+        if phase == "pei":
+            idt_base, _ = GefUtil.get_x86_descriptor_table_register("idtr")
         for addr in self.search_mem_backward_iter(keyword):
             try:
                 header = self.read_structure(addr, structure[:5])
@@ -229236,6 +229352,31 @@ class UefiOvmfInfoCommand(GenericCommand):
                     warn("Cannot determine {:s} table width at {:#x}; specify --{:s}-bits".format(
                         phase.upper(), addr, phase))
                     continue
+                if phase == "pei":
+                    # EDK2 does not compute the CRC32 of the PEI services table, so the template `gPs` in PeiCore also
+                    # passes the checks above. Accept only the copy in PEI_CORE_INSTANCE, which begins with "PeiC" and `Ps`.
+                    pei_core = b"PeiC".ljust(ptrsize, b"\0") + addr.to_bytes(ptrsize, "little")
+                    # During PEI, PeiServicesTablePointerLibIdt saves the address of `Ps` in use just below the IDT
+                    in_use = None
+                    ps_addr = None
+                    if idt_base is not None:
+                        ps_addr = read_memory(idt_base - ptrsize, ptrsize, safe=True)
+                    if ps_addr is not None:
+                        in_use = read_memory(int.from_bytes(ps_addr, "little") - ptrsize, ptrsize * 2, safe=True)
+                    if in_use is not None and in_use[:ptrsize] == pei_core[:ptrsize]:
+                        if in_use != pei_core:
+                            continue
+                    else:
+                        # After PEI, find "PeiC" and `Ps` before `ServiceTableShadow` in the same PEI_CORE_INSTANCE.
+                        # It is 0x78-0xe8 bytes after "PeiC" in OVMF of 2016-2025, so 0x1000 bytes are enough.
+                        data = read_physmem(max(addr - 0x1000, 0), min(addr, 0x1000))
+                        if data is None:
+                            continue
+                        for pos in range(0, len(data), ptrsize):
+                            if data[pos:pos + ptrsize * 2] == pei_core:
+                                break
+                        else:
+                            continue
                 result = self.read_structure(addr, structure, ptrsize, size)
                 result["__ptrsize"] = ptrsize
                 return result
@@ -229284,9 +229425,9 @@ class UefiOvmfInfoCommand(GenericCommand):
     def dump_gPs(self):
         self.gPs = self.read_gPs()
         if self.gPs is None:
-            err("Could not find gPs")
+            err("Could not find *PeiServices")
             return
-        info("gPs: {:#x} ({:d}-bit)".format(
+        info("*PeiServices: {:#x} ({:d}-bit)".format(
             self.gPs["__addr"], self.gPs["__ptrsize"] * 8))
         for k, v in self.gPs.items():
             if k.startswith("__"):
@@ -229436,9 +229577,9 @@ class UefiOvmfInfoCommand(GenericCommand):
     def dump_mEfiSystemTable(self):
         self.mEfiSystemTable = self.read_mEfiSystemTable()
         if self.mEfiSystemTable is None:
-            err("Could not find *gDxeCoreST(=mEfiSystemTable)")
+            err("Could not find *gDxeCoreST")
             return
-        info("*gDxeCoreST(=mEfiSystemTable): {:#x} ({:d}-bit)".format(
+        info("*gDxeCoreST: {:#x} ({:d}-bit)".format(
             self.mEfiSystemTable["__addr"], self.mEfiSystemTable["__ptrsize"] * 8))
         for k, v in self.mEfiSystemTable.items():
             if k.startswith("__"):
@@ -229476,9 +229617,9 @@ class UefiOvmfInfoCommand(GenericCommand):
     def dump_mEfiRuntimeServicesTable(self):
         self.mEfiRuntimeServicesTable = self.read_mEfiRuntimeServicesTable()
         if self.mEfiRuntimeServicesTable is None:
-            err("Could not find *gDxeCoreRT(=mEfiRuntimeServicesTable)")
+            err("Could not find *gDxeCoreRT")
             return
-        info("*gDxeCoreRT(=mEfiRuntimeServicesTable): {:#x} ({:d}-bit)".format(
+        info("*gDxeCoreRT: {:#x} ({:d}-bit)".format(
             self.mEfiRuntimeServicesTable["__addr"], self.mEfiRuntimeServicesTable["__ptrsize"] * 8))
         for k, v in self.mEfiRuntimeServicesTable.items():
             if k.startswith("__"):
@@ -229600,8 +229741,9 @@ class UefiOvmfInfoCommand(GenericCommand):
             0x8000: "NV",
             0x1_0000: "MORE_RELIABLE",
             0x2_0000: "RO",
-            0x4_0000: "SPM",
+            0x4_0000: "SP",
             0x8_0000: "CPU_CRYPTO",
+            0x10_0000: "HOT_PLUGGABLE", # since UEFI 2.10
             0x4000_0000_0000_0000: "ISA_VALID",
             0x8000_0000_0000_0000: "RUNTIME"
         }
@@ -229671,11 +229813,12 @@ class UefiOvmfInfoCommand(GenericCommand):
         gef_print("WP: It supports being configured as Write-Protected")
         gef_print("RP: It supports being configured as Read-Protected")
         gef_print("XP: It supports being configured as eXecute-Protected")
-        gef_print("NV: It refers to persistent memory(Non-Volatile-Memory)")
-        gef_print("MORE_RELIABLE: it has higher reliability than other")
+        gef_print("NV: It refers to persistent memory (Non-Volatile-Memory)")
+        gef_print("MORE_RELIABLE: It has higher reliability than others")
         gef_print("RO: It supports being configured as Read-Only")
         gef_print("SP: Specific-Purpose memory")
         gef_print("CPU_CRYPTO: Encrypted and protected by CPU function")
+        gef_print("HOT_PLUGGABLE: It can be dynamically removed from the platform at runtime")
         gef_print("ISA_VALID: It includes ISA-specific memory attributes")
         gef_print("RUNTIME: It will be mapped by OS when SetVirtualAddressMap() is called")
         return
@@ -229707,8 +229850,8 @@ class UefiOvmfInfoCommand(GenericCommand):
         self.dump_memory_map()
         gef_print(titlify("BDS (Boot Device Selection) phase variables"))
         gef_print("gBS: See `mBootServices` in the DXE phase")
-        gef_print("gST: See `mEfiSystemTable` in the DXE phase")
-        gef_print("gRT: See `mEfiRuntimeServicesTable` in the DXE phase")
+        gef_print("gST: See `*gDxeCoreST` in the DXE phase")
+        gef_print("gRT: See `*gDxeCoreRT` in the DXE phase")
         return
 
 
@@ -229732,20 +229875,14 @@ class AddSymbolTemporaryCommand(GenericCommand):
         "{0:s} your_func_name $rip $rip+0x20",
     ]).format(_cmdline_)
 
+    _note_ = "\n".join([
+        "Adding the same name again replaces the old symbol.",
+        "To remove the symbol, use `remove-symbol-file -a ADDRESS`.",
+    ])
+
     @Decorator.parse_args
     @Decorator.only_if_gdb_running
     def do_invoke(self, args):
-        try:
-            GefUtil.which(Config.get("gef.objcopy_command"))
-        except FileNotFoundError as e:
-            err("{}".format(e))
-            return
-
-        # objcopy splits `--add-symbol NAME=VALUE` at the first "="
-        if "=" in args.function_name:
-            self.quiet_err("The function name must not contain `=`")
-            return
-
         # check address validity
         max_address = AddressUtil.get_vmem_end_mask()
         if not 0 <= args.function_start <= max_address:
@@ -229759,25 +229896,31 @@ class AddSymbolTemporaryCommand(GenericCommand):
                 self.quiet_err("The function start address must be less than the function end address")
                 return
 
-        # make blank ELF
+        # make ELF with symbols
         text_base = args.function_start & get_pagesize_mask_high()
-        sym_elf = GefUtil.create_blank_elf(text_base, args.function_end or args.function_start + 1)
-        if sym_elf is None:
-            err("Failed to create blank ELF")
-            return
+        symbols = [(args.function_start, "T", args.function_name)]
+        self.quiet_info("1 entry will be added")
+        sym_elf = GefUtil.create_symbol_elf(text_base, args.function_end or args.function_start + 1, symbols)
+        self.quiet_info("1 entry was processed")
 
-        self.quiet_info("1 entries will be added")
-
-        # embedding symbols
-        for processed_count in GefUtil.embed_symbols(sym_elf, text_base, [(args.function_start, "T", args.function_name)]):
-            self.quiet_info("{:d} entries were processed".format(processed_count))
+        # gdb looks up the objfiles in order, so the old one of the same name would win
+        sym_elf_path = os.path.join(GEF_TEMP_DIR, "add-symbol-temporary-{:s}.elf".format(
+            hashlib.sha256(String.str2bytes(args.function_name)).hexdigest()[:16],
+        ))
+        # gdb holds the realpath (e.g., TMPDIR via a symlink), which remove-symbol-file also needs
+        real_path = os.path.realpath(sym_elf_path)
+        for objfile in gdb.objfiles():
+            if objfile.filename == real_path:
+                gdb.execute("remove-symbol-file {:s}".format(GefUtil.quote_gdb_argument(real_path)), to_string=True)
+        os.rename(sym_elf, sym_elf_path)
 
         # add symbol to gdb
+        cmd = "add-symbol-file {:s} {:#x}".format(GefUtil.quote_gdb_argument(sym_elf_path), text_base)
         try:
-            gdb.execute("add-symbol-file {:s} {:#x}".format(GefUtil.quote_gdb_argument(sym_elf), text_base), to_string=True)
+            gdb.execute(cmd, to_string=True)
         except gdb.error as e:
             err(e)
-        os.unlink(sym_elf)
+        os.unlink(sym_elf_path)
         return
 
 
@@ -229806,13 +229949,7 @@ class KsymaddrRemoteApplyCommand(GenericCommand):
             return False
         kallsyms, _kallsyms_map = ret
         text_end = max(addr for addr, name, typ in kallsyms if addr >= text_base and (typ or "").lower() != "a") + 1
-
-        # make blank ELF
         text_base &= get_pagesize_mask_high()
-        blank_elf = GefUtil.create_blank_elf(text_base, text_end)
-        if blank_elf is None:
-            err("Failed to create blank ELF")
-            return False
 
         # parse kernel symbol
         symbols = []
@@ -229822,12 +229959,11 @@ class KsymaddrRemoteApplyCommand(GenericCommand):
                 continue
             symbols.append((addr, typ, func_name))
 
+        # make ELF with symbols
         self.quiet_info("{:d} entries will be added".format(len(symbols)))
-
-        # embedding symbols
-        for processed_count in GefUtil.embed_symbols(blank_elf, text_base, symbols):
-            self.quiet_info("{:d} entries were processed".format(processed_count))
-        os.rename(blank_elf, sym_elf_path)
+        sym_elf = GefUtil.create_symbol_elf(text_base, text_end, symbols)
+        self.quiet_info("{:d} entries were processed".format(len(symbols)))
+        os.rename(sym_elf, sym_elf_path)
         return True
 
     @Decorator.parse_args
@@ -229839,12 +229975,6 @@ class KsymaddrRemoteApplyCommand(GenericCommand):
     ))
     @Decorator.only_if_in_kernel
     def do_invoke(self, args):
-        try:
-            GefUtil.which(Config.get("gef.objcopy_command"))
-        except FileNotFoundError as e:
-            err("{}".format(e))
-            return
-
         self.quiet_info("Wait for memory scan")
 
         if Ksym.get_kallsyms(rescan=args.rescan) is None:
@@ -229852,7 +229982,8 @@ class KsymaddrRemoteApplyCommand(GenericCommand):
         h = Ksym.symbol_cache_key()
         if h is None:
             return
-        sym_elf_path = os.path.join(GEF_TEMP_DIR, "ks-apply-{:s}.elf".format(h))
+        # "-target1" is the ELF of the target with the data sections, which must not reuse the former ELF of the host
+        sym_elf_path = os.path.join(GEF_TEMP_DIR, "ks-apply-{:s}-target1.elf".format(h))
         if (not args.rescan) and os.path.exists(sym_elf_path) and os.path.getsize(sym_elf_path) > 0:
             self.quiet_info("A previously used file found, will be reused")
         else:
@@ -229864,12 +229995,19 @@ class KsymaddrRemoteApplyCommand(GenericCommand):
 
         # add symbol to gdb
         text_base = Ksym.get_text_base() & get_pagesize_mask_high()
-        # gdb holds the realpath (e.g., TMPDIR via a symlink), which remove-symbol-file also needs
-        real_path = os.path.realpath(sym_elf_path)
+        # gdb looks up the objfiles in order, so the ELF of another kernel (e.g., rebuilt and rebooted) would win.
+        # gdb holds the realpath (e.g., TMPDIR via a symlink), which remove-symbol-file also needs.
+        temp_dir = os.path.realpath(GEF_TEMP_DIR)
         for objfile in gdb.objfiles():
-            if objfile.filename == real_path:
-                gdb.execute("remove-symbol-file {:s}".format(GefUtil.quote_gdb_argument(real_path)), to_string=True)
-        cmd = "add-symbol-file {:s} {:#x}".format(GefUtil.quote_gdb_argument(sym_elf_path), text_base)
+            if os.path.dirname(objfile.filename or "") != temp_dir:
+                continue
+            if not re.fullmatch(r"ks-apply-[\w-]+\.elf", os.path.basename(objfile.filename)):
+                continue
+            gdb.execute("remove-symbol-file {:s}".format(GefUtil.quote_gdb_argument(objfile.filename)), to_string=True)
+        # The ELF made at another KASLR offset is reused, but `add-symbol-file FILE ADDR` relocates only .text,
+        # so pass the slide of all the sections instead.
+        slide = text_base - Elf(sym_elf_path).get_shdr(".text").sh_addr
+        cmd = "add-symbol-file {:s} -o {:#x}".format(GefUtil.quote_gdb_argument(sym_elf_path), slide)
         self.quiet_warn("Execute `{:s}`".format(cmd))
         gdb.execute(cmd)
         return
@@ -229993,7 +230131,7 @@ class KernelWalkCommand(GenericCommand, BufferingOutput):
 
 @register_command
 class KernelWalkListCommand(KernelWalkCommand):
-    """Walk the link list."""
+    """Walk the linked list."""
 
     _cmdline_ = "kwalk list"
     _category_ = "06-g. Qemu-system/KGDB Cooperation - Linux Advanced"
@@ -230003,9 +230141,9 @@ class KernelWalkListCommand(KernelWalkCommand):
     parser.add_argument("-o", dest="next_offset", type=AddressUtil.parse_address, default=0,
                         help="offset of the next(or prev) pointer in the target structure.")
     parser.add_argument("-A", dest="dump_bytes_after", type=AddressUtil.parse_address, default=0,
-                        help="dump bytes after link-list location.")
+                        help="dump bytes after linked list location.")
     parser.add_argument("-B", dest="dump_bytes_before", type=AddressUtil.parse_address, default=0,
-                        help="dump bytes before link-list location.")
+                        help="dump bytes before linked list location.")
     parser.add_argument("address", metavar="ADDRESS", type=AddressUtil.parse_address,
                         help="start address to walk.")
     KernelWalkCommand.add_common_arguments(parser)
@@ -230505,6 +230643,9 @@ class KernelPerCpuCommand(GenericCommand, BufferingOutput):
 
     def dump_symbol_list(self, pc):
         """List the static per-cpu symbols."""
+        if pc.is_up:
+            self.err_add_out("This kernel is CONFIG_SMP=n, which has no static per-cpu section (the variables are in .data)")
+            return
         symbols = pc.get_symbols()
         if not symbols:
             self.err_add_out("No static per-cpu symbol was found; this kernel may be CONFIG_KALLSYMS_ALL=n")
@@ -230541,7 +230682,7 @@ class KernelPerCpuCommand(GenericCommand, BufferingOutput):
             self.err_add_out("The requested offset leaves the static per-cpu section: {:#x}".format(static_addr))
             return
         if self.args.offset:
-            self.quiet_info_add_out("{:s}: {:#x} (+{:#x})".format(name, static_addr, self.args.offset))
+            self.quiet_info_add_out("{:s}: {:#x} ({:+#x})".format(name, static_addr, self.args.offset))
         else:
             self.quiet_info_add_out("{:s}: {:#x}".format(name, static_addr))
 
@@ -230556,11 +230697,20 @@ class KernelPerCpuCommand(GenericCommand, BufferingOutput):
         if pc.state == "unknown":
             self.err_add_out("The per-cpu areas are unknown, so {:#x} cannot be resolved".format(addr))
             return
+        if pc.is_up:
+            self.err_add_out("This kernel is CONFIG_SMP=n, which has no per-cpu area (the variables are in .data)")
+            return
         ret = pc.resolve(addr)
         if ret is None:
-            self.err_add_out("{:#x} is not in any per-cpu area".format(addr))
-            if pc.start is None:
-                self.info_add_out("The static per-cpu section is unknown, so only the unit range was checked")
+            # resolve() checks the static section and the unit of the first chunk, as far as their ranges are known
+            if pc.start is None or (pc.end is None and pc.unit_size is None):
+                self.err_add_out("{:#x} cannot be checked, since the range of the per-cpu unit is unknown".format(addr))
+                return
+            if pc.unit_size is None:
+                self.err_add_out("{:#x} is not in the static per-cpu section of any cpu".format(addr))
+            else:
+                self.err_add_out("{:#x} is not in the per-cpu unit of the first chunk of any cpu".format(addr))
+            self.info_add_out("The per-cpu chunks allocated later (pcpu_create_chunk) are not checked")
             return
         cpu, static_addr, sym = ret
         self.out.append("{:<10s}{:s}".format("Address", AddressUtil.format_address(addr)))
@@ -230584,6 +230734,10 @@ class KernelPerCpuCommand(GenericCommand, BufferingOutput):
     ))
     @Decorator.only_if_in_kernel_or_kpti_disabled
     def do_invoke(self, args):
+        if args.dump < 0:
+            err("Dump size must be >= 0")
+            return
+
         self.quiet_info("Wait for memory scan")
 
         if Kernel.version() is None:
@@ -230591,12 +230745,14 @@ class KernelPerCpuCommand(GenericCommand, BufferingOutput):
             return
 
         pc = Kernel.per_cpu()
-        if any(cpu < 0 or cpu >= pc.nr_cpus for cpu in args.cpu):
-            err("CPU number is invalid")
-            return
         self.cpu_masks = pc.get_cpu_masks()
         self.out = []
         self.dump_meta(pc)
+        # the number of cpus is 0 when `__per_cpu_offset[]` is unknown, which dump_meta() tells
+        if pc.state != "unknown" and any(cpu < 0 or cpu >= pc.nr_cpus for cpu in args.cpu):
+            self.err_add_out("CPU number is invalid")
+            self.print_output(check_terminal_size=True)
+            return
 
         if args.list:
             self.dump_symbol_list(pc)
@@ -233449,20 +233605,44 @@ class KernelCfi:
     @staticmethod
     def decode_bytes(b):
         """Return (hash, mode) from the preamble bytes, or (None, reason)."""
-        if b is None or len(b) < 11:
+        if b is None or len(b) < 5:
             return None, "unreadable"
-        if b[0] == 0xb8: # movl $hash, %eax
-            return struct.unpack("<I", b[1:5])[0], "kcfi"
-        if b[:4] == b"\xf3\x0f\x1e\xfa": # endbr64, FineIBT
+        h = None
+        # movl $hash, %eax, where FINEIBT_BHI (v6.15~) puts the arity into the register (`b8+reg`)
+        if 0xb8 <= b[0] < 0xc0:
+            h, mode = struct.unpack("<I", b[1:5])[0], "kcfi"
+        elif b[:4] == b"\xf3\x0f\x1e\xfa" and len(b) >= 11: # endbr64, FineIBT
             if b[4] == 0x2d: # subl $hash, %eax
-                return struct.unpack("<I", b[5:9])[0], "fineibt"
-            if b[4] == 0x41: # sub/xor $hash, %r10d
-                return struct.unpack("<I", b[7:11])[0], "fineibt"
-        return None, "no-preamble"
+                h, mode = struct.unpack("<I", b[5:9])[0], "fineibt"
+            elif b[4] == 0x41: # sub/xor $hash, %r10d
+                h, mode = struct.unpack("<I", b[7:11])[0], "fineibt"
+        if h is None:
+            return None, "no-preamble"
+        # poison_cfi() seals the functions whose address is never taken with the hash 0, which is invalid
+        if h == 0:
+            return None, "sealed"
+        return h, mode
 
     @staticmethod
-    def cfi_offset():
-        """Return cfi_get_offset(): the distance from a function to its `__cfi_` preamble, or None."""
+    def decode_prefix(b):
+        """Return (hash, mode, cfi_get_offset()) from the bytes between `__cfi_<func>` and `func`, or (None, reason, None).
+        FineIBT is placed at func-16 even if the prefix is larger, e.g., DEBUG_FORCE_FUNCTION_ALIGN_64B leaves the old movl
+        at the top (see cfi_rewrite_preamble()). The movl of kCFI is at the top of the prefix with CALL_PADDING, where
+        CFI_OFFSET is the prefix size, or at func-5 after the 11 nops without it (e.g., v6.1)."""
+        if b is None or len(b) < 16:
+            return None, "unreadable", None
+        h, mode = KernelCfi.decode_bytes(b[-16:])
+        if mode == "fineibt":
+            return h, mode, 16
+        for offset in (len(b), 5):
+            h, mode = KernelCfi.decode_bytes(b[-offset:])
+            if mode != "no-preamble":
+                return h, mode, offset
+        return None, "no-preamble", None
+
+    @staticmethod
+    def prefix_size():
+        """Return the distance from a function to its `__cfi_` symbol, or None."""
         ret = Ksym.get_kallsyms()
         if ret is None:
             return None
@@ -233501,27 +233681,47 @@ class KernelCfi:
             i = j + 1
         return result
 
-    def collect_hashes(self):
-        """Return {hash: [func name, ...]} over every `__cfi_` preamble (names sorted)."""
+    def collect_hashes(self, prefix):
+        """Return ({hash: [(func name, func addr), ...]}, mode, cfi_get_offset()) over every `__cfi_` preamble of vmlinux
+        and the modules. The mode and the offset are those of this boot, or None if no preamble is found."""
         ret = Ksym.get_kallsyms()
         if ret is None:
-            return {}
+            return {}, None, None
         kallsyms, _kmap = ret
         cfi = [(addr, name[len("__cfi_"):]) for addr, name, _typ in kallsyms if name.startswith("__cfi_")]
-        bufs = self.read_preambles([addr for addr, _name in cfi])
-        hashes = {}
+        # the functions of the modules (e.g., file_operations of a driver) can share a hash
+        kmod = Kernel.modules()
+        if kmod.initialize():
+            module_addrs, _ = kmod.get_addrs()
+            if module_addrs and kmod.initialize_kallsyms(module_addrs):
+                for module in module_addrs:
+                    for addr, _typ, name in kmod.parse_kallsyms(module):
+                        if name.startswith("__cfi_"):
+                            cfi.append((addr, name[len("__cfi_"):]))
+        bufs = self.read_preambles([addr for addr, _name in cfi], size=prefix)
+        entries = []
+        boot_mode = boot_offset = None
         for addr, name in cfi:
-            h, _mode = self.decode_bytes(bufs.get(addr))
+            h, mode, offset = self.decode_prefix(bufs.get(addr))
             if h is None:
                 continue
-            hashes.setdefault(h, []).append(name)
-        for names in hashes.values():
-            names.sort()
-        return hashes
+            # the function is identified by the address, since static functions may share a name
+            entries.append((h, mode, name, addr + prefix))
+            if boot_mode != "fineibt":
+                boot_mode, boot_offset = mode, offset
+        hashes = {}
+        for h, mode, name, addr in entries:
+            # FineIBT calls func-16, so a function left in the kCFI form (no ENDBR at the entry) is not callable
+            if mode != boot_mode:
+                continue
+            hashes.setdefault(h, []).append((name, addr))
+        for funcs in hashes.values():
+            funcs.sort()
+        return hashes, boot_mode, boot_offset
 
-    def hash_of_func(self, func_addr, offset):
-        """Return (hash, mode) for the function entry `func_addr`, or (None, reason)."""
-        return self.decode_bytes(read_memory(func_addr - offset, 12, safe=True))
+    def hash_of_func(self, func_addr, prefix):
+        """Return (hash, mode, cfi_get_offset()) for the function entry `func_addr`, or (None, reason, None)."""
+        return self.decode_prefix(read_memory(func_addr - prefix, prefix, safe=True))
 
     def resolve_location(self, text):
         """Return the function entry address for an address expression or a kallsyms name."""
@@ -233562,9 +233762,8 @@ class KernelCfiHashCommand(GenericCommand, BufferingOutput):
         "function sharing that hash may be substituted for the original even while CFI is enforced. This",
         "shows the hash of a call target and every function that carries the same one.",
         "",
-        "The preamble is located from the `__cfi_<func>` prefix symbol and decoded by its first bytes, which",
-        "covers both the plain kCFI form and the FineIBT form installed by boot-time patching when the CPU",
-        "supports IBT:",
+        "The preamble is located between the `__cfi_<func>` prefix symbol and the function, which covers both",
+        "the plain kCFI form and the FineIBT form installed by boot-time patching when the CPU supports IBT:",
         "",
         "  kCFI                        FineIBT",
         "  +-__cfi_func-------+        +-__cfi_func-------+",
@@ -233575,8 +233774,10 @@ class KernelCfiHashCommand(GenericCommand, BufferingOutput):
         "  +------------------+        | func: ...        |",
         "                              +------------------+",
         "",
-        "- FineIBT re-hashes each type with a per-boot seed; its values differ from a kCFI boot but stay",
-        "  consistent within one boot, so comparing functions is valid in either mode.",
+        "- Without CALL_PADDING, the nops come first and the movl of kCFI is just before the function.",
+        "- CONFIG_FINEIBT re-hashes each type with a per-boot seed even in a kCFI boot, so the values stay",
+        "  consistent only within one boot. `-H` takes a hash computed from the type (the low 32 bits of",
+        "  xxHash64 of its mangled name) only without CONFIG_FINEIBT, or with `cfi=norand` or `cfi=off`.",
         "- x86-64 only. On a kernel without CONFIG_CFI_CLANG there is no hash to read.",
     ])
 
@@ -233597,8 +233798,8 @@ class KernelCfiHashCommand(GenericCommand, BufferingOutput):
             return
 
         self.kcfi = Kernel.cfi()
-        offset = self.kcfi.cfi_offset()
-        if offset is None:
+        prefix = self.kcfi.prefix_size()
+        if prefix is None:
             err("No `__cfi_` symbols; the kernel lacks CONFIG_CFI_CLANG or CONFIG_KALLSYMS_ALL")
             return
 
@@ -233609,7 +233810,7 @@ class KernelCfiHashCommand(GenericCommand, BufferingOutput):
             if func is None:
                 err("Could not resolve: {:s}".format(args.location))
                 return
-            want, mode = self.kcfi.hash_of_func(func, offset)
+            want, mode, offset = self.kcfi.hash_of_func(func, prefix)
             if want is None:
                 err("No kCFI preamble at {:#x} ({:s}); not an address-taken function entry?".format(func, mode))
                 return
@@ -233617,10 +233818,20 @@ class KernelCfiHashCommand(GenericCommand, BufferingOutput):
             self.quiet_info_add_out("Target: {:s}  {:#x}".format(name, func))
             self.quiet_info_add_out("Type hash: {:#010x}  (mode: {:s}, cfi_get_offset: {:d})".format(want, mode, offset))
 
-        hashes = self.kcfi.collect_hashes()
+        hashes, boot_mode, boot_offset = self.kcfi.collect_hashes(prefix)
         peers = hashes.get(want, [])
         if args.hash is not None:
-            self.quiet_info_add_out("Type hash: {:#010x}  (cfi_get_offset: {:d})".format(want, offset))
+            if boot_mode is None:
+                self.quiet_info_add_out("Type hash: {:#010x}".format(want))
+            else:
+                self.quiet_info_add_out("Type hash: {:#010x}  (mode: {:s}, cfi_get_offset: {:d})".format(
+                    want, boot_mode, boot_offset,
+                ))
+        elif boot_mode == "fineibt" and mode == "kcfi":
+            self.warn_add_out("The target is left in the kCFI form, which FineIBT does not call (no ENDBR at the entry)")
+        elif func not in [addr for _name, addr in peers]:
+            # e.g., a function of the module whose kallsyms could not be read
+            peers = sorted(peers + [(name, func)])
 
         if not peers:
             self.info_add_out("No function carries this hash")
@@ -233634,12 +233845,8 @@ class KernelCfiHashCommand(GenericCommand, BufferingOutput):
             shown = peers
             note = ""
         self.quiet_info_add_out("Functions with this hash: {:d}{:s}".format(len(peers), note))
-        for name in shown:
-            addr = Ksym.get_addr(name)
-            if addr is None:
-                self.out.append("  {:s}".format(name))
-            else:
-                self.out.append("  {:s}  {:s}".format(AddressUtil.format_address(addr), name))
+        for name, addr in shown:
+            self.out.append("  {:s}  {:s}".format(AddressUtil.format_address(addr), name))
         self.print_output(check_terminal_size=True)
         return
 
@@ -247822,161 +248029,158 @@ class GefUtil:
         return
 
     @staticmethod
-    def create_blank_elf(text_base, text_end):
-        try:
-            objcopy = GefUtil.which(Config.get("gef.objcopy_command"))
-        except FileNotFoundError as e:
-            err("{}".format(e))
-            return None
+    def create_symbol_elf(text_base, text_end, symbols):
+        """Create an ELF that holds [(address, nm type, name), ...] as its symbols, and return the path.
+        Its sections split [text_base, text_end) at the boundaries of the code and data symbols."""
+        # gdb takes a symbol in a SEC_CODE section as a function even if it is an object, and `p (int)var` returns the
+        # address. So the data symbols need a data section, and the code after them (e.g., .init.text) needs a code
+        # section again. The first one is .text at text_base, since `add-symbol-file FILE ADDR` relocates .text to ADDR.
+        boundaries = [(text_base, True)]
+        for sym_addr, sym_type, _ in sorted(symbols, key=lambda x: (x[0], x[1] in ["T", "t", "W", None])):
+            is_code = sym_type in ["T", "t", "W", None]
+            if is_code != boundaries[-1][1]:
+                boundaries.append((sym_addr, is_code))
 
-        try:
-            gcc = GefUtil.which("gcc")
-        except FileNotFoundError:
-            gcc = None
-
-        # create light ELF
-        if gcc:
-            fd, fname = GefUtil.mkstemp(prefix="add-symbol-temporary", suffix=".c")
-            blank_elf = fname + ".elf"
-            os.fdopen(fd, "w").write("int main() {}")
-            # When adding symbols, it is not necessary to match the architecture of the ELF to be created
-            # and the architecture of the debugged kernel. Regardless of the architecture of the kernel
-            # you are debugging, create an ELF using gcc in the host environment.
-            GefUtil.os_system("{:s} {:s} -no-pie -o {:s}".format(
-                shlex.quote(gcc), shlex.quote(fname), shlex.quote(blank_elf),
-            ))
-            os.unlink(fname)
-            # delete unneeded section for faster (`ksymaddr-remote-apply` will embed many symbols)
-            GefUtil.os_system("{:s} --only-keep-debug {:s}".format(shlex.quote(objcopy), shlex.quote(blank_elf)))
-            GefUtil.os_system("{:s} --strip-all {:s}".format(shlex.quote(objcopy), shlex.quote(blank_elf)))
-            elf = Elf.get_elf(blank_elf)
-            for s in elf.shdrs:
-                if s.sh_name == "": # null, skip
-                    continue
-                if s.sh_name == ".text": # .text is needed, don't remove
-                    continue
-                if s.sh_name == ".interp": # broken if remove
-                    continue
-                if s.sh_name == ".rela.dyn": # cannot remove
-                    continue
-                if s.sh_name == ".dynamic": # cannot remove
-                    continue
-                if s.sh_name == ".data": # broken if remove (e.g., add-symbol-temporary hoge 0x1234)
-                    continue
-                if s.sh_name == ".bss": # broken if remove
-                    continue
-                GefUtil.os_system("{:s} --remove-section={:s} {:s} 2>/dev/null".format(
-                    shlex.quote(objcopy), shlex.quote(s.sh_name), shlex.quote(blank_elf),
-                ))
+        # The ELF follows the class, the endianness and the machine of the target, since gdb built for a 32-bit target
+        # (e.g., nios2-linux-gdb) cannot read ELF64, and gdb takes bit 0 of a function as Thumb only in an ARM ELF.
+        # objcopy cannot change the endianness, so the whole ELF is made here instead of by gcc and objcopy of the host.
+        if is_x86_16():
+            machine = Elf.EM_386
+        elif is_riscv():
+            machine = Elf.EM_RISCV
+        elif is_mips():
+            machine = Elf.EM_MIPS
+        elif is_hppa32():
+            machine = Elf.EM_PARISC
         else:
-            # not found gcc. we use pre-built elf for x64
-            blank_elf_skelton = [
-                "7f45 4c46 0201 0100 0000 0000 0000 0000 0200 3e00 0100 0000 2010 4000 0000 0000",
-                "4000 0000 0000 0000 1803 0000 0000 0000 0000 0000 4000 3800 0c00 4000 0800 0700",
-                "0600 0000 0400 0000 4000 0000 0000 0000 4000 4000 0000 0000 4000 4000 0000 0000",
-                "a002 0000 0000 0000 a002 0000 0000 0000 0800 0000 0000 0000 0300 0000 0400 0000",
-                "1803 0000 0000 0000 1803 4000 0000 0000 1803 4000 0000 0000 0000 0000 0000 0000",
-                "1c00 0000 0000 0000 0100 0000 0000 0000 0100 0000 0400 0000 0000 0000 0000 0000",
-                "0000 4000 0000 0000 0000 4000 0000 0000 e002 0000 0000 0000 a804 0000 0000 0000",
-                "0010 0000 0000 0000 0100 0000 0500 0000 2000 0000 0000 0000 2010 4000 0000 0000",
-                "2010 4000 0000 0000 0000 0000 0000 0000 f500 0000 0000 0000 0010 0000 0000 0000",
-                "0100 0000 0400 0000 e002 0000 0000 0000 2820 4000 0000 0000 0000 0000 0000 0000",
-                "0000 0000 0000 0000 0000 0000 0000 0000 0010 0000 0000 0000 0100 0000 0600 0000",
-                "480e 0000 0000 0000 483e 4000 0000 0000 483e 4000 0000 0000 0000 0000 0000 0000",
-                "d001 0000 0000 0000 0010 0000 0000 0000 0200 0000 0600 0000 480e 0000 0000 0000",
-                "483e 4000 0000 0000 483e 4000 0000 0000 0000 0000 0000 0000 9001 0000 0000 0000",
-                "0800 0000 0000 0000 0400 0000 0400 0000 0000 0000 0000 0000 3803 4000 0000 0000",
-                "0000 0000 0000 0000 0000 0000 0000 0000 0000 0000 0000 0000 0800 0000 0000 0000",
-                "0400 0000 0400 0000 0000 0000 0000 0000 0000 0000 0000 0000 0000 0000 0000 0000",
-                "0000 0000 0000 0000 0000 0000 0000 0000 0800 0000 0000 0000 53e5 7464 0400 0000",
-                "0000 0000 0000 0000 3803 4000 0000 0000 0000 0000 0000 0000 0000 0000 0000 0000",
-                "0000 0000 0000 0000 0800 0000 0000 0000 50e5 7464 0400 0000 0000 0000 0000 0000",
-                "0420 4000 0000 0000 0000 0000 0000 0000 0000 0000 0000 0000 0000 0000 0000 0000",
-                "0800 0000 0000 0000 51e5 7464 0600 0000 0000 0000 0000 0000 0000 0000 0000 0000",
-                "0000 0000 0000 0000 0000 0000 0000 0000 0000 0000 0000 0000 0800 0000 0000 0000",
-                "002e 7368 7374 7274 6162 002e 696e 7465 7270 002e 7265 6c61 2e64 796e 002e 7465",
-                "7874 002e 6479 6e61 6d69 6300 2e64 6174 6100 2e62 7373 0000 0000 0000 0000 0000",
-                "0000 0000 0000 0000 0000 0000 0000 0000 0000 0000 0000 0000 0000 0000 0000 0000",
-                "0000 0000 0000 0000 0000 0000 0000 0000 0000 0000 0000 0000 0b00 0000 0800 0000",
-                "0200 0000 0000 0000 1803 4000 0000 0000 1803 0000 0000 0000 1c00 0000 0000 0000",
-                "0000 0000 0000 0000 0100 0000 0000 0000 0000 0000 0000 0000 1300 0000 0800 0000",
-                "0200 0000 0000 0000 7804 4000 0000 0000 1803 0000 0000 0000 3000 0000 0000 0000",
-                "0000 0000 0000 0000 0800 0000 0000 0000 1800 0000 0000 0000 1d00 0000 0800 0000",
-                "0600 0000 0000 0000 2010 4000 0000 0000 2010 0000 0000 0000 f500 0000 0000 0000",
-                "0000 0000 0000 0000 1000 0000 0000 0000 0000 0000 0000 0000 2300 0000 0800 0000",
-                "0300 0000 0000 0000 483e 4000 0000 0000 480e 0000 0000 0000 9001 0000 0000 0000",
-                "0000 0000 0000 0000 0800 0000 0000 0000 1000 0000 0000 0000 2c00 0000 0800 0000",
-                "0300 0000 0000 0000 0040 4000 0000 0000 480e 0000 0000 0000 1000 0000 0000 0000",
-                "0000 0000 0000 0000 0800 0000 0000 0000 0000 0000 0000 0000 3200 0000 0800 0000",
-                "0300 0000 0000 0000 1040 4000 0000 0000 480e 0000 0000 0000 0800 0000 0000 0000",
-                "0000 0000 0000 0000 0100 0000 0000 0000 0000 0000 0000 0000 0100 0000 0300 0000",
-                "0000 0000 0000 0000 0000 0000 0000 0000 e002 0000 0000 0000 3700 0000 0000 0000",
-                "0000 0000 0000 0000 0100 0000 0000 0000 0000 0000 0000 0000",
-            ]
-            blank_elf_skelton = bytes.fromhex("".join(blank_elf_skelton).replace(" ", ""))
-            fd, blank_elf = GefUtil.mkstemp(prefix="add-symbol-temporary", suffix=".elf")
-            os.fdopen(fd, "wb").write(blank_elf_skelton)
-            elf = Elf.get_elf(blank_elf)
-
-        new_size = text_end - text_base
-        if not 0 <= text_base < 1 << elf.get_bits() or not 0 < new_size < 1 << elf.get_bits():
-            err("The symbol range does not fit the host ELF")
-            os.unlink(blank_elf)
-            return None
-
-        # fix .text base address
-        GefUtil.os_system("{:s} --change-section-address .text={:#x} {:s} 2>/dev/null".format(
-            shlex.quote(objcopy), text_base, shlex.quote(blank_elf),
-        ))
-
-        # objcopy may move the section table, so read it again after changing the address.
-        elf = Elf(blank_elf)
-        text = elf.get_shdr(".text")
-        if text is None or text.sh_addr != text_base:
-            err("Failed to set the .text address")
-            os.unlink(blank_elf)
-            return None
-        index = elf.shdrs.index(text)
-        ptrsize = elf.get_bits() // 8
-        if ptrsize == 8:
-            offset = elf.e_shoff + index * elf.e_shentsize + 0x20
+            # load_condition has the machine except for the above, which is shared by 32-bit and 64-bit
+            machine = next(x for x in current_arch.load_condition if isinstance(x, int))
+        endian = Endian.arrow_str()
+        if Endian.is_big_endian():
+            ei_data = Elf.BIG_ENDIAN
         else:
-            offset = elf.e_shoff + index * elf.e_shentsize + 0x14
-        if elf.e_endianness == Elf.LITTLE_ENDIAN:
-            endian = "<"
+            ei_data = Elf.LITTLE_ENDIAN
+        if current_arch.ptrsize == 8:
+            ei_class = Elf.ELF_64_BITS
+            ehdr_fmt = endian + "HHIQQQIHHHHHH"
+            shdr_fmt = endian + "IIQQQQIIQQ"
+            sym_fmt = endian + "IBBHQQ"
         else:
-            endian = ">"
-        with open(blank_elf, "r+b") as output:
-            output.seek(offset)
-            output.write(struct.pack(endian + AddressUtil.pack_str(ptrsize), new_size))
-        return blank_elf
+            ei_class = Elf.ELF_32_BITS
+            ehdr_fmt = endian + "HHIIIIIHHHHHH"
+            shdr_fmt = endian + "IIIIIIIIII"
+            sym_fmt = endian + "IIIBBH"
 
-    @staticmethod
-    def embed_symbols(elf_path, text_base, symbols):
-        """Embed [(address, nm type, name), ...] into .text of the ELF by objcopy, yielding the number of processed entries."""
-        cmd_string_arr = []
+        # the sections of the code and the data, whose names are unique (.text, .data, .text.1, .data.1, ...)
+        sections = []
+        code_starts = []
+        code_indexes = []
+        data_starts = []
+        data_indexes = []
+        for i, (start, is_code) in enumerate(boundaries):
+            if i + 1 < len(boundaries):
+                end = boundaries[i + 1][0]
+            else:
+                end = text_end
+            if is_code:
+                name = ".text"
+                flags = Elf.Shdr.SHF_ALLOC | Elf.Shdr.SHF_EXECINSTR
+                code_starts.append(start)
+                code_indexes.append(i + 1)
+            else:
+                name = ".data"
+                flags = Elf.Shdr.SHF_ALLOC | Elf.Shdr.SHF_WRITE
+                data_starts.append(start)
+                data_indexes.append(i + 1)
+            if i >= 2:
+                name += ".{:d}".format(i // 2)
+            sections.append((name, start, end, flags))
+
+        # gdb does not show a data symbol of size 0 as `<symbol+offset>` (e.g., x/i), so it is sized up to the next one
+        bounds = set()
+        for sym_addr, _, _ in symbols:
+            bounds.add(sym_addr)
+        for _, _, end, flags in sections:
+            if not flags & Elf.Shdr.SHF_EXECINSTR:
+                bounds.add(end)
+        bounds = sorted(bounds)
+
+        # gdb takes bit 0 of a function in an ARM ELF as Thumb (e.g., CONFIG_THUMB2_KERNEL)
+        thumb = False
+        if is_arm32() or is_arm32_cortex_m():
+            thumb = current_arch.is_thumb()
+
+        # .symtab and .strtab, where the local symbols precede the global ones
+        strtab = [b"\0"]
+        strtab_size = 1
+        local_syms = []
+        global_syms = []
         for sym_addr, sym_type, sym_name in symbols:
+            st_value = sym_addr
+            st_size = 0
+            # the section is the last one of the same kind that starts at or below the symbol
             if sym_type in ["T", "t", "W", None]:
-                type_flag = "function"
+                st_type = 2 # STT_FUNC
+                st_shndx = code_indexes[max(bisect.bisect_right(code_starts, sym_addr) - 1, 0)]
+                if thumb:
+                    st_value |= 1
             else:
-                type_flag = "object"
+                st_type = 1 # STT_OBJECT
+                st_shndx = data_indexes[max(bisect.bisect_right(data_starts, sym_addr) - 1, 0)]
+                index = bisect.bisect_right(bounds, sym_addr)
+                if index < len(bounds):
+                    st_size = bounds[index] - sym_addr
+            name = String.str2bytes(sym_name) + b"\0"
             if sym_type and sym_type in "abcdefghijklmnopqrstuvwxyz":
-                global_flag = "local"
+                st_info = st_type # STB_LOCAL
+                syms = local_syms
             else:
-                global_flag = "global"
+                st_info = (1 << 4) | st_type # STB_GLOBAL
+                syms = global_syms
+            if ei_class == Elf.ELF_64_BITS:
+                syms.append(struct.pack(sym_fmt, strtab_size, st_info, 0, st_shndx, st_value, st_size))
+            else:
+                syms.append(struct.pack(sym_fmt, strtab_size, st_value, st_size, st_info, 0, st_shndx))
+            strtab.append(name)
+            strtab_size += len(name)
+        symtab = struct.pack(sym_fmt, 0, 0, 0, 0, 0, 0) + b"".join(local_syms) + b"".join(global_syms)
+        strtab = b"".join(strtab)
 
-            # higher address needs relative
-            relative_addr = sym_addr - text_base
-            cmd_string_arr.append("--add-symbol")
-            cmd_string_arr.append("{:s}=.text:{:#x},{:s},{:s}".format(sym_name, relative_addr, global_flag, type_flag))
+        # .shstrtab, which has the names of the sections, .symtab, .strtab and itself
+        shstrtab = b"\0"
+        name_offsets = []
+        for name in [x[0] for x in sections] + [".symtab", ".strtab", ".shstrtab"]:
+            name_offsets.append(len(shstrtab))
+            shstrtab += String.str2bytes(name) + b"\0"
 
-        objcopy = GefUtil.which(Config.get("gef.objcopy_command"))
-        processed_count = 0
-        for cmd_string_arr_sliced in slicer(cmd_string_arr, 10000 * 2):
-            subprocess.check_output([objcopy] + cmd_string_arr_sliced + [elf_path])
-            processed_count += len(cmd_string_arr_sliced) // 2
-            yield processed_count
-        return
+        # ELF header, section headers (null, sections, .symtab, .strtab and .shstrtab), .symtab, .strtab and .shstrtab
+        e_ehsize = 0x10 + struct.calcsize(ehdr_fmt)
+        e_shentsize = struct.calcsize(shdr_fmt)
+        e_shnum = len(sections) + 4
+        symtab_offset = align(e_ehsize + e_shentsize * e_shnum, current_arch.ptrsize)
+        strtab_offset = symtab_offset + len(symtab)
+        shstrtab_offset = strtab_offset + len(strtab)
+        e_ident = b"\x7fELF" + bytes([ei_class, ei_data, 1]) + b"\0" * 9
+        data = e_ident + struct.pack(
+            ehdr_fmt, Elf.ET_EXEC, machine, 1, 0, 0, e_ehsize, 0, e_ehsize, 0, 0, e_shentsize, e_shnum, e_shnum - 1,
+        )
+        data += struct.pack(shdr_fmt, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+        for i, (_, start, end, flags) in enumerate(sections):
+            data += struct.pack(
+                shdr_fmt, name_offsets[i], Elf.Shdr.SHT_NOBITS, flags, start, symtab_offset, end - start, 0, 0, 1, 0,
+            )
+        # sh_link of .symtab is .strtab, and sh_info is the index of the first global symbol
+        data += struct.pack(
+            shdr_fmt, name_offsets[-3], Elf.Shdr.SHT_SYMTAB, 0, 0, symtab_offset, len(symtab), e_shnum - 2,
+            len(local_syms) + 1, current_arch.ptrsize, struct.calcsize(sym_fmt),
+        )
+        data += struct.pack(shdr_fmt, name_offsets[-2], Elf.Shdr.SHT_STRTAB, 0, 0, strtab_offset, len(strtab), 0, 0, 1, 0)
+        data += struct.pack(shdr_fmt, name_offsets[-1], Elf.Shdr.SHT_STRTAB, 0, 0, shstrtab_offset, len(shstrtab), 0, 0, 1, 0)
+        data = data.ljust(symtab_offset, b"\0") + symtab + strtab + shstrtab
+
+        fd, sym_elf = GefUtil.mkstemp(prefix="add-symbol-temporary", suffix=".elf")
+        os.fdopen(fd, "wb").write(data)
+        return sym_elf
 
     @staticmethod
     def make_position_table(bin_list):

@@ -2406,6 +2406,13 @@ options:
 add-symbol-temporary your_func_name $rip $rip+0x20
 ```
 
+### Notes
+
+```text
+Adding the same name again replaces the old symbol.
+To remove the symbol, use `remove-symbol-file -a ADDRESS`.
+```
+
 ## `follow`
 
 View / modify the follow-fork-mode setting of GDB.
@@ -11672,9 +11679,8 @@ An indirect call verifies the target's hash against the one expected for the poi
 function sharing that hash may be substituted for the original even while CFI is enforced. This
 shows the hash of a call target and every function that carries the same one.
 
-The preamble is located from the `__cfi_<func>` prefix symbol and decoded by its first bytes, which
-covers both the plain kCFI form and the FineIBT form installed by boot-time patching when the CPU
-supports IBT:
+The preamble is located between the `__cfi_<func>` prefix symbol and the function, which covers both
+the plain kCFI form and the FineIBT form installed by boot-time patching when the CPU supports IBT:
 
   kCFI                        FineIBT
   +-__cfi_func-------+        +-__cfi_func-------+
@@ -11685,8 +11691,10 @@ supports IBT:
   +------------------+        | func: ...        |
                               +------------------+
 
-- FineIBT re-hashes each type with a per-boot seed; its values differ from a kCFI boot but stay
-  consistent within one boot, so comparing functions is valid in either mode.
+- Without CALL_PADDING, the nops come first and the movl of kCFI is just before the function.
+- CONFIG_FINEIBT re-hashes each type with a per-boot seed even in a kCFI boot, so the values stay
+  consistent only within one boot. `-H` takes a hash computed from the type (the low 32 bits of
+  xxHash64 of its mangled name) only without CONFIG_FINEIBT, or with `cfi=norand` or `cfi=off`.
 - x86-64 only. On a kernel without CONFIG_CFI_CLANG there is no hash to read.
 ```
 
@@ -14040,7 +14048,7 @@ Simplified structures:
 
 ## `kwalk list`
 
-Walk the link list.
+Walk the linked list.
 
 - Alias: `walk-link-list`, `chain`, `list-dump`
 
@@ -14055,8 +14063,8 @@ positional arguments:
 options:
   -h, --help            show this help message and exit
   -o NEXT_OFFSET        offset of the next(or prev) pointer in the target structure.
-  -A DUMP_BYTES_AFTER   dump bytes after link-list location.
-  -B DUMP_BYTES_BEFORE  dump bytes before link-list location.
+  -A DUMP_BYTES_AFTER   dump bytes after linked list location.
+  -B DUMP_BYTES_BEFORE  dump bytes before linked list location.
   -C, --container-of CONTAINER_OF
                         also displays each entry minus this offset, like container_of().
   -n, --no-pager        do not use the pager.

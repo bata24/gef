@@ -235,10 +235,9 @@ To use these commands fully, you need to manually install the necessary packages
 |(`gef`)|`gdb` or `gdb-multiarch`|-|-|
 |`got`|`binutils` (`objdump`, `readelf`)|-|-|
 |`got --cppfilt`|`binutils` (`c++filt`)|-|-|
-|`add-symbol-temporary`|`binutils` (`objcopy`)|-|-|
-|`ksymaddr-remote-apply`|`binutils` (`objcopy`)|-|-|
-|`kmod -a`|`binutils` (`objcopy`)|-|-|
 |`ksymaddr-remote --vmlinux-file`|`binutils` (`nm`)|-|-|
+|`vmlinux-to-elf-apply`|-|`vmlinux-to-elf`|-|
+|`vmlinux-to-elf-apply` (RISC-V)|`binutils` (`objcopy`)|-|-|
 |`ktypes`|`bpftool` (Debian/Ubuntu), `bpf` (Arch)|-|-|
 |`ktypes-load`|`bpftool`,`gcc` (Debian/Ubuntu), `bpf`,`gcc` (Arch)|-|-|
 |`qemu-device-info`|`binutils` (`nm`)|-|-|
