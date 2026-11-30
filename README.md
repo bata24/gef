@@ -333,7 +333,7 @@ For the usage and options of each command, see [docs/COMMANDS.md](docs/COMMANDS.
     - ![](images/kworkqueue.png)
 - `kwalk`: dumps the entries held by the well-known kernel data structures.
     - ![](images/kwalk.png)
-- `kpath`: reconstructs the pathname of a dentry, path, file or mount.
+- `kpath`: reconstructs the pathname of a dentry, path, file, mount or inode.
     - ![](images/kpath.png)
 - `kvfs`: displays the VFS object graph of a file descriptor or VFS object.
     - ![](images/kvfs.png)

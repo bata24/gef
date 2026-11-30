@@ -13163,25 +13163,24 @@ Simplified page cache structure:
 
 ## `kpath`
 
-Reconstruct the pathname of a dentry, path, file or mount.
+Reconstruct the pathname of a dentry, path, file, mount or inode.
 
 
 ### Syntax
 
 ```text
-usage: kpath [-h] [-hh] [-t {auto,dentry,path,file,mount,vfsmount}] [-p PID] [-T TASK] [-a] [--meta] [-n] [-q] ADDRESS
+usage: kpath [-h] [-hh] [-t {auto,dentry,path,file,mount,vfsmount,inode}] [-p PID] [-T TASK] [--meta] [-n] [-q] [ADDRESS]
 
 positional arguments:
-  ADDRESS               the address of struct dentry, path, file, mount or vfsmount.
+  ADDRESS               the address of struct dentry, path, file, mount, vfsmount or inode, or an absolute pathname.
 
 options:
   -h, --help            show this help message and exit
   -hh, --help-simple    show help without ASCII diagram.
-  -t, --type {auto,dentry,path,file,mount,vfsmount}
+  -t, --type {auto,dentry,path,file,mount,vfsmount,inode}
                         the type of ADDRESS. (default: auto)
   -p, --pid PID         resolve the path as the task of this pid sees it.
   -T, --task TASK       resolve the path as this task_struct sees it.
-  -a, --all             print every mount the dentry is reachable through.
   --meta                display offset information.
   -n, --no-pager        do not use the pager.
   -q, --quiet           enable quiet mode.
@@ -13192,7 +13191,8 @@ options:
 ```gdb
 kpath 0xffff888003b0a000
 kpath --pid 1 0xffff888003b0a000
-kpath --all 0xffff888003b0a000
+kpath --type path 0xffff888003b0a000  # the address of struct path, not a pathname
+kpath /etc/passwd
 ```
 
 ### Notes
@@ -13201,11 +13201,27 @@ kpath --all 0xffff888003b0a000
 This command requires CONFIG_RANDSTRUCT=n unless vmlinux with debug information is loaded.
 
 - Without `--pid/--task`, paths are resolved to the mount-namespace root.
-  With either option, resolution stops at `task->fs->root`; `outside-root` means the target lies outside it.
-- A bare dentry has no mount information. If multiple mounts match, `ambiguous` is shown; use `--all` to list them.
+  With either option, resolution stops at `task->fs->root`.
+- A bare dentry has no mount information. If multiple mounts match, all of them are shown.
+  An inode is resolved as each of its dentries (i.e., its hard links), which are bare dentries.
+- A pathname is looked up in the dentry cache from the root of pid 1 (or `--pid/--task`).
+  No symbolic link is followed, and a name that is not cached (e.g., never looked up) is not found.
+  The guest caches a name when it looks it up, so access it in the guest first (e.g., `ls -l PATHNAME`).
 - The target mount namespace is searched first, then other namespaces reachable through scanned tasks.
-  `no-mount` means no matching reachable mount was found, which is normal for pseudo-filesystems or unmounted mounts.
-- Only a bare dentry and `--pid/--task` need the task list. The other types are resolved from the object alone.
+- Only a bare dentry, an inode, a pathname and `--pid/--task` need the task list.
+  The others are resolved from the object alone.
+
+Status:
+- normal: the path reaches the root.
+- ambiguous: multiple mounts reach the bare dentry, and each line is the path through one of them.
+- outside-root: the target lies outside `task->fs->root` of `--pid/--task`, so the path reaches the global root.
+- disconnected: the walk stops at the root of a filesystem, which is not the root of the mount.
+  It is a pseudo file, shown in its notation (e.g., `pipe:[N]`), or a file that escaped from a bind mount
+  (e.g., renamed out of it), shown with the path inside the filesystem.
+- no-mount: no reachable mount holds the bare dentry, which is normal for pseudo-filesystems or unmounted mounts.
+  The path is the one inside the filesystem, or the notation of a pseudo file.
+- unreadable: the walk stops at an unreadable dentry or mount, and `???/` precedes the partial path.
+- cyclic: the walk stops at a loop of dentries or mounts.
 
 Simplified path structure:
 
@@ -13226,9 +13242,9 @@ Simplified path structure:
 |   mnt_root     |-------------------->|   name     |-->"foo"
 |   mnt_sb       |-->super_block       | d_inode    |-->inode
 | ...            |                     | d_iname    |
-| mnt_mounts     |--+                  +------------+
-| mnt_child      |  |
-+----------------+  +-->child mounts
+| mnt_mounts     |--+                  | ...        |
+| mnt_child      |  |                  | d_alias    |<--inode->i_dentry
++----------------+  +-->child mounts   +------------+
 ```
 
 ## `kpcidev`
@@ -13931,15 +13947,15 @@ Display the VFS object graph of a file descriptor or VFS object.
 ### Syntax
 
 ```text
-usage: kvfs [-h] [-hh] [-t {auto,file,dentry,inode}] [-p PID] [-f FD] [--meta] [-n] [-q] [ADDRESS]
+usage: kvfs [-h] [-hh] [-t {auto,file,path,mount,vfsmount,dentry,inode,super_block}] [-p PID] [-f FD] [--meta] [-n] [-q] [ADDRESS]
 
 positional arguments:
-  ADDRESS               the address of struct file, dentry or inode.
+  ADDRESS               the address of struct file, path, mount, vfsmount, dentry, inode or super_block, or an absolute pathname.
 
 options:
   -h, --help            show this help message and exit
   -hh, --help-simple    show help without ASCII diagram.
-  -t, --type {auto,file,dentry,inode}
+  -t, --type {auto,file,path,mount,vfsmount,dentry,inode,super_block}
                         the type of ADDRESS. (default: auto)
   -p, --pid PID         select a file descriptor from this pid.
   -f, --fd FD           select this file descriptor (requires --pid).
@@ -13954,6 +13970,9 @@ options:
 kvfs --pid 1337 --fd 3
 kvfs 0xffff888003b0a000
 kvfs --type inode 0xffff888003b0a000
+kvfs --type mount 0xffff888003b0a000
+kvfs --type path 0xffff888003b0a000  # the address of struct path, not a pathname
+kvfs /etc/passwd
 ```
 
 ### Notes
@@ -13961,20 +13980,30 @@ kvfs --type inode 0xffff888003b0a000
 ```text
 This command requires CONFIG_RANDSTRUCT=n unless vmlinux with debug information is loaded.
 
-ADDRESS is detected as struct file, dentry or inode unless --type is specified.
+ADDRESS is detected as struct file, path, mount, vfsmount, dentry, inode or super_block unless --type is specified.
+A pathname is looked up in the dentry cache from the root of pid 1.
+No symbolic link is followed, and a name that is not cached (e.g., never looked up) is not found.
+The guest caches a name when it looks it up, so access it in the guest first (e.g., `ls -l PATHNAME`).
 The path of a dentry is the one inside its filesystem (e.g., `/1/status` of procfs), which crosses no mount.
+The mount source of a dentry, inode or super_block is the one of the first attached mount of the super_block.
 The filesystem type and mount device are best-effort when debug information is unavailable.
 
 Simplified VFS object graph:
 
-+-file-----+
-| ...      |
-| f_path   |
-|   mnt    |    +-dentry--+
-|   dentry |--->| d_name  |    +-inode-+
-| ...      |    | d_inode |--->| i_ino |    +-super_block-+
-+----------+    +---------+    | i_sb  |--->| s_type      |
++-file-----+    +-mount---------+
+| ...      |    | ...           |
+| f_path   |    | mnt           |
+|   mnt    |--->|   mnt_root    |--+
+|   dentry |-+  |   mnt_sb      |  |
+| ...      | |  | mnt_devname   |  |
++----------+ |  +---------------+  |
+             |                     |
+             +->+-dentry--+<-------+
+                | d_name  |    +-inode-+
+                | d_inode |--->| i_ino |    +-super_block-+
+                +---------+    | i_sb  |--->| s_type      |
                                +-------+    | s_dev       |
+                                            | s_mounts    |-->mount
                                             +-------------+
 ```
 

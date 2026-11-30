@@ -91668,7 +91668,8 @@ class KernelPath:
     """
 
     PathInfo = collections.namedtuple("PathInfo", "path status crossed root_mount")
-    InodeInfo = collections.namedtuple("InodeInfo", "mode ino super_block dev major minor fstype devname")
+    InodeInfo = collections.namedtuple("InodeInfo", "mode ino super_block")
+    SuperBlockInfo = collections.namedtuple("SuperBlockInfo", "dev major minor fstype devname")
 
     # the file types of inode->i_mode (S_IFMT) and their letters in `ls -l`
     FILE_TYPES = {
@@ -92175,8 +92176,38 @@ class KernelPath:
                             return "{:s}:[{:d}]".format(ns_name, ino)
                 return "nsfs:[{:d}]".format(ino)
             if fstype == "dmabuf":
-                # dmabuffs_dname() also appends the name of the dma_buf, which is not read here
-                return "/{:s}:".format(filepath)
+                # dmabuffs_dname() also appends the name of the dma_buf (DMA_BUF_SET_NAME), which d_fsdata points to.
+                # The file of the dma_buf points back to the dentry, which tells d_fsdata from the other members.
+                ptrsize = current_arch.ptrsize
+                name = ""
+                if self.offset_file_dentry is None:
+                    # the file layout is unresolved (e.g., a bare dentry given to kvfs)
+                    candidates = []
+                else:
+                    candidates = range(self.offset_d_inode // ptrsize + 1, 0x200 // ptrsize)
+                for i in candidates:
+                    dma_buf = read_int_from_memory(dentry + ptrsize * i, safe=True)
+                    if not dma_buf or dma_buf % ptrsize or not is_valid_addr(dma_buf):
+                        continue
+                    # dma_buf->file
+                    file = read_int_from_memory(dma_buf + ptrsize, safe=True)
+                    if not file or not is_valid_addr(file):
+                        continue
+                    if read_int_from_memory(file + self.offset_file_dentry, safe=True) != dentry:
+                        continue
+                    offset_name = GefUtil.offsetof("dma_buf", "name")
+                    if offset_name is None:
+                        # name follows exp_name (v5.3~, where the dmabuf filesystem also starts)
+                        offset_exp_name = KernelDmabuf.find_offset_exp_name(dma_buf, ptrsize * 0x40)
+                        if offset_exp_name is None:
+                            break
+                        offset_name = offset_exp_name + ptrsize
+                    name_ptr = read_int_from_memory(dma_buf + offset_name, safe=True)
+                    if name_ptr and is_valid_addr(name_ptr):
+                        # it is up to DMA_BUF_NAME_LEN - 1 bytes, which may be UTF-8
+                        name = read_cstring_from_memory(name_ptr, max_length=0x20, allow_non_ascii=True) or ""
+                    break
+                return "/{:s}:{:s}".format(filepath, name)
             if filepath == "/":
                 return filepath
             if fstype is not None:
@@ -92195,6 +92226,9 @@ class KernelPath:
             if path_info.path:
                 return os.path.join("???", path_info.path)
             return "???"
+        # d_path() does not use d_dname() for the root of a mount (e.g., the kern_mount of pipefs), which is named "/"
+        if path_info.status in ("normal", "outside-root"):
+            return path_info.path
         return self.decorate_pseudo_path(path_info.path, dentry)
 
     @Cache.cache_until_next
@@ -92206,7 +92240,16 @@ class KernelPath:
 
         dentry = read_int_from_memory(file + self.offset_file_dentry)
         vfsmnt = read_int_from_memory(file + self.offset_file_mnt)
-        filepath = self.decorate_path(self.prepend_path(dentry, vfsmnt, root), dentry)
+        return self.get_path_name(vfsmnt, dentry, root)
+
+    def get_path_name(self, vfsmnt, dentry, root=None):
+        """Return the pathname of (vfsmount, dentry) like d_path(), including the pseudo filesystem notations."""
+        path_info = self.prepend_path(dentry, vfsmnt, root)
+        filepath = self.decorate_path(path_info, dentry)
+        # A real pathname that stops at another root has escaped from the mount (e.g., renamed out of a bind mount).
+        # d_path() discards it and shows "/", but it is kept with a mark, so that it does not look like a path of the mount.
+        if path_info.status == "disconnected" and filepath == path_info.path and filepath.startswith("/"):
+            filepath += " (disconnected)"
         # like d_path(), mark only a real pathname, not the notation of a pseudo filesystem
         if filepath.startswith("/") and self.is_unlinked(dentry):
             filepath += " (deleted)"
@@ -92680,14 +92723,17 @@ class KernelPath:
             break
 
         # now, `current` points i_security or i_ino (i_acl or i_op if i_mapping was not found)
-        # the identity map of s390x starts at 0, where a small i_ino is also a valid address, and the kernel image
-        # of SPARC32 is at 0xf0000000, where the inode numbers of procfs are (PROC_DYNAMIC_FIRST).
-        # So i_security (CONFIG_SECURITY=y) is told by the function that allocates it.
-        if (is_s390x() or is_sparc32()) and mapping_found:
+        # the identity map of s390x starts at 0, where a small i_ino is also a valid address, and the kernel space
+        # of 32-bit covers 0xf0000000, where the inode numbers of procfs are (PROC_DYNAMIC_FIRST), e.g., the kernel
+        # image of SPARC32 and the direct map of i386 with HIGHMEM4G. So i_security (CONFIG_SECURITY=y) is told by
+        # the function that allocates it.
+        if (is_s390x() or is_32bit()) and mapping_found:
             if Ksym.get_addr("security_inode_alloc"):
                 current += current_arch.ptrsize
-            # i_ino is u64 even on 32-bit since v7.1, which SPARC32 aligns to 8
+            # i_ino is u64 even on 32-bit since v7.1, which is aligned to 8 except the i386 ABI
             if is_32bit() and kversion is not None and "7.1" <= kversion:
+                if is_x86_32():
+                    return current - inode
                 return align(current - inode, 8)
             return current - inode
         while True:
@@ -92797,6 +92843,105 @@ class KernelPath:
                 return offset
         return None
 
+    @Cache.cache_this_session(cache_None=False)
+    def get_offset_i_dentry(self, inode):
+        """Return (offsetof(inode, i_dentry), offsetof(dentry, d_alias)), resolved with the dentries of `inode`.
+
+        struct inode {
+            ...
+            union {
+                struct hlist_head i_dentry; // v3.6~
+                struct list_head i_dentry; // ~v3.5
+                struct rcu_head i_rcu;
+            };
+            ...
+        };
+
+        struct dentry {
+            ...
+            struct list_head d_alias; // ~v3.5
+            struct hlist_node d_alias; // v3.6~v3.18
+            union {
+                struct hlist_node d_alias; // v3.19~
+                struct hlist_bl_node d_in_lookup_hash; // v4.7~
+                struct rcu_head d_rcu; // v3.19~
+            } d_u;
+        };
+        """
+        # fast path
+        offset_i_dentry = GefUtil.offsetof("inode", "i_dentry")
+        offset_d_alias = GefUtil.offsetof("dentry", "d_u.d_alias")
+        if offset_d_alias is None:
+            offset_d_alias = GefUtil.offsetof("dentry", "d_alias")
+        if offset_i_dentry is not None and offset_d_alias is not None:
+            return offset_i_dentry, offset_d_alias
+
+        # slow path
+        # Every dentry linked from i_dentry points back to the inode by d_inode, which tells i_dentry
+        # from the other lists of the inode (e.g., i_sb_list links the other inodes).
+        ptrsize = current_arch.ptrsize
+        for offset_i_dentry in range(ptrsize * 2, 0x400, ptrsize):
+            head = inode + offset_i_dentry
+            first = read_int_from_memory(head, safe=True)
+            # NULL is an inode without any dentry, and an empty list_head (~v3.5) points to itself
+            if not first or first == head or not is_valid_addr(first):
+                continue
+            # pprev (v3.6~) or prev (~v3.5) of the first dentry points back to the head
+            if read_int_from_memory(first + ptrsize, safe=True) != head:
+                continue
+            # d_alias follows d_inode
+            for offset_d_alias in range(self.offset_d_inode + ptrsize, 0x200, ptrsize):
+                dentry = first - offset_d_alias
+                if read_int_from_memory(dentry + self.offset_d_inode, safe=True) != inode:
+                    continue
+                if not self.is_dentry(dentry):
+                    continue
+                # the other dentries (hard links) must also be linked and point back
+                if self.get_inode_dentries(inode, (offset_i_dentry, offset_d_alias)) is None:
+                    break
+                return offset_i_dentry, offset_d_alias
+        return None
+
+    @Cache.cache_this_session(cache_None=False)
+    def get_offset_d_children(self, dentry):
+        """Return (offsetof(dentry, d_subdirs), offsetof(dentry, d_child)), resolved with the children of the directory
+        `dentry` in the dentry cache. They are d_children and d_sib since v6.8.
+
+        struct dentry {
+            ...
+            union {
+                struct list_head d_child; // ~v3.18
+                struct rcu_head d_rcu; // ~v3.18
+            } d_u;
+            struct list_head d_child; // v3.19~v6.7
+            struct list_head d_subdirs; // ~v6.7
+            struct hlist_node d_sib; // v6.8~
+            struct hlist_head d_children; // v6.8~
+            ...
+        };
+        """
+        # fast path
+        offset_d_children = GefUtil.offsetof("dentry", "d_children")
+        if offset_d_children is not None:
+            offset_d_child = GefUtil.offsetof("dentry", "d_sib")
+        else:
+            offset_d_children = GefUtil.offsetof("dentry", "d_subdirs")
+            offset_d_child = GefUtil.offsetof("dentry", "d_child")
+            if offset_d_child is None:
+                offset_d_child = GefUtil.offsetof("dentry", "d_u.d_child")
+        if offset_d_children is not None and offset_d_child is not None:
+            return offset_d_children, offset_d_child
+
+        # slow path
+        # The member that links the children is just before the head in every version, and every child points back
+        # to the parent by d_parent, which tells the head from the other lists (e.g., d_lru links the dentries of the LRU).
+        ptrsize = current_arch.ptrsize
+        for offset_d_children in range(self.offset_d_inode + ptrsize * 3, 0x200, ptrsize):
+            offset_d_child = offset_d_children - ptrsize * 2
+            if self.walk_dentry_list(dentry + offset_d_children, offset_d_child, self.offset_d_parent, dentry):
+                return offset_d_children, offset_d_child
+        return None
+
     def get_ino(self, dentry):
         inode = read_int_from_memory(dentry + self.offset_d_inode)
         return self.read_ino(inode)
@@ -92807,6 +92952,41 @@ class KernelPath:
         if is_32bit() and kversion is not None and "7.1" <= kversion:
             return read_int64_from_memory(inode + self.offset_i_ino)
         return read_int_from_memory(inode + self.offset_i_ino)
+
+    def get_inode_dentries(self, inode, offsets=None):
+        """Return the dentries of `inode` (i.e., its hard links), which inode->i_dentry links by dentry->d_alias.
+        They are read with `offsets` (of i_dentry and d_alias), which are the resolved ones by default.
+        Return None if they are not resolved, or if the list is broken."""
+        if offsets is None:
+            offsets = self.get_offset_i_dentry(inode)
+            if offsets is None:
+                return None
+        offset_i_dentry, offset_d_alias = offsets
+        # every dentry points back to the inode by d_inode
+        return self.walk_dentry_list(inode + offset_i_dentry, offset_d_alias, self.offset_d_inode, inode)
+
+    def walk_dentry_list(self, head, offset_node, offset_backlink, owner, max_entries=0x1000):
+        """Return the dentries linked from `head` by the member at `offset_node`, each of which must point back to `owner`
+        by the member at `offset_backlink`. Return None if the list is broken or has more than `max_entries` dentries."""
+        ptrsize = current_arch.ptrsize
+        dentries = []
+        prev = head
+        current = read_int_from_memory(head, safe=True)
+        # hlist (e.g., d_alias since v3.6) ends with NULL, which is also a valid address of s390x,
+        # and list_head (e.g., d_alias until v3.5) comes back to the head
+        while current != 0 and current != head:
+            if current is None or len(dentries) >= max_entries:
+                return None
+            # pprev of hlist (prev of list_head) points back to the previous one
+            if read_int_from_memory(current + ptrsize, safe=True) != prev:
+                return None
+            dentry = current - offset_node
+            if read_int_from_memory(dentry + offset_backlink, safe=True) != owner:
+                return None
+            dentries.append(dentry)
+            prev = current
+            current = read_int_from_memory(current, safe=True)
+        return dentries
 
     def get_seed_dentry(self, address, kind):
         """Return the dentry the object of `kind` refers to, used to resolve the dentry layout."""
@@ -92820,7 +93000,8 @@ class KernelPath:
 
     def bootstrap(self, kversion, kind="auto", address=None, threads=False):
         """Resolve the struct dentry layout from whatever sample works, for an object whose type may be unknown.
-        `address` is the object of `kind` ("auto" if it is unknown). `threads` is passed to the task resolver.
+        `address` is the object of `kind` ("auto" if it is unknown), or a pathname ("pathname").
+        `threads` is passed to the task resolver.
         Return (ok, task resolver or None, meta). The task resolver is returned if it was initialized
         (with files=True) to resolve the layout from the open files of the tasks."""
         meta = []
@@ -92836,8 +93017,9 @@ class KernelPath:
                 meta.append(("info", "dentry (sample): the root of a mount in file_systems"))
                 return True, None, meta
 
-        # plan 2: the object at `address`, whose type is given
-        if kind != "auto" and self.ensure_mount_offsets():
+        # plan 2: the object at `address`, whose type is given.
+        # An inode and a pathname need the dentry layout to find their dentries, so they are not a sample
+        if kind not in ("auto", "inode", "pathname") and self.ensure_mount_offsets():
             try:
                 if kind == "file":
                     ret = self.initialize(file=address)
@@ -92914,13 +93096,15 @@ class KernelPath:
         return [(vfsmnt, dentry)]
 
     def detect_object_type(self, address):
-        """Return which of "mount", "vfsmount", "path", "file" and "dentry" `address` points to, or None."""
+        """Return which of "mount", "path", "vfsmount", "file" and "dentry" `address` points to, or None."""
         if self.is_mount(address):
             return "mount"
-        if self.is_vfsmount(address):
-            return "vfsmount"
+        # On 32-bit, the struct mount that path.mnt points to can pass as the dentry of mnt_root,
+        # so the stricter check of a path, which must hold both a vfsmount and a dentry, goes first
         if self.is_path(address):
             return "path"
+        if self.is_vfsmount(address):
+            return "vfsmount"
         # f_path.dentry and f_op of a file can pass as d_parent and d_name.name of a dentry,
         # so the stricter check of a file, whose f_path must hold both objects, goes first
         if self.resolve_object(address, "file"):
@@ -92948,6 +93132,14 @@ class KernelPath:
                     candidates.append((index[mnt_root], len(candidates), vfsmnt))
         candidates.sort()
         return [vfsmnt for _, _, vfsmnt in candidates]
+
+    @staticmethod
+    def parse_address_or_pathname(arg):
+        """Return the absolute pathname `arg` as it is, or the address `arg` evaluates to. It is the type of ADDRESS of
+        the commands that also take a pathname."""
+        if arg.startswith("/"):
+            return arg
+        return AddressUtil.parse_address(arg)
 
     @staticmethod
     def mode_string(mode):
@@ -92980,8 +93172,9 @@ class KernelPath:
 
     def initialize_vfs(self, kind="auto", address=None, fd_mode=False):
         """Resolve what reading the VFS objects (struct file, dentry, inode and super_block) needs.
-        `address` is a sample object of `kind`, which may be "auto". With `fd_mode`, the file comes from
-        a file descriptor, so the task resolver must have resolved the layout already.
+        `address` is a sample object of `kind`, which may be "auto". With `fd_mode`, the object comes from
+        the tasks (a file descriptor, or a pathname looked up from the root of pid 1), so the task resolver
+        must have resolved the layout already.
         Return (ok, meta). KernelFileSystem, which reads super_block, is initialized again on every call."""
         meta = []
         if address is not None and not fd_mode:
@@ -93029,7 +93222,18 @@ class KernelPath:
                 meta.append(("err", "Could not resolve the VFS object layout"))
                 return None, meta
 
-        if address is not None and not fd_mode and kind != "inode" and not self.initialized:
+        # the dentry the object refers to settles the dentry layout, unless KernelFileSystem has resolved it already
+        if address is not None and not fd_mode and kind in ("path", "mount", "vfsmount") and not self.initialized:
+            try:
+                if not self.ensure_mount_offsets() or not self.initialize(dentry=self.get_seed_dentry(address, kind)):
+                    meta.append(("err", "Could not resolve the {:s} layout".format(kind)))
+                    return None, meta
+            except (gdb.MemoryError, OverflowError, RuntimeError):
+                meta.append(("err", "Could not resolve the VFS object layout"))
+                return None, meta
+
+        # a super_block needs only the layout KernelFileSystem resolves
+        if address is not None and not fd_mode and kind not in ("inode", "super_block") and not self.initialized:
             meta.append(("err", "Could not resolve the VFS object layout"))
             return None, meta
         if fd_mode and not self.initialized:
@@ -93062,7 +93266,21 @@ class KernelPath:
         file_type = mode & 0o170000
         # alloc_anon_inode() gives no file type (e.g., dma-buf, aio and anon_inodefs), so s_type must be a filesystem
         if file_type == 0:
-            return Kernel.file_system().get_fstype_name(super_block) is not None
+            if Kernel.file_system().get_fstype_name(super_block) is None:
+                return False
+            # Other objects also point to a super_block there, e.g., mnt.mnt_sb of struct mount on x86_64.
+            # i_mapping points to i_data, whose host points back, which tells an inode from them.
+            offset_i_mapping = GefUtil.offsetof("inode", "i_mapping")
+            if offset_i_mapping is None:
+                kversion = Kernel.version()
+                # i_mapping follows i_sb since v3.1 (see get_offset_i_sb())
+                if kversion is not None and kversion < "3.1":
+                    return True
+                offset_i_mapping = offset_i_sb + current_arch.ptrsize
+            mapping = read_int_from_memory(inode + offset_i_mapping, safe=True)
+            if not mapping or not is_valid_addr(mapping):
+                return False
+            return read_int_from_memory(mapping, safe=True) == inode
         return file_type in self.FILE_TYPES
 
     def is_file(self, file):
@@ -93071,30 +93289,61 @@ class KernelPath:
         return bool(self.resolve_file(file))
 
     def detect_vfs_type(self, address):
-        """Return which of "file", "dentry" and "inode" `address` points to, or None.
-        KernelFileSystem must be initialized beforehand (see is_inode())."""
-        if self.initialized and self.is_file(address):
-            return "file"
-        if self.initialized and self.is_dentry(address):
-            return "dentry"
+        """Return which of "super_block", "mount", "path", "vfsmount", "file", "dentry" and "inode" `address` points to,
+        or None. KernelFileSystem must be initialized beforehand (see is_inode())."""
+        # A super_block can pass the weaker checks (e.g., as a vfsmount, whose mnt_root and mnt_sb are s_list on s390x),
+        # so its stricter check, which needs the backlink of s_instances, goes first
+        if Kernel.file_system().is_super_block(address):
+            return "super_block"
+        if self.initialized:
+            kind = self.detect_object_type(address)
+            if kind is not None:
+                return kind
+        # the check of an inode is the weakest, as the other objects may pass it (e.g., struct mount), so it comes last
         if self.is_inode(address):
             return "inode"
         return None
 
-    def get_inode_info(self, inode, mount=None):
-        """Return the InodeInfo of `inode`. fstype is None if it is unknown, and devname is the source of
-        `mount` (the mount the inode is reached through), or None if it is unknown.
-        KernelFileSystem, which reads super_block, must be initialized beforehand."""
-        kfs = Kernel.file_system()
+    def get_inode_info(self, inode):
+        """Return the InodeInfo of `inode`."""
         mode = read_int16_from_memory(inode + self.offset_i_mode)
         ino = self.read_ino(inode)
         super_block = read_int_from_memory(inode + self.offset_i_sb)
+        return KernelPath.InodeInfo(mode, ino, super_block)
+
+    def get_super_block_info(self, super_block, mount=None):
+        """Return the SuperBlockInfo of `super_block`. fstype is None if it is unknown, and devname is the source of
+        `mount` (the mount the super_block is reached through), or of the first mount of the super_block if `mount` is
+        None, or None if it is unknown. KernelFileSystem, which reads super_block, must be initialized beforehand."""
+        kfs = Kernel.file_system()
         dev = read_int32_from_memory(super_block + kfs.offset_s_dev)
         major = dev >> 20
         minor = dev & ((1 << 20) - 1)
         fstype = kfs.get_fstype_name(super_block)
+        if mount is None and kfs.initialized:
+            # Every mount of the super_block is in s_mounts, and a bind mount takes over mnt_devname. The first one attached
+            # to a parent is taken, as a mount never attached (e.g., the internal mount of devtmpfs) may come first with
+            # another name ("none"). The first one is taken if none is attached (e.g., the root of a mount namespace).
+            head = super_block + kfs.offset_s_mounts
+            offset_mnt_sb = kfs.offset_mount_mnt + self.offset_vfsmount_mnt_sb
+            mnt_instance = read_int_from_memory(head, safe=True)
+            seen = set()
+            # an empty list_head (~v6.17) comes back to the head, and NULL ends the chain (v6.18~), which is valid on s390x
+            while mnt_instance and mnt_instance != head and mnt_instance not in seen:
+                seen.add(mnt_instance)
+                candidate = kfs.get_mount(mnt_instance)
+                # the mount must point back to the super_block
+                if read_int_from_memory(candidate + offset_mnt_sb, safe=True) != super_block:
+                    break
+                if mount is None:
+                    mount = candidate
+                mnt_parent = read_int_from_memory(candidate + self.offset_mount_mnt_parent, safe=True)
+                if mnt_parent is not None and mnt_parent != candidate:
+                    mount = candidate
+                    break
+                mnt_instance = kfs.get_next_mnt_instance(mnt_instance)
         devname = kfs.get_dev_name(mount)
-        return KernelPath.InodeInfo(mode, ino, super_block, dev, major, minor, fstype, devname)
+        return KernelPath.SuperBlockInfo(dev, major, minor, fstype, devname)
 
 
 class KernelFileSystem:
@@ -93163,6 +93412,7 @@ class KernelFileSystem:
         struct super_block {
             struct list_head s_list;
             dev_t s_dev; // u32
+            struct super_dev *s_super_dev; // v7.3~
             unsigned char s_dirt; // ~v3.5
             unsigned char s_blocksize_bits;
             unsigned long s_blocksize;
@@ -93589,6 +93839,28 @@ class KernelFileSystem:
         except (gdb.MemoryError, OverflowError):
             return None
 
+    def is_super_block(self, super_block):
+        """Return True if `super_block` looks like a struct super_block, which is linked in fs_supers of its s_type.
+        It is resolved only if initialize() succeeds."""
+        if not self.initialized:
+            return False
+        if not is_valid_addr(super_block) or super_block & (current_arch.ptrsize - 1):
+            return False
+        if self.get_fstype_name(super_block) is None:
+            return False
+        # s_instances is linked in fs_supers of the file_system_type, even if it is not registered (e.g., the internal
+        # one of devtmpfs). A backlink is not enough, as any list_head at the offset also points back by its prev.
+        fst = read_int_from_memory(super_block + self.offset_s_type)
+        s_instances = read_int_from_memory(fst + self.offset_fs_supers, safe=True)
+        seen = set()
+        # NULL ends the list, which is also a valid address of s390x
+        while s_instances and s_instances not in seen and len(seen) < 0x10000:
+            if s_instances == super_block + self.offset_s_instances:
+                return True
+            seen.add(s_instances)
+            s_instances = read_int_from_memory(s_instances, safe=True)
+        return False
+
     def get_mount(self, mnt_instance):
         """Convert the address super_block->s_mounts links to into the struct mount itself."""
         mount = mnt_instance - self.offset_mount_mnt_instance
@@ -93712,12 +93984,16 @@ class KernelFileSystem:
             """
             # check s_blocksize and s_blocksize_bits
             # s_blocksize is not a constant; sysfs etc. use PAGE_SIZE, and hugetlbfs uses the huge page size
-            try:
-                bits = read_memory(sb + current_arch.ptrsize * 2 + 4, 2) # s_blocksize_bits (v3.6~), or s_dirt and it
-                blocksize = read_int_from_memory(sb + current_arch.ptrsize * 2 + 4 * 2)
-            except (gdb.MemoryError, OverflowError):
-                continue
-            if not any(0 < b < current_arch.ptrsize * 8 and blocksize == 1 << b for b in bits):
+            # s_super_dev between s_dev and s_blocksize_bits (v7.3~) moves them to the next word
+            for offset_bits in (current_arch.ptrsize * 2 + 4, current_arch.ptrsize * 4):
+                try:
+                    bits = read_memory(sb + offset_bits, 2) # s_blocksize_bits (v3.6~), or s_dirt and it
+                    blocksize = read_int_from_memory(sb + align_to_ptrsize(offset_bits + 2))
+                except (gdb.MemoryError, OverflowError):
+                    continue
+                if any(0 < b < current_arch.ptrsize * 8 and blocksize == 1 << b for b in bits):
+                    break
+            else:
                 continue
 
             # check s_list
@@ -98636,14 +98912,7 @@ class KernelDmabuf:
         self.offset_name = GefUtil.offsetof("dma_buf", "name")
         if self.offset_exp_name is None and file_buffers is None:
             top = first_dma_buf - self.offset_list_node
-            for i in range(5, self.offset_list_node // current_arch.ptrsize):
-                x = read_int_from_memory(top + current_arch.ptrsize * i)
-                if not x or not is_valid_addr(x):
-                    continue
-                name = read_cstring_from_memory(x, 128, safe=True)
-                if name and re.fullmatch(r"[A-Za-z0-9_.+/-]{1,127}", name):
-                    self.offset_exp_name = current_arch.ptrsize * i
-                    break
+            self.offset_exp_name = KernelDmabuf.find_offset_exp_name(top, self.offset_list_node)
         if self.offset_name is None and self.offset_exp_name is not None and "5.3" <= kversion:
             self.offset_name = self.offset_exp_name + current_arch.ptrsize
         for name in ("exp_name", "name"):
@@ -98880,6 +99149,18 @@ class KernelDmabuf:
                 continue
 
             return current_arch.ptrsize * (i + 4)
+        return None
+
+    @staticmethod
+    def find_offset_exp_name(dma_buf, end):
+        """Return offsetof(dma_buf, exp_name), the first member before `end` that points to the name of the exporter."""
+        for i in range(5, end // current_arch.ptrsize):
+            x = read_int_from_memory(dma_buf + current_arch.ptrsize * i)
+            if not x or not is_valid_addr(x):
+                continue
+            name = read_cstring_from_memory(x, 128, safe=True)
+            if name and re.fullmatch(r"[A-Za-z0-9_.+/-]{1,127}", name):
+                return current_arch.ptrsize * i
         return None
 
     def get_system_heap_sgl(self, dma_buf, size, priv):
@@ -115280,20 +115561,19 @@ class KernelFileSystemsCommand(GenericCommand, BufferingOutput):
 
 @register_command
 class KernelPathCommand(GenericCommand, BufferingOutput):
-    """Reconstruct the pathname of a dentry, path, file or mount."""
+    """Reconstruct the pathname of a dentry, path, file, mount or inode."""
 
     _cmdline_ = "kpath"
     _category_ = "06-g. Qemu-system/KGDB Cooperation - Linux Advanced"
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("-hh", "--help-simple", action="store_true", help="show help without ASCII diagram.")
-    parser.add_argument("address", metavar="ADDRESS", type=AddressUtil.parse_address,
-                        help="the address of struct dentry, path, file, mount or vfsmount.")
-    parser.add_argument("-t", "--type", choices=["auto", "dentry", "path", "file", "mount", "vfsmount"],
+    parser.add_argument("address", nargs="?", metavar="ADDRESS", type=KernelPath.parse_address_or_pathname,
+                        help="the address of struct dentry, path, file, mount, vfsmount or inode, or an absolute pathname.")
+    parser.add_argument("-t", "--type", choices=["auto", "dentry", "path", "file", "mount", "vfsmount", "inode"],
                         default="auto", help="the type of ADDRESS. (default: %(default)s)")
     parser.add_argument("-p", "--pid", type=int, help="resolve the path as the task of this pid sees it.")
     parser.add_argument("-T", "--task", type=AddressUtil.parse_address, help="resolve the path as this task_struct sees it.")
-    parser.add_argument("-a", "--all", action="store_true", help="print every mount the dentry is reachable through.")
     parser.add_argument("--meta", action="store_true", help="display offset information.")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     parser.add_argument("-q", "--quiet", action="store_true", help="enable quiet mode.")
@@ -115302,18 +115582,35 @@ class KernelPathCommand(GenericCommand, BufferingOutput):
     _example_ = "\n".join([
         "{0:s} 0xffff888003b0a000",
         "{0:s} --pid 1 0xffff888003b0a000",
-        "{0:s} --all 0xffff888003b0a000",
+        "{0:s} --type path 0xffff888003b0a000  # the address of struct path, not a pathname",
+        "{0:s} /etc/passwd",
     ]).format(_cmdline_)
 
     _note_ = "\n".join([
         "This command requires CONFIG_RANDSTRUCT=n unless vmlinux with debug information is loaded.",
         "",
         "- Without `--pid/--task`, paths are resolved to the mount-namespace root.",
-        "  With either option, resolution stops at `task->fs->root`; `outside-root` means the target lies outside it.",
-        "- A bare dentry has no mount information. If multiple mounts match, `ambiguous` is shown; use `--all` to list them.",
+        "  With either option, resolution stops at `task->fs->root`.",
+        "- A bare dentry has no mount information. If multiple mounts match, all of them are shown.",
+        "  An inode is resolved as each of its dentries (i.e., its hard links), which are bare dentries.",
+        "- A pathname is looked up in the dentry cache from the root of pid 1 (or `--pid/--task`).",
+        "  No symbolic link is followed, and a name that is not cached (e.g., never looked up) is not found.",
+        "  The guest caches a name when it looks it up, so access it in the guest first (e.g., `ls -l PATHNAME`).",
         "- The target mount namespace is searched first, then other namespaces reachable through scanned tasks.",
-        "  `no-mount` means no matching reachable mount was found, which is normal for pseudo-filesystems or unmounted mounts.",
-        "- Only a bare dentry and `--pid/--task` need the task list. The other types are resolved from the object alone.",
+        "- Only a bare dentry, an inode, a pathname and `--pid/--task` need the task list.",
+        "  The others are resolved from the object alone.",
+        "",
+        "Status:",
+        "- normal: the path reaches the root.",
+        "- ambiguous: multiple mounts reach the bare dentry, and each line is the path through one of them.",
+        "- outside-root: the target lies outside `task->fs->root` of `--pid/--task`, so the path reaches the global root.",
+        "- disconnected: the walk stops at the root of a filesystem, which is not the root of the mount.",
+        "  It is a pseudo file, shown in its notation (e.g., `pipe:[N]`), or a file that escaped from a bind mount",
+        "  (e.g., renamed out of it), shown with the path inside the filesystem.",
+        "- no-mount: no reachable mount holds the bare dentry, which is normal for pseudo-filesystems or unmounted mounts.",
+        "  The path is the one inside the filesystem, or the notation of a pseudo file.",
+        "- unreadable: the walk stops at an unreadable dentry or mount, and `???/` precedes the partial path.",
+        "- cyclic: the walk stops at a loop of dentries or mounts.",
         "",
         "Simplified path structure:",
         "",
@@ -115334,9 +115631,9 @@ class KernelPathCommand(GenericCommand, BufferingOutput):
         '|   mnt_root     |-------------------->|   name     |-->"foo"',
         "|   mnt_sb       |-->super_block       | d_inode    |-->inode",
         "| ...            |                     | d_iname    |",
-        "| mnt_mounts     |--+                  +------------+",
-        "| mnt_child      |  |",
-        "+----------------+  +-->child mounts",
+        "| mnt_mounts     |--+                  | ...        |",
+        "| mnt_child      |  |                  | d_alias    |<--inode->i_dentry",
+        "+----------------+  +-->child mounts   +------------+",
     ])
 
     def initialize(self):
@@ -115352,8 +115649,14 @@ class KernelPathCommand(GenericCommand, BufferingOutput):
 
         self.kpath = Kernel.path()
         self.kmount = Kernel.mount()
+        kind = self.args.type
+        if self.args.address is None:
+            # --meta without ADDRESS gives no sample of the type
+            kind = "auto"
+        elif isinstance(self.args.address, str):
+            kind = "pathname"
         ret, self.task_command, meta = self.kpath.bootstrap(
-            kversion, self.args.type, self.args.address, threads=self.args.pid is not None,
+            kversion, kind, self.args.address, threads=self.args.pid is not None,
         )
         self.meta.extend(Kernel.export_meta(self, meta))
         if not ret:
@@ -115364,7 +115667,7 @@ class KernelPathCommand(GenericCommand, BufferingOutput):
         return True
 
     def initialize_tasks(self):
-        """Resolve what walking the tasks needs. Only a bare dentry and --pid/--task need it."""
+        """Resolve what walking the tasks needs. Only a bare dentry, an inode, a pathname and --pid/--task need it."""
         if self.task_tried:
             return self.task_ready
         self.task_tried = True
@@ -115406,12 +115709,6 @@ class KernelPathCommand(GenericCommand, BufferingOutput):
 
     def dump(self, targets, root):
         kpath = self.kpath
-
-        if not self.args.quiet:
-            fmt = "{:18s} {:18s} {:18s} {:12s} {:s}"
-            legend = ["dentry", "mount", "vfsmount", "status", "path"]
-            self.out.append(GefUtil.make_legend(fmt.format(*legend)))
-
         for vfsmnt, dentry in targets:
             path_info = kpath.prepend_path(dentry, vfsmnt, root)
             status = path_info.status
@@ -115423,19 +115720,9 @@ class KernelPathCommand(GenericCommand, BufferingOutput):
             self.out.append(
                 "{:#018x} {:#018x} {:#018x} {:12s} {:s}".format(dentry, vfsmnt - kpath.offset_mount_mnt, vfsmnt, status, path)
             )
-            if not self.args.all and len(targets) > 1:
-                if len(targets) == 2:
-                    self.quiet_info_add_out("1 more mount can reach this dentry; use --all")
-                else:
-                    self.quiet_info_add_out("{:d} more mounts can reach this dentry; use --all".format(len(targets) - 1))
-                break
         return
 
     def dump_without_mount(self, dentry):
-        if not self.args.quiet:
-            fmt = "{:18s} {:18s} {:18s} {:12s} {:s}"
-            legend = ["dentry", "mount", "vfsmount", "status", "path"]
-            self.out.append(GefUtil.make_legend(fmt.format(*legend)))
         path_info = self.kpath.get_dentry_path_info(dentry)
         path = self.kpath.decorate_path(path_info, dentry) or "???"
         if self.kpath.is_unlinked(dentry):
@@ -115452,6 +115739,14 @@ class KernelPathCommand(GenericCommand, BufferingOutput):
     ))
     @Decorator.only_if_in_kernel_or_kpti_disabled
     def do_invoke(self, args):
+        if not args.meta and args.address is None:
+            err("ADDRESS is needed")
+            return
+        pathname = isinstance(args.address, str)
+        if pathname and args.type != "auto":
+            err("--type cannot be used with a pathname")
+            return
+
         self.quiet_info("Wait for memory scan")
 
         ret = self.initialize()
@@ -115464,7 +115759,7 @@ class KernelPathCommand(GenericCommand, BufferingOutput):
         if args.meta:
             return
 
-        if not is_valid_addr(args.address):
+        if not pathname and not is_valid_addr(args.address):
             err("Unreadable address: {:#x}".format(args.address))
             return
 
@@ -115472,29 +115767,62 @@ class KernelPathCommand(GenericCommand, BufferingOutput):
         if not ok:
             return
 
-        kind = args.type
-        if kind == "auto":
-            kind = self.kpath.detect_object_type(args.address)
-            if kind is None:
-                err("Could not tell what {:#x} points to; specify it with --type".format(args.address))
+        if pathname:
+            if not self.initialize_tasks():
+                err("Could not walk the tasks, which a pathname needs (see --meta)")
                 return
-        self.quiet_info("Interpreted ADDRESS as struct {:s}".format(kind))
+            target, error = self.kmount.lookup_path(args.address, root)
+            if target is None:
+                err(error)
+                return
+            kind = "pathname"
+            addresses = [target]
+        else:
+            kind = args.type
+            if kind == "auto":
+                kind = self.kpath.detect_object_type(args.address)
+                # the check of an inode is the weakest, as the other objects may pass it (e.g., struct mount),
+                # so it comes last
+                if kind is None and self.kpath.is_inode(args.address):
+                    kind = "inode"
+                if kind is None:
+                    err("Could not tell what {:#x} points to; specify it with --type".format(args.address))
+                    return
+            self.quiet_info("Interpreted ADDRESS as struct {:s}".format(kind))
 
-        targets = self.resolve_targets(args.address, kind, root)
+            if kind == "inode":
+                addresses = self.kpath.get_inode_dentries(args.address)
+                if not addresses:
+                    err("Could not find any dentry of the inode {:#x}".format(args.address))
+                    return
+                # each dentry of the inode (i.e., each hard link) is resolved as a bare dentry
+                kind = "dentry"
+            else:
+                addresses = [args.address]
 
         self.out = []
-        if not targets:
-            if kind == "dentry":
-                if not self.task_ready:
-                    self.quiet_warn("Could not walk the tasks, so no mount was searched (see --meta)")
-                else:
-                    self.quiet_warn("Could not find a mount holding this dentry")
-                self.dump_without_mount(args.address)
+        if not args.quiet:
+            fmt = "{:18s} {:18s} {:18s} {:12s} {:s}"
+            legend = ["dentry", "mount", "vfsmount", "status", "path"]
+            self.out.append(GefUtil.make_legend(fmt.format(*legend)))
+        for address in addresses:
+            if kind == "pathname":
+                # (vfsmount, dentry) is looked up already
+                targets = [address]
             else:
-                err("Could not interpret {:#x} as struct {:s}".format(args.address, kind))
-                return
-        else:
-            self.dump(targets, root)
+                targets = self.resolve_targets(address, kind, root)
+            if not targets:
+                if kind == "dentry":
+                    if not self.task_ready:
+                        self.quiet_warn("Could not walk the tasks, so no mount was searched (see --meta)")
+                    else:
+                        self.quiet_warn("Could not find a mount holding the dentry {:#x}".format(address))
+                    self.dump_without_mount(address)
+                else:
+                    err("Could not interpret {:#x} as struct {:s}".format(address, kind))
+                    return
+            else:
+                self.dump(targets, root)
         self.print_output(check_terminal_size=True)
         return
 
@@ -115508,10 +115836,11 @@ class KernelVfsCommand(GenericCommand, BufferingOutput):
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("-hh", "--help-simple", action="store_true", help="show help without ASCII diagram.")
-    parser.add_argument("address", nargs="?", metavar="ADDRESS", type=AddressUtil.parse_address,
-                        help="the address of struct file, dentry or inode.")
-    parser.add_argument("-t", "--type", choices=["auto", "file", "dentry", "inode"], default="auto",
-                        help="the type of ADDRESS. (default: %(default)s)")
+    parser.add_argument("address", nargs="?", metavar="ADDRESS", type=KernelPath.parse_address_or_pathname,
+                        help="the address of struct file, path, mount, vfsmount, dentry, inode or super_block, "
+                        "or an absolute pathname.")
+    parser.add_argument("-t", "--type", choices=["auto", "file", "path", "mount", "vfsmount", "dentry", "inode", "super_block"],
+                        default="auto", help="the type of ADDRESS. (default: %(default)s)")
     parser.add_argument("-p", "--pid", type=int, help="select a file descriptor from this pid.")
     parser.add_argument("-f", "--fd", type=int, help="select this file descriptor (requires --pid).")
     parser.add_argument("--meta", action="store_true", help="display offset information.")
@@ -115523,25 +115852,38 @@ class KernelVfsCommand(GenericCommand, BufferingOutput):
         "{0:s} --pid 1337 --fd 3",
         "{0:s} 0xffff888003b0a000",
         "{0:s} --type inode 0xffff888003b0a000",
+        "{0:s} --type mount 0xffff888003b0a000",
+        "{0:s} --type path 0xffff888003b0a000  # the address of struct path, not a pathname",
+        "{0:s} /etc/passwd",
     ]).format(_cmdline_)
 
     _note_ = "\n".join([
         "This command requires CONFIG_RANDSTRUCT=n unless vmlinux with debug information is loaded.",
         "",
-        "ADDRESS is detected as struct file, dentry or inode unless --type is specified.",
+        "ADDRESS is detected as struct file, path, mount, vfsmount, dentry, inode or super_block unless --type is specified.",
+        "A pathname is looked up in the dentry cache from the root of pid 1.",
+        "No symbolic link is followed, and a name that is not cached (e.g., never looked up) is not found.",
+        "The guest caches a name when it looks it up, so access it in the guest first (e.g., `ls -l PATHNAME`).",
         "The path of a dentry is the one inside its filesystem (e.g., `/1/status` of procfs), which crosses no mount.",
+        "The mount source of a dentry, inode or super_block is the one of the first attached mount of the super_block.",
         "The filesystem type and mount device are best-effort when debug information is unavailable.",
         "",
         "Simplified VFS object graph:",
         "",
-        "+-file-----+",
-        "| ...      |",
-        "| f_path   |",
-        "|   mnt    |    +-dentry--+",
-        "|   dentry |--->| d_name  |    +-inode-+",
-        "| ...      |    | d_inode |--->| i_ino |    +-super_block-+",
-        "+----------+    +---------+    | i_sb  |--->| s_type      |",
+        "+-file-----+    +-mount---------+",
+        "| ...      |    | ...           |",
+        "| f_path   |    | mnt           |",
+        "|   mnt    |--->|   mnt_root    |--+",
+        "|   dentry |-+  |   mnt_sb      |  |",
+        "| ...      | |  | mnt_devname   |  |",
+        "+----------+ |  +---------------+  |",
+        "             |                     |",
+        "             +->+-dentry--+<-------+",
+        "                | d_name  |    +-inode-+",
+        "                | d_inode |--->| i_ino |    +-super_block-+",
+        "                +---------+    | i_sb  |--->| s_type      |",
         "                               +-------+    | s_dev       |",
+        "                                            | s_mounts    |-->mount",
         "                                            +-------------+",
     ])
 
@@ -115555,9 +115897,11 @@ class KernelVfsCommand(GenericCommand, BufferingOutput):
 
         self.task_command = None
         fd_mode = self.args.pid is not None or self.args.fd is not None
-        if fd_mode:
+        # a pathname is looked up from the root of pid 1, so the tasks resolve the layout like a file descriptor
+        task_mode = fd_mode or isinstance(self.args.address, str)
+        if task_mode:
             self.task_command = Kernel.task()
-            task_ready = self.task_command.initialize(files=True, threads=True)
+            task_ready = self.task_command.initialize(files=True, threads=fd_mode)
             self.meta.extend(Kernel.export_meta(self, self.task_command.meta))
             if not task_ready:
                 self.task_command = None
@@ -115565,19 +115909,24 @@ class KernelVfsCommand(GenericCommand, BufferingOutput):
                 return None
 
         self.kpath = Kernel.path()
-        ret, meta = self.kpath.initialize_vfs(self.args.type, self.args.address, fd_mode)
+        ret, meta = self.kpath.initialize_vfs(self.args.type, self.args.address, task_mode)
         self.meta.extend(Kernel.export_meta(self, meta))
         return ret
 
+    def dump_super_block(self, super_block, prefix, mount=None):
+        info = self.kpath.get_super_block_info(super_block, mount)
+        self.out.append(prefix + "├─ filesystem {:s}".format(info.fstype or "???"))
+        self.out.append(prefix + "├─ s_dev {:d}:{:d} ({:#x})".format(info.major, info.minor, info.dev))
+        self.out.append(prefix + "└─ mount source {:s}".format(info.devname or "???"))
+        return
+
     def dump_inode(self, inode, prefix, mount=None):
-        info = self.kpath.get_inode_info(inode, mount)
+        info = self.kpath.get_inode_info(inode)
         self.out.append(prefix + "struct inode {:#018x}".format(inode))
         self.out.append(prefix + "├─ i_ino {:d} ({:#x})".format(info.ino, info.ino))
         self.out.append(prefix + "├─ i_mode 0{:06o} ({:s})".format(info.mode, KernelPath.mode_string(info.mode)))
         self.out.append(prefix + "└─ struct super_block {:#018x}".format(info.super_block))
-        self.out.append(prefix + "   ├─ filesystem {:s}".format(info.fstype or "???"))
-        self.out.append(prefix + "   ├─ s_dev {:d}:{:d} ({:#x})".format(info.major, info.minor, info.dev))
-        self.out.append(prefix + "   └─ mount source {:s}".format(info.devname or "???"))
+        self.dump_super_block(info.super_block, prefix + "   ", mount)
         return
 
     def dump_dentry(self, dentry, prefix="", mount=None, path=None):
@@ -115599,17 +115948,32 @@ class KernelVfsCommand(GenericCommand, BufferingOutput):
         self.dump_inode(inode, prefix + "   ", mount)
         return
 
+    def dump_path(self, vfsmnt, dentry, prefix):
+        kpath = self.kpath
+        mount = vfsmnt - kpath.offset_mount_mnt
+        filepath = kpath.get_path_name(vfsmnt, dentry) or "???"
+        self.out.append(prefix + "├─ struct vfsmount {:#018x}".format(vfsmnt))
+        self.out.append(prefix + "└─ dentry")
+        self.dump_dentry(dentry, prefix + "   ", mount, filepath)
+        return
+
+    def dump_vfsmount(self, vfsmnt, prefix):
+        kpath = self.kpath
+        mnt_root = read_int_from_memory(vfsmnt + kpath.offset_vfsmount_mnt_root)
+        mount = vfsmnt - kpath.offset_mount_mnt
+        # the pathname of the root of the mount is where it is mounted
+        filepath = kpath.get_path_name(vfsmnt, mnt_root) or "???"
+        self.out.append(prefix + "└─ mnt_root")
+        self.dump_dentry(mnt_root, prefix + "   ", mount, filepath)
+        return
+
     def dump_file(self, file):
         kpath = self.kpath
         vfsmnt = read_int_from_memory(file + kpath.offset_file_mnt)
         dentry = read_int_from_memory(file + kpath.offset_file_dentry)
-        mount = vfsmnt - kpath.offset_mount_mnt
-        path = kpath.get_file_path(file) or "???"
         self.out.append("struct file {:#018x}".format(file))
         self.out.append("└─ struct path f_path {:#018x}".format(file + kpath.offset_file_mnt))
-        self.out.append("   ├─ struct vfsmount {:#018x}".format(vfsmnt))
-        self.out.append("   └─ dentry")
-        self.dump_dentry(dentry, "      ", mount, path)
+        self.dump_path(vfsmnt, dentry, "   ")
         return
 
     @Decorator.parse_args
@@ -115621,6 +115985,10 @@ class KernelVfsCommand(GenericCommand, BufferingOutput):
     ))
     @Decorator.only_if_in_kernel_or_kpti_disabled
     def do_invoke(self, args):
+        if isinstance(args.address, str) and args.type != "auto":
+            err("--type cannot be used with a pathname")
+            return
+
         self.quiet_info("Wait for memory scan")
 
         ret = self.initialize()
@@ -115644,6 +116012,16 @@ class KernelVfsCommand(GenericCommand, BufferingOutput):
                 return
             kind = "file"
             self.quiet_info("pid {:d}, fd {:d}: struct file {:#x}".format(args.pid, args.fd, address))
+        elif isinstance(args.address, str):
+            kmount = Kernel.mount()
+            if not kmount.initialize_task_roots(self.task_command):
+                err("Could not resolve task_struct->fs->root, which a pathname needs")
+                return
+            address, error = kmount.lookup_path(args.address)
+            if address is None:
+                err(error)
+                return
+            kind = "pathname"
         else:
             if args.address is None:
                 err("Specify ADDRESS or both --pid and --fd")
@@ -115662,12 +116040,33 @@ class KernelVfsCommand(GenericCommand, BufferingOutput):
 
         self.out = []
         try:
-            if kind == "file" and self.kpath.is_file(address):
+            if kind == "pathname":
+                # (vfsmount, dentry) is looked up already
+                vfsmnt, dentry = address
+                self.out.append("pathname {!r}".format(args.address))
+                self.dump_path(vfsmnt, dentry, "")
+            elif kind == "file" and self.kpath.is_file(address):
                 self.dump_file(address)
+            elif kind == "path" and self.kpath.is_path(address):
+                vfsmnt = read_int_from_memory(address)
+                dentry = read_int_from_memory(address + current_arch.ptrsize)
+                self.out.append("struct path {:#018x}".format(address))
+                self.dump_path(vfsmnt, dentry, "")
+            elif kind == "mount" and self.kpath.is_mount(address):
+                vfsmnt = address + self.kpath.offset_mount_mnt
+                self.out.append("struct mount {:#018x}".format(address))
+                self.out.append("└─ struct vfsmount mnt {:#018x}".format(vfsmnt))
+                self.dump_vfsmount(vfsmnt, "   ")
+            elif kind == "vfsmount" and self.kpath.is_vfsmount(address):
+                self.out.append("struct vfsmount {:#018x}".format(address))
+                self.dump_vfsmount(address, "")
             elif kind == "dentry" and self.kpath.is_dentry(address):
                 self.dump_dentry(address)
             elif kind == "inode" and self.kpath.is_inode(address):
                 self.dump_inode(address, "")
+            elif kind == "super_block" and Kernel.file_system().is_super_block(address):
+                self.out.append("struct super_block {:#018x}".format(address))
+                self.dump_super_block(address, "")
             else:
                 err("Could not interpret {:#x} as struct {:s}".format(address, kind))
                 return
@@ -116027,6 +116426,69 @@ class KernelMount:
         if not found:
             found = kpath.search_mounts_for_dentry(index, self.get_other_roots(primary), visited)
         return [(vfsmnt, dentry) for vfsmnt in found]
+
+    def lookup_path(self, pathname, root=None):
+        """Look up the absolute `pathname` in the dentry cache from `root`, i.e. (vfsmount, dentry) of task->fs->root,
+        or from the root pid 1 sees if it is None. Return ((vfsmount, dentry), None), or (None, the reason).
+        No symbolic link is followed, and a name that is not cached (e.g., never looked up, or reclaimed) is not found.
+        initialize_task_roots() must succeed beforehand."""
+        kpath = self.kpath
+        if root is None:
+            # pid 1 may have another root than init_task after switch_root (e.g., from an initramfs)
+            root, _, error = self.find_task_root(pid=1, safe=True)
+            if error is not None:
+                return None, error
+        vfsmnt, dentry = root
+
+        offsets = kpath.get_offset_d_children(dentry)
+        if offsets is None:
+            return None, "Could not find the list of the children of a dentry"
+        offset_d_children, offset_d_child = offsets
+        if kpath.get_offset_mnt_mounts(vfsmnt - kpath.offset_mount_mnt) is None:
+            return None, "Could not find mount->mnt_mounts"
+
+        # ".." is resolved lexically, as no symbolic link is followed anyway
+        looked_up = ""
+        for name in os.path.normpath(pathname).split("/"):
+            if not name:
+                continue
+            looked_up += "/" + name
+            children = kpath.walk_dentry_list(
+                dentry + offset_d_children, offset_d_child, kpath.offset_d_parent, dentry, max_entries=0x10000,
+            )
+            if children is None:
+                return None, "Could not read the children of {:s}".format(os.path.dirname(looked_up))
+            found = None
+            for child in children:
+                if kpath.get_dentry_name(child) != name:
+                    continue
+                # a negative dentry caches a name that does not exist
+                if not read_int_from_memory(child + kpath.offset_d_inode, safe=True):
+                    continue
+                # an unhashed one is deleted (e.g., while it is opened), which may share the name with the current one
+                if kpath.is_unlinked(child):
+                    continue
+                found = child
+                break
+            if found is None:
+                # the guest caches a name when it looks it up
+                reason = "{:s} is not in the dentry cache; access it in the guest (e.g., `ls -l {:s}`), then retry"
+                return None, reason.format(looked_up, pathname)
+            dentry = found
+
+            # cross the mount on it, and the ones on the root of that mount; the last child is mounted latest
+            seen = set()
+            while vfsmnt not in seen:
+                seen.add(vfsmnt)
+                top = None
+                for child in self.get_children(vfsmnt - kpath.offset_mount_mnt):
+                    if read_int_from_memory(child + kpath.offset_mount_mnt_mountpoint, safe=True) == dentry:
+                        top = child
+                if top is None:
+                    break
+                vfsmnt = top + kpath.offset_mount_mnt
+                dentry = read_int_from_memory(vfsmnt + kpath.offset_vfsmount_mnt_root)
+        return (vfsmnt, dentry), None
 
     def get_children(self, mount):
         kpath = self.kpath
