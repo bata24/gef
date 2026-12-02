@@ -6346,7 +6346,7 @@ options:
   -f, --from-addr FROM_ADDR
                         start of range.
   -t, --to-addr TO_ADDR
-                        end of range.
+                        end of range (exclusive).
   -i, --ignore-non-present
                         ignores pages which are not present in the output.
   -n, --no-pager        do not use the pager.
@@ -6363,7 +6363,7 @@ peek-pageframe -f 0x7ffffffdd000 -t 0x7ffffffff000  # read pagemap of an address
 
 ```text
 Reads the local host's /proc/PID/pagemap; qemu-user is not supported.
-Range flags: P=present, S=swapped, F=file/shared-anon, D=soft-dirty, E=exclusive, U=uffd-wp.
+Range flags: P=present, S=swapped, F=file/shared-anon, D=soft-dirty, E=exclusive, U=uffd-wp, G=guard-region.
 Unknown or unavailable flags are shown as '?' (or 'unknown' for a single address).
 On Linux 3.11-4.1, bits 55-60 are decoded only when the entry identifies the format.
 ```
@@ -11735,8 +11735,8 @@ Simplified cgroup structure:
 +-task_struct-+     +-css_set----+     +-cgrp_cset_link-+     +-cgroup---------+
 | ...         |  +->| subsys[]   |--+  | cgrp           |---->| self (v3.16~)  |
 | cgroups     |--+  | ...        |  |  | cset           |     |   cgroup       |
-| cg_list     |     | cgrp_links |---->| cset_link      |     |   ss           |
-| ...         |     | ...        |  |  | cgrp_link      |     |   sibling      |
+| cg_list     |     | ...        |  |  | cset_link      |     |   ss           |
+| ...         |     | cgrp_links |---->| cgrp_link      |     |   sibling      |
 +-------------+     +------------+  |  +----------------+     |   children     |--->sibling of the children
                                     |                         |   parent       |
                                     |                         | kn             |--->kernfs_node (name)

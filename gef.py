@@ -83741,8 +83741,8 @@ class KernelAddressHeuristicFinder:
     def get_proc_root():
 
         def is_proc_root(x):
-            # proc_root is its own parent, and its name is "/proc": a pointer (~v3.9, v4.17~),
-            # or an inline array after `u8 namelen` (v3.10~v4.16)
+            # proc_root is its own parent, and its name is "/proc": a pointer (~v3.0, v4.17~),
+            # or an inline array after `u8 namelen` (v3.1~v4.16)
             if not is_valid_addr(x) or x % current_arch.ptrsize:
                 return False
             data = read_memory(x, 0x400, safe=True)
@@ -104307,10 +104307,11 @@ class KernelNftables:
             else:
                 offset += ptrsize  # table
 
-            if ptrsize == 8 or is_arm32():
-                u64_align = 8
-            else:
+            # a u64 member (handle) is aligned to 4 only on x86_32
+            if is_x86_32():
                 u64_align = 4
+            else:
+                u64_align = 8
             offset = align(offset, u64_align) + 8
             if self.kversion < "3.16":
                 offset = align(offset + 1, 2) + 4  # flags, use, level
@@ -104423,14 +104424,17 @@ class KernelNftables:
         ext_size = GefUtil.sizeof("struct nft_set_ext")
         if ext_size:
             extension_kind = "type"
+            size_text = "{:#x}".format(ext_size)
         else:
             extension_kind = "heuristic"
+            # __aligned(BITS_PER_LONG / 8) is added in v6.13, and backported to the stable branches (e.g., v5.4.y)
+            ext_size = extension["offset"] + extension["count"]
+            sizes = dict.fromkeys([ext_size, align(ext_size, current_arch.ptrsize)])
+            size_text = "/".join("{:#x}".format(size) for size in sizes)
         lines += [
             self.member_meta("struct nft_set_ext", "genmask", 0),
             self.offset_meta("nft_set_ext.offset", extension["offset"], extension["source"]),
-            "  {:<28s} {:<12s} [{}]".format(
-                "nft_set_ext.size", "{:#x}".format(ext_size or extension["offset"] + extension["count"]),
-                extension_kind),
+            "  {:<28s} {:<12s} [{}]".format("nft_set_ext.size", size_text, extension_kind),
             "  {:<28s} count={:d}, key={}, key_end={}, data={}, flags={} [{}]".format(
                 "nft_set_ext indexes", extension["count"], extension["key"], extension["key_end"],
                 extension["data"], extension["flags"], extension["source"]),
@@ -104968,12 +104972,13 @@ class KernelNftablesRule:
         if not self.knft.is_heap_ptr(ops):
             return None
 
-        # nft_expr_ops.size, or an unsigned int field that advances to the next expr on stripped kernels
+        # nft_expr_ops.size, or an unsigned int field that advances to the next expr on stripped kernels.
+        # size follows eval and clone (v4.4~), so it is at +4 of a 32-bit kernel without clone.
         offset_size = GefUtil.offsetof("struct nft_expr_ops", "size")
         if offset_size is not None:
             size_offsets = [offset_size]
         else:
-            size_offsets = range(0x08, 0x2c, 4)
+            size_offsets = range(current_arch.ptrsize, 0x2c, 4)
         for size_offset in size_offsets:
             size = read_int32_from_memory(ops + size_offset, safe=True)
             if size is None or not (current_arch.ptrsize <= size <= 0x400) or size % current_arch.ptrsize:
@@ -105752,10 +105757,8 @@ class KernelNftablesSet:
                 offset_key = offset_flags + 2
             else:
                 return None
-            if ptrsize == 8 or is_arm32():
-                offset_key = align(offset_key, 8)
-            else:
-                offset_key = align(offset_key, 4)
+            # __alignof__(u64) of the attribute is 8 on all arches, including x86_32 (unlike a u64 member)
+            offset_key = align(offset_key, 8)
             offset_data = offset_key + 16
         if offset_key is not None:
             key = self.knft.read_bytes(element + offset_key, klen)
@@ -105854,7 +105857,10 @@ class KernelNftablesSet:
         if ext_num is None:
             ext_num = GefUtil.member_type_size("struct nft_set_ext", "offset")
         if ext_num is None:
-            if self.knft.kversion >= "5.6":
+            # NFT_SET_EXT_EXPIRATION is removed in v6.12
+            if self.knft.kversion >= "6.12":
+                ext_num = 8
+            elif self.knft.kversion >= "5.6":
                 ext_num = 9
             elif self.knft.kversion >= "4.10":
                 ext_num = 8
@@ -105870,16 +105876,18 @@ class KernelNftablesSet:
             "data": GefUtil.enum_value("enum nft_set_extensions", "NFT_SET_EXT_DATA"),
             "flags": GefUtil.enum_value("enum nft_set_extensions", "NFT_SET_EXT_FLAGS"),
         }
+        # NFT_SET_EXT_KEY_END (v5.6~) follows NFT_SET_EXT_KEY, and v6.12 has 8 extensions with it
+        has_key_end = ext_num >= 9 or self.knft.kversion >= "6.12"
         if indices["key"] is None:
             indices["key"] = 0
         if indices["data"] is None:
-            if ext_num >= 9:
+            if has_key_end:
                 indices["data"] = 2
             else:
                 indices["data"] = 1
         if indices["flags"] is None:
             indices["flags"] = indices["data"] + 1
-        if indices["key_end"] is None and ext_num >= 9:
+        if indices["key_end"] is None and has_key_end:
             indices["key_end"] = 1
         if offset is None:
             offset = 1
@@ -237245,10 +237253,25 @@ class KernelKvm(KernelTaskFileScanner):
         if self.is_vmcb(vmcb):
             return GefUtil.offsetof("vcpu_svm", "vmcb"), vmcb
         ptr = current_arch.ptrsize
-        # vmcb (the current one) is the first member after kvm_vcpu, and vmcb01.ptr (v5.13~) follows it
+        # vmcb (the current one) is the first member after kvm_vcpu, and vmcb01.ptr (v5.13~) follows it.
+        # A page in kvm_vcpu (e.g., arch.pio_data, which holds the data from a device) can look like a VMCB, so the
+        # physical address of the VMCB is required after it: vmcb_pa (~v5.12), vmcb01.pa (v5.13~), or the pair of
+        # current_vmcb (v5.13~), which points to nested.vmcb02 while the nested guest runs.
         for index, word in enumerate(words):
-            if self.is_vmcb(word):
-                return index * ptr, word
+            if not self.is_vmcb(word):
+                continue
+            addresses = words[index + 1:index + 3]
+            for pointer in words[index + 1:index + 8]:
+                if pointer & (ptr - 1) or not KernelAddressHeuristicFinderUtil.is_kernel_space(pointer):
+                    continue
+                pair = self.read_words(pointer, ptr * 2) or []
+                if pair[:1] == [word]:
+                    addresses.append(pair[1])
+            for address in addresses:
+                # __sme_set() adds the encryption bit (above the physical address bits) with SME (v4.14~)
+                diff = address ^ (word - self.page_offset)
+                if diff == 0 or (diff >> 32 and diff & (diff - 1) == 0):
+                    return index * ptr, word
         return None, None
 
     def get_vcpu_info(self, vcpu):
@@ -237268,6 +237291,19 @@ class KernelKvm(KernelTaskFileScanner):
         if info["vcpu_id"] is None:
             info["vcpu_id"] = read_int32_from_memory(vcpu + ptr * 4 + 4, safe=True)
         info["offset_root"], root = self.find_root(vcpu, words)
+        if root is not None:
+            sp, offset_spt = self.shadow_page(root)
+            # role (u32) follows gfn (u64) and precedes spt until v4.19, and v4.20 moved it before gfn
+            offsets = [offset_spt - 0xc, offset_spt - ptr]
+            if self.kversion < "4.20":
+                offsets.reverse()
+            for offset in offsets:
+                role = read_int32_from_memory(sp + offset, safe=True)
+                # role.level is the lowest 4 bits (4 or 5 for EPT, and the levels of the guest for the shadow paging);
+                # gfn (0 for the root of TDP) reads as level 0
+                if role is not None and 2 <= (role & 0xf) <= 5:
+                    info["levels"] = role & 0xf
+                    break
 
         offset, vmcb = self.find_vmcb(vcpu, words)
         if vmcb is not None:
@@ -237292,17 +237328,6 @@ class KernelKvm(KernelTaskFileScanner):
         info["root"] = root
         if root is None:
             return info
-        sp, offset_spt = self.shadow_page(root)
-        # role (u32) follows gfn (u64) and precedes spt until v4.19, and v4.20 moved it before gfn
-        offsets = [offset_spt - 0xc, offset_spt - ptr]
-        if self.kversion < "4.20":
-            offsets.reverse()
-        for offset in offsets:
-            role = read_int32_from_memory(sp + offset, safe=True)
-            # role.level is the lowest 4 bits (4 or 5 for EPT); gfn (0 for the root of TDP) reads as level 0
-            if role is not None and 2 <= (role & 0xf) <= 5:
-                info["levels"] = role & 0xf
-                break
         # The shadow paging (ept=0) sets the accessed bit (bit 5) of the non-leaf entries, which is reserved in EPT
         info["mode"] = "EPT"
         data = read_memory(self.page_offset + root, 0x1000, safe=True)
@@ -237449,6 +237474,12 @@ class KernelKvmCommand(GenericCommand, BufferingOutput):
                     command += " --ept"
                     if info["levels"] is not None:
                         command += " --ept-levels {:d}".format(info["levels"])
+                elif info["mode"] == "shadow" and info["levels"] in (4, 5):
+                    # the root of the shadow paging has the levels of the guest, not the ones of this kernel (CR4.LA57)
+                    if info["levels"] == 5:
+                        command += " --cr4 {:#x}".format(1 << 12)
+                    else:
+                        command += " --cr4 0"
                 command += " --cr3 {:#x}".format(info["root"])
                 if command not in commands:
                     commands.append(command)
@@ -237490,6 +237521,10 @@ class KernelKvmCommand(GenericCommand, BufferingOutput):
             self.quiet_info("vcpu: {:#x} (size {:#x})".format(info["vcpu"], info["size"]))
             if info["vendor"] == "SVM":
                 member = "vcpu_svm->vmcb"
+            elif info["vendor"] is None:
+                member = "VMCS/VMCB"
+            elif self.kkvm.kversion < "3.1":
+                member = "vcpu_vmx->vmcs"
             else:
                 member = "vcpu_vmx->loaded_vmcs"
             for name, offset in [(member, info["offset_control"]), ("root of the MMU", info["offset_root"])]:
@@ -237686,7 +237721,8 @@ class KernelProcfs(KernelLayoutReader):
         return layout
 
     def is_valid_layout(self):
-        """Check the layout with proc_root (its own parent, "/proc" and S_IFDIR|0555) and the back pointers."""
+        """Check the layout with proc_root (its own parent, "/proc" and S_IFDIR|0555) and the back pointers.
+        A few broken children are allowed, since a rootkit may rewrite the parent, name or mode of an entry."""
         if read_int_from_memory(self.proc_root + self.layout["parent"], safe=True) != self.proc_root:
             return False
         if self.read_name(self.proc_root) != "/proc" or self.read_mode(self.proc_root) != self.PROC_ROOT_MODE:
@@ -237694,13 +237730,18 @@ class KernelProcfs(KernelLayoutReader):
         children, _ = self.read_children(self.proc_root)
         if not children:
             return False
+        broken = 0
         for child in children:
             if read_int_from_memory(child + self.layout["parent"], safe=True) != self.proc_root:
-                return False
+                broken += 1
+                continue
             name = self.read_name(child)
             mode = self.read_mode(child)
             if not name or "/" in name or mode is None or mode & 0o170000 not in self.FILE_TYPES:
-                return False
+                broken += 1
+        # a wrong layout breaks (almost) all of the children
+        if broken * 8 > len(children):
+            return False
         return True
 
     def resolve_layout(self):
@@ -237713,7 +237754,7 @@ class KernelProcfs(KernelLayoutReader):
         if self.proc_root not in words:
             return None
         parent = words.index(self.proc_root) * ptrsize
-        # name is a pointer to "/proc" (~v3.9, v4.17~), or an inline array after `u8 namelen` (v3.10~v4.16)
+        # name is a pointer to "/proc" (~v3.0, v4.17~), or an inline array after `u8 namelen` (v3.1~v4.16)
         names = []
         for index, word in enumerate(words):
             if KernelAddressHeuristicFinderUtil.is_kernel_space(word) and read_memory(word, 6, safe=True) == b"/proc\x00":
@@ -237861,8 +237902,12 @@ class KernelProcfsCommand(GenericCommand, BufferingOutput):
             self.warn_add_out("The children of {:s} are incomplete".format(path))
         entries = sorted((self.kprocfs.read_name(child) or "?", child) for child in children)
         for index, (name, child) in enumerate(entries):
+            # the ancestors stop too, without warning again
+            if self.limit_reached:
+                return
             if len(self.seen) >= KernelProcfs.MAX_ENTRIES:
                 self.warn_add_out("Stopped at the entry limit ({:#x})".format(KernelProcfs.MAX_ENTRIES))
+                self.limit_reached = True
                 return
             if index == len(entries) - 1:
                 tree, next_prefix = "└── ", prefix + "    "
@@ -237878,6 +237923,8 @@ class KernelProcfsCommand(GenericCommand, BufferingOutput):
         return
 
     def dump_tree(self, root, path, title):
+        if self.limit_reached:
+            return
         self.out.append(titlify("{:s}: {:#x}".format(title, root)))
         if not self.args.quiet:
             fmt = "{:18s} {:10s} {:18s} {:18s} {:s}"
@@ -237907,6 +237954,7 @@ class KernelProcfsCommand(GenericCommand, BufferingOutput):
 
         self.out = []
         self.seen = set()
+        self.limit_reached = False
         self.dump_tree(self.kprocfs.proc_root, "/proc", "proc_root")
         if self.kprocfs.proc_net is not None:
             self.dump_tree(self.kprocfs.proc_net, "/proc/net", "init_net->proc_net")
@@ -238046,7 +238094,8 @@ class KernelCgroup(KernelLayoutReader):
             cgroup = read_int_from_memory(css, safe=True)
             if cgroup not in roots or cgroup == css:
                 continue
-            words = self.read_words(cgroup, 0x400) or []
+            # subsys[] follows the cgroup_file members (with timer_list), which lockdep makes larger (+0x4d8 in v7.2)
+            words = self.read_words(cgroup, 0x800) or []
             candidates += [(offset, index * ptrsize) for index, word in enumerate(words) if word == css]
         best = None
         for cset_subsys, cgrp_subsys in candidates:
@@ -238301,7 +238350,7 @@ class KernelCgroup(KernelLayoutReader):
         start = 0
         if self.layout["cgrp_subsys"] is not None:
             start = self.layout["cgrp_subsys"] + self.layout["nr_subsys"] * ptrsize
-        candidates += range(start, start + 0x400, ptrsize)
+        candidates += range(start, start + 0x800, ptrsize)
         for offset in candidates:
             bases = [read_int_from_memory(root + offset, safe=True) or 0 for root in roots]
             if len(set(bases)) != len(bases) or not all(0 < root - base < 0x2000 for root, base in zip(roots, bases)):
@@ -238364,14 +238413,15 @@ class KernelCgroup(KernelLayoutReader):
 
     def find_root_name(self):
         """Return the offset of the name of the hierarchy, which is found from a named hierarchy without controllers.
-        The name follows release_agent_path[PATH_MAX] after cgrp, or it is just before cgrp (v6.19~)."""
+        The name follows release_agent_path[PATH_MAX] after cgrp, or it is before cgrp (v6.19~), which is aligned to
+        the cacheline (256 bytes on s390x)."""
         for hierarchy in self.hierarchies:
             if hierarchy["bound"] or hierarchy["static"]:
                 continue
             delta = hierarchy["cgrp"] - hierarchy["base"]
             if delta > 0x1000:
-                start = delta - 0x80
-                data = read_memory(hierarchy["base"] + start, 0x80, safe=True)
+                start = 0x1000
+                data = read_memory(hierarchy["base"] + start, delta - start, safe=True)
             else:
                 start = delta + 0x1000
                 data = read_memory(hierarchy["base"] + start, 0x1400, safe=True)
@@ -238539,22 +238589,34 @@ class KernelCgroup(KernelLayoutReader):
             candidates = range(start, 0x200, ptrsize)
         else:
             candidates = [css_size]
-        for flags in candidates:
-            value = read_int_from_memory(root + flags, safe=True)
-            if value is None or value >= 0x200 or (value & 3 != 3 and value & 6 != 6):
-                continue
-            layout = self.resolve_cpuset_masks(root, flags + ptrsize)
-            if layout is not None:
-                return layout
+        # effective_cpus and effective_mems are added in v3.17. The other layout is tried after all the candidates,
+        # since a wrong candidate (e.g., css->flags, which is CSS_NO_REF | CSS_ONLINE) also passes without them.
+        for has_effective in [Kernel.version() >= "3.17", Kernel.version() < "3.17"]:
+            for flags in candidates:
+                value = read_int_from_memory(root + flags, safe=True)
+                if value is None or value >= 0x200 or (value & 3 != 3 and value & 6 != 6):
+                    continue
+                layout = self.resolve_cpuset_masks(root, flags + ptrsize, has_effective)
+                if layout is not None:
+                    return layout
         return None
 
-    def resolve_cpuset_masks(self, root, start):
+    def resolve_cpuset_masks(self, root, start, has_effective):
         """Return the layout of the masks of top_cpuset, where the number of the words of an inline cpumask and
-        nodemask is the smallest one that makes each mask a non-empty subset of the possible cpus or nodes."""
+        nodemask is the smallest one that makes each mask a non-empty subset of the possible cpus or nodes.
+        AOSP has cpus_requested (a cpumask, which is set all in top_cpuset) between cpus_allowed and mems_allowed."""
         ptrsize = current_arch.ptrsize
         bits = ptrsize * 8
         possible = Kernel.per_cpu().get_cpu_masks().get("possible")
         min_words = self.cpumask_words()
+        # The possible nodes are below nr_node_ids, which is a macro of 1 without CONFIG_NUMA. Then the data symbols
+        # (e.g., init_task) are still in kallsyms with CONFIG_KALLSYMS_ALL=y.
+        nr_node_ids = None
+        address = Ksym.get_addr("nr_node_ids")
+        if address:
+            nr_node_ids = read_int32_from_memory(address, safe=True)
+        elif Ksym.get_addr("init_task"):
+            nr_node_ids = 1
         words = self.read_words(root + start, 0x800)
         if words is None:
             return None
@@ -238565,44 +238627,53 @@ class KernelCgroup(KernelLayoutReader):
         def is_cpus(cpus):
             return cpus and (possible is None or cpus <= possible)
 
+        def is_mems(mems):
+            return mems and (nr_node_ids is None or max(mems) < nr_node_ids)
+
         def is_mask_pointer(value):
             return KernelAddressHeuristicFinderUtil.is_kernel_space(value) and is_cpus(self.read_bits(value, min_words))
 
-        for has_effective in [Kernel.version() >= "3.17", Kernel.version() < "3.17"]:
+        # the number of the cpumasks before mems_allowed (cpus_allowed, and cpus_requested of AOSP)
+        for cpu_masks in [1, 2]:
             if is_mask_pointer(words[0]):
+                # cpus_requested has the bits beyond nr_cpu_ids
+                if cpu_masks == 2 and not KernelAddressHeuristicFinderUtil.is_kernel_space(words[1]):
+                    continue
                 for node_words in [1, 2, 4, 8, 16]:
-                    mems = to_set(words[1:1 + node_words])
-                    if not mems:
+                    end = cpu_masks + node_words
+                    mems = to_set(words[cpu_masks:end])
+                    if not is_mems(mems):
                         continue
                     if not has_effective:
                         return {
-                            "offstack": True, "cpus": start, "mems": start + ptrsize, "effective_cpus": None,
+                            "offstack": True, "cpus": start, "mems": start + cpu_masks * ptrsize, "effective_cpus": None,
                             "effective_mems": None, "cpu_words": min_words, "node_words": node_words
                         }
-                    effective_mems = to_set(words[2 + node_words:2 + node_words * 2])
-                    if is_mask_pointer(words[1 + node_words]) and effective_mems and effective_mems <= mems:
+                    effective_mems = to_set(words[end + 1:end + 1 + node_words])
+                    if is_mask_pointer(words[end]) and effective_mems and effective_mems <= mems:
                         return {
-                            "offstack": True, "cpus": start, "mems": start + ptrsize,
-                            "effective_cpus": start + (1 + node_words) * ptrsize,
-                            "effective_mems": start + (2 + node_words) * ptrsize,
+                            "offstack": True, "cpus": start, "mems": start + cpu_masks * ptrsize,
+                            "effective_cpus": start + end * ptrsize,
+                            "effective_mems": start + (end + 1) * ptrsize,
                             "cpu_words": min_words, "node_words": node_words
                         }
                 continue
             for node_words in [1, 2, 4, 8, 16]:
                 for cpu_words in range(min_words, 0x81):
-                    end = cpu_words + node_words
-                    if not is_cpus(to_set(words[:cpu_words])) or not to_set(words[cpu_words:end]):
+                    mems_index = cpu_words * cpu_masks
+                    end = mems_index + node_words
+                    if not is_cpus(to_set(words[:cpu_words])) or not is_mems(to_set(words[mems_index:end])):
                         continue
                     layout = {
-                        "offstack": False, "cpus": start, "mems": start + cpu_words * ptrsize,
+                        "offstack": False, "cpus": start, "mems": start + mems_index * ptrsize,
                         "effective_cpus": None, "effective_mems": None,
                         "cpu_words": cpu_words, "node_words": node_words
                     }
                     if not has_effective:
                         return layout
                     effective_cpus = to_set(words[end:end + cpu_words])
-                    effective_mems = to_set(words[end + cpu_words:end * 2])
-                    if is_cpus(effective_cpus) and effective_mems and effective_mems <= to_set(words[cpu_words:end]):
+                    effective_mems = to_set(words[end + cpu_words:end + cpu_words + node_words])
+                    if is_cpus(effective_cpus) and effective_mems and effective_mems <= to_set(words[mems_index:end]):
                         layout["effective_cpus"] = start + end * ptrsize
                         layout["effective_mems"] = start + (end + cpu_words) * ptrsize
                         return layout
@@ -238674,11 +238745,12 @@ class KernelCgroup(KernelLayoutReader):
                 return layout
 
         usage = None
-        root_words = self.read_words(root, 0x400) or []
+        # memory.parent is +0x428 on s390x (v7.2), where page_counter has the paddings of the cacheline (256 bytes)
+        root_words = self.read_words(root, 0x800) or []
         for css, _, parent in self.get_csses("memory"):
             if parent is None:
                 continue
-            for index, word in enumerate(self.read_words(css, 0x400) or []):
+            for index, word in enumerate(self.read_words(css, 0x800) or []):
                 if 0 < word - parent < index * ptrsize and index < len(root_words) and root_words[index] == 0:
                     if usage is None or word - parent < usage:
                         usage = word - parent
@@ -239084,8 +239156,8 @@ class KernelCgroupCommand(GenericCommand, BufferingOutput):
         "+-task_struct-+     +-css_set----+     +-cgrp_cset_link-+     +-cgroup---------+",
         "| ...         |  +->| subsys[]   |--+  | cgrp           |---->| self (v3.16~)  |",
         "| cgroups     |--+  | ...        |  |  | cset           |     |   cgroup       |",
-        "| cg_list     |     | cgrp_links |---->| cset_link      |     |   ss           |",
-        "| ...         |     | ...        |  |  | cgrp_link      |     |   sibling      |",
+        "| cg_list     |     | ...        |  |  | cset_link      |     |   ss           |",
+        "| ...         |     | cgrp_links |---->| cgrp_link      |     |   sibling      |",
         "+-------------+     +------------+  |  +----------------+     |   children     |--->sibling of the children",
         "                                    |                         |   parent       |",
         "                                    |                         | kn             |--->kernfs_node (name)",
@@ -243161,7 +243233,7 @@ class PeekPageFrameCommand(GenericCommand, BufferingOutput):
     parser.add_argument("address", metavar="ADDRESS", nargs="?", type=AddressUtil.parse_address,
                         help="address for which the pfn is read.")
     parser.add_argument("-f", "--from-addr", type=AddressUtil.parse_address, help="start of range.")
-    parser.add_argument("-t", "--to-addr", type=AddressUtil.parse_address, help="end of range.")
+    parser.add_argument("-t", "--to-addr", type=AddressUtil.parse_address, help="end of range (exclusive).")
     parser.add_argument("-i", "--ignore-non-present", action="store_true",
                         help="ignores pages which are not present in the output.")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
@@ -243176,7 +243248,7 @@ class PeekPageFrameCommand(GenericCommand, BufferingOutput):
 
     _note_ = "\n".join([
         "Reads the local host's /proc/PID/pagemap; qemu-user is not supported.",
-        "Range flags: P=present, S=swapped, F=file/shared-anon, D=soft-dirty, E=exclusive, U=uffd-wp.",
+        "Range flags: P=present, S=swapped, F=file/shared-anon, D=soft-dirty, E=exclusive, U=uffd-wp, G=guard-region.",
         "Unknown or unavailable flags are shown as '?' (or 'unknown' for a single address).",
         "On Linux 3.11-4.1, bits 55-60 are decoded only when the entry identifies the format.",
     ])
@@ -243198,13 +243270,18 @@ class PeekPageFrameCommand(GenericCommand, BufferingOutput):
         return x & 0x7f_ffff_ffff_ffff
 
     def append_pfn_zero_warn(self):
+        # Show the warning message only once
+        if self.pfn_zero_warned:
+            return
         warn_messages = [
-            Color.yellowify("Pages are present but the PFN field is zeroed out"),
+            Color.yellowify("Pages are present or swapped but the PFN or swap entry field is zeroed out"),
             Color.yellowify("Since kernel 4.0 only users with the CAP_SYS_ADMIN capability can get PFNs"),
             Color.yellowify("In kernel versions 4.2+ the PFN field is zeroed if the user does not have CAP_SYS_ADMIN"),
+            Color.yellowify("Newer kernels (and their stable branches) zero the swap entry field in the same way"),
             Color.yellowify("Consider running gdb as root/sudo or adding the CAP_SYS_ADMIN capability to gdb via setcap\n"),
         ]
         self.out = warn_messages + self.out
+        self.pfn_zero_warned = True
         return
 
     def read_pagemap_with_virt_address(self, address, pid):
@@ -243244,7 +243321,7 @@ class PeekPageFrameCommand(GenericCommand, BufferingOutput):
         version = self.host_version
         status = (entry >> 55) & 0x3f
         page_shift = None
-        soft_dirty = exclusive = uffd_wp = None
+        soft_dirty = exclusive = uffd_wp = guard_region = None
         if version is not None:
             if version < (3, 11):
                 page_shift = status or None
@@ -243258,12 +243335,16 @@ class PeekPageFrameCommand(GenericCommand, BufferingOutput):
                 exclusive = self.get_bit(entry, 56)
                 if version >= (5, 14) or self.get_bit(entry, 57):
                     uffd_wp = self.get_bit(entry, 57)
+                if version >= (6, 15) or self.get_bit(entry, 58):
+                    guard_region = self.get_bit(entry, 58)
 
         if present:
             pfn = payload
         else:
             pfn = None
-        if swapped:
+        # A guard region is a PTE marker with PM_SWAP, not a swap entry. The swap entry of an unprivileged user is
+        # zeroed out, which is never a real one (offset 0 is the swap header).
+        if swapped and payload and not guard_region:
             swap_type = payload & 0x1f
             swap_offset = payload >> 5
         else:
@@ -243285,6 +243366,7 @@ class PeekPageFrameCommand(GenericCommand, BufferingOutput):
             "uffd_wp": uffd_wp,
             "exclusive": exclusive,
             "soft_dirty": soft_dirty,
+            "guard_region": guard_region,
         }
         return data
 
@@ -243301,10 +243383,9 @@ class PeekPageFrameCommand(GenericCommand, BufferingOutput):
 
         pfn = data["pfn"]
         if pfn == 0 and present and self.host_version is not None and self.host_version >= (4, 2):
-            # Show the warning message only once
-            if not getattr(self, "pfn_zero_warned", False):
-                self.append_pfn_zero_warn()
-                self.pfn_zero_warned = True
+            self.append_pfn_zero_warn()
+        if swapped and data["swap_type"] is None and not data["guard_region"]:
+            self.append_pfn_zero_warn()
 
         green_yes = Color.greenify("yes")
         red_no = Color.redify("no")
@@ -243319,7 +243400,7 @@ class PeekPageFrameCommand(GenericCommand, BufferingOutput):
             self.out.append("swapped:            {:s}".format(red_no))
         for label, key in (
             ("file-mapped", "file_mapped"), ("soft-dirty", "soft_dirty"),
-            ("exclusively-mapped", "exclusive"), ("uffd-wp", "uffd_wp")
+            ("exclusively-mapped", "exclusive"), ("uffd-wp", "uffd_wp"), ("guard-region", "guard_region"),
         ):
             value = data[key]
             if value is None:
@@ -243335,17 +243416,22 @@ class PeekPageFrameCommand(GenericCommand, BufferingOutput):
 
         if present:
             self.out.append(Color.boldify("PFN:                {:#x}").format(pfn))
-        elif swapped:
-            self.out.append("swap type:          {:d}".format(data["swap_type"]))
-            self.out.append("swap offset:        {:#x}".format(data["swap_offset"]))
+        elif swapped and not data["guard_region"]:
+            if data["swap_type"] is None:
+                self.out.append("swap type:          unknown")
+                self.out.append("swap offset:        unknown")
+            else:
+                self.out.append("swap type:          {:d}".format(data["swap_type"]))
+                self.out.append("swap offset:        {:#x}".format(data["swap_offset"]))
         return
 
     def handle_address_range(self, from_addr, to_addr, pid):
         page_size = self.page_size
         start_page = from_addr // page_size
-        end_page = to_addr // page_size
+        # to_addr is exclusive, like the end of vmmap
+        end_page = (to_addr + page_size - 1) // page_size
 
-        for page_num in range(start_page, end_page + 1):
+        for page_num in range(start_page, end_page):
             address = page_num * page_size
             data = self.get_pagemap_entry(address, pid)
 
@@ -243357,15 +243443,14 @@ class PeekPageFrameCommand(GenericCommand, BufferingOutput):
 
             pfn = data["pfn"]
             if pfn == 0 and data["present"] and self.host_version is not None and self.host_version >= (4, 2):
-                # Show the warning message only once
-                if not getattr(self, "pfn_zero_warned", False):
-                    self.append_pfn_zero_warn()
-                    self.pfn_zero_warned = True
+                self.append_pfn_zero_warn()
+            if data["swapped"] and data["swap_type"] is None and not data["guard_region"]:
+                self.append_pfn_zero_warn()
 
             flag_parts = []
             for key, flag in (
                 ("present", "P"), ("swapped", "S"), ("file_mapped", "F"),
-                ("soft_dirty", "D"), ("exclusive", "E"), ("uffd_wp", "U"),
+                ("soft_dirty", "D"), ("exclusive", "E"), ("uffd_wp", "U"), ("guard_region", "G"),
             ):
                 if data[key] is None:
                     flag_parts.append("?")
@@ -243377,8 +243462,10 @@ class PeekPageFrameCommand(GenericCommand, BufferingOutput):
 
             if data["present"]:
                 pfn_str = "{:#x}".format(pfn)
-            elif data["swapped"]:
+            elif data["swap_type"] is not None:
                 pfn_str = "swap={:d}:{:#x}".format(data["swap_type"], data["swap_offset"])
+            elif data["swapped"] and not data["guard_region"]:
+                pfn_str = "swap=?:?"
             else:
                 pfn_str = "-"
             if data["page_shift"] is None:
@@ -243406,7 +243493,7 @@ class PeekPageFrameCommand(GenericCommand, BufferingOutput):
                 return
             self.handle_address(args.address, pid)
         elif args.from_addr is not None and args.to_addr is not None:
-            if args.from_addr < 0 or args.to_addr < args.from_addr:
+            if args.from_addr < 0 or args.to_addr <= args.from_addr:
                 err("Address range must be non-negative and ordered")
                 return
             self.handle_address_range(args.from_addr, args.to_addr, pid)
