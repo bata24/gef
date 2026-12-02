@@ -239413,11 +239413,32 @@ class KernelBinder(KernelLayoutReader):
                 return True
         return False
 
+    def is_tsk(self, tsk, pid):
+        """Return True if `tsk` is the group leader (or the opener thread until v4.13) of the process `pid`. tsk exits
+        when the opener thread or the process that passed the fd to its child exits, but binder_proc still holds the
+        task_struct."""
+        if not pid or not tsk:
+            return False
+        if tsk in self.tgids:
+            return self.tgids[tsk] == pid
+        offset_group_leader = getattr(self.task_command, "offset_group_leader", None)
+        if offset_group_leader is None:
+            return False
+        if tsk % current_arch.ptrsize or not KernelAddressHeuristicFinderUtil.is_kernel_space(tsk):
+            return False
+        # tgid follows pid
+        if read_int32_from_memory(tsk + self.task_command.offset_pid + 4, safe=True) != pid:
+            return False
+        # group_leader of the leader points to itself, and the one of the opener thread is the leader
+        leader = read_int_from_memory(tsk + offset_group_leader, safe=True)
+        if leader == tsk:
+            return True
+        return self.tgids.get(leader) == pid
+
     def is_proc(self, proc):
         """Check a binder_proc with the back pointer of proc_node (hlist_node), and tsk that is a task of the
-        process pid. The offsets of pid and tsk are resolved by the first one. tsk is gone when the opener thread
-        (~v4.13) or the process that passed the fd to its child exits, so such a proc is checked by `linked`, the procs
-        linked from binder_procs."""
+        process pid. The offsets of pid and tsk are resolved by the first one. The procs linked from binder_procs
+        (`linked`) are accepted too."""
         ptrsize = current_arch.ptrsize
         if proc % ptrsize or not KernelAddressHeuristicFinderUtil.is_kernel_space(proc):
             return False
@@ -239431,7 +239452,7 @@ class KernelBinder(KernelLayoutReader):
             return True
         pid = read_int32_from_memory(proc + self.layout["proc_pid"], safe=True)
         tsk = read_int_from_memory(proc + self.layout["proc_tsk"], safe=True)
-        return bool(pid) and self.tgids.get(tsk) == pid
+        return self.is_tsk(tsk, pid)
 
     def resolve_proc(self, proc):
         """Set the offsets of binder_proc->pid and tsk. pid follows the 4 rb_roots (~v4.13) or waiting_threads (v4.14~),
@@ -239443,7 +239464,7 @@ class KernelBinder(KernelLayoutReader):
         for pid_slot in [6, 8]:
             pid = read_int32_from_memory(proc + ptrsize * pid_slot, safe=True)
             for tsk_slot in range(pid_slot + 1, pid_slot + 5):
-                if not pid or self.tgids.get(words[tsk_slot]) != pid:
+                if not self.is_tsk(words[tsk_slot], pid):
                     continue
                 self.layout.update({
                     "proc_node": 0, "proc_threads": ptrsize * 2, "proc_nodes": ptrsize * 3, "proc_refs": ptrsize * 4,
@@ -243703,6 +243724,7 @@ class PeekPageFlagsCommand(GenericCommand, BufferingOutput):
         "Reads /proc/kpagecount and /proc/kpageflags on the machine running GDB.",
         "The mapping count can be an average for pages in a large allocation, depending on the kernel configuration.",
         "Bit 23 is BALLOON before Linux 5.1 and OFFLINE since Linux 5.1.",
+        "Bit 34 is MAPPEDTODISK before Linux 6.12 and OWNER_2 since Linux 6.12.",
     ])
 
     class KPageFlags:
@@ -243734,6 +243756,17 @@ class PeekPageFlagsCommand(GenericCommand, BufferingOutput):
             "ZERO_PAGE":     1 << 24,
             "IDLE":          1 << 25,
             "PGTABLE":       1 << 26,
+            # include/linux/kernel-page-flags.h, which is not in uapi
+            "RESERVED":      1 << 32,
+            "MLOCKED":       1 << 33,
+            "OWNER_2":       1 << 34,
+            "PRIVATE":       1 << 35,
+            "PRIVATE_2":     1 << 36,
+            "OWNER_PRIVATE": 1 << 37,
+            "ARCH":          1 << 38,
+            "UNCACHED":      1 << 39,
+            "ARCH_2":        1 << 41,
+            "ARCH_3":        1 << 42,
         }
 
         def __init__(self, value):
@@ -243755,6 +243788,11 @@ class PeekPageFlagsCommand(GenericCommand, BufferingOutput):
                     flags[flags.index("OFFLINE")] = "BALLOON/OFFLINE (unknown host kernel version)"
                 elif self.host_version < (5, 1):
                     flags[flags.index("OFFLINE")] = "BALLOON"
+            if "OWNER_2" in flags:
+                if self.host_version is None:
+                    flags[flags.index("OWNER_2")] = "MAPPEDTODISK/OWNER_2 (unknown host kernel version)"
+                elif self.host_version < (6, 12):
+                    flags[flags.index("OWNER_2")] = "MAPPEDTODISK"
             if unknown:
                 flags.append("UNKNOWN({:#x})".format(unknown))
             return flags
@@ -243782,7 +243820,11 @@ class PeekPageFlagsCommand(GenericCommand, BufferingOutput):
 
     def read_kpagecount(self, pfn):
         path = "/proc/kpagecount"
-        return self.read_file(path, pfn)
+        count = self.read_file(path, pfn)
+        if count is None:
+            return None
+        # before Linux 5.0, it is page_mapcount() even for a buddy page or a page with page_type, which is negative
+        return u2i(count)
 
     def read_kpageflags(self, pfn):
         path = "/proc/kpageflags"
@@ -243813,7 +243855,11 @@ class PeekPageFlagsCommand(GenericCommand, BufferingOutput):
         set_flags = flags.get_set_flags()
 
         self.out = []
-        self.out.append("/proc/kpagecount: {:d}".format(count))
+        if count < 0:
+            # _mapcount is page_type (v4.18~) or the value of the type, e.g., PAGE_BUDDY_MAPCOUNT_VALUE (-128)
+            self.out.append("/proc/kpagecount: {:d} (page type: {:#x})".format(count, (count - 1) & 0xffff_ffff))
+        else:
+            self.out.append("/proc/kpagecount: {:d}".format(count))
         self.out.append("Pageflags: {:#x}".format(flags.get_flag()))
         self.out.append("Flags:")
         for flag in set_flags:
@@ -244559,7 +244605,7 @@ class XRefTelescopeCommand(SearchPatternCommand, BufferingOutput):
     parser.add_argument("depth", metavar="DEPTH", nargs="?", type=int, default=1,
                         help="max recursive depth. (default: %(default)s)")
     parser.add_argument("-v", "--verbose", action="store_true",
-                        help="shows the section currently being searched.")
+                        help="show the progress of the search in each section.")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     _syntax_ = parser.format_help()
 
@@ -244569,22 +244615,25 @@ class XRefTelescopeCommand(SearchPatternCommand, BufferingOutput):
         "{0:s} 0x555555554000 2          # search value",
     ]).format(_cmdline_)
 
+    def print_history(self, history):
+        for i, h in enumerate(history):
+            if i == 0:
+                prefix = ""
+            else:
+                prefix = "  " * i + " -> "
+            if isinstance(h, int):
+                addr = ProcessMap.lookup(h)
+                path = addr.section.path
+                perm = addr.section.permission
+                self.out.append("{:s}{!s} {:s} [{!s}]".format(prefix, addr, path, perm))
+            else:
+                self.out.append("{:s}{:s}".format(prefix, h))
+        return
+
     def xref_telescope(self, pattern, depth, history):
         """Recursively search for a pattern within the whole userland memory."""
         if depth <= 0:
-            # print history
-            for i, h in enumerate(history):
-                if i == 0:
-                    prefix = ""
-                else:
-                    prefix = "  " * i + " -> "
-                if isinstance(h, int):
-                    addr = ProcessMap.lookup(h)
-                    path = addr.section.path
-                    perm = addr.section.permission
-                    self.out.append("{:s}{!s} {:s} [{!s}]".format(prefix, addr, path, perm))
-                else:
-                    self.out.append("{:s}{:s}".format(prefix, h))
+            self.print_history(history)
             return
 
         if String.is_hex(pattern):
@@ -244599,8 +244648,18 @@ class XRefTelescopeCommand(SearchPatternCommand, BufferingOutput):
                 continue
             locs += self.search_pattern_by_address(pattern, section.page_start, section.page_end)
 
+        # DEPTH is the max, so a chain whose references end earlier is also shown
+        if not locs:
+            if len(history) > 1:
+                self.print_history(history)
+            return
+
+        # a reference is a pointer, which is aligned and has the full width in the endianness
+        self.args.aligned = current_arch.ptrsize
+        pack = {4: p32, 8: p64}[current_arch.ptrsize]
         for loc, _ustr in locs:
-            self.xref_telescope(AddressUtil.format_address(loc), depth - 1, [loc] + history)
+            ref_pattern = "".join("\\x{:02x}".format(x) for x in pack(loc))
+            self.xref_telescope(ref_pattern, depth - 1, [loc] + history)
         return
 
     @Decorator.parse_args
@@ -244609,6 +244668,14 @@ class XRefTelescopeCommand(SearchPatternCommand, BufferingOutput):
     def do_invoke(self, args):
         if not args.pattern or args.pattern.lower() == "0x":
             err("Search pattern must not be empty")
+            return
+        try:
+            codecs.escape_decode(args.pattern)
+        except (ValueError, UnicodeDecodeError):
+            err('Could not decode "\\xXX" encoded pattern')
+            return
+        if args.depth <= 0:
+            err("DEPTH must be positive")
             return
 
         self.found_count = 0
@@ -244619,12 +244686,16 @@ class XRefTelescopeCommand(SearchPatternCommand, BufferingOutput):
         args.limit = None
         args.phys = False
         args.hex_regex = False
+        # each depth searches the same sections again, so an unreadable one is skipped without the warning
+        args.quiet = True
 
         self.out = []
         self.out.append("Recursively searching for '{:s}' in memory (depth: {:d})".format(
             Color.yellowify(args.pattern), args.depth,
         ))
         self.xref_telescope(args.pattern, args.depth, [args.pattern])
+        if self.found_count == 0:
+            self.info_add_out("Not found")
 
         self.print_output(check_terminal_size=True)
         return
@@ -244663,8 +244734,10 @@ class BytearrayCommand(GenericCommand):
     _category_ = "07-c. Misc - Generation"
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
-    parser.add_argument("-b", dest="badchars", default=[], action="append", help="characters to exclude.")
-    parser.add_argument("-d", dest="dump", action="store_true", help="dump to /tmp/gef/bytearray.{txt,bin}.")
+    parser.add_argument("-b", dest="badchars", default=[], action="append",
+                        help="characters to exclude in hex, where `-` or `..` makes a range. may be specified multiple times.")
+    parser.add_argument("-d", dest="dump", action="store_true",
+                        help="dump to bytearray-*.{{txt,bin}} in {:s}.".format(GEF_TEMP_DIR))
     _syntax_ = parser.format_help()
 
     _example_ = "\n".join([
@@ -244695,7 +244768,8 @@ class BytearrayCommand(GenericCommand):
             if not re.fullmatch(r"[0-9a-f]{2}", x[pos + 2:pos + 4]):
                 return False
             xa, xb = int(x[pos - 2:pos], 16), int(x[pos + 2:pos + 4], 16)
-            if xa >= xb:
+            # the range includes both ends, e.g., 41..41 is 41
+            if xa > xb:
                 return False
             middle = "".join("{:02x}".format(c) for c in range(xa, xb))
             x = x[:pos - 2] + middle + x[pos + 2:]
@@ -244746,12 +244820,21 @@ class BytearrayCommand(GenericCommand):
         gef_print(outt.rstrip())
 
         if args.dump:
-            arrayfile = os.path.join(GEF_TEMP_DIR, "bytearray.txt")
-            open(arrayfile, "w").write(outt)
-            info("Done, wrote {:d} bytes to file {:s}".format(len(outt_arr), arrayfile))
-            binfilename = os.path.join(GEF_TEMP_DIR, "bytearray.bin")
-            open(binfilename, "wb").write(outb)
-            info("Binary output saved in {:s}".format(binfilename))
+            # GEF_TEMP_DIR has no sticky bit, so a fixed name or a link put by another user must not be used.
+            tmp_fd, arrayfile = GefUtil.mkstemp(prefix="bytearray", suffix=".txt")
+            with os.fdopen(tmp_fd, "w") as f:
+                f.write(outt)
+            info("Done, wrote the table to file {:s}".format(arrayfile))
+            base, _ = os.path.splitext(arrayfile)
+            binfilename = base + ".bin"
+            try:
+                bin_fd = os.open(binfilename, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            except OSError as e:
+                err("Failed to create {:s}: {!s}".format(binfilename, e))
+                return
+            with os.fdopen(bin_fd, "wb") as f:
+                f.write(outb)
+            info("Binary output ({:d} bytes) saved in {:s}".format(len(outb), binfilename))
         return
 
 
@@ -244784,7 +244867,10 @@ class LsixCommand(GenericCommand):
             err("{}".format(e))
             return
 
-        GefUtil.os_system("{:s} {:s} sixel:-".format(shlex.quote(convert_command), shlex.quote(path)))
+        ret = GefUtil.os_system("{:s} {:s} sixel:-".format(shlex.quote(convert_command), shlex.quote(path)))
+        if ret != 0:
+            err("Failed to convert")
+            return
         if self.args.decode_barcode:
             self.decode_barcode(path)
         return
@@ -244797,8 +244883,12 @@ class LsixCommand(GenericCommand):
             err("Import error {}".format(e))
             return
 
-        with PIL.Image.open(path) as image:
-            decoded = pyzbar.pyzbar.decode(image)
+        try:
+            with PIL.Image.open(path) as image:
+                decoded = pyzbar.pyzbar.decode(image)
+        except (OSError, PIL.Image.DecompressionBombError) as e:
+            err("Failed to open the image: {!s}".format(e))
+            return
         if decoded == []:
             err("Not found")
             return
@@ -244824,9 +244914,11 @@ class LsixMemoryCommand(LsixCommand):
     parser.add_argument("location", metavar="LOCATION", type=AddressUtil.parse_address,
                         help="start address of the image.")
     parser.add_argument("size", metavar="SIZE", nargs="?", type=AddressUtil.parse_address,
-                        help="the size of the image.")
+                        help="the size of the image. it can be omitted for BMP, JPG and PNG.")
     parser.add_argument("-b", "--decode-barcode", action="store_true", help="decode barcode if found.")
     _syntax_ = parser.format_help()
+
+    MAX_FILE_SIZE = 16 * 1024 * 1024
 
     def __init__(self):
         super().__init__(prefix=False, complete=gdb.COMPLETE_LOCATION)
@@ -244856,15 +244948,14 @@ class LsixMemoryCommand(LsixCommand):
                 break
         header_size = pos - start_address
 
-        # saerch EOI
+        # search EOI
         if pos % get_pagesize():
             read_size = get_pagesize() - (pos % get_pagesize())
         else:
             read_size = get_pagesize()
 
-        MAX_FILE_SIZE = get_pagesize() * 4096 # 16MB
         jpg_data = bytearray() # except header
-        while len(jpg_data) < MAX_FILE_SIZE:
+        while len(jpg_data) < self.MAX_FILE_SIZE:
             start = max(0, len(jpg_data) - 1)
             chunk_data = read_memory(pos, read_size, safe=True)
             if chunk_data is None:
@@ -244886,10 +244977,9 @@ class LsixMemoryCommand(LsixCommand):
         else:
             read_size = get_pagesize()
 
-        MAX_FILE_SIZE = get_pagesize() * 4096 # 16MB
         png_data = bytearray()
         chunk_pos = 8
-        while len(png_data) < MAX_FILE_SIZE:
+        while len(png_data) < self.MAX_FILE_SIZE:
             chunk_data = read_memory(pos, read_size, safe=True)
             if chunk_data is None:
                 return None
@@ -244899,7 +244989,7 @@ class LsixMemoryCommand(LsixCommand):
             while chunk_pos + 8 <= len(png_data):
                 length = struct.unpack(">I", png_data[chunk_pos:chunk_pos + 4])[0]
                 chunk_end = chunk_pos + length + 12 # length, type, data, crc
-                if chunk_end > MAX_FILE_SIZE:
+                if chunk_end > self.MAX_FILE_SIZE:
                     return None
                 if chunk_end > len(png_data):
                     break
@@ -244909,12 +244999,15 @@ class LsixMemoryCommand(LsixCommand):
                     return None
                 chunk_pos = chunk_end
             pos += read_size
-            read_size = min(get_pagesize(), MAX_FILE_SIZE - len(png_data))
+            read_size = min(get_pagesize(), self.MAX_FILE_SIZE - len(png_data))
         return None
 
     @Decorator.parse_args
     @Decorator.only_if_gdb_running
     def do_invoke(self, args):
+        if args.size is not None and args.size <= 0:
+            err("SIZE must be positive")
+            return
         if not is_valid_addr(args.location):
             err("Memory read error")
             return
@@ -244924,6 +245017,9 @@ class LsixMemoryCommand(LsixCommand):
                 size = args.size
             elif read_memory(args.location, 2) == b"BM": # BMP
                 size = struct.unpack("<I", read_memory(args.location + 2, 4))[0]
+                # the file header (14 bytes) and the smallest info header (BITMAPCOREHEADER, 12 bytes)
+                if size < 14 + 12 or size > self.MAX_FILE_SIZE:
+                    size = None
             elif read_memory(args.location, 2) == b"\xff\xd8": # JPG
                 size = self.get_jpg_size(args.location)
             elif read_memory(args.location, 4) == b"\x89PNG": # PNG
@@ -244931,8 +245027,11 @@ class LsixMemoryCommand(LsixCommand):
             else:
                 err("Specify the SIZE parameter")
                 return
+            if size is None:
+                err("Could not determine the image size, specify the SIZE parameter")
+                return
             data = read_memory(args.location, size)
-        except (gdb.MemoryError, MemoryError, TypeError):
+        except (gdb.MemoryError, MemoryError):
             err("Memory read error")
             return
 

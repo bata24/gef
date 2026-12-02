@@ -4183,7 +4183,7 @@ positional arguments:
 
 options:
   -h, --help      show this help message and exit
-  -v, --verbose   shows the section currently being searched.
+  -v, --verbose   show the progress of the search in each section.
   -n, --no-pager  do not use the pager.
 ```
 
@@ -6286,7 +6286,7 @@ usage: lsix memory [-h] [-b] LOCATION [SIZE]
 
 positional arguments:
   LOCATION              start address of the image.
-  SIZE                  the size of the image.
+  SIZE                  the size of the image. it can be omitted for BMP, JPG and PNG.
 
 options:
   -h, --help            show this help message and exit
@@ -6325,6 +6325,7 @@ PFNs always refer to the local host, including during remote debugging.
 Reads /proc/kpagecount and /proc/kpageflags on the machine running GDB.
 The mapping count can be an average for pages in a large allocation, depending on the kernel configuration.
 Bit 23 is BALLOON before Linux 5.1 and OFFLINE since Linux 5.1.
+Bit 34 is MAPPEDTODISK before Linux 6.12 and OWNER_2 since Linux 6.12.
 ```
 
 ## `peek-pageframe`
@@ -16047,8 +16048,8 @@ usage: bytearray [-h] [-b BADCHARS] [-d]
 
 options:
   -h, --help   show this help message and exit
-  -b BADCHARS  characters to exclude.
-  -d           dump to /tmp/gef/bytearray.{txt,bin}.
+  -b BADCHARS  characters to exclude in hex, where `-` or `..` makes a range. may be specified multiple times.
+  -d           dump to bytearray-*.{txt,bin} in /tmp/gef.
 ```
 
 ### Examples
