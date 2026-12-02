@@ -52062,17 +52062,27 @@ class DereferenceCommand(GenericCommand):
         return frames
 
     @staticmethod
+    def normalize_retaddr(value):
+        """Return the pc of the frame that the saved return address `value` returns to."""
+        # frame.pc() of gdb drops the Thumb bit of ARM, the PAC of AArch64 and the privilege level of HPPA,
+        # and is %i7+8 for SPARC
+        if is_arm32() or is_arm32_cortex_m():
+            return value & ~1
+        if is_arm64():
+            # the PAC is above the 48-bit address, where the bits are the copies of bit 55 without it
+            if (value >> 55) & 1:
+                return value | 0xffff_0000_0000_0000
+            return value & 0x0000_ffff_ffff_ffff
+        if is_hppa32():
+            return value & ~3
+        if is_sparc():
+            return value + 8
+        return value
+
+    @staticmethod
     def get_retaddr_index(value):
         """Return the index of the frame whose pc is the return address `value`, or None."""
-        # frame.pc() of gdb drops the Thumb bit of ARM and the privilege level of HPPA, and is %i7+8 for SPARC
-        if is_arm32() or is_arm32_cortex_m():
-            return_address = value & ~1
-        elif is_hppa32():
-            return_address = value & ~3
-        elif is_sparc():
-            return_address = value + 8
-        else:
-            return_address = value
+        return_address = DereferenceCommand.normalize_retaddr(value)
         for i, frame_pc in enumerate(DereferenceCommand.get_frame_pcs()):
             if not is_valid_addr(frame_pc):
                 continue
@@ -238754,10 +238764,12 @@ class KernelCgroup(KernelLayoutReader):
                 if 0 < word - parent < index * ptrsize and index < len(root_words) and root_words[index] == 0:
                     if usage is None or word - parent < usage:
                         usage = word - parent
+        guessed = False
         if usage is None and css_size is not None:
             usage = css_size
             if Kernel.version() >= "4.6" and read_int32_from_memory(root + css_size, safe=True) == 1:
                 usage += 8
+            guessed = True
         if usage is None:
             return None
         data = read_memory(root + usage, 0x400, safe=True)
@@ -238776,7 +238788,20 @@ class KernelCgroup(KernelLayoutReader):
                     continue
                 while index + 1 < len(words) and words[index + 1] == page_counter_max:
                     index += 1
-                return {"usage": usage, "max": usage + index * ptrsize, "res_counter": False, "unlimited": page_counter_max}
+                maximum = usage + index * ptrsize
+                # page_counter has the paddings of the cacheline with CONFIG_SMP=y (v6.1~), so usage is at the top of the
+                # line after mem_cgroup_id. The 2nd line has 8 or 9 words (failcnt moves to the 1st line in v7.x), and
+                # the 3rd line has min, low, high and max (after the bools of newer versions). The paddings are 0 with
+                # any size of the line, so the place of max tells it.
+                if guessed and not Kernel.per_cpu().is_up:
+                    base = usage
+                    for cacheline in [32, 64, 128, 256]:
+                        top = align(base, cacheline)
+                        for words_count in [8, 9]:
+                            third = align(cacheline + words_count * ptrsize, cacheline)
+                            if maximum - top - third in [ptrsize * 3, ptrsize * 4]:
+                                usage = top
+                return {"usage": usage, "max": maximum, "res_counter": False, "unlimited": page_counter_max}
         return None
 
     def resolve_pids(self, _css_size):
@@ -239390,7 +239415,9 @@ class KernelBinder(KernelLayoutReader):
 
     def is_proc(self, proc):
         """Check a binder_proc with the back pointer of proc_node (hlist_node), and tsk that is a task of the
-        process pid. The offsets of pid and tsk are resolved by the first one."""
+        process pid. The offsets of pid and tsk are resolved by the first one. tsk is gone when the opener thread
+        (~v4.13) or the process that passed the fd to its child exits, so such a proc is checked by `linked`, the procs
+        linked from binder_procs."""
         ptrsize = current_arch.ptrsize
         if proc % ptrsize or not KernelAddressHeuristicFinderUtil.is_kernel_space(proc):
             return False
@@ -239400,6 +239427,8 @@ class KernelBinder(KernelLayoutReader):
             return False
         if "proc_pid" not in self.layout:
             return self.resolve_proc(proc)
+        if proc in self.linked:
+            return True
         pid = read_int32_from_memory(proc + self.layout["proc_pid"], safe=True)
         tsk = read_int_from_memory(proc + self.layout["proc_tsk"], safe=True)
         return bool(pid) and self.tgids.get(tsk) == pid
@@ -239555,9 +239584,23 @@ class KernelBinder(KernelLayoutReader):
         cookie, the flags and async_todo. ptr is 32 bits with the old 32-bit API (~v3.13, ANDROID_BINDER_IPC_32BIT)."""
         ptrsize = current_arch.ptrsize
         votes = collections.Counter(offset for base in anchors for offset in range(0, 0x100, 4) if base + offset in rbs)
+        source = "the pointers to it"
+        if not votes:
+            # a dead node has dead_node (hlist_node of binder_dead_nodes) in place of rb_node, and its other lists (work and
+            # async_todo) are empty. The size of the lock before them varies (e.g. CONFIG_DEBUG_LOCK_ALLOC).
+            source = "dead_node of the dead nodes"
+            for base in anchors:
+                for offset in range(0, 0x100, ptrsize):
+                    node = base + offset
+                    pprev = read_int_from_memory(node + ptrsize, safe=True)
+                    # an empty list_head points to itself
+                    if not pprev or pprev == node:
+                        continue
+                    if read_int_from_memory(pprev, safe=True) == node:
+                        votes[offset] += 1
         if votes:
             offset_rb, _ = votes.most_common(1)[0]
-            self.layout["node_rb_source"] = "the pointers to it"
+            self.layout["node_rb_source"] = source
         elif self.layout["fine_grained"] and ptrsize == 4:
             # debug_id, spinlock_t (4 bytes) and binder_work
             offset_rb = ptrsize * 5
@@ -239586,8 +239629,11 @@ class KernelBinder(KernelLayoutReader):
         else:
             return False
         if sample is None:
-            size = options[0][0]
-            ptr = ptrsize * 5 + counters * 4
+            # the old 32-bit API (ANDROID_BINDER_IPC_32BIT) is gone in v5.0, and binder_node itself is aligned to ptr
+            size, alignment = options[0]
+            if self.kversion >= "5.0":
+                size, alignment = options[-1]
+            ptr = align(offset_rb + ptrsize * 5 + counters * 4, alignment) - offset_rb
             todo = align_to_ptrsize(ptr + size * 2 + 4)
         self.layout.update({
             "node_id": 0, "node_work": offset_rb - ptrsize * 3, "node_rb": offset_rb, "node_proc": offset_rb + ptrsize * 3,
@@ -239627,12 +239673,15 @@ class KernelBinder(KernelLayoutReader):
 
     def resolve_proc_todo(self):
         """Set offsetof(binder_proc, todo): the first list_head after tsk whose works are the ones to the proc
-        (a transaction to it, or the work of its node). A list of the others (e.g. buffers until v4.13) is skipped."""
+        (a transaction to it, or the work of its node or of ref->death of its ref). A list of the others (e.g. buffers
+        until v4.13) is skipped."""
         ptrsize = current_arch.ptrsize
         best = None
         for proc, info in self.procs.items():
             words = self.read_words(proc, 0x600) or []
             nodes = {node + self.layout["node_work"] for node in info["nodes"]}
+            # binder_ref_death starts with the work (DEAD_BINDER and CLEAR_DEATH_NOTIFICATION)
+            deaths = {read_int_from_memory(ref + self.layout["ref_death"], safe=True) for ref in info["refs"]}
             for index in range(self.layout["proc_tsk"] // ptrsize + 1, len(words) - 1):
                 if best is not None and index * ptrsize >= best:
                     break
@@ -239654,7 +239703,7 @@ class KernelBinder(KernelLayoutReader):
                         verified = read_int_from_memory(t + self.layout.get("t_to_proc", 0), safe=True) == proc
                         if not verified:
                             break
-                    elif work in nodes:
+                    elif work in nodes or work in deaths:
                         verified = True
                 if verified:
                     best = index * ptrsize
@@ -239784,7 +239833,10 @@ class KernelBinder(KernelLayoutReader):
         self.meta.extend(self.task_command.meta)
         if not task_ready or not self.task_command.enabled["files"]:
             return None
-        self.task_infos = {info["task"]: info for info in self.task_command.get_tasks(threads=True)}
+        threads = self.task_command.enabled["threads"]
+        if not threads:
+            self.warnings.append("Could not list the threads, so only the leaders are used for the fds and binder_thread")
+        self.task_infos = {info["task"]: info for info in self.task_command.get_tasks(threads=threads)}
         # the thread group of each task, where tsk of binder_proc is the group leader (or the opener until v4.13)
         offset_group_leader = getattr(self.task_command, "offset_group_leader", None)
         self.tgids = {}
@@ -239803,23 +239855,40 @@ class KernelBinder(KernelLayoutReader):
             self.layout = {}
         self.binder_fops = {}
         files = []
+        scanned = set()
         for task, info in self.task_infos.items():
-            if not info["mm"] or info["is_thread"]:
+            # binder fds belong to user processes, and threads share the files of their process. The leader that exited
+            # alone (pthread_exit) has dropped them, so the first task that has them is scanned.
+            if not info["mm"]:
                 continue
+            files_struct = read_int_from_memory(task + self.task_command.offset_files, safe=True)
+            if not files_struct or files_struct in scanned:
+                continue
+            scanned.add(files_struct)
             entries, _ = self.task_command.get_open_files(task)
             files += [(task, fd, file) for fd, file, _ in entries if self.is_binder_file(file)]
         if not files:
             self.meta.append(("err", "Could not find any binder fd"))
             return None
+        # with the debug information, the procs linked from binder_procs are known first, since all the fds can lack tsk
+        self.linked = set()
+        if self.layout and Ksym.get_addr("binder_procs") is not None:
+            self.linked = set(self.collect_procs([]))
         found = [self.proc_from_file(file) for _, _, file in files]
         if not any(found) and self.layout:
             # e.g., the debug information of another build
             self.meta.append(("warn", "The debug information does not match binder_proc"))
             self.layout = {}
+            self.linked = set()
             found = [self.proc_from_file(file) for _, _, file in files]
         if not any(found):
             self.meta.append(("err", "Could not find binder_proc (CONFIG_RANDSTRUCT=y needs the debug information)"))
             return None
+        # the procs whose tsk is gone are checked by the procs linked from binder_procs. Every fd is checked again, since the
+        # window of a file whose proc was rejected can reach the proc of the next file object.
+        procs = self.collect_procs([proc for proc in found if proc])
+        self.linked = set(procs)
+        found = [self.proc_from_file(file) for _, _, file in files]
         self.owners = {}
         owners = []
         for (task, fd, file), proc in zip(files, found):
@@ -239834,7 +239903,6 @@ class KernelBinder(KernelLayoutReader):
             self.owners.setdefault(proc, []).append({"task": task, "fd": fd, "file": file, "path": path})
             owners.append((proc, path))
 
-        procs = self.collect_procs(list(self.owners))
         if self.binder_procs is None:
             self.meta.append(("warn", "Could not find binder_procs, so only the binder_procs of the fds are listed"))
         else:
@@ -240116,9 +240184,17 @@ class KernelBinderCommand(GenericCommand, BufferingOutput):
         fmt = "{:18s} {:>7s} {:6s} {:s}"
         if not quiet and threads:
             self.out.append(GefUtil.make_legend(fmt.format("binder_thread", "pid", "looper", "looper flags")))
+        looper_flags = dict(self.LOOPER_FLAGS)
+        # 0x20 is POLL with the fine-grained locking (v4.14~), which moved NEED_RETURN to looper_need_return
+        if self.kbinder.layout["fine_grained"]:
+            looper_flags[0x20] = "POLL"
+        else:
+            looper_flags[0x20] = "NEED_RETURN"
         for pid, thread in threads:
             looper = self.kbinder.thread_looper(thread)
-            names, _ = GefUtil.flags_to_names(looper, self.LOOPER_FLAGS)
+            names, unknown = GefUtil.flags_to_names(looper, looper_flags)
+            if unknown:
+                names.append("{:#x}".format(unknown))
             self.out.append(fmt.format("{:#018x}".format(thread), str(pid), "{:#04x}".format(looper), "|".join(names) or "-"))
         if not threads:
             self.out.append("none")
@@ -240159,10 +240235,10 @@ class KernelBinderCommand(GenericCommand, BufferingOutput):
             self.out.append("none")
 
         self.out.append(titlify("transactions"))
-        if "t_to_proc" not in self.kbinder.layout:
-            self.out.append("none")
-            return
         transactions, others = self.kbinder.collect_works(proc, info, threads)
+        # the layout of binder_transaction is unknown without any transaction, but the other works are still listed
+        if "t_to_proc" not in self.kbinder.layout:
+            transactions = []
         fmt = "{:18s} {:>6s} {:12s} {:8s} {:>13s} {:>13s} {:>10s} {:>6s} {:>5s} {:s}"
         if not quiet and transactions:
             legend = ["binder_transaction", "id", "where", "state", "from", "to", "code", "flags", "node", "size"]
@@ -240447,18 +240523,24 @@ class KernelLocks(KernelLayoutReader):
     @Cache.cache_this_session(per_inferior=True, until_new_objfile=True)
     @Decorator.switch_to_intel_syntax
     def acquisition_kind(self, ip):
-        try:
-            address = Disasm.gdb_get_nth_previous_instruction_address(ip, 1)
-            if address is None:
-                return None
-            insn = get_insn(address)
-            if not insn or not current_arch.is_call(insn) or address + insn.size != ip:
-                return None
+        # _RET_IP_ is after the delay slot of MIPS, and is the call itself on SPARC
+        target = None
+        for address, expected_end in StackRecoverCommand.get_callsites(ip):
+            try:
+                insn = get_insn(address)
+            except gdb.error:
+                continue
+            if not insn or not current_arch.is_call(insn):
+                continue
+            if expected_end is not None and (address + insn.size) & ~1 != expected_end & ~1:
+                continue
             # A historical indirect call cannot be resolved using the current CPU registers.
-            target = re.match(r"#?(0x[0-9a-fA-F]+)(?:\s|$)", insn.operands[-1])
-            if target is None:
-                return None
-            location = Ksym.get_location_from_peek(int(target[1], 16))
+            target = StackRecoverCommand.get_direct_target(insn)
+            break
+        if target is None:
+            return None
+        try:
+            location = Ksym.get_location_from_peek(target)
         except gdb.error:
             return None
         if location is None:
@@ -240518,16 +240600,33 @@ class KernelLocks(KernelLayoutReader):
             if info["kind"] == "rwsem":
                 base += align(4, ptr)
             return self.waiter_tasks(nodes, tasks, base) or set()
+        layout = self.lock_layout(info["kind"])
         end = info["instance"]
         # magic, and the owner on older kernels, can follow the waiter list.
         if read_int_from_memory(end - ptr, safe=True) == info["address"]:
             end -= ptr
-        if self.lock_layout(info["kind"])["owner"] == end - info["address"] - ptr:
+        if layout["owner"] == end - info["address"] - ptr:
             end -= ptr
-        for embedded in (True, False):
-            head = end - 2 * ptr
+        # [(address, embedded), ...], where the list_head is embedded, or first_waiter (v7.x) points to the first waiter
+        lists = [(end - 2 * ptr, True), (end - ptr, False)]
+        type_name = {"mutex": "mutex", "rwsem": "rw_semaphore"}[info["kind"]]
+        wait_list = GefUtil.offsetof(type_name, "wait_list")
+        first_waiter = GefUtil.offsetof(type_name, "first_waiter")
+        if wait_list is not None:
+            lists = [(info["address"] + wait_list, True)]
+        elif first_waiter is not None:
+            lists = [(info["address"] + first_waiter, False)]
+        elif info["kind"] == "mutex":
+            # the mutex with count (~v4.9) has owner just after wait_list, then name, spin_mlock or osq before magic
+            if layout["has_count"] and layout["owner"] is not None:
+                lists.append((info["address"] + layout["owner"] - 2 * ptr, True))
+        else:
+            # the rwsem of v3.19~v5.2 has wait_list just after count, then wait_lock, osq and owner
+            lists.append((info["address"] + layout["count_size"], True))
+        for address, embedded in lists:
+            head = address
             if not embedded:
-                head = read_int_from_memory(end - ptr, safe=True)
+                head = read_int_from_memory(address, safe=True)
                 if not head:
                     continue
             if head < info["address"]:
@@ -240733,6 +240832,7 @@ class KernelLocksCommand(GenericCommand, BufferingOutput):
             return None
         if not ktask.lwp_available():
             self.warn_add_out("Could not resolve the thread layout; only process leaders are shown")
+        self.ktask = ktask
         entries = ktask.get_task_entries(threads=True)
         self.tasks = {task: (pid, comm) for task, pid, comm in entries}
         return entries
@@ -240748,9 +240848,25 @@ class KernelLocksCommand(GenericCommand, BufferingOutput):
         if resolver.held_layout(entries) is None:
             self.err_add_out("Could not resolve the lockdep layout")
             return
-        entries = KernelTask.filter_task_entries(
-            entries, pid=self.args.pid, task_filter=self.args.task_filter, comm_filter=self.args.filter,
-        )
+        # lockdep turns itself off (debug_locks_off()) when it reports a problem, then held_locks is no longer updated
+        debug_locks = Ksym.get_addr("debug_locks")
+        if debug_locks is not None:
+            if read_int32_from_memory(debug_locks, safe=True) == 0:
+                self.warn_add_out("lockdep is turned off (debug_locks=0), so the records may be stale")
+        entries = KernelTask.filter_task_entries(entries, task_filter=self.args.task_filter, comm_filter=self.args.filter)
+        if self.args.pid is not None:
+            selected = []
+            for task, pid, comm in entries:
+                # a thread is selected by the pid of its process too
+                if pid != self.args.pid:
+                    if not self.ktask.lwp_available():
+                        continue
+                    leader = read_int_from_memory(task + self.ktask.offset_group_leader, safe=True)
+                    leader_pid, _ = self.tasks.get(leader, (None, None))
+                    if leader_pid != self.args.pid:
+                        continue
+                selected.append((task, pid, comm))
+            entries = selected
         if not entries:
             self.err_add_out("No task matched")
         total = 0
@@ -242408,6 +242524,9 @@ class KernelRcu(KernelLayoutReader):
                 return None
             seen.add(node)
             prev = node
+            # a Thumb function (CONFIG_THUMB2_KERNEL=y) has bit 0, which kallsyms drops like `nm`
+            if is_arm32():
+                func &= ~1
             entry = {"rcu_head": node, "func": func, "state": states[index], "object": None}
             if func < self.KFREE_OFFSET_MAX:
                 entry["object"] = node - func
@@ -242448,7 +242567,7 @@ class KernelRcu(KernelLayoutReader):
         for cpu, list_head in self.percpu.possible_addrs_of(static):
             entries = self.read_callback_list(list_head, width, states)
             if entries is None:
-                failed.append(cpu)
+                failed.append((cpu, list_head))
                 continue
             lists.append((cpu, list_head, entries))
         # a false one breaks on cpu0, where only the first words are checked, or on all the other cpus.
@@ -242457,9 +242576,18 @@ class KernelRcu(KernelLayoutReader):
             return None
         if len(failed) >= 2 and len(lists) == 1:
             return None
-        for cpu in failed:
-            self.incomplete.append("the callback list of cpu{:d} at {:#x} is broken".format(cpu, address))
+        for cpu, list_head in failed:
+            self.incomplete.append("the callback list of cpu{:d} at {:#x} is broken".format(cpu, list_head))
         return lists
+
+    @staticmethod
+    def get_function_pointers(name):
+        """Return the values of a pointer to the function `name`."""
+        addresses = Ksym.get_addrs(name)
+        # a Thumb function (CONFIG_THUMB2_KERNEL=y) has bit 0, which kallsyms drops like `nm`
+        if is_arm32():
+            addresses = addresses + [address | 1 for address in addresses]
+        return addresses
 
     def find_callback_lists(self, start, words):
         """Add the queues of rcu_segcblist (rcu_data, srcu_data and rcu_tasks_percpu) found in `words`, and those of
@@ -242467,7 +242595,7 @@ class KernelRcu(KernelLayoutReader):
         ptrsize = current_arch.ptrsize
         anchors = {}
         for name, kind in self.ANCHORS.items():
-            for address in Ksym.get_addrs(name):
+            for address in self.get_function_pointers(name):
                 anchors[address] = kind
         indexes = self.find_list_heads(start, words, 4)
         found = [(i, 4) for i in indexes]
@@ -242476,17 +242604,23 @@ class KernelRcu(KernelLayoutReader):
             covered = set()
             for i in indexes:
                 covered.update(range(i, i + 5))
-            for i in self.find_list_heads(start, words, 2):
-                if i not in covered:
-                    found.append((i, 2))
+            # rcu_preempt_ctrlblk of TINY_PREEMPT_RCU (v3.0~v3.10) has nexttail just after rcu_ctrlblk. The wider one is
+            # not searched in the others, where a run of the same pointer in .data looks like a list of one callback.
+            widths = [2]
+            if self.kversion < "3.11":
+                widths.append(3)
+            for width in widths:
+                for i in self.find_list_heads(start, words, width):
+                    if i not in covered:
+                        found.append((i, width))
             found.sort()
 
         tree_rcu = False
         tiny = []
         for n, (i, width) in enumerate(found):
             address = start + i * ptrsize
-            if width == 2:
-                tiny.append(address)
+            if width < 4:
+                tiny.append((address, width))
                 continue
             # the first anchor before the next list tells the owner, since every owner has it behind the list
             if n + 1 < len(found):
@@ -242512,10 +242646,15 @@ class KernelRcu(KernelLayoutReader):
 
         # Tiny RCU and Tree RCU are exclusive
         if not tree_rcu:
-            for address in tiny:
-                entries = self.read_callback_list(address, 2, ["done", "wait"])
+            listed = set()
+            # the wider one first, since rcu_preempt_ctrlblk without the next segment is also rcu_ctrlblk
+            for address, width in sorted(tiny, reverse=True):
+                if address in listed:
+                    continue
+                entries = self.read_callback_list(address, width, ["done", "wait", "next"][:width])
                 if entries is None:
                     continue
+                listed.add(address)
                 name = self.get_list_name(address, "rcu_ctrlblk")
                 self.meta.append(("info", "{:s}: {:#x}".format(name, address)))
                 self.queues.append({"kind": "tiny", "name": name, "cpu": 0, "address": address, "entries": entries})
@@ -242560,7 +242699,7 @@ class KernelRcu(KernelLayoutReader):
         if type_name == "rcu_data":
             calls = {}
             for func in ["call_rcu_sched", "call_rcu_bh", "call_rcu"]:
-                for addr in Ksym.get_addrs(func):
+                for addr in self.get_function_pointers(func):
                     calls[addr] = func
             # node[] is large with a large NR_CPUS
             for offset in range(0, 0x10_0000, 0x1000):
@@ -242586,12 +242725,22 @@ class KernelRcu(KernelLayoutReader):
                 return None
             windows.append((cpu, words))
         count = min(len(words) for _cpu, words in windows)
+        # `int cpu` is in the upper half of the word after `unsigned int softirq_snap` (rcu_data of v4.9), or of the word
+        # followed by the padding on big-endian (srcu_data), so both halves are tried on 64-bit
+        if is_32bit():
+            shifts = [0]
+        else:
+            shifts = [0, 32]
+        # with one cpu, the owner is checked with mynode, which is 2 or 3 words before the list in rcu_data, and the
+        # per-cpu pointer to the list, which wraps around when the per-cpu offset is above the list (e.g. arm64)
+        static = (lists[0][1] - self.percpu.get_offset(0)) & ((1 << (ptrsize * 8)) - 1)
+        before = self.read_words(lists[0][1] - ptrsize * 3, ptrsize * 3) or []
         for k in range(5, count - 1):
             if is_32bit():
                 candidates = [k + 1, k + 2]
             else:
                 candidates = [k + 1]
-            for index in candidates:
+            for index, shift in itertools.product(candidates, shifts):
                 if index >= count:
                     continue
                 owner = windows[0][1][index]
@@ -242602,14 +242751,34 @@ class KernelRcu(KernelLayoutReader):
                 # a callback in the text is not the owner
                 if self.text.contains(owner):
                     continue
+                # nor a pointer into the variable itself (e.g. an empty list_head)
+                if lists[0][1] <= owner < lists[0][1] + size:
+                    continue
                 # each cpu has its own number and the same owner, which tells it with more than one cpu
                 for cpu, words in windows:
-                    if words[k] & 0xffff_ffff != cpu:
+                    if (words[k] >> shift) & 0xffff_ffff != cpu:
                         break
                     if words[index] != owner:
                         break
                 else:
-                    return owner
+                    if len(windows) > 1:
+                        return owner
+                    # one cpu tells nothing (e.g. srcu_barrier_head.func of 0 and mynode of srcu_data), so the owner
+                    # must be the root node that mynode points to with one cpu (node[] is at the top of rcu_state and
+                    # srcu_struct before v6.2), or point back to the per-cpu variable. mynode of srcu_data is followed by
+                    # grpmask and `int cpu`.
+                    if owner in before:
+                        return owner
+                    if windows[0][1][index - 3] == owner:
+                        return owner
+                    words = self.read_words(owner, 0x1000) or []
+                    # rtpp->rtpcpu points to the list itself, which is the top of rcu_tasks_percpu
+                    if static in words:
+                        return owner
+                    # ssp->sda (v6.2~) is the 2nd word, which points to the top of srcu_data a little before the list.
+                    # The other per-cpu pointers are not checked, since one cpu packs the dynamic ones densely.
+                    if len(words) > 1 and 0 <= static - words[1] < 0x400:
+                        return owner
         return None
 
     def find_nocb_lists(self, address, begin, end, name):
@@ -242681,7 +242850,7 @@ class KernelRcu(KernelLayoutReader):
         };
         """
         ptrsize = current_arch.ptrsize
-        monitors = set(Ksym.get_addrs("kfree_rcu_monitor"))
+        monitors = set(self.get_function_pointers("kfree_rcu_monitor"))
         if not monitors:
             return
         monitor = None
@@ -242854,7 +243023,7 @@ class KernelRcu(KernelLayoutReader):
         };
         """
         ptrsize = current_arch.ptrsize
-        drives = set(Ksym.get_addrs("srcu_drive_gp"))
+        drives = set(self.get_function_pointers("srcu_drive_gp"))
         if not drives:
             return
         for i, word in enumerate(words):
@@ -242863,7 +243032,8 @@ class KernelRcu(KernelLayoutReader):
             if i < 5:
                 continue
             address = start + (i - 5) * ptrsize
-            entries = self.read_callback_list(address, 1, ["wait"])
+            # srcu_drive_gp() moves the list to the stack (lh) before it starts a GP, so the list has no GP yet
+            entries = self.read_callback_list(address, 1, ["next"])
             if entries is None:
                 continue
             name = self.get_list_name(address, "srcu_struct")
@@ -242892,7 +243062,7 @@ class KernelRcu(KernelLayoutReader):
         # Tree SRCU and Tiny SRCU replaced it in v4.12
         if self.kversion >= "4.12":
             return
-        processes = set(Ksym.get_addrs("process_srcu"))
+        processes = set(self.get_function_pointers("process_srcu"))
         if not processes:
             return
         # the per-cpu unit is already .data/.bss with CONFIG_SMP=n
@@ -242935,7 +243105,8 @@ class KernelRcu(KernelLayoutReader):
             self.meta.append(("info", "{:s}: cbs_head {:#x}, cbs_tail {:#x}".format(call_func, cbs_head, cbs_tail)))
             head = read_int_from_memory(cbs_head)
             tail = read_int_from_memory(cbs_tail)
-            entries = self.walk_callbacks(cbs_head, head, [tail], ["wait"])
+            # rcu_tasks_kthread() moves the list to the stack (list) before it starts a GP, so the list has no GP yet
+            entries = self.walk_callbacks(cbs_head, head, [tail], ["next"])
             if entries is None:
                 self.incomplete.append("the callback list of {:s} is broken".format(call_func))
                 continue
@@ -243215,6 +243386,10 @@ class KernelRcuCommand(GenericCommand, BufferingOutput):
             self.dump_queue(queue)
             total += len(queue["entries"])
         self.quiet_info_add_out("{:d} entries in {:d} queues".format(total, len(krcu.queues)))
+        # a queue that is not found (e.g. `krc: Not found`) is not in the count
+        for level, line in krcu.meta:
+            if level != "info":
+                self.warn_add_out(line)
         for reason in krcu.incomplete:
             self.warn_add_out("Incomplete: {:s}".format(reason))
         self.print_output(check_terminal_size=True)
@@ -243670,17 +243845,30 @@ class StackFrameCommand(GenericCommand):
             err("Failed to get frame information")
             return
 
+        # an inlined frame has the stack frame of the function that it is inlined in
+        while frame.type() == gdb.INLINE_FRAME:
+            if not frame.older():
+                break
+            frame = frame.older()
+
         if not frame.older():
             reason_str = gdb.frame_stop_reason_string(frame.unwind_stop_reason())
             warn("Cannot determine frame boundary, reason: {:s}".format(reason_str))
             return
 
         saved_ip = frame.older().pc()
+        # gdb gives 0 (or -1) as the pc of the older frame that it cannot unwind (e.g. the top of a kernel stack)
+        if saved_ip in [0, 0xffff_ffff, 0xffff_ffff_ffff_ffff]:
+            saved_ip = None
         stack_hi = int(frame.older().read_register("sp"))
         stack_lo = int(frame.read_register("sp"))
         if is_sparc64():
             stack_hi += 0x7ff
             stack_lo += 0x7ff
+        elif is_x86_16():
+            # sp is the offset in the stack segment
+            stack_hi = current_arch.real2phys("$ss", stack_hi & 0xffff)
+            stack_lo = current_arch.real2phys("$ss", stack_lo & 0xffff)
         results = []
 
         if current_arch.stack_grow_down:
@@ -243689,10 +243877,34 @@ class StackFrameCommand(GenericCommand):
         else:
             addr_lo = stack_hi + current_arch.ptrsize
             addr_hi = stack_lo + current_arch.ptrsize
+        if addr_lo >= addr_hi:
+            warn("The frame has no stack area (sp: {:#x}, sp of the older frame: {:#x})".format(stack_lo, stack_hi))
+            return
+        # e.g., a signal handler on sigaltstack
+        if ProcessMap.lookup(addr_lo).section != ProcessMap.lookup(addr_hi - ptrsize).section:
+            warn("The older frame is on another stack (sp: {:#x}, sp of the older frame: {:#x})".format(stack_lo, stack_hi))
+            return
+
+        # the return address is saved in the frame of the caller: the LR save word after the back chain (and CR) on PPC,
+        # the register save area (r14 at +0x70) on s390x, and the frame marker (Current RP at -20) on HPPA
+        if is_ppc32():
+            addr_hi += 8
+        elif is_ppc64():
+            addr_hi += 24
+        elif is_s390x():
+            addr_hi += 160
+        elif is_hppa32():
+            addr_lo -= 24
 
         for offset, address in enumerate(range(addr_lo, addr_hi, ptrsize)):
-            pprint_str = DereferenceCommand.pprint_dereferenced(addr_lo, offset)
-            if AddressUtil.dereference(address) == saved_ip:
+            try:
+                pprint_str = DereferenceCommand.pprint_dereferenced(addr_lo, offset)
+            except gdb.MemoryError:
+                msg = "Cannot access memory at address {:#x}".format(address)
+                results.append("{} {}".format(Color.colorify("[!]", "bold red"), msg))
+                break
+            value = AddressUtil.dereference(address)
+            if value is not None and DereferenceCommand.normalize_retaddr(int(value)) == saved_ip:
                 pprint_str += " ($savedip)"
             results.append(pprint_str)
 
@@ -243858,7 +244070,8 @@ class StackRecoverCommand(GenericCommand, BufferingOutput):
             return stripped
         return addr
 
-    def get_callsites(self, ret_addr):
+    @staticmethod
+    def get_callsites(ret_addr):
         """Return [(call_address, expected_end_address), ...]."""
         if is_sparc():
             # %o7 (and the spilled %i7) holds the address of the call itself
@@ -243868,9 +244081,9 @@ class StackRecoverCommand(GenericCommand, BufferingOutput):
                 return [(ret_addr - 4, ret_addr), (ret_addr - 2, ret_addr)]
             return [(ret_addr - 4, ret_addr)]
         if is_x86():
-            return [(ret_addr - n, ret_addr) for n in self.X86_CALL_LENGTHS]
+            return [(ret_addr - n, ret_addr) for n in StackRecoverCommand.X86_CALL_LENGTHS]
         if is_s390x():
-            return [(ret_addr - n, ret_addr) for n in self.S390X_CALL_LENGTHS]
+            return [(ret_addr - n, ret_addr) for n in StackRecoverCommand.S390X_CALL_LENGTHS]
         if is_riscv():
             return [(ret_addr - 4, ret_addr), (ret_addr - 2, ret_addr)]
         length = current_arch.instruction_length
@@ -243901,7 +244114,8 @@ class StackRecoverCommand(GenericCommand, BufferingOutput):
         self.call_cache[ret_addr] = call_insn
         return call_insn
 
-    def get_direct_target(self, insn):
+    @staticmethod
+    def get_direct_target(insn):
         if not insn.operands:
             return None
         last = re.sub(r"<.*?>", "", insn.operands[-1]).strip()
