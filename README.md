@@ -352,7 +352,7 @@ For the usage and options of each command, see [docs/COMMANDS.md](docs/COMMANDS.
     - ![](images/kuffd.png)
 - `kepitem`: walks the epitems of epoll instances, and shows the counters of the watched eventfd and timerfd.
     - ![](images/kepitem.png)
-- `krefs`: searches the kernel pointers that reference the specified address.
+- `krefs`: searches for kernel pointers that reference the specified address.
     - ![](images/krefs.png)
 - `kkeyring`: displays the keyrings referenced by tasks, or inspects an arbitrary struct key.
     - ![](images/kkeyring.png)

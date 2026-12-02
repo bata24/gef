@@ -13495,7 +13495,7 @@ Simplified kvfree_rcu() batches:
 
 ## `krefs`
 
-Search the kernel pointers that reference the specified address.
+Search for kernel pointers that reference the specified address.
 
 
 ### Syntax
@@ -13514,7 +13514,7 @@ options:
   -o, --object OBJECT   scan the slab object that contains this address. (e.g., a task_struct)
   -r, --range RANGE     scan this address range. (START-END or START+SIZE)
   -M, --kernel-writable, --physmap
-                        scan every writable kernel mapping. (--physmap is a legacy alias; very slow)
+                        scan every writable kernel mapping, not .rodata. (--physmap is a legacy alias; very slow)
   -t, --tolerance TOLERANCE
                         also report the pointers into [ADDRESS, ADDRESS+TOLERANCE].
   -l, --limit LIMIT     stop after this many hits. 0 means unlimited. (default: 256)
@@ -13527,7 +13527,7 @@ options:
 
 ```gdb
 krefs 0xffff888012345600                        # scan the static data of the kernel image
-krefs -p 0xffff888012345600                     # scan the per-cpu areas too
+krefs -d -p 0xffff888012345600                  # scan the per-cpu areas too
 krefs -c filp 0xffff888012345600                # scan the slab pages of the filp cache
 krefs -o 0xffff888045670000 0xffff888012345600  # scan one slab object (e.g. a task_struct)
 krefs -r 0xffff888012340000+0x1000 0xffff888012345600
@@ -13545,7 +13545,7 @@ krefs -t 0x100 0xffff888012345600               # also catch the interior pointe
 - `-c` scans the slab pages reachable from the per-cpu and per-node lists and the sheaves.
   SLUB links no full slab without CONFIG_SLUB_DEBUG, and SLOB has no slab page owned by a cache.
 - Overlapping virtual ranges are scanned once. Physical aliases are reported at each virtual address.
-- The slab cache of a hit is resolved on x86 and ARM only.
+- The slab cache of a hit and `-o` are not resolved on SLOB.
 - Use `kobj ADDRESS` to identify the referenced object.
 ```
 
