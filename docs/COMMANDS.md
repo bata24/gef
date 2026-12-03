@@ -1969,6 +1969,8 @@ hijack-fd 2 localhost:8000  # determined as the socket by the presence of `:`.
 `socketcall` is not supported; on i386, s390x and m68k with Linux < 4.3, SPARC32 with Linux < 4.4,
 or old qemu-user, the socket redirection fails with ENOSYS.
 IPv6 socket destinations accept `::1:PORT` and `[::1]:PORT`.
+The host name is resolved by gdb, not by the debuggee (e.g., in a container or on a remote target).
+If the connection fails, the next address of the name is tried (IPv4 first).
 ```
 
 ## `kill-threads`
@@ -2603,10 +2605,11 @@ Display opened file descriptors.
 ### Syntax
 
 ```text
-usage: fds [-h]
+usage: fds [-h] [-v]
 
 options:
-  -h, --help  show this help message and exit
+  -h, --help     show this help message and exit
+  -v, --verbose  also display the position and the flags from /proc/PID/fdinfo/FD.
 ```
 
 ## `proc-dump`
@@ -3056,7 +3059,7 @@ options:
 
 ## `vvar`
 
-Dump the vvar area (x64/x86 only).
+Dump the vvar area.
 
 ### Syntax
 
@@ -3102,7 +3105,7 @@ cpp-vtable '(Base2 *)&object' -c 8
 Uses the Itanium C++ ABI with pointer-sized virtual function entries (Linux GCC/Clang).
 No debug information is required; RTTI is decoded from target memory.
 Stripped functions are shown by address; class names are recovered from RTTI.
-Relative vtables and function descriptors are unsupported.
+Relative vtables are unsupported. The entries of PPC64 ELFv1 are shown as function descriptors.
 RTTI supplies inheritance and secondary tables, including virtual base offsets.
 Without RTTI, only the specified subobject's table is displayed.
 Function enumeration stops at non-code entries or --count; the ABI stores no table length.

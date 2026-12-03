@@ -8802,6 +8802,20 @@ class RISCV(Architecture):
     def encode_cookie_legacy(self, value, cookie):
         return value
 
+    def read104(self, addr):
+        # Rewriting ra, sp or fp changes the frame, so gdb deletes a watchpoint on a local variable. gp and tp are kept.
+        codes = []
+        regs = {}
+        for i, n in enumerate([5, 6, 7, 9] + list(range(10, 32))): # t0-t2, s1, a0-a7, s2-s11 and t3-t6
+            codes.append(struct.pack("<I", 0x2003 | n << 15 | n << 7)) # lw xN, 0(xN)
+            regs[self.all_registers[n]] = addr + i * 4
+        # gdb also deletes the watchpoint if a stepi leaves the function, so resume only once
+        ret = ExecAsm(codes, regs=regs, step=len(codes), use_bp=True).exec_code(check_complete=True)
+        if ret is None:
+            raise gdb.error("Could not complete the vvar read")
+        values = [ret["reg"][reg] for reg in regs]
+        return b"".join([p32(v) for v in values])
+
 
 class RISCV64(RISCV):
     """GEF representation of RISCV-64 architecture."""
@@ -8816,6 +8830,20 @@ class RISCV64(RISCV):
     ]
 
     bit_length = 64
+
+    def read208(self, addr):
+        # Rewriting ra, sp or fp changes the frame, so gdb deletes a watchpoint on a local variable. gp and tp are kept.
+        codes = []
+        regs = {}
+        for i, n in enumerate([5, 6, 7, 9] + list(range(10, 32))): # t0-t2, s1, a0-a7, s2-s11 and t3-t6
+            codes.append(struct.pack("<I", 0x3003 | n << 15 | n << 7)) # ld xN, 0(xN)
+            regs[self.all_registers[n]] = addr + i * 8
+        # gdb also deletes the watchpoint if a stepi leaves the function, so resume only once
+        ret = ExecAsm(codes, regs=regs, step=len(codes), use_bp=True).exec_code(check_complete=True)
+        if ret is None:
+            raise gdb.error("Could not complete the vvar read")
+        values = [ret["reg"][reg] for reg in regs]
+        return b"".join([p64(v) for v in values])
 
 
 class ARM(Architecture):
@@ -9262,6 +9290,24 @@ class ARM(Architecture):
     def encode_cookie_legacy(self, value, cookie):
         return value ^ cookie
 
+    def read28(self, addr):
+        # Rewriting r7 (fp of Thumb), r11 (fp), sp or lr changes the frame, so gdb deletes a watchpoint on a local variable.
+        # Thumb of ARMv6 and older (without Thumb-2) loads only to r0-r7.
+        codes = []
+        regs = {}
+        for n in range(7):
+            if self.is_thumb():
+                codes.append(struct.pack("<H", 0x6800 | n << 3 | n)) # ldr rN, [rN]
+            else:
+                codes.append(struct.pack("<I", 0xe590_0000 | n << 16 | n << 12)) # ldr rN, [rN]
+            regs["$r{:d}".format(n)] = addr + n * 4
+        # gdb also deletes the watchpoint if a stepi leaves the function, so resume only once
+        ret = ExecAsm(codes, regs=regs, step=len(codes), use_bp=True).exec_code(check_complete=True)
+        if ret is None:
+            raise gdb.error("Could not complete the vvar read")
+        values = [ret["reg"][reg] for reg in regs]
+        return b"".join([p32(v) for v in values])
+
 
 class AARCH64(ARM):
     """GEF representation of ARM-64 architecture."""
@@ -9412,6 +9458,20 @@ class AARCH64(ARM):
         if ret is None:
             return None
         return ret["reg"]["$x0"]
+
+    def read232(self, addr):
+        # Rewriting x29 (fp), x30 (lr) or sp changes the frame, so gdb deletes a watchpoint on a local variable.
+        codes = []
+        regs = {}
+        for n in range(29):
+            codes.append(struct.pack("<I", 0xf940_0000 | n << 5 | n)) # ldr xN, [xN]
+            regs["$x{:d}".format(n)] = addr + n * 8
+        # gdb also deletes the watchpoint if a stepi leaves the function, so resume only once
+        ret = ExecAsm(codes, regs=regs, step=len(codes), use_bp=True).exec_code(check_complete=True)
+        if ret is None:
+            raise gdb.error("Could not complete the vvar read")
+        values = [ret["reg"][reg] for reg in regs]
+        return b"".join([p64(v) for v in values])
 
 
 class X86(Architecture):
@@ -10377,6 +10437,21 @@ class PPC(Architecture):
     def encode_cookie_legacy(self, value, cookie):
         return value ^ cookie
 
+    def read108(self, addr):
+        # r0 is 0 as a base. Rewriting r1 (sp) or r31 (fp) changes the frame, so gdb deletes a watchpoint on a local variable.
+        # r2 and r13 (TOC, TLS or small data) are kept.
+        codes = []
+        regs = {}
+        for i, n in enumerate(list(range(3, 13)) + list(range(14, 31))):
+            codes.append(struct.pack("<I", 0x8000_0000 | n << 21 | n << 16)) # lwz rN, 0(rN)
+            regs["$r{:d}".format(n)] = addr + i * 4
+        # gdb also deletes the watchpoint if a stepi leaves the function, so resume only once
+        ret = ExecAsm(codes, regs=regs, step=len(codes), use_bp=True).exec_code(check_complete=True)
+        if ret is None:
+            raise gdb.error("Could not complete the vvar read")
+        values = [ret["reg"][reg] for reg in regs]
+        return b"".join([p32(v) for v in values])
+
 
 class PPC64(PPC):
     """GEF representation of PowerPC-64 architecture."""
@@ -10452,6 +10527,21 @@ class PPC64(PPC):
 
     def get_canary_offset(self):
         return -0x10
+
+    def read216(self, addr):
+        # r0 is 0 as a base. Rewriting r1 (sp) or r31 (fp) changes the frame, so gdb deletes a watchpoint on a local variable.
+        # r2 and r13 (TOC and TLS) are kept.
+        codes = []
+        regs = {}
+        for i, n in enumerate(list(range(3, 13)) + list(range(14, 31))):
+            codes.append(struct.pack("<I", 0xe800_0000 | n << 21 | n << 16)) # ld rN, 0(rN)
+            regs["$r{:d}".format(n)] = addr + i * 8
+        # gdb also deletes the watchpoint if a stepi leaves the function, so resume only once
+        ret = ExecAsm(codes, regs=regs, step=len(codes), use_bp=True).exec_code(check_complete=True)
+        if ret is None:
+            raise gdb.error("Could not complete the vvar read")
+        values = [ret["reg"][reg] for reg in regs]
+        return b"".join([p64(v) for v in values])
 
 
 class SPARC(Architecture):
@@ -10707,6 +10797,21 @@ class SPARC(Architecture):
     def encode_cookie_legacy(self, value, cookie):
         return value ^ cookie
 
+    def read44(self, addr):
+        # Rewriting sp, fp or the return addresses (o7 and i7) changes the frame, so gdb deletes a watchpoint on a local
+        # variable. The locals and the ins are in the register window, and g6 and g7 are reserved for the system.
+        codes = []
+        regs = {}
+        for i, n in enumerate([1, 2, 3, 4, 5, 8, 9, 10, 11, 12, 13]): # g1-g5 and o0-o5
+            codes.append(struct.pack("<I", 0xc000_2000 | n << 25 | n << 14)) # ld [rN], rN
+            regs[self.all_registers[n]] = addr + i * 4
+        # gdb also deletes the watchpoint if a stepi leaves the function, so resume only once
+        ret = ExecAsm(codes, regs=regs, step=len(codes), use_bp=True).exec_code(check_complete=True)
+        if ret is None:
+            raise gdb.error("Could not complete the vvar read")
+        values = [ret["reg"][reg] for reg in regs]
+        return b"".join([p32(v) for v in values])
+
 
 class SPARC32PLUS(SPARC):
     """GEF representation of SPARC-32+ architecture."""
@@ -10804,6 +10909,21 @@ class SPARC64(SPARC):
             val = read_int_from_memory(base_addr + offset)
             key = "[{:s} + {:#x}]".format(regname, offset)
             return key, val
+
+    def read88(self, addr):
+        # Rewriting sp, fp or the return addresses (o7 and i7) changes the frame, so gdb deletes a watchpoint on a local
+        # variable. The locals and the ins are in the register window, and g6 and g7 are reserved for the system.
+        codes = []
+        regs = {}
+        for i, n in enumerate([1, 2, 3, 4, 5, 8, 9, 10, 11, 12, 13]): # g1-g5 and o0-o5
+            codes.append(struct.pack("<I", 0xc058_2000 | n << 25 | n << 14)) # ldx [rN], rN
+            regs[self.all_registers[n]] = addr + i * 8
+        # gdb also deletes the watchpoint if a stepi leaves the function, so resume only once
+        ret = ExecAsm(codes, regs=regs, step=len(codes), use_bp=True).exec_code(check_complete=True)
+        if ret is None:
+            raise gdb.error("Could not complete the vvar read")
+        values = [ret["reg"][reg] for reg in regs]
+        return b"".join([p64(v) for v in values])
 
 
 class MIPS(Architecture):
@@ -11067,6 +11187,21 @@ class MIPS(Architecture):
     def encode_cookie_legacy(self, value, cookie):
         return value
 
+    def read96(self, addr):
+        # Rewriting sp, fp or ra changes the frame, so gdb deletes a watchpoint on a local variable.
+        # at is for the assembler, k0 and k1 are for the kernel, and gp is kept. n32 also uses it with lw.
+        codes = []
+        regs = {}
+        for i, n in enumerate(range(2, 26)): # v0-v1, a0-a3, t0-t9 and s0-s7 (a4-a7 instead of t0-t3 for n32/n64)
+            codes.append(struct.pack("<I", 0x8c00_0000 | n << 21 | n << 16)) # lw $N, 0($N)
+            regs[self.all_registers[n]] = addr + i * 4
+        # gdb also deletes the watchpoint if a stepi leaves the function, so resume only once
+        ret = ExecAsm(codes, regs=regs, step=len(codes), use_bp=True).exec_code(check_complete=True)
+        if ret is None:
+            raise gdb.error("Could not complete the vvar read")
+        values = [ret["reg"][reg] for reg in regs]
+        return b"".join([p32(v) for v in values])
+
 
 class MIPS64(MIPS):
     """GEF representation of MIPS-64 architecture."""
@@ -11124,6 +11259,21 @@ class MIPS64(MIPS):
             val = read_int_from_memory(loc)
             key = "[sp + {:#x}]".format(i * sz)
             return key, val
+
+    def read192(self, addr):
+        # Rewriting sp, fp or ra changes the frame, so gdb deletes a watchpoint on a local variable.
+        # at is for the assembler, k0 and k1 are for the kernel, and gp is kept.
+        codes = []
+        regs = {}
+        for i, n in enumerate(range(2, 26)): # v0-v1, a0-a7, t0-t3, s0-s7, t8 and t9
+            codes.append(struct.pack("<I", 0xdc00_0000 | n << 21 | n << 16)) # ld $N, 0($N)
+            regs[self.all_registers[n]] = addr + i * 8
+        # gdb also deletes the watchpoint if a stepi leaves the function, so resume only once
+        ret = ExecAsm(codes, regs=regs, step=len(codes), use_bp=True).exec_code(check_complete=True)
+        if ret is None:
+            raise gdb.error("Could not complete the vvar read")
+        values = [ret["reg"][reg] for reg in regs]
+        return b"".join([p64(v) for v in values])
 
 
 class MIPSN32(MIPS64):
@@ -11537,6 +11687,21 @@ class S390X(Architecture):
 
     def encode_cookie_legacy(self, value, cookie):
         return value ^ cookie
+
+    def read96(self, addr):
+        # r0 is 0 as a base. Rewriting r11 (fp), r14 (return address) or r15 (sp) changes the frame,
+        # so gdb deletes a watchpoint on a local variable.
+        codes = []
+        regs = {}
+        for i, n in enumerate([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 13]):
+            codes.append(bytes([0x04, 0x00, 0x00, n << 4, n << 4, 0xe3])) # lg %rN, 0(%rN) (reversed like other codes)
+            regs["$r{:d}".format(n)] = addr + i * 8
+        # gdb also deletes the watchpoint if a stepi leaves the function, so resume only once
+        ret = ExecAsm(codes, regs=regs, step=len(codes), use_bp=True).exec_code(check_complete=True)
+        if ret is None:
+            raise gdb.error("Could not complete the vvar read")
+        values = [ret["reg"][reg] for reg in regs]
+        return b"".join([p64(v) for v in values])
 
 
 class SH4(Architecture):
@@ -13471,6 +13636,21 @@ class LOONGARCH64(Architecture):
 
     def encode_cookie_legacy(self, value, cookie):
         return value ^ cookie
+
+    def read208(self, addr):
+        # Rewriting r1 (ra), r3 (sp) or r22 (fp) changes the frame, so gdb deletes a watchpoint on a local variable.
+        # r2 (tp) and r21 (reserved) are kept.
+        codes = []
+        regs = {}
+        for i, n in enumerate(list(range(4, 21)) + list(range(23, 32))): # a0-a7, t0-t8 and s0-s8
+            codes.append(struct.pack("<I", 0x28c0_0000 | n << 5 | n)) # ld.d $rN, $rN, 0
+            regs["$r{:d}".format(n)] = addr + i * 8
+        # gdb also deletes the watchpoint if a stepi leaves the function, so resume only once
+        ret = ExecAsm(codes, regs=regs, step=len(codes), use_bp=True).exec_code(check_complete=True)
+        if ret is None:
+            raise gdb.error("Could not complete the vvar read")
+        values = [ret["reg"][reg] for reg in regs]
+        return b"".join([p64(v) for v in values])
 
 
 class ARC(Architecture):
@@ -16903,6 +17083,9 @@ class Pid:
                     pid = Pid.get_pid_from_thread_ids(tids, "qemu") # strict way, even through a relay
                 else:
                     pid = Pid.get_pid_from_name("qemu") # ambiguous way
+            # qemu-user on another host reports its own PID by the multiprocess extensions
+            if pid is None and remote and is_qemu_user():
+                pid = gdb.selected_inferior().pid or None
             return pid
         elif is_wine():
             return Pid.get_pid_wine()
@@ -16914,6 +17097,23 @@ class Pid:
     def get_tid():
         ptid = gdb.selected_thread().ptid
         return ptid[1] or ptid[2]
+
+    @staticmethod
+    def get_nspid(pid, tid=None):
+        """Return NSpid (Linux 4.1+), from the PID namespace of procfs to that of the process, or []."""
+        if tid is None:
+            path = "/proc/{:d}/status".format(pid)
+        else:
+            path = "/proc/{:d}/task/{:d}/status".format(pid, tid)
+        try:
+            with open(path, errors="backslashreplace") as f:
+                status = f.read()
+        except OSError:
+            return [] # the process is already gone, or it is not ours
+        m = re.search(r"^NSpid:\s+(.+)$", status, re.MULTILINE)
+        if not m:
+            return []
+        return [int(x) for x in m.group(1).split()]
 
 
 class Path:
@@ -23216,7 +23416,7 @@ class VdsoCommand(GenericCommand, BufferingOutput):
 
 @register_command
 class VvarCommand(GenericCommand, BufferingOutput):
-    """Dump the vvar area (x64/x86 only)."""
+    """Dump the vvar area."""
 
     _cmdline_ = "vvar"
     _category_ = "02-d. Process Information - Trivial Information"
@@ -23226,24 +23426,74 @@ class VvarCommand(GenericCommand, BufferingOutput):
     _syntax_ = parser.format_help()
 
     def read(self, addr, size):
+        # Each stop takes long on a slow remote link (e.g., 147 stops of read28 for 4KB), so copy at once if possible
+        if self.copy_in_inferior:
+            entries = [Section(page_start=addr, page_end=addr + size)]
+            copy_codes = IouringDumpCommand.get_copy_codes(entries)
+            if copy_codes:
+                data = IouringDumpCommand.read_by_inferior(entries, copy_codes)
+                if data is not None:
+                    return data
+
         if is_x86_64():
             block_size = 112
             dynamic_read = current_arch.read112
         elif is_x86_32():
             block_size = 24
             dynamic_read = current_arch.read24
+        elif is_arm64():
+            block_size = 232
+            dynamic_read = current_arch.read232
+        elif is_arm32():
+            block_size = 28
+            dynamic_read = current_arch.read28
+        elif is_mips32() or is_mipsn32():
+            block_size = 96
+            dynamic_read = current_arch.read96
+        elif is_mips64():
+            block_size = 192
+            dynamic_read = current_arch.read192
+        elif is_ppc32():
+            block_size = 108
+            dynamic_read = current_arch.read108
+        elif is_ppc64():
+            block_size = 216
+            dynamic_read = current_arch.read216
+        elif is_riscv32():
+            block_size = 104
+            dynamic_read = current_arch.read104
+        elif is_riscv64() or is_loongarch64():
+            block_size = 208
+            dynamic_read = current_arch.read208
+        elif is_s390x():
+            block_size = 96
+            dynamic_read = current_arch.read96
+        elif is_sparc32plus():
+            block_size = 44
+            dynamic_read = current_arch.read44
+        elif is_sparc64():
+            block_size = 88
+            dynamic_read = current_arch.read88
 
         out = b""
         pos = 0
         while pos < size:
+            # the last one ends at the end, since the next page (e.g., of a time namespace) may raise SIGBUS
+            if size - pos < block_size:
+                out += dynamic_read(addr + size - block_size)[pos - size:]
+                break
             out += dynamic_read(addr + pos)
             pos += block_size
-        return out[:size]
+        return out
 
     @Decorator.parse_args
     @Decorator.only_if_gdb_running
-    @Decorator.exclude_specific_gdb_mode(mode=("qemu-system", "kgdb", "vmware", "rr"))
-    @Decorator.only_if_specific_arch(arch=("x86_32", "x86_64"))
+    # the maps of a core file have no [vvar], and the code cannot be executed
+    @Decorator.exclude_specific_gdb_mode(mode=("core", "qemu-system", "kgdb", "vmware", "rr"))
+    @Decorator.only_if_specific_arch(arch=(
+        "x86_32", "x86_64", "ARM32", "ARM64", "MIPS32", "MIPS64", "MIPSN32", "PPC32", "PPC64",
+        "RISCV32", "RISCV64", "LOONGARCH64", "S390X", "SPARC32PLUS", "SPARC64",
+    ))
     def do_invoke(self, args):
         # get map entry
         maps = ProcessMap.get_process_maps()
@@ -23261,6 +23511,7 @@ class VvarCommand(GenericCommand, BufferingOutput):
         # dump
         # The data is at +0x80 until Linux 6.12 (arch/x86/include/asm/vvar.h) and at +0x0 since 6.13.
         # Before 6.13, +0x20-0x7f is unused (jiffies and vgetcpu_mode used +0x0-0x13 until 3.18).
+        # The other architectures have the data at +0x0 (lib/vdso/datastore.c since 6.15).
         # A breakpoint in the code injected at pc interrupts the read, but enabling it again resets `enable count`.
         pc = current_arch.pc
         # gdb deletes a watchpoint on a local variable at its internal breakpoint on the return address of the frame.
@@ -23268,14 +23519,33 @@ class VvarCommand(GenericCommand, BufferingOutput):
         if is_x86_64():
             code_size = 46 # injected by read112, including the infinite loop
         elif is_x86_32():
-            code_size = 14 # injected by read24, including the infinite loop
+            code_size = 15 # injected by the copy of IouringDumpCommand (14 bytes by read24), including the infinite loop
+        elif is_arm64():
+            code_size = 120 # injected by read232, including the infinite loop
+        elif is_arm32():
+            # injected by the copy of IouringDumpCommand (38 bytes for Thumb, 32 bytes by read28), including the infinite loop
+            code_size = 52
+        elif is_mips32() or is_mipsn32() or is_mips64():
+            code_size = 104 # injected by read96 or read192, including the infinite loop and its delay slot
+        elif is_ppc32() or is_ppc64():
+            code_size = 112 # injected by read108 or read216, including the infinite loop
+        elif is_riscv32() or is_riscv64() or is_loongarch64():
+            code_size = 108 # injected by read104 or read208, including the infinite loop
+        elif is_s390x():
+            code_size = 76 # injected by read96, including the infinite loop
+        elif is_sparc32plus() or is_sparc64():
+            code_size = 52 # injected by read44 or read88, including the infinite loop and its delay slot
         res = gdb.execute("maintenance info breakpoints", to_string=True)
-        for addr in re.findall(r"(?m)^-\d+\s+watchpoint scope\s+\S+\s+y\s+(0x[0-9a-f]+)", res):
+        scope_addrs = re.findall(r"(?m)^-\d+\s+watchpoint scope\s+\S+\s+y\s+(0x[0-9a-f]+)", res)
+        for addr in scope_addrs:
             addr = int(addr, 16)
             # gdb deletes it when it resumes there (the frame differs). The end of the code is where the read stops.
             if pc < addr < pc + code_size:
                 err("The code injected at $pc reaches {:#x}, where gdb deletes a watchpoint going out of scope".format(addr))
                 return
+        # mmap of the copy changes the frame pointer (ebp of x86_32, r7 of Thumb), so gdb would delete the watchpoint.
+        # Pin runs the translation of the code injected before at the same pc, but the copy has the addresses in the code.
+        self.copy_in_inferior = not scope_addrs and not is_pin()
         breakpoints = []
         for bp in gdb.breakpoints() or []:
             if not bp.enabled or bp.number <= 0:
@@ -23284,19 +23554,42 @@ class VvarCommand(GenericCommand, BufferingOutput):
             if bp.type == gdb.BP_BREAKPOINT:
                 # the address is unknown for a breakpoint by a symbol until gdb 13, so disable it
                 addrs = GefUtil.get_breakpoint_addresses(bp)
-                if addrs and not any(pc <= addr < pc + 0x40 for addr in addrs): # 0x40 >= 46 bytes injected by read112
+                if addrs and not any(pc <= addr < pc + code_size for addr in addrs):
                     continue
             breakpoints.append(bp)
+
+        # A time namespace maps its own page at the place of the data. It has seq=1 and clock_mode=VDSO_CLOCKMODE_TIMENS
+        # (INT_MAX) to make the vDSO read the real data at another place, and the offsets of the clocks instead of time.
+        timens = struct.pack("{:s}Ii".format(Endian.arrow_str()), 1, 0x7fffffff)
+        page_size = get_pagesize()
         try:
             for bp in breakpoints:
                 bp.enabled = False
-            head = self.read(entry.page_start, 128)
-            if any(head[0x20:]) or head[:8] == b"\x01\x00\x00\x00\xff\xff\xff\x7f":
-                start = entry.page_start # vvar_page (6.13), vdso_u_time_data (6.15~)
+            if is_x86_32() or is_x86_64():
+                head = self.read(entry.page_start, 128)
+                if any(head[0x20:]) or head[:8] == timens:
+                    start = entry.page_start # vvar_page (6.13), vdso_u_time_data (6.15~)
+                    real_start = start + page_size # VDSO_TIMENS_PAGE_OFFSET
+                else:
+                    start = entry.page_start + 128 # DECLARE_VVAR(128, struct vdso_data, _vdso_data)
+                    real_start = start + page_size * 3 # timens_page of vdso-layout.lds.S
             else:
-                start = entry.page_start + 128 # DECLARE_VVAR(128, struct vdso_data, _vdso_data)
-            size = 0x180 # >= sizeof(struct vdso_data)
+                start = entry.page_start
+                # Until 6.14, MIPS maps the user page of the GIC before the data in [vvar] if the GIC is present.
+                # Since 6.15, [vvar] has 3 pages or more (VDSO_NR_PAGES), and [gic] is another mapping.
+                if is_mips32() or is_mipsn32() or is_mips64():
+                    if entry.size == page_size * 2:
+                        start += page_size
+                real_start = start + page_size # VVAR_TIMENS_PAGE_OFFSET, VDSO_TIMENS_PAGE_OFFSET (6.15~)
+            # Until the end of the page, since struct vdso_time_data (6.15~) has hrtimer_res after aux_clock_data[] (6.17~),
+            # e.g., at +0x918 on x86_64. The data fits in 4KB also for the pages of 16KB or 64KB.
+            size = min(page_size, 0x1000) - (start - entry.page_start)
             data = self.read(start, size)
+            # s390x (6.15~) has arch_data (tod_delta) before the clocks
+            if timens in [data[:8], data[8:16]]:
+                real_data = self.read(real_start, size)
+            else:
+                real_data = None
         except gdb.error as e:
             err(e)
             return
@@ -23306,8 +23599,14 @@ class VvarCommand(GenericCommand, BufferingOutput):
                     bp.enabled = True
 
         self.out = []
+        if real_data is not None:
+            self.out.append(titlify("Page of the time namespace (the offsets of the clocks): {:#x}".format(start)))
         hex_data = hexdump(data, base=start, unit=current_arch.ptrsize)
-        self.out.extend(hex_data.splitlines())
+        self.out.extend(HexdumpCommand.merge_lines(hex_data.splitlines()))
+        if real_data is not None:
+            self.out.append(titlify("Real data that the vDSO reads in the time namespace: {:#x}".format(real_start)))
+            hex_data = hexdump(real_data, base=real_start, unit=current_arch.ptrsize)
+            self.out.extend(HexdumpCommand.merge_lines(hex_data.splitlines()))
 
         # print
         self.print_output(check_terminal_size=True)
@@ -23339,11 +23638,15 @@ class CppVtableCommand(GenericCommand, BufferingOutput):
         "Uses the Itanium C++ ABI with pointer-sized virtual function entries (Linux GCC/Clang).",
         "No debug information is required; RTTI is decoded from target memory.",
         "Stripped functions are shown by address; class names are recovered from RTTI.",
-        "Relative vtables and function descriptors are unsupported.",
+        "Relative vtables are unsupported. The entries of PPC64 ELFv1 are shown as function descriptors.",
         "RTTI supplies inheritance and secondary tables, including virtual base offsets.",
         "Without RTTI, only the specified subobject's table is displayed.",
         "Function enumeration stops at non-code entries or --count; the ABI stores no table length.",
     ])
+
+    # gdb may name another symbol at the same address, e.g. the TLS section start in a static MIPS binary.
+    # The SH4 one is like `ZTV7Derived`, since gdb strips its leading underscore.
+    VTABLE_SYMBOL_PREFIXES = ("vtable for ", "_ZTV", "ZTV")
 
     def read_vtable(self, address):
         vptr = read_int_from_memory(address)
@@ -23386,15 +23689,10 @@ class CppVtableCommand(GenericCommand, BufferingOutput):
         if kind is None:
             raise ValueError("Unsupported RTTI at {:#x}".format(address))
 
-        if self.cppfilt:
-            try:
-                result = GefUtil.gef_execute_external([self.cppfilt, "_ZTS" + name.lstrip("*")])
-                # gef_execute_external decodes byte by byte, but c++filt keeps the UTF-8 identifiers
-                result = String.str2bytes(result).decode("utf-8", "backslashreplace").strip()
-                if result.startswith("typeinfo name for "):
-                    name = result[len("typeinfo name for "):]
-            except (OSError, subprocess.CalledProcessError):
-                pass
+        # GCC prefixes `*` to the name of a type with internal linkage, which is compared by address
+        demangled = CppDemangleCommand.demangle(name.lstrip("*"), is_type=True)
+        if demangled:
+            name = demangled
 
         bases = []
         flags = 0
@@ -23491,6 +23789,11 @@ class CppVtableCommand(GenericCommand, BufferingOutput):
             return False
         if is_arm32():
             address &= ~1
+        # PPC64 ELFv1 points to the function descriptor in .opd, whose first word is the entry
+        if self.elfv1:
+            address = read_int_from_memory(address, safe=True)
+            if not address:
+                return False
         if is_hppa32() and address < get_pagesize():
             return False # the gateway page mapped at address 0 has no virtual function
         for zone in ProcessMap.get_info_files():
@@ -23503,9 +23806,7 @@ class CppVtableCommand(GenericCommand, BufferingOutput):
 
     def dump_functions(self, table, count):
         table_symbol = Symbol.lookup_gdb(table["vptr"])
-        # gdb may name another symbol at the same address, e.g. the TLS section start in a static MIPS binary.
-        # The SH4 one is like `ZTV7Derived`, since gdb strips its leading underscore.
-        if table_symbol and not table_symbol[0].startswith(("vtable for ", "_ZTV", "ZTV")):
+        if table_symbol and not table_symbol[0].startswith(self.VTABLE_SYMBOL_PREFIXES):
             table_symbol = None
         for i in range(count):
             slot = table["vptr"] + i * self.ptrsize
@@ -23537,7 +23838,11 @@ class CppVtableCommand(GenericCommand, BufferingOutput):
                         break
             if function and not self.is_function(function):
                 break
-            symbol = Symbol.format(function, missing="NO_SYMBOL", show_address=True)
+            # a pointer to a Thumb function has the bit 0 set
+            if is_arm32():
+                symbol = "{!s} {:s}".format(ProcessMap.lookup(function), Symbol.format(function & ~1, missing="NO_SYMBOL"))
+            else:
+                symbol = Symbol.format(function, missing="NO_SYMBOL", show_address=True)
             self.out.append("{:10s} {:s}".format("[{:d}]".format(i), symbol))
         else:
             self.warn_add_out("Function entry limit reached; use --count to adjust it")
@@ -23559,11 +23864,11 @@ class CppVtableCommand(GenericCommand, BufferingOutput):
         self.code_ranges = None
         if is_core_file():
             self.code_ranges = ProcessMap.get_core_code_ranges()
-        try:
-            self.cppfilt = GefUtil.which(Config.get("gef.cppfilt_command"))
-        except FileNotFoundError:
-            self.cppfilt = None
+        self.elfv1 = False
+        if is_ppc64():
+            self.elfv1 = PPC64.is_elfv1()
 
+        type_name = None
         try:
             table = self.read_vtable(args.address)
             if table["rtti"]:
@@ -23572,7 +23877,16 @@ class CppVtableCommand(GenericCommand, BufferingOutput):
                 rtti = None
             if rtti is None:
                 symbol = Symbol.lookup_gdb(table["vptr"] - self.ptrsize)
-                if not (symbol and symbol[0].startswith(("vtable for ", "_ZTV"))) and not any(
+                if symbol and symbol[0].startswith(self.VTABLE_SYMBOL_PREFIXES):
+                    # the symbol of the table tells the type of the complete object without RTTI
+                    type_name = symbol[0]
+                    if type_name.startswith("ZTV"):
+                        type_name = "_" + type_name
+                    if type_name.startswith("_ZTV"):
+                        type_name = CppDemangleCommand.demangle(type_name) or type_name
+                    if type_name.startswith("vtable for "):
+                        type_name = type_name[len("vtable for "):]
+                elif not any(
                     self.is_function(read_int_from_memory(table["vptr"] + i * self.ptrsize, safe=True))
                     for i in range(3)
                 ):
@@ -23590,6 +23904,8 @@ class CppVtableCommand(GenericCommand, BufferingOutput):
             self.out.append("Inheritance:")
             self.dump_inheritance(table["rtti"], table["top"], table, tables, set())
         else:
+            if type_name:
+                self.out.append("{:10s} {:s} (from the symbol of the vtable)".format("Type:", type_name))
             self.warn_add_out("RTTI is unavailable; inheritance and secondary tables cannot be resolved")
 
         for address, entry in tables.items():
@@ -23670,9 +23986,12 @@ class IouringDumpCommand(GenericCommand, BufferingOutput):
 
         # ptrace cannot read VM_PFNMAP, so copy them in the inferior.
         # Never do it for an unreadable mapping; the inferior would receive SIGSEGV.
-        if pending and self.get_copy_codes(pending) and not is_core_file():
+        if not pending or is_core_file():
+            return result
+        copy_codes = self.get_copy_codes(pending)
+        if copy_codes:
             try:
-                data = self.read_by_inferior(pending)
+                data = self.read_by_inferior(pending, copy_codes)
             except gdb.error:
                 data = None # e.g., the code cannot be written at an unreadable pc
             if data is not None:
@@ -23682,7 +24001,8 @@ class IouringDumpCommand(GenericCommand, BufferingOutput):
                     pos += entry.size
         return result
 
-    def get_copy_codes(self, entries):
+    @staticmethod
+    def get_copy_codes(entries):
         """Return the code which copies the entries to the address in the returned register, one after another."""
 
         def arm64_mov_imm(rd, value):
@@ -23758,7 +24078,8 @@ class IouringDumpCommand(GenericCommand, BufferingOutput):
             return codes, "$r0"
         return None
 
-    def read_by_inferior(self, entries):
+    @staticmethod
+    def read_by_inferior(entries, copy_codes):
         """Copy the mappings to a temporary mapping in the inferior, then read it."""
         size = sum(entry.size for entry in entries)
         syscall_table = Syscall.get_syscall_table()
@@ -23776,10 +24097,10 @@ class IouringDumpCommand(GenericCommand, BufferingOutput):
 
         try:
             # Each ExecAsm is slow on a slow remote link, so copy all mappings at once.
-            codes, dst = self.get_copy_codes(entries)
-            # A loop and `rep movsb` need a breakpoint, since stepi executes one iteration; do not resume other threads.
-            with ContextManager.gdb_parameter("scheduler-locking", "on"):
-                ret = ExecAsm(codes, regs={dst: tmp}, step=len(codes), use_bp=True).exec_code()
+            codes, dst = copy_codes
+            # A loop and `rep movsb` need a breakpoint, since stepi executes one iteration.
+            # ExecAsm does not resume other threads.
+            ret = ExecAsm(codes, regs={dst: tmp}, step=len(codes), use_bp=True).exec_code()
 
             data = None
             if ret["reg"][dst] == tmp + size:
@@ -23793,7 +24114,7 @@ class IouringDumpCommand(GenericCommand, BufferingOutput):
                 try:
                     ExecSyscall(syscall_table.name_table["munmap"].nr, [tmp, size]).exec_code()
                 except gdb.error as exception:
-                    warn("Failed to unmap temporary io_uring memory: {!s}".format(exception))
+                    warn("Failed to unmap temporary memory: {!s}".format(exception))
 
     def is_valid_ring(self, head, tail, mask, entries, max_entries):
         if entries == 0 or entries & (entries - 1) or entries > max_entries:
@@ -23866,8 +24187,8 @@ class IouringDumpCommand(GenericCommand, BufferingOutput):
         return align_to_pagesize(size)
 
     def find_sq_array(self, data, layout):
-        """IORING_SETUP_CQE32 leaves no trace in the rings, but liburing fills sq_array with 0, 1, 2, ...,
-        so its position tells the size of CQE."""
+        """IORING_SETUP_CQE32 leaves no trace in the rings, but older liburing fills sq_array with 0, 1, 2, ...,
+        so its position tells the size of CQE. Recent liburing sets IORING_SETUP_NO_SQARRAY, which has no sq_array."""
         n = layout["sq_entries"]
         if n < 2:
             return None, None
@@ -24064,7 +24385,11 @@ class IouringDumpCommand(GenericCommand, BufferingOutput):
                 lines = list(layout["lines"])
                 pos, cqe_size = self.find_sq_array(data or b"", layout)
                 if pos is None:
-                    lines.append("sq_array: not found, so the size of CQE (16 or 32 bytes) is unknown")
+                    # rings_size() is the largest one, so dump only the rings with CQE of 16 bytes
+                    if data is not None:
+                        data = data[:align(self.sq_array_offset(layout, False, self.SMP_CACHE_BYTES[0]), page_size)]
+                    lines.append("sq_array: not found (e.g., IORING_SETUP_NO_SQARRAY), so the size of CQE is unknown")
+                    lines.append("Dumped as CQE of 16 bytes; IORING_SETUP_CQE32 doubles the size of the rings")
                 else:
                     data = data[:align(pos + layout["sq_entries"] * 4, page_size)]
                     lines.append("sq_array: +{:#x}, so the size of CQE is {:d} bytes".format(pos, cqe_size))
@@ -24077,7 +24402,7 @@ class IouringDumpCommand(GenericCommand, BufferingOutput):
         if sqes is None and layout:
             sqes, size = self.guess_sqes(maps, rings, layout)
             if sqes is None:
-                self.out.append("struct io_uring_sqe[]: not found; try `{:s} --rings {:#x} --sqes ADDRESS`".format(
+                self.warn_add_out("struct io_uring_sqe[]: not found; try `{:s} --rings {:#x} --sqes ADDRESS`".format(
                     self._cmdline_, rings,
                 ))
                 return
@@ -24102,15 +24427,13 @@ class IouringDumpCommand(GenericCommand, BufferingOutput):
 
     @Decorator.parse_args
     @Decorator.only_if_gdb_running
-    @Decorator.exclude_specific_gdb_mode(mode=("qemu-system", "kgdb", "vmware", "rr", "wine"))
+    # qemu-user returns ENOSYS for io_uring_setup
+    @Decorator.exclude_specific_gdb_mode(mode=("qemu-system", "qemu-user", "kgdb", "vmware", "rr", "wine"))
     @Decorator.exclude_specific_arch(arch=("x86_16", "ARM32M"))
     @Decorator.require_arch_set
     def do_invoke(self, args):
         # get map entry
         maps = ProcessMap.get_process_maps()
-        if maps is None:
-            err("Failed to get maps")
-            return
 
         self.out = []
 
@@ -24118,6 +24441,11 @@ class IouringDumpCommand(GenericCommand, BufferingOutput):
         if args.rings is not None or args.sqes is not None:
             self.dump_no_mmap(maps, args.rings, args.sqes, "specified")
             self.print_output(check_terminal_size=True)
+            return
+
+        # the specified rings are read without the maps, but searching needs them
+        if not maps:
+            err("Failed to get maps") # e.g., context.disable_vmmap
             return
 
         # dump anon_inode:[io_uring]
@@ -24145,8 +24473,13 @@ class IouringDumpCommand(GenericCommand, BufferingOutput):
             self.print_output(check_terminal_size=True)
         if len(fds) > nr_rings:
             fds = ", ".join(str(fd) for fd in fds)
-            info("io_uring fds ({:s}) exceed identified rings; duplicate fds or unmapped rings may exist".format(fds))
-        if skipped:
+            reason = "duplicate fds or unmapped rings may exist"
+            if args.no_scan:
+                reason += ", and IORING_SETUP_NO_MMAP rings are not searched due to --no-scan"
+            info("io_uring fds ({:s}) exceed identified rings; {:s}".format(fds, reason))
+        if skipped == 1:
+            info("1 large region was not searched; try `{:s} --rings ADDRESS`".format(self._cmdline_))
+        elif skipped:
             info("{:d} large regions were not searched; try `{:s} --rings ADDRESS`".format(skipped, self._cmdline_))
         return
 
@@ -24171,9 +24504,14 @@ class PidCommand(GenericCommand):
         pid = Pid.get_pid()
         if pid:
             if is_qemu_user() or is_qemu_system():
-                gef_print("Local qemu PID: {:d}".format(pid))
+                msg = "Local qemu PID: {:d}".format(pid)
             else:
-                gef_print("Local PID: {:d}".format(pid))
+                msg = "Local PID: {:d}".format(pid)
+            # the process in another PID namespace (e.g., a container) gets the last one by getpid()
+            nspid = Pid.get_nspid(pid)
+            if len(nspid) > 1:
+                msg += " (NSpid: {:s})".format(" : ".join(str(x) for x in nspid))
+            gef_print(msg)
             return
 
         if is_remote_debug():
@@ -24207,8 +24545,32 @@ class TidCommand(GenericCommand):
     @Decorator.only_if_gdb_running
     @Decorator.exclude_specific_gdb_mode(mode=("qemu-system", "kgdb", "vmware"))
     def do_invoke(self, args):
-        ptid = gdb.selected_thread().ptid
-        gef_print("TID: {:d}".format(ptid[1] or ptid[2]))
+        tid = Pid.get_tid()
+        if is_wine():
+            # winedbg reports the TID of Windows, which the log of Wine shows in hex (e.g., 012c)
+            gef_print("Windows TID: {:d} ({:#x})".format(tid, tid))
+            return
+
+        # the stub may report the TID in the PID namespace of the process (e.g., qemu-user in a container via a relay)
+        pid = Pid.get_pid()
+        nspid = []
+        if pid:
+            try:
+                tasks = [int(x) for x in os.listdir("/proc/{:d}/task".format(pid))]
+            except OSError:
+                tasks = [] # the process is already gone, or it is not ours
+            for task in tasks:
+                nspid = Pid.get_nspid(pid, task)
+                if task == tid:
+                    break
+                if nspid and nspid[-1] == tid:
+                    break
+            else:
+                nspid = []
+        if len(nspid) > 1:
+            gef_print("TID: {:d} (NSpid: {:s})".format(tid, " : ".join(str(x) for x in nspid)))
+        else:
+            gef_print("TID: {:d}".format(tid))
         return
 
 
@@ -24229,6 +24591,9 @@ class FilenameCommand(GenericCommand):
     @Decorator.exclude_specific_gdb_mode(mode=("qemu-system", "kgdb", "vmware"))
     def do_invoke(self, args):
         if args.runtime:
+            if not is_alive():
+                warn("No debugging session active")
+                return
             if is_core_file():
                 # `info proc` of a core file shows pr_psargs, which includes the arguments
                 filepath = Path.get_binary_map_path()
@@ -24236,6 +24601,8 @@ class FilenameCommand(GenericCommand):
                 filepath = Path.get_filepath_from_info_proc()
                 if filepath is None and is_remote_debug():
                     filepath = Path.get_binary_map_path()
+            if filepath is None and (is_core_file() or is_remote_debug()):
+                return # get_binary_map_path() has shown the error
         else:
             filepath = Path.get_filepath()
         # the filename of the progspace keeps `target:` even after the remote target exits
@@ -24334,7 +24701,8 @@ class ProcInfoCommand(GenericCommand):
                 children.append(int(x))
         return sorted(children)
 
-    def get_uid_map(self, pid):
+    @staticmethod
+    def get_uid_map(pid):
         try:
             uid_map = open("/proc/{:d}/uid_map".format(pid), "r").read().strip()
         except (FileNotFoundError, OSError):
@@ -24503,7 +24871,8 @@ class ProcInfoCommand(GenericCommand):
             ))
         return
 
-    def get_state_string(self, proto, state, flags="0"):
+    @staticmethod
+    def get_state_string(proto, state, flags="0"):
         if proto in ["tcp", "tcp6"]:
             dic = {
                 0x01: "ESTABLISHED",
@@ -24539,7 +24908,8 @@ class ProcInfoCommand(GenericCommand):
             return str(int(state, 16))
         return dic.get(int(state, 16), "???")
 
-    def get_proto_string(self, proto):
+    @staticmethod
+    def get_proto_string(proto):
         # proto string (for raw/raw6)
         dic = {
             0x00: "IP",
@@ -24581,7 +24951,8 @@ class ProcInfoCommand(GenericCommand):
         }
         return dic.get(proto, str(proto))
 
-    def parse_ip_port(self, addr, proto):
+    @staticmethod
+    def parse_ip_port(addr, proto):
         # tcp/udp: return (ip, port)
         # other: return (ip, proto)
 
@@ -24609,10 +24980,11 @@ class ProcInfoCommand(GenericCommand):
             return ip, port # str, int
 
         # other protocol
-        real_proto = self.get_proto_string(int(port, 16))
+        real_proto = ProcInfoCommand.get_proto_string(int(port, 16))
         return ip, real_proto # str, str
 
-    def get_extra_info(self, pid):
+    @staticmethod
+    def get_extra_info(pid):
         # e.g., inode -> "[tcp]           127.0.0.1:34588 -> 127.0.0.1:5001 (ESTABLISHED)"
 
         # get all sockets
@@ -24673,29 +25045,29 @@ class ProcInfoCommand(GenericCommand):
 
                 # get state
                 if proto == "unix":
-                    state = self.get_state_string(proto, state, flags)
+                    state = ProcInfoCommand.get_state_string(proto, state, flags)
                 elif proto in ["netlink", "packet"]:
                     pass # no state
                 else:
-                    state = self.get_state_string(proto, state, "0")
+                    state = ProcInfoCommand.get_state_string(proto, state, "0")
 
                 # make extra info
                 if proto in ["tcp", "tcp6", "udp", "udp6", "udplite", "udplite6", "icmp", "icmp6"]:
-                    local = self.parse_ip_port(local, proto)
+                    local = ProcInfoCommand.parse_ip_port(local, proto)
                     if state == "LISTEN":
                         extra_info[inode] = "{:14s}  {:s}:{:d} ({:s})".format(
                             "[{:s}]".format(proto),
                             *local, state,
                         )
                     else:
-                        remote = self.parse_ip_port(remote, proto)
+                        remote = ProcInfoCommand.parse_ip_port(remote, proto)
                         extra_info[inode] = "{:14s}  {:s}:{:d} -> {:s}:{:d} ({:s})".format(
                             "[{:s}]".format(proto),
                             *local, *remote, state,
                         )
                 elif proto in ["raw", "raw6"]:
-                    local = self.parse_ip_port(local, proto)
-                    remote = self.parse_ip_port(remote, proto)
+                    local = ProcInfoCommand.parse_ip_port(local, proto)
+                    remote = ProcInfoCommand.parse_ip_port(remote, proto)
                     extra_info[inode] = "{:14s}  {:s} -> {:s} (st={:s})".format(
                         "[{:s}/{:s}]".format(proto, local[1]),
                         local[0], remote[0], state,
@@ -24734,7 +25106,7 @@ class ProcInfoCommand(GenericCommand):
             gef_print("No FD opened")
             return
 
-        extra_info = self.get_extra_info(fd_owner)
+        extra_info = ProcInfoCommand.get_extra_info(fd_owner)
 
         for fname in items:
             fullpath = os.path.join(path, fname)
@@ -24779,6 +25151,8 @@ class FileDescriptorsCommand(GenericCommand):
     _category_ = "02-a. Process Information - General"
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
+    parser.add_argument("-v", "--verbose", action="store_true",
+                        help="also display the position and the flags from /proc/PID/fdinfo/FD.")
     _syntax_ = parser.format_help()
 
     @staticmethod
@@ -24795,7 +25169,8 @@ class FileDescriptorsCommand(GenericCommand):
         if not pid:
             err("Could not find the local pid")
             return
-        path = "/proc/{:d}/fd".format(FileDescriptorsCommand.get_fd_owner(pid))
+        fd_owner = FileDescriptorsCommand.get_fd_owner(pid)
+        path = "/proc/{:d}/fd".format(fd_owner)
 
         try:
             items = os.listdir(path)
@@ -24803,24 +25178,50 @@ class FileDescriptorsCommand(GenericCommand):
             warn("Could not list file descriptors: {!s}".format(e))
             return
         if not items:
-            err("No FD opened")
+            gef_print("No FD opened")
             return
+
+        extra_info = ProcInfoCommand.get_extra_info(fd_owner)
 
         for fname in items:
             fullpath = os.path.join(path, fname)
             try:
                 content = os.readlink(fullpath)
-            except (FileNotFoundError, OSError):
+            except OSError:
                 continue # closed by another running thread
             display = String.repr_os_path(content)
-            gef_print("{:32s}  ->  {:s}".format(fullpath, display))
+            if content.startswith("socket:["):
+                inode = int(content.replace("socket:", "")[1:-1])
+                if inode in extra_info:
+                    display += "  " + extra_info[inode]
+            gef_print("{:30s}  ->  {:s}".format(fullpath, display))
+
+            if not self.args.verbose:
+                continue
+            try:
+                with open("/proc/{:d}/fdinfo/{:s}".format(fd_owner, fname)) as f:
+                    fdinfo = f.read()
+            except OSError:
+                continue # closed by another running thread
+            pos = re.search(r"^pos:\s+(\d+)$", fdinfo, re.MULTILINE)
+            flags = re.search(r"^flags:\s+([0-7]+)$", fdinfo, re.MULTILINE)
+            if not pos or not flags:
+                continue
+            pos = int(pos.group(1))
+            flags = int(flags.group(1), 8)
+            # /proc is of the local kernel, so its flags are those of the os module
+            table = [
+                (os.O_APPEND, "O_APPEND"), (os.O_NONBLOCK, "O_NONBLOCK"), (os.O_CLOEXEC, "O_CLOEXEC"), (os.O_PATH, "O_PATH"),
+            ]
+            names, _ = GefUtil.flags_to_names(flags, table)
+            # the access mode is not a bit
+            names.insert(0, ["O_RDONLY", "O_WRONLY", "O_RDWR", "O_ACCMODE"][flags & os.O_ACCMODE])
+            gef_print("{:30s}      pos: {:#x}, flags: {:#o} ({:s})".format("", pos, flags, "|".join(names)))
         return
 
     @Decorator.parse_args
     @Decorator.only_if_gdb_running
-    @Decorator.exclude_specific_gdb_mode(mode=("core", "qemu-system", "kgdb", "vmware", "wine"))
-    @Decorator.exclude_specific_arch(arch=("x86_16", "ARM32M"))
-    @Decorator.require_arch_set
+    @Decorator.exclude_specific_gdb_mode(mode=("core", "qemu-system", "kgdb", "vmware", "rr", "qiling", "wine"))
     def do_invoke(self, args):
         self.fd_dump()
         return
@@ -25143,7 +25544,7 @@ class CapabilityCommand(GenericCommand, BufferingOutput):
         try:
             tids = os.listdir("/proc/{:d}/task".format(pid))
             return [int(x) for x in tids]
-        except (FileNotFoundError, OSError):
+        except OSError:
             return []
 
     def print_cap_details(self, name, cap):
@@ -25199,15 +25600,17 @@ class CapabilityCommand(GenericCommand, BufferingOutput):
     def print_capability_from_pid(self):
         pid = Pid.get_pid()
         if pid is None:
+            self.info_add_out("The thread capability set is shown only for a running process")
             return
 
         tids = self.get_thread_ids(pid)
         for tid in tids:
             self.out.append(titlify("Thread capability set [PID={:d}, TID={:d}]".format(pid, tid)))
+            status_path = "/proc/{:d}/task/{:d}/status".format(pid, tid)
             try:
-                status_path = "/proc/{:d}/task/{:d}/status".format(pid, tid)
-                status = open(status_path, "r", errors="backslashreplace").read()
-            except (FileNotFoundError, OSError):
+                with open(status_path, "r", errors="backslashreplace") as f:
+                    status = f.read()
+            except OSError:
                 self.err_add_out("Failed to read capabilities from {:s}".format(status_path))
                 continue
 
@@ -25274,53 +25677,80 @@ class CapabilityCommand(GenericCommand, BufferingOutput):
                 self.err_add_out("Failed to read capabilities from {:s}: {:s}".format(filepath, e.strerror))
             return
 
-        caps = {}
         magic = struct.unpack("<I", raw_caps[:4])[0]
-        caps["magic"] = magic & ~1
-        caps["cap_eff"] = magic & 1
-        if caps["magic"] == 0x0100_0000:
+        version = magic & ~1
+        cap_eff = magic & 1
+        rootid = None
+        if version == 0x0100_0000:
             cap_prm, cap_inh = struct.unpack("<II", raw_caps[4:12])
-        elif caps["magic"] == 0x0200_0000:
+        elif version == 0x0200_0000:
             cap_prm_low, cap_inh_low, cap_prm_high, cap_inh_high = struct.unpack("<IIII", raw_caps[4:20])
             cap_prm = (cap_prm_high << 32) | cap_prm_low
             cap_inh = (cap_inh_high << 32) | cap_inh_low
-        elif caps["magic"] == 0x0300_0000:
+        elif version == 0x0300_0000:
             cap_prm_low, cap_inh_low, cap_prm_high, cap_inh_high, rootid = struct.unpack("<IIIII", raw_caps[4:24])
             cap_prm = (cap_prm_high << 32) | cap_prm_low
             cap_inh = (cap_inh_high << 32) | cap_inh_low
-            caps["rootid"] = rootid
         else:
             self.err_add_out("Invalid magic value: {:#x}".format(magic))
             return
-        caps["cap_prm"] = cap_prm
-        caps["cap_inh"] = cap_inh
 
-        if "magic" in caps:
-            msg = "Magic number: ver1: 0x01000000, ver2: 0x02000000, ver3: 0x03000000"
-            self.out.append("Magic      : {:#010x} - {:s}".format(caps["magic"], msg))
-        if "cap_eff" in caps:
-            msg = "If 1, new cap_prm are added to new cap_eff after execve(2)"
-            self.out.append("Effective  : {:#03x} - {:s}".format(caps["cap_eff"], msg))
-        if "cap_prm" in caps:
-            msg = "Capability set that is permitted to the thread, regardless of the thread's cap_inh"
-            self.out.append("Permitted  : {:#018x} - {:s}".format(caps["cap_prm"], msg))
-            if self.args.verbose:
-                self.print_cap_details("cap_prm", caps["cap_prm"])
-        if "cap_inh" in caps:
-            msg = "ANDed with thread Inheritable to contribute to Permitted after execve(2)"
-            self.out.append("Inheritable: {:#018x} - {:s}".format(caps["cap_inh"], msg))
-            if self.args.verbose:
-                self.print_cap_details("cap_inh", caps["cap_inh"])
-        if "rootid" in caps:
+        msg = "Magic number: ver1: 0x01000000, ver2: 0x02000000, ver3: 0x03000000"
+        self.out.append("Magic      : {:#010x} - {:s}".format(version, msg))
+        msg = "If 1, new cap_prm are added to new cap_eff after execve(2)"
+        self.out.append("Effective  : {:#03x} - {:s}".format(cap_eff, msg))
+        msg = "Capability set that is permitted to the thread, regardless of the thread's cap_inh"
+        self.out.append("Permitted  : {:#018x} - {:s}".format(cap_prm, msg))
+        if self.args.verbose:
+            self.print_cap_details("cap_prm", cap_prm)
+        msg = "ANDed with thread Inheritable to contribute to Permitted after execve(2)"
+        self.out.append("Inheritable: {:#018x} - {:s}".format(cap_inh, msg))
+        if self.args.verbose:
+            self.print_cap_details("cap_inh", cap_inh)
+        if rootid is not None:
             msg = "UID of root in user namespace"
-            self.out.append("Root ID    : {:#010x} - {:s}".format(caps["rootid"], msg))
+            self.out.append("Root ID    : {:d} - {:s}".format(rootid, msg))
+
+        # The kernel ignores v3 unless the root ID is root in the user namespace of the process or its ancestor
+        # (rootid_owns_currentns). The initial one has the root ID 0 as root, and a parent of a nested one is not checked.
+        if rootid:
+            pid = Pid.get_pid()
+            if not pid:
+                pid = os.getpid() # gdb runs it in the user namespace of gdb
+            for inner, outer, _ in ProcInfoCommand.get_uid_map(pid):
+                if inner == 0 and outer == rootid:
+                    break
+            else:
+                self.warn_add_out("Ignored, since Root ID {:d} is not root in the user namespace of the process".format(rootid))
+
+        # execve(2) under ptrace does not grant them unless the tracer has CAP_SYS_PTRACE (cap_bprm_creds_from_file)
+        if not cap_prm and not cap_inh:
+            return
+        if is_alive():
+            started_by_gdb = not is_remote_debug() and not is_core_file() and not gdb.selected_inferior().was_attached
+        else:
+            started_by_gdb = True # `run` starts it
+        if not started_by_gdb:
+            return
+        try:
+            with open("/proc/self/status", errors="backslashreplace") as f:
+                status = f.read()
+        except OSError:
+            return
+        m = re.search(r"^CapEff:[ \t]+([0-9a-fA-F]+)$", status, re.MULTILINE)
+        if not m:
+            return
+        if (int(m.group(1), 16) >> 19) & 1 == 0: # CAP_SYS_PTRACE of gdb
+            self.warn_add_out("Not granted to the process that gdb starts without CAP_SYS_PTRACE")
         return
 
     @Decorator.parse_args
-    @Decorator.only_if_gdb_target_local
-    @Decorator.exclude_specific_gdb_mode(mode=("qemu-system", "kgdb", "vmware", "wine"))
-    @Decorator.require_arch_set
+    @Decorator.exclude_specific_gdb_mode(mode=("qemu-system", "qemu-user", "kgdb", "vmware", "rr", "qiling", "wine"))
     def do_invoke(self, args):
+        # not only the local target, but also Pin and SDE, whose stub is in the debuggee
+        if is_remote_debug() and not Pid.get_pid():
+            err("Could not find the local pid")
+            return
         self.out = []
         self.print_capability_from_pid()
         self.print_capability_from_file()
@@ -25548,7 +25978,7 @@ class HijackFdCommand(GenericCommand):
     _category_ = "01-g. Debugging Support - Syscall"
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
-    parser.add_argument("old_fd", metavar="OLD_FD", type=int, help="file descriptor number to redirect.")
+    parser.add_argument("old_fd", metavar="OLD_FD", type=AddressUtil.parse_address, help="file descriptor number to redirect.")
     parser.add_argument("new_output", metavar="NEW_OUTPUT", type=str, help="the location where redirected data is stored.")
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--file", action="store_true", help="treat NEW_OUTPUT as a file path.")
@@ -25565,6 +25995,8 @@ class HijackFdCommand(GenericCommand):
         "`socketcall` is not supported; on i386, s390x and m68k with Linux < 4.3, SPARC32 with Linux < 4.4,",
         "or old qemu-user, the socket redirection fails with ENOSYS.",
         "IPv6 socket destinations accept `::1:PORT` and `[::1]:PORT`.",
+        "The host name is resolved by gdb, not by the debuggee (e.g., in a container or on a remote target).",
+        "If the connection fails, the next address of the name is tried (IPv4 first).",
     ])
 
     def call_syscall(self, syscall_name, args):
@@ -25696,42 +26128,43 @@ class HijackFdCommand(GenericCommand):
         except (OSError, UnicodeError) as e:
             err("Could not resolve {:s}: {!s}".format(host, e))
             return None
-        address_info = next((entry for entry in addresses if entry[0] == socket.AF_INET), addresses[0])
-        family = address_info[0]
-        endpoint = address_info[4]
-        address = endpoint[0]
+        # IPv4 first, then the others in the order of getaddrinfo (e.g., `localhost` may also be ::1)
+        addresses.sort(key=lambda entry: entry[0] != socket.AF_INET)
+        for family, _, _, _, endpoint in addresses:
+            address = endpoint[0]
 
-        # call socket
-        sock_fd, error = self.call_syscall("socket", [family, self.SOCK_STREAM, 0])
-        if error:
-            err("Failed to create socket: {:s}".format(error))
-            return None
-        success = False
-        try:
-            self.quiet_info("Created socket fd #{:d}".format(sock_fd))
-
-            # call connect (Also supports big endian)
-            sockaddr = p16(family) + struct.pack("!H", port)
-            if family == socket.AF_INET6:
-                sockaddr += struct.pack("!I", endpoint[2]) + socket.inet_pton(family, address) + p32(endpoint[3])
-            else:
-                sockaddr += socket.inet_pton(family, address) + bytes(8)
-            with self.write_stack(sockaddr) as stack_addr:
-                if stack_addr is None:
-                    return None
-                self.quiet_info("Trying to connect to {:s}".format(Color.boldify(self.args.new_output)))
-                _, error = self.call_syscall("connect", [sock_fd, stack_addr, len(sockaddr)])
-
+            # call socket
+            sock_fd, error = self.call_syscall("socket", [family, self.SOCK_STREAM, 0])
             if error:
-                err("Failed to connect to {:s}:{:d}: {:s}".format(address, port, error))
+                err("Failed to create socket: {:s}".format(error))
                 return None
+            success = False
+            try:
+                self.quiet_info("Created socket fd #{:d}".format(sock_fd))
 
-            self.quiet_info("Connected to {:s} as fd #{:d}".format(Color.boldify(self.args.new_output), sock_fd))
-            success = True
-            return sock_fd
-        finally:
-            if not success:
-                self.close_fd(sock_fd)
+                # call connect (Also supports big endian)
+                sockaddr = p16(family) + struct.pack("!H", port)
+                if family == socket.AF_INET6:
+                    sockaddr += struct.pack("!I", endpoint[2]) + socket.inet_pton(family, address) + p32(endpoint[3])
+                else:
+                    sockaddr += socket.inet_pton(family, address) + bytes(8)
+                with self.write_stack(sockaddr) as stack_addr:
+                    if stack_addr is None:
+                        return None
+                    self.quiet_info("Trying to connect to {:s}".format(Color.boldify(self.args.new_output)))
+                    _, error = self.call_syscall("connect", [sock_fd, stack_addr, len(sockaddr)])
+
+                if error:
+                    err("Failed to connect to {:s}:{:d}: {:s}".format(address, port, error))
+                    continue
+
+                self.quiet_info("Connected to {:s} as fd #{:d}".format(Color.boldify(self.args.new_output), sock_fd))
+                success = True
+                return sock_fd
+            finally:
+                if not success:
+                    self.close_fd(sock_fd)
+        return None
 
     def hijack_fd(self):
         if self.args.socket or (not self.args.file and ":" in self.args.new_output):
@@ -25776,7 +26209,6 @@ class HijackFdCommand(GenericCommand):
         if not 0 <= args.old_fd <= 0x7fff_ffff:
             err("Invalid FD")
             return
-        self.AF_INET = 2
         self.SOCK_STREAM = 1
         self.O_APPEND = 0o2000
         self.O_CREAT = 0o100
@@ -57051,6 +57483,14 @@ class LinkMapCommand(GenericCommand, BufferingOutput):
         members = ["l_addr", "l_name", "l_ld", "l_next", "l_prev"]
 
         if self.verbose:
+            # the members after l_prev are internal to glibc (include/link.h), and l_real of glibc points to the link_map
+            # itself (except for the copy of ld.so in another namespace). this works without symbols (e.g., stripped static)
+            l_real = read_int_from_memory(link_map.value + current_arch.ptrsize * 5)
+            if l_real != link_map.value:
+                self.warn_add_out("-v is ignored, since link_map at {:#x} is not of glibc".format(link_map.value))
+                self.verbose = False
+
+        if self.verbose:
             # elf/elf.h
             # The glibc version is assumed to be identifiable.
             # Note that static binaries also have a link-map (_dl_main_map), and may need `libc.assume_version`.
@@ -57207,13 +57647,7 @@ class LinkMapCommand(GenericCommand, BufferingOutput):
     def do_invoke(self, args):
         Cache.reset_gef_caches(all=True)
 
-        self.verbose = False
-        if args.verbose:
-            # the members after l_prev are internal to glibc (include/link.h)
-            if Symbol.resolve_address("_rtld_global") is None and Symbol.resolve_address("_dl_ns") is None:
-                warn("-v is ignored, since glibc is not detected")
-            else:
-                self.verbose = True
+        self.verbose = args.verbose
 
         if args.link_map_address is not None:
             link_map = ProcessMap.lookup(args.link_map_address)
