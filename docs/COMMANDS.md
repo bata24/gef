@@ -6411,7 +6411,7 @@ before it is a call. Among them, the most consistent chain is selected by scorin
   - the frame is inside the callee frame according to its frame pointer (penalty).
   - the same function appears again across an unconfirmed link (penalty; stale sub-chain).
 The frame of a signal handler leads to the context interrupted by the signal,
-if `sigreturn` supports the signal frame (except SPARC64).
+if `ucontext` supports the signal frame (except SPARC64).
 confidence=high:   the call target matches the callee, or a frame pointer links to it.
 confidence=medium: the call target is near or unknown, or the caller is confirmed by the next frame.
 confidence=low:    only the preceding call instruction supports it.
