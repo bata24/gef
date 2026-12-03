@@ -1685,7 +1685,7 @@ options:
 
 ## `highlight`
 
-The base command to highlight user-defined text matches, which modifies GEF output universally.
+The base command to highlight user-defined text matches in most GEF output.
 
 
 ### Syntax
@@ -1728,7 +1728,8 @@ highlight add "call   rcx" bold yellow
 
 ```text
 Use `gef config highlight.regex true` to enable regex matching.
-Enclose regex patterns in double quotes and double each backslash (e.g., "\\d+").
+Enclose MATCH in double quotes, and put a backslash before each backslash and double quote (e.g., "\\d+", "a\"b").
+bold_off and highlight_off reset both bold and highlight.
 ```
 
 ## `highlight clear`
@@ -1747,7 +1748,7 @@ options:
 
 ## `highlight list`
 
-Display the current highlight table with matches to colors.
+Display the current highlight table with matches to colors and styles.
 
 
 ### Syntax
@@ -6409,7 +6410,8 @@ before it is a call. Among them, the most consistent chain is selected by scorin
   - a saved frame pointer links to the frame (bonus; x86, ARM, RISC-V, LoongArch).
   - the frame is inside the callee frame according to its frame pointer (penalty).
   - the same function appears again across an unconfirmed link (penalty; stale sub-chain).
-On x86, the frame of a signal handler leads to the context interrupted by the signal.
+The frame of a signal handler leads to the context interrupted by the signal,
+if `sigreturn` supports the signal frame (except SPARC64).
 confidence=high:   the call target matches the callee, or a frame pointer links to it.
 confidence=medium: the call target is near or unknown, or the caller is confirmed by the next frame.
 confidence=low:    only the preceding call instruction supports it.
@@ -16893,7 +16895,7 @@ options:
 ```gdb
 theme                         # show all theme settings
 theme address_code            # show specified theme setting
-theme address_code bold cyan  # set new theme
+theme address_code bold cyan  # set the color for code addresses
 theme address_code ""         # clear the color
 ```
 
