@@ -2929,7 +2929,7 @@ options:
 
 ## `dumpargs`
 
-Dump arguments of current function.
+Dump arguments of the current function.
 
 - Alias: `args`
 
@@ -2942,7 +2942,7 @@ options:
   -h, --help            show this help message and exit
   -c, --count COUNT     number of arguments to guess.
   -o, --out-of-function
-                        assume here is out of the function.
+                        assume the current location is just before the call (outside the callee).
 ```
 
 ### Notes

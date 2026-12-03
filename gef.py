@@ -21613,15 +21613,27 @@ class CanaryCommand(GenericCommand):
             return
 
         canary, canary_location = res
+        canary_offset = current_arch.get_canary_offset()
+        if canary_location is None:
+            # TLS, whose address differs between threads, so gef_read_canary() does not cache it
+            tls = current_arch.get_tls()
+            if tls is not None:
+                canary_location = tls + canary_offset
+            source = "TLS"
+        elif canary_location == Symbol.resolve_address("__stack_chk_guard"):
+            # e.g., glibc of ARM, AArch64, MIPS and RISC-V has no guard in TLS
+            if canary_offset is None:
+                source = "__stack_chk_guard"
+            else:
+                source = "__stack_chk_guard (may differ from this thread's TLS guard)"
+        else:
+            source = "AT_RANDOM (initial guard estimate)"
         gef_print(titlify("Canary value"))
         if canary_location is not None:
             info("Found canary at {!s}, reading {:d} bytes".format(
                 ProcessMap.lookup(canary_location), current_arch.ptrsize,
             ))
-            if canary_location == Symbol.resolve_address("__stack_chk_guard"):
-                info("Source: __stack_chk_guard (may differ from this thread's TLS guard)")
-            else:
-                info("Source: AT_RANDOM (initial guard estimate)")
+            info("Source: {:s}".format(source))
         info("The canary is {:s}".format(Color.colorify_hex(canary, "bold")))
 
         gef_print(titlify("Found canaries"))
@@ -21629,11 +21641,13 @@ class CanaryCommand(GenericCommand):
             # the maps of a core file come from NT_FILE, which has no permissions or anonymous regions
             warn("Canary copies cannot be scanned in a core file")
             return
-        vmmap = ProcessMap.get_process_maps_exclude_special_regions(allow_vdso=True)
-        unpack = GefUtil.get_unpack()
+        vmmap = ProcessMap.get_process_maps_exclude_special_regions()
+        target = canary.to_bytes(current_arch.ptrsize, Endian.endian_str())
+        reader = functools.partial(read_memory, safe=True)
         sp = current_arch.sp
         printed_flag_sp = False
         scanned = 0
+        unreadable = []
         for m in vmmap:
             if not (m.permission & Permission.READ):
                 continue
@@ -21646,41 +21660,44 @@ class CanaryCommand(GenericCommand):
             if max_scan_size:
                 end = min(end, m.page_start + max_scan_size - scanned)
             scanned += end - m.page_start
-            prev_addr = -1
-            for chunk_addr in range(m.page_start, end, 0x100000):
-                chunk_end = min(chunk_addr + 0x100000, end)
-                data = read_memory(chunk_addr, chunk_end - chunk_addr, safe=True)
-                if data is not None:
-                    chunks = [(chunk_addr, data)]
-                else:
-                    chunks = []
-                    for page in range(chunk_addr, chunk_end, get_pagesize()):
-                        page_end = min(page + get_pagesize(), chunk_end)
-                        data = read_memory(page, page_end - page, safe=True)
-                        if data is None:
-                            warn("Canary scan could not read {:#x}-{:#x}".format(page, page_end))
-                        else:
-                            chunks.append((page, data))
-                for data_addr, data in chunks:
-                    for pos in range(0, len(data) - current_arch.ptrsize + 1, current_arch.ptrsize):
-                        addr = data_addr + pos
-                        if canary != unpack(data[pos:pos + current_arch.ptrsize]):
-                            continue
-                        path = m.path or "unknown"
-                        if prev_addr <= sp <= addr and not printed_flag_sp:
-                            info("(Stack pointer is at {!s})".format(ProcessMap.lookup(sp)))
-                            printed_flag_sp = True
-                        # not "[stack]", which is the stack of the main thread
-                        if m.page_start <= sp < m.page_end:
-                            info("Found at {!s} in {!r} (sp{:+#x})".format(
-                                ProcessMap.lookup(addr), path, addr - sp,
-                            ))
-                        else:
-                            info("Found at {!s} in {!r}".format(ProcessMap.lookup(addr), path))
-                        prev_addr = addr
+            # the chunks start at page boundaries, so an unreadable one ends at the next page
+            for chunk_addr, data in GefUtil.iter_readable_chunks(m.page_start, end, 0x100000, reader):
+                if data is None:
+                    # e.g., the guard page of a thread stack (MADV_GUARD_INSTALL) inside an rw-p region
+                    chunk_end = min(chunk_addr + get_pagesize(), end)
+                    if unreadable and unreadable[-1][1] == chunk_addr:
+                        unreadable[-1][1] = chunk_end
+                    else:
+                        unreadable.append([chunk_addr, chunk_end])
+                    continue
+                pos = data.find(target)
+                while pos >= 0:
+                    addr = chunk_addr + pos
+                    misaligned = addr % current_arch.ptrsize
+                    if misaligned:
+                        pos = data.find(target, pos + current_arch.ptrsize - misaligned)
+                        continue
+                    path = m.path or "unknown"
+                    if sp <= addr and not printed_flag_sp:
+                        info("(Stack pointer is at {!s})".format(ProcessMap.lookup(sp)))
+                        printed_flag_sp = True
+                    # not "[stack]", which is the stack of the main thread
+                    if m.page_start <= sp < m.page_end:
+                        info("Found at {!s} in {!r} (sp{:+#x})".format(
+                            ProcessMap.lookup(addr), path, addr - sp,
+                        ))
+                    else:
+                        info("Found at {!s} in {!r}".format(ProcessMap.lookup(addr), path))
+                    pos = data.find(target, pos + current_arch.ptrsize)
             if end < m.page_end:
                 warn("Canary scan limit reached after {:#x} bytes".format(scanned))
                 break
+        # once, since each thread stack has its own guard page
+        if len(unreadable) == 1:
+            warn("Canary scan could not read {:#x}-{:#x}".format(unreadable[0][0], unreadable[0][1]))
+        elif unreadable:
+            size = sum(range_end - range_start for range_start, range_end in unreadable)
+            warn("Canary scan could not read {:d} ranges ({:#x} bytes)".format(len(unreadable), size))
         return
 
     @Decorator.parse_args
@@ -21928,12 +21945,11 @@ class SignalHandlersCommand(GenericCommand, BufferingOutput):
         syscall_table = Syscall.get_syscall_table()
         if syscall_table is None:
             return None
-        for entry in syscall_table.nr_table.values():
-            if is_x86_64() and entry.nr >= 0x4000_0000:
-                continue
-            if entry.name == "rt_sigaction":
-                return entry.nr
-        return None
+        # name_table keeps the first entry, which is not the x32 one on x86_64
+        entry = syscall_table.name_table.get("rt_sigaction")
+        if entry is None:
+            return None
+        return entry.nr
 
     @staticmethod
     def get_layout():
@@ -21992,19 +22008,20 @@ class SignalHandlersCommand(GenericCommand, BufferingOutput):
             return "SIG_DFL"
         if handler == 1:
             return "SIG_IGN"
-        symbol = Symbol.format(handler)
+        # a pointer to a Thumb function has the bit 0 set
+        if is_arm32():
+            symbol = Symbol.format(handler & ~1)
+        else:
+            symbol = Symbol.format(handler)
         value = AddressUtil.format_address(handler, long_fmt=True)
         return "{:s} {:s}".format(value, symbol).rstrip()
 
     @Decorator.parse_args
     @Decorator.only_if_gdb_running
-    @Decorator.exclude_specific_gdb_mode(mode=("qemu-system", "kgdb", "vmware", "rr", "wine"))
+    @Decorator.exclude_specific_gdb_mode(mode=("qemu-system", "kgdb", "vmware", "rr", "wine", "core"))
     @Decorator.exclude_specific_arch(arch=("CRIS", "x86_16", "ARM32M"))
     @Decorator.require_arch_set
     def do_invoke(self, args):
-        if is_core_file():
-            err("sighands cannot query signal handlers from a core file")
-            return
         syscall_number = self.get_rt_sigaction_number()
         if syscall_number is None:
             err("Could not find the rt_sigaction system call")
@@ -22047,7 +22064,12 @@ class SignalHandlersCommand(GenericCommand, BufferingOutput):
                     if errno == 22 and names[signal_number] in ("SIGKILL", "SIGSTOP"): # they cannot be queried
                         action = {"handler": 0, "flags": 0, "mask": 0}
                     elif errno is not None:
-                        err("rt_sigaction({:d}) failed with errno {:d}".format(signal_number, errno))
+                        einfo = ErrnoCommand.get_errno_dict().get(errno)
+                        if einfo:
+                            error = "-{:d} {:s}: {:s}".format(errno, einfo[0], einfo[1])
+                        else:
+                            error = "-{:d}".format(errno)
+                        err("rt_sigaction({:d}) failed with {:s}".format(signal_number, error))
                         return
                     elif action is None:
                         err("rt_sigaction({:d}) did not write the result (blocked by seccomp?)".format(signal_number))
@@ -22059,7 +22081,7 @@ class SignalHandlersCommand(GenericCommand, BufferingOutput):
             rows.append((
                 str(signal_number), names.get(signal_number, "SIG{:d}".format(signal_number)),
                 self.format_handler(action["handler"]), LinuxSignal.format_flags(action["flags"]),
-                LinuxSignal.format_mask(action["mask"], names, nsig=layout["nsig"]),
+                LinuxSignal.format_mask(action["mask"], names, compact=True, nsig=layout["nsig"]),
             ))
 
         handler_width = max(30, max(len(Color.remove_color(row[2])) for row in rows))
@@ -22517,7 +22539,7 @@ class EnvpCommand(ArgvCommand):
 
 @register_command
 class DumpArgsCommand(GenericCommand):
-    """Dump arguments of current function."""
+    """Dump arguments of the current function."""
 
     _cmdline_ = "dumpargs"
     _category_ = "02-d. Process Information - Trivial Information"
@@ -22526,7 +22548,8 @@ class DumpArgsCommand(GenericCommand):
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("-c", "--count", type=lambda x: AddressUtil.parse_address(x, signed=True),
                         help="number of arguments to guess.")
-    parser.add_argument("-o", "--out-of-function", action="store_true", help="assume here is out of the function.")
+    parser.add_argument("-o", "--out-of-function", action="store_true",
+                        help="assume the current location is just before the call (outside the callee).")
     _syntax_ = parser.format_help()
 
     _note_ = "\n".join([
@@ -22588,18 +22611,28 @@ class DumpArgsCommand(GenericCommand):
             entry_sp = None
         else:
             entry_sp = self.get_entry_sp()
+        # the i386 kernel is built with -mregparm=3, and passes the first 3 arguments in registers
+        if is_x86_32() and is_in_kernel():
+            regparm = ["$eax", "$edx", "$ecx"]
+        else:
+            regparm = []
         params = []
         for i in range(count):
+            if i < len(regparm):
+                params.append((regparm[i], get_register(regparm[i])))
+                continue
             try:
-                params.append(current_arch.get_ith_parameter(i, in_func=not args.out_of_function, sp=entry_sp))
+                params.append(current_arch.get_ith_parameter(i - len(regparm), in_func=not args.out_of_function, sp=entry_sp))
             except gdb.MemoryError:
                 break
         if entry_sp is not None and entry_sp != current_arch.sp and any(key.startswith("[sp") for key, _ in params):
             info("Stack arguments are read from the stack pointer at the function entry ({:#x})".format(entry_sp))
 
+        key_color = Config.get("theme.registers_register_name")
+        width = align(max([len(key) for key, _ in params], default=0), 4)
         for key, val in params:
-            width = align(len(key), 4)
-            gef_print("{:>{:d}s} = {:s}".format(key, width, AddressUtil.recursive_dereference_to_string(val)))
+            key = Color.colorify("{:>{:d}s}".format(key, width), key_color)
+            gef_print("{:s} = {:s}".format(key, AddressUtil.recursive_dereference_to_string(val)))
         if len(params) < count:
             err("Memory read error at argument {:d}".format(len(params) + 1))
         return
@@ -22630,13 +22663,17 @@ class VdsoCommand(GenericCommand, BufferingOutput):
 
         for entry in maps:
             if entry.path == "[vdso]":
+                vdso_base = entry.page_start
                 break
         else:
-            err("Could not find the vdso")
-            return
+            # the maps of a core file come from NT_FILE, which has no [vdso], but the vdso itself is dumped
+            vdso_base = (Auxv.get_auxiliary_values() or {}).get("AT_SYSINFO_EHDR")
+            if vdso_base is None:
+                err("Could not find the vdso")
+                return
 
         # get dump area
-        elf = Elf.get_elf(entry.page_start)
+        elf = Elf.get_elf(vdso_base)
         if elf is None or not elf.is_valid():
             err("Failed to parse")
             return
@@ -22648,7 +22685,7 @@ class VdsoCommand(GenericCommand, BufferingOutput):
         if not load_bases:
             err("Failed to parse")
             return
-        text_start = entry.page_start + shdr.sh_addr - min(load_bases)
+        text_start = vdso_base + shdr.sh_addr - min(load_bases)
         text_size = shdr.sh_size
         text_end = text_start + text_size
 
@@ -22660,7 +22697,7 @@ class VdsoCommand(GenericCommand, BufferingOutput):
             kwargs["mode"] = "ARM"
             dynsym = elf.get_shdr(".dynsym")
             if dynsym:
-                dynsym_start = entry.page_start + dynsym.sh_addr - min(load_bases)
+                dynsym_start = vdso_base + dynsym.sh_addr - min(load_bases)
                 data = read_memory(dynsym_start, dynsym.sh_size, safe=True) or b""
                 for sym in slicer(data, 16): # Elf32_Sym: st_name, st_value, st_size, st_info, st_other, st_shndx
                     if sym[12] & 0xf == 2 and u32(sym[4:8]) & 1: # STT_FUNC with the Thumb bit
@@ -22668,7 +22705,7 @@ class VdsoCommand(GenericCommand, BufferingOutput):
                         break
 
         # disassemble
-        result_lines = []
+        insns = []
         try:
             __import__("capstone")
             code = read_memory(text_start, text_size, safe=True)
@@ -22676,40 +22713,29 @@ class VdsoCommand(GenericCommand, BufferingOutput):
                 err("Memory read error")
                 return
             # the call (not the iteration) of the generator updates `capstone_support`
-            insns = Disasm.capstone_disassemble(text_start, text_size, code=code, **kwargs)
+            gen = Disasm.capstone_disassemble(text_start, text_size, code=code, **kwargs)
             # e.g., LoongArch needs capstone v6.x~
             if current_arch.capstone_support:
-                for insn in insns:
+                for insn in gen:
                     if insn.address >= text_end:
                         break
-                    if insn.address == pc:
-                        result_lines.append(" -> {:s}".format(insn.colored_text(10, highlight=True)))
-                    else:
-                        # other lines are not executed now, so the current registers do not tell the branch target
-                        result_lines.append("    {:s}".format(insn.colored_text(10, highlight=False, use_regs=False)))
+                    insns.append(insn)
         except (ImportError, AttributeError): # AttributeError: e.g., capstone has no mode for MIPS n32
             pass
 
-        if not result_lines:
+        if not insns:
             with contextlib.ExitStack() as force_mode:
                 if is_arm32():
                     force_mode.enter_context(ContextManager.gdb_parameter("arm force-mode", kwargs["mode"].lower()))
-                gen = Disasm.gdb_disassemble(text_start, end_pc=text_end - 1)
-                for insn in gen:
-                    if insn.address == pc:
-                        result_lines.append(" -> {!s}".format(insn))
-                    else:
-                        result_lines.append("    {!s}".format(insn))
+                insns = list(Disasm.gdb_disassemble(text_start, end_pc=text_end - 1))
 
         self.out = []
-        for line in result_lines:
-            tokens = Color.remove_color(line).split()
-            if tokens[0] == "->": # current pc marker
-                tokens = tokens[1:]
-            if int(tokens[0], 16) < text_end:
-                self.out.append(line)
+        for insn in insns:
+            if insn.address == pc:
+                self.out.append(" -> {:s}".format(insn.colored_text(10, highlight=True)))
             else:
-                break
+                # other lines are not executed now, so the current registers do not tell the branch target
+                self.out.append("    {:s}".format(insn.colored_text(10, highlight=False, use_regs=False)))
 
         self.print_output(check_terminal_size=True)
         return
@@ -23867,10 +23893,9 @@ class ProcInfoCommand(GenericCommand):
                 return path
         return "Not found"
 
-    def show_info_proc(self):
+    def show_info_proc(self, pid, state):
         gef_print(titlify("Process Information"))
 
-        pid = Pid.get_pid()
         executable = self.get_process_path_of(pid)
         cmdline = self.get_cmdline_of(pid)
         cwd = self.get_process_cwd(pid)
@@ -23880,20 +23905,19 @@ class ProcInfoCommand(GenericCommand):
         gef_print("{:30s}  ->  {:s}".format("  Command Line", cmdline))
         gef_print("{:30s}  ->  {:s}".format("  Current Working Directory", cwd))
         gef_print("{:30s}  ->  {:s}".format("  Root Directory", root))
-        uids = re.sub(r"\s+", " : ", self.get_state_of(pid)["Uid"])
-        gids = re.sub(r"\s+", " : ", self.get_state_of(pid)["Gid"])
+        uids = re.sub(r"\s+", " : ", state["Uid"])
+        gids = re.sub(r"\s+", " : ", state["Gid"])
         gef_print("{:30s}  ->  {:s}".format("  RUID:EUID:SavedUID:FSUID", uids))
         gef_print("{:30s}  ->  {:s}".format("  RGID:EGID:SavedGID:FSGID", gids))
-        seccomp_n = self.get_state_of(pid).get("Seccomp") # Linux 3.8+ with CONFIG_SECCOMP
+        seccomp_n = state.get("Seccomp") # Linux 3.8+ with CONFIG_SECCOMP
         if seccomp_n is not None:
             seccomp_s = {"0": "Disabled", "1": "Strict", "2": "CustomFilter"}[seccomp_n]
             gef_print("{:30s}  ->  {:s} ({:s})".format("  Seccomp Mode", seccomp_n, seccomp_s))
         return
 
-    def show_info_proc_extra(self):
+    def show_info_proc_extra(self, pid):
         gef_print(titlify("Process Information Additional"))
 
-        pid = Pid.get_pid()
         stat = self.get_stat_of(pid)
         pgid = stat[4]
         pgid_exec = self.get_process_path_of(pgid)
@@ -23907,21 +23931,25 @@ class ProcInfoCommand(GenericCommand):
         gef_print("{:30s}  ->  {:d}".format("Session ID", sid))
         gef_print("{:30s}  ->  {:s}".format("  Executable", sid_exec))
         gef_print("{:30s}  ->  {:s}".format("  Command Line", sid_cmdline))
+        ttynr = stat[6]
+        # without a controlling terminal, tty_nr is 0 and tpgid is -1
+        if ttynr == 0:
+            gef_print("No controlling terminal")
+            return
         tpgid = stat[7]
         tpgid_exec = self.get_process_path_of(tpgid)
         tpgid_cmdline = self.get_cmdline_of(tpgid)
         gef_print("{:30s}  ->  {:d}".format("TTY Process Group ID", tpgid))
         gef_print("{:30s}  ->  {:s}".format("  Executable", tpgid_exec))
         gef_print("{:30s}  ->  {:s}".format("  Command Line", tpgid_cmdline))
-        ttynr = stat[6]
         major, minor = (ttynr >> 8) & 0xfff, ((ttynr >> 20) << 8) | (ttynr & 0xff) # new_encode_dev()
         ttystr = self.get_tty_str(major, minor)
         gef_print("{:30s}  ->  {:d} ({!r})".format("  TTY Device Number", ttynr, ttystr))
         return
 
-    def show_parent(self):
+    def show_parent(self, state):
         gef_print(titlify("Parent Process Information"))
-        ppid = int(self.get_state_of(Pid.get_pid())["PPid"])
+        ppid = int(state["PPid"])
         ppid_exec = self.get_process_path_of(ppid)
         ppid_cmdline = self.get_cmdline_of(ppid)
         gef_print("{:30s}  ->  {:d}".format("Parent PID", ppid))
@@ -23929,10 +23957,10 @@ class ProcInfoCommand(GenericCommand):
         gef_print("{:30s}  ->  {:s}".format("  Command Line", ppid_cmdline))
         return
 
-    def show_childs(self):
+    def show_children(self, pid):
         gef_print(titlify("Child Process Information"))
 
-        children = self.get_children_pids(Pid.get_pid())
+        children = self.get_children_pids(pid)
         if not children:
             gef_print("No child process")
             return
@@ -23945,22 +23973,20 @@ class ProcInfoCommand(GenericCommand):
             gef_print("{:30s}  ->  {:s}".format("  Command Line", cpid_cmdline))
         return
 
-    def show_info_thread(self):
+    def show_info_thread(self, pid, state):
         gef_print(titlify("Thread Information"))
 
-        pid = Pid.get_pid()
-        nthreads = self.get_state_of(pid)["Threads"]
-        tgid = self.get_state_of(pid)["Tgid"]
+        nthreads = state["Threads"]
+        tgid = state["Tgid"]
         gef_print("{:30s}  ->  {:s}".format("Num of Threads", nthreads))
         gef_print("{:30s}  ->  {:s}".format("Thread Group ID", tgid))
         tids = self.get_thread_ids(pid)
         gef_print("{:30s}  ->  {!r}".format("Thread ID List", tids))
         return
 
-    def show_info_proc_ns(self):
+    def show_info_proc_ns(self, pid, state):
         gef_print(titlify("Namespace Information"))
 
-        pid = Pid.get_pid()
         gdb_pid = os.getpid()
         ns_symbols = ["cgroup", "ipc", "mnt", "net", "pid", "time", "user", "uts"]
         for ns in ns_symbols:
@@ -23973,33 +23999,34 @@ class ProcInfoCommand(GenericCommand):
             m = "{:s} namespace separation".format(ns.upper())
             gef_print("{:30s}  ->  {!s}".format(m, sym1 != sym2))
 
-        state = self.get_state_of(pid)
         if "NSpid" in state: # Linux 4.1+ with CONFIG_PID_NS
             gef_print(titlify("Pid Namespace Information"))
+            # from the pid namespace of procfs (not always the host) to that of the process, and may be 3 or more
             if len(state["NSpid"].split()) > 1:
                 gef_print("{:30s}  ->  {:s}".format(
-                    "Host PID  : Namespace PID", re.sub(r"\s+", " : ", state["NSpid"]),
+                    "PID  [Outer : ... : Inner]", re.sub(r"\s+", " : ", state["NSpid"]),
                 ))
                 gef_print("{:30s}  ->  {:s}".format(
-                    "Host PGID : Namespace PGID", re.sub(r"\s+", " : ", state["NSpgid"]),
+                    "PGID [Outer : ... : Inner]", re.sub(r"\s+", " : ", state["NSpgid"]),
                 ))
                 gef_print("{:30s}  ->  {:s}".format(
-                    "Host SID  : Namespace SID", re.sub(r"\s+", " : ", state["NSsid"]),
+                    "SID  [Outer : ... : Inner]", re.sub(r"\s+", " : ", state["NSsid"]),
                 ))
                 gef_print("{:30s}  ->  {:s}".format(
-                    "Host TGID : Namespace TGID", re.sub(r"\s+", " : ", state["NStgid"]),
+                    "TGID [Outer : ... : Inner]", re.sub(r"\s+", " : ", state["NStgid"]),
                 ))
             else:
-                gef_print("{:30s}".format("No pid namespace"))
+                gef_print("No pid namespace")
 
         gef_print(titlify("User Namespace Information"))
+        # decimal like Uid and Gid, and the outer IDs are in the user namespace of gdb (not always the host)
         for u in self.get_uid_map(pid):
-            gef_print("{:30s}  ->  [{:#x} : {:#x} : {:#x}]".format(
-                "UID_MAP [NameSpace:Host:Range]", u[0], u[1], u[2],
+            gef_print("{:30s}  ->  [{:d} : {:d} : {:d}]".format(
+                "UID_MAP [Inner:Outer:Range]", u[0], u[1], u[2],
             ))
         for g in self.get_gid_map(pid):
-            gef_print("{:30s}  ->  [{:#x} : {:#x} : {:#x}]".format(
-                "GID_MAP [NameSpace:Host:Range]", g[0], g[1], g[2],
+            gef_print("{:30s}  ->  [{:d} : {:d} : {:d}]".format(
+                "GID_MAP [Inner:Outer:Range]", g[0], g[1], g[2],
             ))
         return
 
@@ -24020,7 +24047,7 @@ class ProcInfoCommand(GenericCommand):
                 0x0c: "NEW_SYN_RECV",
                 0x0d: "BOUND_INACTIVE",
             }
-        elif proto in ["udp", "udp6"]:
+        elif proto in ["udp", "udp6", "udplite", "udplite6", "icmp", "icmp6"]:
             dic = {
                 0x01: "ESTABLISHED",
                 0x07: "LISTEN",
@@ -24103,7 +24130,8 @@ class ProcInfoCommand(GenericCommand):
             ip = socket.inet_ntop(socket.AF_INET6, ip)
             ip = "[{:s}]".format(ip)
 
-        if proto in ["tcp", "tcp6", "udp", "udp6"]:
+        # the port of a ping socket (icmp) is its identifier
+        if proto in ["tcp", "tcp6", "udp", "udp6", "udplite", "udplite6", "icmp", "icmp6"]:
             port = int(port, 16)
             return ip, port # str, int
 
@@ -24129,11 +24157,13 @@ class ProcInfoCommand(GenericCommand):
             return sockets
 
         # get entries
-        protocols = ["tcp", "udp", "tcp6", "udp6", "unix", "raw", "raw6"]
+        protocols = [
+            "tcp", "udp", "tcp6", "udp6", "udplite", "udplite6", "icmp", "icmp6", "unix", "raw", "raw6", "netlink", "packet",
+        ]
         entries = {}
         for prot in protocols:
             try:
-                lines = open(f"/proc/{pid}/net/{prot}", "r", errors="backslashreplace").readlines()
+                lines = open("/proc/{:d}/net/{:s}".format(pid, prot), "r", errors="backslashreplace").readlines()
             except (FileNotFoundError, OSError):
                 continue # e.g., ipv6.disable=1
             if prot == "unix":
@@ -24145,8 +24175,12 @@ class ProcInfoCommand(GenericCommand):
         for proto, proto_entries in entries.items():
             for proto_entry in proto_entries:
                 # parse
-                if proto in ["tcp", "tcp6", "udp", "udp6", "raw", "raw6"]:
+                if proto in ["tcp", "tcp6", "udp", "udp6", "udplite", "udplite6", "icmp", "icmp6", "raw", "raw6"]:
                     _, local, remote, state, _, _, _, _, _, inode, *_ = proto_entry
+                elif proto == "netlink":
+                    _, protocol, portid, _, _, _, _, _, _, inode, *_ = proto_entry
+                elif proto == "packet":
+                    _, _, _, protocol, ifindex, _, _, _, inode, *_ = proto_entry
                 elif proto == "unix":
                     if (
                         len(proto_entry) < 7 or not proto_entry[6].isdigit()
@@ -24167,11 +24201,13 @@ class ProcInfoCommand(GenericCommand):
                 # get state
                 if proto == "unix":
                     state = self.get_state_string(proto, state, flags)
+                elif proto in ["netlink", "packet"]:
+                    pass # no state
                 else:
                     state = self.get_state_string(proto, state, "0")
 
                 # make extra info
-                if proto in ["tcp", "tcp6", "udp", "udp6"]:
+                if proto in ["tcp", "tcp6", "udp", "udp6", "udplite", "udplite6", "icmp", "icmp6"]:
                     local = self.parse_ip_port(local, proto)
                     if state == "LISTEN":
                         extra_info[inode] = "{:14s}  {:s}:{:d} ({:s})".format(
@@ -24196,12 +24232,23 @@ class ProcInfoCommand(GenericCommand):
                         "[{:s}]".format(proto),
                         path, state,
                     )
+                elif proto == "netlink":
+                    extra_info[inode] = "{:14s}  {:s} (portid={:s})".format(
+                        "[{:s}]".format(proto),
+                        KernelPacket.NETLINK_PROTOCOLS.get(int(protocol), protocol), portid,
+                    )
+                elif proto == "packet":
+                    # the ethertype in hex, and the ifindex 0 means all interfaces
+                    extra_info[inode] = "{:14s}  proto={:#06x} ifindex={:s}".format(
+                        "[{:s}]".format(proto),
+                        int(protocol, 16), ifindex,
+                    )
         return extra_info
 
-    def show_fds(self):
+    def show_fds(self, pid):
         gef_print(titlify("File Descriptors"))
 
-        fd_owner = FileDescriptorsCommand.get_fd_owner(Pid.get_pid())
+        fd_owner = FileDescriptorsCommand.get_fd_owner(pid)
         path = "/proc/{:d}/fd".format(fd_owner)
 
         gef_print("{:30s}  ->  {:s}".format("Num of FD slots", self.get_state_of(fd_owner)["FDSize"]))
@@ -24225,24 +24272,29 @@ class ProcInfoCommand(GenericCommand):
             display = String.repr_os_path(content)
             if content.startswith("socket:["):
                 inode = int(content.replace("socket:", "")[1:-1])
-                extra = extra_info.get(inode, "")
-                gef_print("{:30s}  ->  {:s}  {:s}".format(fullpath, display, extra))
-            else:
-                gef_print("{:30s}  ->  {:s}".format(fullpath, display))
+                if inode in extra_info:
+                    gef_print("{:30s}  ->  {:s}  {:s}".format(fullpath, display, extra_info[inode]))
+                    continue
+            gef_print("{:30s}  ->  {:s}".format(fullpath, display))
         return
 
     @Decorator.parse_args
     @Decorator.only_if_gdb_running
-    @Decorator.only_if_gdb_target_local
-    @Decorator.exclude_specific_gdb_mode(mode=("core", "qemu-system", "kgdb", "vmware", "rr"))
+    @Decorator.exclude_specific_gdb_mode(mode=("core", "qemu-system", "kgdb", "vmware", "rr", "wine"))
     def do_invoke(self, args):
-        self.show_info_proc()
-        self.show_info_proc_extra()
-        self.show_parent()
-        self.show_childs()
-        self.show_info_thread()
-        self.show_info_proc_ns()
-        self.show_fds()
+        # not only the local target, but also Pin and SDE, whose stub is in the debuggee
+        pid = Pid.get_pid()
+        if not pid:
+            err("Could not find the local pid")
+            return
+        state = self.get_state_of(pid)
+        self.show_info_proc(pid, state)
+        self.show_info_proc_extra(pid)
+        self.show_parent(state)
+        self.show_children(pid)
+        self.show_info_thread(pid, state)
+        self.show_info_proc_ns(pid, state)
+        self.show_fds(pid)
         return
 
 
@@ -24371,8 +24423,7 @@ class ProcDumpCommand(GenericCommand, BufferingOutput):
                 nr = int(elem)
                 syscall_table = Syscall.get_syscall_table()
                 if syscall_table is None:
-                    self.out.append("Could not find the syscall table")
-                    return
+                    self.err_add_out("Could not find the syscall table")
                 if nr >= 0 and syscall_table and nr in syscall_table.nr_table:
                     syscall_name = syscall_table.nr_table[nr].name
                     self.out.append("{:2d} {:s}: {:s} ({:s})".format(i + 1, elem_name, elem, syscall_name))
@@ -24416,7 +24467,7 @@ class ProcDumpCommand(GenericCommand, BufferingOutput):
             if i + 1 in [26, 27, 28, 29, 30, 45, 46, 47, 48, 49, 50, 51]:
                 address = int(elem)
                 elem = Symbol.format(address, show_address=True)
-            elif i + 1 in [23, 33, 34]:
+            elif i + 1 in [9, 23, 31, 32, 33, 34]: # flags, vsize and the signal bitmaps
                 elem = hex(int(elem))
             self.out.append("{:2d} {:s}: {:s}".format(i + 1, elem_name, elem))
         return
@@ -24448,70 +24499,71 @@ class ProcDumpCommand(GenericCommand, BufferingOutput):
         return
 
     def dump_rt_acct(self, path):
-        try:
-            hexdump_command = GefUtil.which("hexdump")
-        except FileNotFoundError as e:
-            self.out.append("{}".format(e))
-            return
-
-        ret = GefUtil.gef_execute_external([hexdump_command, "-C", path], as_list=True)
-        self.out.extend(ret)
+        data = open(path, "rb").read()
+        self.out.extend(HexdumpCommand.merge_lines(hexdump(data, show_symbol=False).splitlines()))
         return
 
-    def dump_mounts(self, path):
-        try:
-            column_command = GefUtil.which("column")
-        except FileNotFoundError as e:
-            self.out.append("{}".format(e))
-            return
+    @staticmethod
+    def format_columns(rows):
+        """Align the fields of the rows to the widest of each column, like `column -t`."""
+        widths = []
+        for row in rows:
+            for i, field in enumerate(row):
+                if i < len(widths):
+                    widths[i] = max(widths[i], len(field))
+                else:
+                    widths.append(len(field))
+        lines = []
+        for row in rows:
+            fields = ["{:{:d}s}".format(field, width) for field, width in zip(row, widths)]
+            lines.append("  ".join(fields).rstrip())
+        return lines
 
-        ret = GefUtil.gef_execute_external([column_command, "-t", path], as_list=True)
-        # gef_execute_external decodes byte by byte, but column keeps UTF-8 paths under a UTF-8 LC_ALL
-        self.out.extend(String.str2bytes(line).decode("utf-8", "backslashreplace") for line in ret)
+    def dump_mounts(self, path):
+        data = open(path, "rb").read().decode("utf-8", "backslashreplace")
+        self.out.extend(self.format_columns([line.split() for line in data.splitlines()]))
+        return
+
+    def dump_mountinfo(self, path):
+        data = open(path, "rb").read().decode("utf-8", "backslashreplace")
+        rows = [line.split() for line in data.splitlines()]
+        # the optional fields (e.g., shared:1) before the separator "-" vary in number (0 or more),
+        # so pad them for the fields after "-" to stay in the same columns
+        max_separator_pos = max([row.index("-") for row in rows], default=0)
+        for row in rows:
+            separator_pos = row.index("-")
+            row[separator_pos:separator_pos] = [""] * (max_separator_pos - separator_pos)
+        self.out.extend(self.format_columns(rows))
         return
 
     def dump_raw(self, path):
-        try:
-            column_command = GefUtil.which("column")
-        except FileNotFoundError as e:
-            self.out.append("{}".format(e))
-            return
-
-        data = open(path, "rb").read()
-        data = data.replace(b"tx_queue ", b"tx_queue:")
-        data = data.replace(b" tr ", b" tr:")
-        with ContextManager.temporary_file(data, prefix="proc-dump") as tmp_filename:
-            ret = GefUtil.gef_execute_external([column_command, "-t", tmp_filename], as_list=True)
-        self.out.extend(ret)
+        data = open(path, "rb").read().decode("utf-8", "backslashreplace")
+        # the entries join "tx_queue:rx_queue" and "tr:tm->when" by ":", but the header does not
+        data = data.replace("tx_queue ", "tx_queue:")
+        data = data.replace(" tr ", " tr:")
+        self.out.extend(self.format_columns([line.split() for line in data.splitlines()]))
         return
 
     def dump_dev(self, path):
-        try:
-            column_command = GefUtil.which("column")
-        except FileNotFoundError as e:
-            self.out.append("{}".format(e))
-            return
-
-        data = open(path, "rb").read()
-        data = data.replace(b"|", b" |")
-        data = re.sub(rb"\|\s*Receive", b"|Receive", data)
-        data = re.sub(rb"\|\s*Transmit", b"|Transmit", data)
-
-        with ContextManager.temporary_file(data, prefix="proc-dump") as tmp_filename:
-            ret = GefUtil.gef_execute_external([column_command, "-t", tmp_filename], as_list=True)
-
-        wrong = ret[0].rfind("|")
-        rright = ret[1].rfind("|")
-        lright = ret[1].find("|")
-        ret[0] = (ret[0][:wrong] + " " * (rright - wrong) + ret[0][wrong:]).rstrip()
-
-        ret[0] = re.sub(r"\|(\S+)", "| \\1 ", ret[0])
-        ret[1] = re.sub(r"\|(\S+)", "| \\1 ", ret[1])
-        for i in range(2, len(ret)):
-            ret[i] = ret[i][:lright] + "  " + ret[i][lright:]
-            ret[i] = ret[i][:rright] + "  " + ret[i][rright:]
-
-        self.out.extend(ret)
+        lines = open(path, "rb").read().decode("utf-8", "backslashreplace").splitlines()
+        # e.g., " face |bytes    packets ... multicast|bytes    packets ... compressed"
+        _, receive, transmit = lines[1].split("|")
+        receive = receive.split()
+        transmit = transmit.split()
+        # the first fields of Receive and Transmit carry "|", and the values are shifted to the same columns
+        rows = [["face", "| " + receive[0]] + receive[1:] + ["| " + transmit[0]] + transmit[1:]]
+        for line in lines[2:]:
+            # a device name has no ":", but the first value may follow it without a space on old kernels
+            name, values = line.split(":", 1)
+            values = values.split()
+            values[0] = "  " + values[0]
+            values[len(receive)] = "  " + values[len(receive)]
+            rows.append([name.strip() + ":"] + values)
+        table = self.format_columns(rows)
+        receive_pos = table[0].index("|")
+        transmit_pos = table[0].rindex("|")
+        self.out.append("Inter-".ljust(receive_pos) + "| Receive".ljust(transmit_pos - receive_pos) + "| Transmit")
+        self.out.extend(table)
         return
 
     def dump_igmp(self, path):
@@ -24532,22 +24584,10 @@ class ProcDumpCommand(GenericCommand, BufferingOutput):
         return
 
     def dump_default(self, path):
-        if not os.access(path, os.R_OK):
-            self.out.append("{:s} No permission to read".format(Color.colorify("[!]", "bold red")))
-            return
-
-        try:
-            fd = open(path, "rb")
-        except OSError:
-            self.out.append("{:s} Failed to open".format(Color.colorify("[!]", "bold red")))
-            return
-
-        try:
-            with fd:
-                for line in fd.readlines():
-                    self.out.append(line.decode("utf-8", "backslashreplace").strip())
-        except OSError:
-            self.out.append("{:s} Parse failed".format(Color.colorify("[!]", "bold red")))
+        # the caller shows the reason of OSError (e.g., /proc/PID/stack is opened, but fails to read with EACCES)
+        with open(path, "rb") as fd:
+            for line in fd.readlines():
+                self.out.append(line.decode("utf-8", "backslashreplace").strip())
         return
 
     def proc_dump(self):
@@ -24560,7 +24600,8 @@ class ProcDumpCommand(GenericCommand, BufferingOutput):
             "auxv": self.dump_auxv, "syscall": self.dump_syscall, "stat": self.dump_stat,
             "statm": self.dump_statm, "net/rt_acct": self.dump_rt_acct, "status": self.dump_status,
         }
-        parsers.update(dict.fromkeys(("mounts", "mountinfo", "mountstats", "net/unix", "net/protocols"), self.dump_mounts))
+        parsers.update(dict.fromkeys(("mounts", "mountstats", "net/unix", "net/protocols"), self.dump_mounts))
+        parsers["mountinfo"] = self.dump_mountinfo
         parsers.update(dict.fromkeys((
             "net/raw", "net/tcp", "net/udp", "net/icmp", "net/raw6", "net/tcp6",
             "net/udp6", "net/icmp6", "net/udplite", "net/udplite6"
@@ -24568,33 +24609,41 @@ class ProcDumpCommand(GenericCommand, BufferingOutput):
         parsers["net/dev"] = self.dump_dev
         parsers.update(dict.fromkeys(("net/igmp", "net/fib_trie", "net/wireless"), self.dump_igmp))
         parsers.update(dict.fromkeys(("net/netstat", "net/snmp"), self.dump_netstat))
-        for root, dirs, files in os.walk("/proc/{:d}/".format(pid)):
-            files = sorted(files + [d for d in dirs if os.path.islink(os.path.join(root, d))])
 
-            if "task" in dirs:
-                dirs.remove("task") # in-place change to skip /proc/<pid>/task/
+        # the files directly under /proc/PID (e.g., syscall, stat and stack) are of the main thread
+        tops = ["/proc/{:d}/".format(pid)]
+        tid = Pid.get_tid()
+        if tid != pid and os.path.isdir("/proc/{:d}/task/{:d}".format(pid, tid)):
+            tops.append("/proc/{:d}/task/{:d}/".format(pid, tid))
 
-            for f in files:
-                path = os.path.join(root, f)
-                relative = os.path.relpath(path, "/proc/{:d}".format(pid))
-                self.out.append(titlify(path))
+        for top in tops:
+            for root, dirs, files in os.walk(top):
+                files = sorted(files + [d for d in dirs if os.path.islink(os.path.join(root, d))])
 
-                try:
-                    if os.path.islink(path):
-                        link = String.repr_os_path(os.readlink(path))
-                        self.out.append(Color.colorify("{:s} -> {:s}".format(path, link), "blue"))
-                    elif relative in ("pagemap", "mem"):
-                        self.out.append("{:s} skipped".format(Color.colorify("[*]", "bold yellow"))) # too large
-                    else:
-                        parsers.get(relative, self.dump_default)(path)
-                except (OSError, subprocess.CalledProcessError) as e:
-                    self.out.append("{:s} Failed to read: {!s}".format(Color.colorify("[!]", "bold red"), e))
+                if "task" in dirs:
+                    dirs.remove("task") # in-place change to skip /proc/<pid>/task/
+
+                for f in files:
+                    path = os.path.join(root, f)
+                    relative = os.path.relpath(path, top)
+                    self.out.append(titlify(path))
+
+                    try:
+                        if os.path.islink(path):
+                            link = String.repr_os_path(os.readlink(path))
+                            self.out.append(Color.colorify("{:s} -> {:s}".format(path, link), "blue"))
+                        elif relative in ("pagemap", "mem"):
+                            self.warn_add_out("skipped") # too large
+                        else:
+                            parsers.get(relative, self.dump_default)(path)
+                    except OSError as e:
+                        self.err_add_out("Failed to read: {!s}".format(e))
         return
 
     @Decorator.parse_args
     @Decorator.only_if_gdb_running
-    @Decorator.only_if_gdb_target_local
-    @Decorator.exclude_specific_gdb_mode(mode=("core", "qemu-system", "kgdb", "vmware"))
+    # qemu-user is excluded, since /proc/PID (e.g., auxv and syscall) is of the host
+    @Decorator.exclude_specific_gdb_mode(mode=("core", "qemu-system", "qemu-user", "kgdb", "vmware", "rr", "wine"))
     @Decorator.require_arch_set
     def do_invoke(self, args):
         self.out = []
@@ -249599,6 +249648,9 @@ class GefUtil:
         if is_alive():
             if Symbol.resolve_address("__init_libc") and Symbol.resolve_address("__libc"):
                 return "musl"
+            # the static glibc, apart from uClibc-ng which also has __libc_setup_tls
+            if Symbol.resolve_address("__libc_setup_tls") and Symbol.resolve_address("__uClibc_main") is None:
+                return "glibc"
             if is_x86_64():
                 try:
                     tls = current_arch.get_tls()
