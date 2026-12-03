@@ -5099,11 +5099,21 @@ class GlibcHeap:
         return None
 
     @staticmethod
+    def can_eval_tls_variable():
+        """Return False if gdb cannot evaluate a TLS variable (e.g., tcache) safely."""
+        # Qiling has no TLS register
+        if is_qiling():
+            return False
+        # gdb 16+ aborts on ARM64 when it evaluates a TLS variable without $tpidr (e.g., qemu-user 2.11 and 4.2)
+        if is_arm64() and GDB_VERSION >= (16, 0) and get_register("$tpidr") is None:
+            return False
+        return True
+
+    @staticmethod
     @Cache.cache_this_session(cache_None=False)
     def search_for_main_arena():
         """Search for the address of main_arena using multiple strategies and caches the result."""
-        # Qiling has no TLS register on ARM64, and gdb 16+ aborts when it evaluates a TLS variable without it.
-        if is_arm64() and not is_qiling():
+        if is_arm64() and GlibcHeap.can_eval_tls_variable():
             # For some reason, native gdb (at least v10.1) on ARM64 has a bug where evaluating main_arena
             # destroys tcache symbols. See issues #95
             # Once you evaluate it, it will work without any problems after that.
@@ -5286,7 +5296,7 @@ class GlibcHeap:
 
         # strict way (from symbol)
         candidates = []
-        if not is_qiling(): # no TLS register, and gdb 16+ aborts on ARM64 when it evaluates a TLS variable
+        if GlibcHeap.can_eval_tls_variable():
             try:
                 tcache = AddressUtil.parse_address("(void*) tcache")
                 thread_arena = AddressUtil.parse_address("(void*) thread_arena")
@@ -5467,7 +5477,7 @@ class GlibcHeap:
             def tcache_from_symbol():
                 if force_heuristic:
                     return None
-                if is_qiling(): # no TLS register, and gdb 16+ aborts on ARM64 when it evaluates a TLS variable
+                if not GlibcHeap.can_eval_tls_variable():
                     return None
                 # tcache is per-thread, so the address obtained by a symbol is depending on the current thread.
                 # so we get all tcaches from all threads and take the address closest to self.heap_base.
@@ -14999,8 +15009,9 @@ class QemuMonitor:
     @Cache.cache_this_session(cache_None=False)
     def get_gic_addrs():
         """Return physical addresses of ARM GIC(General Interrupt Controller) and the devices like it.
-        QEMU crashes when the gdb stub reads the GICv2 of a multi-core machine or the Cortex-A9 global timer
-        (they need the current CPU), and reading the GIC CPU interface may acknowledge an interrupt."""
+        QEMU crashes when the gdb stub reads the GICv2 of a multi-core machine, the Cortex-A9 global timer
+        or the XIVE TIMA of PPC64 (they need the current CPU), and reading the GIC CPU interface may acknowledge
+        an interrupt. Reading an ESB page of XIVE also changes the PQ bits of the interrupt source."""
         # memory may be read before the architecture is known; do not cache that answer
         if not is_alive() or current_arch is None:
             return None
@@ -15008,17 +15019,33 @@ class QemuMonitor:
         if not is_qemu_system():
             return []
 
-        if not is_arm32() and not is_arm64():
-            return []
-
         gic_list = []
-        for start, end, attr, name in QemuMonitor.get_mtree_regions():
-            # gef> monitor info mtree -f # these are physical addresses
-            #   0000000008000000-0000000008000fff (prio 0, i/o): gic_dist
-            #   0000000008010000-0000000008011fff (prio 0, i/o): gic_cpu
-            #   000000001e000200-000000001e00021f (prio 0, i/o): a9gtimer shared
-            if attr.endswith("i/o") and re.match(r"gic_(dist|cpu|viface|vcpu)|a9gtimer", name):
-                gic_list.append([start, end])
+        if is_arm32() or is_arm64():
+            for start, end, attr, name in QemuMonitor.get_mtree_regions():
+                # gef> monitor info mtree -f # these are physical addresses
+                #   0000000008000000-0000000008000fff (prio 0, i/o): gic_dist
+                #   0000000008010000-0000000008011fff (prio 0, i/o): gic_cpu
+                #   000000001e000200-000000001e00021f (prio 0, i/o): a9gtimer shared
+                if attr.endswith("i/o") and re.match(r"gic_(dist|cpu|viface|vcpu)|a9gtimer", name):
+                    gic_list.append([start, end])
+        elif is_ppc64():
+            # the other address spaces of PowerNV map the ESBs at 0 (e.g., AS "xive-vc-end")
+            for start, end, attr, name in QemuMonitor.get_mtree_regions("memory"):
+                # gef> monitor info mtree -f # pseries
+                #   0006010000000000-000601003fffffff (prio 0, i/o): xive.esb-emulated
+                #   0006010040000000-000601007fffffff (prio 0, i/o): xive.end
+                #   0006030203180000-00060302031bffff (prio 0, i/o): xive.tima
+                # gef> monitor info mtree -f # powernv9
+                #   0006010000000000-0006017fffffffff (prio 0, i/o): xive-vc
+                #   0006030203140000-000603020317ffff (prio 0, i/o): xive-tima-indirect
+                #   0006030203180000-00060302031bffff (prio 0, i/o): xive-tima
+                #   00060302031c0000-00060302031cdfff (prio 0, i/o): xive.esb-emulated
+                # gef> monitor info mtree -f # powernv10
+                #   0006030201000000-00060302017fffff (prio 0, i/o): xive-ic-tm-indirect
+                if not attr.endswith("i/o"):
+                    continue
+                if re.match(r"xive(\.tima|-tima|-tima-indirect|-ic-tm-indirect|\.esb-emulated|\.end|-vc)$", name):
+                    gic_list.append([start, end])
         return gic_list
 
     @staticmethod
@@ -37811,7 +37838,7 @@ class GlibcHeapTimelineCommand(GenericCommand):
                 "identity_serial": 0, "server": None, "url": None, "data": {}, "aux_data": {},
                 "blobs": {}, "observed_serial": 0,
                 "batch_serials": {}, "batch_context": None, "groups": {}, "deleted": set(),
-                "latest_observed_by_arena": {}, "pending_event": None, "tls": {},
+                "latest_observed_by_arena": {}, "pending_event": None, "tls": {}, "tls_offset": None,
                 "session": "{:x}".format(int.from_bytes(os.urandom(8), "little")),
             }
             GlibcHeapTimelineCommand.states[inferior] = state
@@ -38019,6 +38046,14 @@ class GlibcHeapTimelineCommand(GenericCommand):
                 tls = current_arch.get_tls()
             except gdb.error: # e.g., a thread made after the start in the stop() of a breakpoint
                 tls = None
+        if tls is None and state["tls_offset"] is not None:
+            # glibc puts the TLS at a fixed offset from struct pthread, which is the thread handle of libthread_db
+            try:
+                handle = gdb.selected_thread().handle()
+            except RuntimeError: # e.g., the thread is not known to libthread_db yet
+                handle = None
+            if handle:
+                tls = int.from_bytes(handle, Endian.endian_str()) + state["tls_offset"]
         try:
             arena = GlibcHeapTimelineCommand.select_arena(operation, arguments, result, tls)
             if arena is None:
@@ -38644,6 +38679,8 @@ class GlibcHeapTimelineCommand(GenericCommand):
             state["skip_remaining"] = args.skip
             # read the TLS of the threads while they are stopped (see capture)
             state["tls"] = {}
+            # the offset from the thread handle (struct pthread) to the TLS, for the threads made after the start
+            state["tls_offset"] = None
             with ContextManager.threads() as threads:
                 for thread in threads:
                     if not thread.is_stopped(): # e.g., non-stop mode
@@ -38651,6 +38688,12 @@ class GlibcHeapTimelineCommand(GenericCommand):
                     tls = current_arch.get_tls()
                     if tls is not None:
                         state["tls"][thread.global_num] = tls
+                        try:
+                            handle = thread.handle()
+                        except RuntimeError: # no libthread_db (e.g., qemu-user)
+                            handle = None
+                        if handle:
+                            state["tls_offset"] = tls - int.from_bytes(handle, Endian.endian_str())
             baseline = self.capture(state, "baseline", "observed", "baseline")
             if baseline is None:
                 return
@@ -48271,6 +48314,9 @@ class ContextRegistersCommand(GenericCommand):
             if is_hppa32():
                 # the syscall returns after the delay slot
                 insn_prev = get_insn_prev(insn_prev.address)
+                # a step of qemu-user from the gateway page at 0x100 also executes the instruction at the return address
+                if ContextRegistersCommand.resumed_pc == 0x100 and insn_prev and not current_arch.is_syscall(insn_prev):
+                    insn_prev = get_insn_prev(insn_prev.address)
             elif ContextRegistersCommand.resumed_pc is not None:
                 # a step of qemu-user from a syscall instruction executes also the next instruction (e.g., x86, SH4, M68K)
                 try:
@@ -48283,6 +48329,9 @@ class ContextRegistersCommand(GenericCommand):
                 return
             if not current_arch.is_syscall(insn_prev):
                 return
+        elif is_hppa32():
+            # stopped at the delay slot, where the syscall is not executed yet
+            return
 
         # the return register of a syscall catchpoint may have no result yet (e.g., -ENOSYS of x86 at the entry)
         if ContextRegistersCommand.no_syscall_result_thread == gdb.selected_thread():
@@ -123727,7 +123776,9 @@ class ExecAsm:
             with contextlib.ExitStack() as output:
                 if not self.debug:
                     gdb.flush() # do not discard the buffered output of the user
+                    libc.fflush(None)
                     output.enter_context(ContextManager.redirect_output(stderr=False))
+                    output.callback(libc.fflush, None)
                     output.callback(gdb.flush) # discard the buffered stop messages while executing
                 output.enter_context(ContextManager.suspend_stop_handler())
                 with EventHooking.temporary("stop", self.stops.append):
@@ -123778,7 +123829,9 @@ class ExecAsm:
                     if not self.debug:
                         # to_string=True does not capture the stop message (e.g., "Breakpoint -10, main () at a.c:4")
                         gdb.flush() # do not discard the buffered output of the user
+                        libc.fflush(None)
                         output.enter_context(ContextManager.redirect_output(stderr=False))
+                        output.callback(libc.fflush, None)
                         output.callback(gdb.flush) # discard the buffered stop message
                     output.enter_context(ContextManager.suspend_stop_handler())
                     gdb.execute("c", to_string=True)
@@ -123819,6 +123872,10 @@ class ExecAsm:
             # the continue hook saved the registers while executing, but the next stop is compared with the original ones
             ContextRegistersCommand.old_registers = old_registers
             return
+
+        # In to_string=True, gdb.flush() flushes the string, while the stop messages are buffered for the terminal.
+        # They reach fd 1 after it is restored, if it is not line-buffered (e.g., `gdb -batch | cat`)
+        libc = ctypes.CDLL(None)
 
         with ContextManager.selected_thread():
             if not gdb.selected_thread().is_stopped():
@@ -244863,7 +244920,7 @@ class StackRecoverCommand(GenericCommand, BufferingOutput):
         "The link register and each code pointer on the stack are candidates only if the instruction",
         "before it is a call. Among them, the most consistent chain is selected by scoring:",
         "  - the direct call target matches the function of the callee frame (strong).",
-        "  - the direct call target is just before the callee, and no symbol tells their functions (near).",
+        "  - the direct call target is the nearest one before the callee, and no symbol tells their functions (near).",
         "  - the call target is unknown (indirect call, PLT, thunk) (weak).",
         "  - the direct call target differs, i.e., some frames may be missing (penalty).",
         "  - a saved frame pointer links to the frame (bonus; x86, ARM, RISC-V, LoongArch).",
@@ -244887,8 +244944,10 @@ class StackRecoverCommand(GenericCommand, BufferingOutput):
 
     NEAR_RANGE = 0x4000
     WINDOW = 64
-    # the range above the slot of the sigreturn trampoline to find the signal frame, other than x86
-    HANDLER_FRAME_SIZE = 0x400
+    # the range above the slot of the sigreturn trampoline to find the signal frame, other than x86. It covers the frame of
+    # the handler that saves the trampoline at its bottom (e.g., ra of Alpha below 0x800 bytes of locals), up to SIGSTKSZ
+    # (8192 bytes on most arches), the size recommended for an alternate signal stack
+    HANDLER_FRAME_SIZE = 0x2000
 
     X86_CALL_LENGTHS = [5, 6, 2, 3, 7, 4, 8, 9]
     # brasl, bras/bas/bal, basr/balr; the longer first, since the tail of `brasl` may be decoded as `bal`
@@ -245067,7 +245126,11 @@ class StackRecoverCommand(GenericCommand, BufferingOutput):
                 elif expected_end != ret_addr:
                     # a call without the delay slot (e.g., `balc` of MIPS R6) returns right after it
                     continue
-            target = self.get_direct_target(insn)
+            try:
+                target = self.get_direct_target(insn)
+            except gdb.error:
+                # the selector of `lcall` of x86_16 is not in the descriptor table (protected mode)
+                continue
             if target is not None and not self.is_code(target):
                 # the tail of another instruction, e.g., `e8 0a 00 ff d0` in `mov rax, [rip+0xae829]; call rax` of x86
                 continue
@@ -245236,6 +245299,15 @@ class StackRecoverCommand(GenericCommand, BufferingOutput):
                 ret = "mismatch"
             elif 0 <= callee_pc - target < self.NEAR_RANGE:
                 ret = "near"
+                for call_target in self.call_targets:
+                    # another call target is the start of another function, which the callee belongs to
+                    if target < call_target <= callee_pc:
+                        ret = "mismatch"
+                        break
+                # the PC thunk of x86_32 PIC (e.g., __x86.get_pc_thunk.bx: `mov ebx, [esp]; ret`) calls nothing
+                if is_x86_32() and callee_pc - target >= 4:
+                    if re.match(rb"\x8b[\x04\x0c\x14\x1c\x2c\x34\x3c]\x24\xc3", read_memory(target, 4, safe=True) or b""):
+                        ret = "mismatch"
             else:
                 ret = "mismatch"
         self.match_cache[key] = ret
@@ -245391,6 +245463,19 @@ class StackRecoverCommand(GenericCommand, BufferingOutput):
         rejected = []
         # x86_16: CS of the callers, which the far calls found so far push for the older frames
         code_segments = ["$cs"]
+        # The word link_offset bytes below a return address links the frame of its function to the one of the caller,
+        # and points base_offset bytes below the slot of the caller: the frame pointer of the frame record, or the back
+        # chain of PPC at sp (ELF ABI, also without the frame pointer), above which the callee saves the return address
+        # at sp + 16 or sp + 4
+        if self.fp_register is not None:
+            link_offset = ptrsize
+            base_offset = ptrsize - self.fp_offset
+        elif is_ppc64():
+            link_offset = base_offset = 16
+        elif is_ppc32():
+            link_offset = base_offset = 4
+        else:
+            link_offset = base_offset = None
 
         def add_candidate(slot, reg, value):
             pc = self.strip_pac(value)
@@ -245418,7 +245503,14 @@ class StackRecoverCommand(GenericCommand, BufferingOutput):
                 for cs_slot, is_32bit in far_frames:
                     if cs_slot not in slot_values:
                         continue
-                    far_pc = current_arch.real2phys(slot_values[cs_slot], value)
+                    try:
+                        far_pc = current_arch.real2phys(slot_values[cs_slot], value)
+                    except gdb.error:
+                        # not a selector in the descriptor table (protected mode)
+                        continue
+                    if not self.is_code(far_pc):
+                        # e.g., the base of a descriptor that a stale value selects in the LDT (protected mode)
+                        continue
                     far_insn = self.get_call_insn(far_pc)
                     if far_insn is None:
                         continue
@@ -245431,9 +245523,14 @@ class StackRecoverCommand(GenericCommand, BufferingOutput):
                     pc = far_pc
                     code_segments.append(slot_values[cs_slot])
                     break
-            if not self.is_code(pc):
+            if self.is_code(pc):
+                call_insn = self.get_call_insn(pc)
+            elif self.in_kernel or not ProcessMap.uses_explored_regions() or ProcessMap.process_lookup_address(pc) is None:
                 return None
-            call_insn = self.get_call_insn(pc)
+            else:
+                # The explored maps (e.g., qemu-user with GDB 9.2) give rw- to the page of the sigreturn trampoline that
+                # QEMU-user maps (e.g., next to the stack, where it is a part of [stack]), so only the trampoline is checked
+                call_insn = None
             if call_insn is None and slot is not None and (is_x86_64() or is_x86_32()):
                 # A signal handler returns to the sigreturn trampoline (e.g., __restore_rt) at the start of the frame,
                 # which has the context interrupted by the signal (arch/x86/kernel/signal_{32,64}.c)
@@ -245724,7 +245821,8 @@ class StackRecoverCommand(GenericCommand, BufferingOutput):
                     # the frame may have stale values, so skip it
                     return interrupted_sp
             if call_insn is None:
-                rejected.append((slot, reg, pc, "no call instruction before it"))
+                if self.is_code(pc):
+                    rejected.append((slot, reg, pc, "no call instruction before it"))
                 return None
             if slot is None:
                 # a leaf function does not update the frame pointer
@@ -245768,6 +245866,26 @@ class StackRecoverCommand(GenericCommand, BufferingOutput):
             next_sp = add_candidate(slot, reg, value)
             if next_sp is None:
                 continue
+            if slot is not None and link_offset is not None:
+                # The callee of the handler saves the link of the frame of the handler below the return address to it,
+                # which points to the frame record holding the trampoline (or to the signal frame on PPC). The candidates
+                # between them are in the frame of the handler (e.g., its uninitialized locals), where an older chain
+                # would win over the link to the interrupted frame, whose call target is unknown
+                callee_slot = None
+                for candidate in candidates:
+                    if candidate["slot"] is None or candidate["slot"] >= slot:
+                        continue
+                    if slot_values.get(candidate["slot"] - link_offset) == slot - base_offset:
+                        callee_slot = candidate["slot"]
+                if callee_slot is not None:
+                    kept = []
+                    for candidate in candidates:
+                        if candidate["slot"] is not None and callee_slot < candidate["slot"] < slot:
+                            reason = "inside the frame of the signal handler"
+                            rejected.append((candidate["slot"], None, candidate["pc"], reason))
+                        else:
+                            kept.append(candidate)
+                    candidates[:] = kept
             signal_sp = next_sp
             scanned = [item[0] for item in items if item[0] is not None]
             if min(scanned) <= signal_sp <= max(scanned):
@@ -245918,6 +246036,12 @@ class StackRecoverCommand(GenericCommand, BufferingOutput):
         else:
             fp_value = None
         candidates, rejected = self.collect_candidates(slots, fp_value)
+        # The direct call targets are the starts of functions, which tell whether the callee belongs to the function of
+        # a near call target without symbols. A call to the next instruction (e.g., `call 1f; 1: pop ebx` of PIC) is not
+        self.call_targets = set()
+        for candidate in candidates:
+            if candidate["target"] is not None and candidate["target"] != candidate["pc"]:
+                self.call_targets.add(candidate["target"])
         frames = [{"slot": None, "reg": "$pc", "pc": pc, "func_pc": pc, "fp_link": fp_value}] + candidates
         self.resolve_fp_links(frames)
         chain = self.select_chain(frames)

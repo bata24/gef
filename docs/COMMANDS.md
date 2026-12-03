@@ -6404,7 +6404,7 @@ stack-recover -v                      # also show rejected candidates
 The link register and each code pointer on the stack are candidates only if the instruction
 before it is a call. Among them, the most consistent chain is selected by scoring:
   - the direct call target matches the function of the callee frame (strong).
-  - the direct call target is just before the callee, and no symbol tells their functions (near).
+  - the direct call target is the nearest one before the callee, and no symbol tells their functions (near).
   - the call target is unknown (indirect call, PLT, thunk) (weak).
   - the direct call target differs, i.e., some frames may be missing (penalty).
   - a saved frame pointer links to the frame (bonus; x86, ARM, RISC-V, LoongArch).
