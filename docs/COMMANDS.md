@@ -3748,7 +3748,7 @@ usage: types [-h] [-s] [-f FILTER] [-e EXCLUDE] [-E] [-S] [-T] [-U] [-c] [-n] [-
 
 options:
   -h, --help            show this help message and exit
-  -s, --smart           temporarily override by `context.smart_cpp_function_name = True`.
+  -s, --smart           override `context.smart_cpp_function_name = True` temporarily.
   -f, --filter FILTER   REGEXP include filter.
   -e, --exclude EXCLUDE
                         REGEXP exclude filter.
@@ -4502,7 +4502,7 @@ options:
 # 03-c. Memory - Compare
 ## `bincompare`
 
-Compare an binary file with the memory position looking for badchars.
+Compare a binary file with memory to look for badchars.
 
 
 ### Syntax
@@ -7054,11 +7054,11 @@ options:
 ### Notes
 
 ```text
-[4mIn-use chunks[0m are displayed alternately in [38;2;125;125;125mdark gray[0m and [38;2;212;217;223mlight gray[0m.
-[4mFreed chunks[0m are displayed alternately in [38;2;238;120;0mmuted red[0m and [38;2;255;243;82mmuted yellow[0m.
+In-use chunks are displayed alternately in dark gray and light gray.
+Freed chunks are displayed alternately in muted red and muted yellow.
 In both cases, the color is determined by whether the chunk's position from the beginning
 is odd-numbered or even-numbered.
-[4mCorrupted chunks[0m are displayed in [31mred[0m.
+Corrupted chunks are displayed in red.
 
 The image is made with 16000px height (the limit of ImageMagick 6 on Ubuntu 22.04 and older),
 and then resized to the terminal; small chunks may disappear.
@@ -7652,11 +7652,11 @@ options:
 ### Notes
 
 ```text
-[4mIn-use chunks[0m are displayed alternately in [38;2;125;125;125mdark gray[0m and [38;2;212;217;223mlight gray[0m.
-[4mFreed chunks[0m are displayed alternately in [38;2;238;120;0mmuted red[0m and [38;2;255;243;82mmuted yellow[0m.
+In-use chunks are displayed alternately in dark gray and light gray.
+Freed chunks are displayed alternately in muted red and muted yellow.
 In both cases, the color is determined by whether the chunk's position from the beginning
 is odd-numbered or even-numbered.
-[4mCorrupted chunks[0m are displayed in [31mred[0m.
+Corrupted chunks are displayed in red.
 
 The image is made with 16000px height (the limit of ImageMagick 6 on Ubuntu 22.04 and older),
 and then resized to the terminal; small chunks may disappear.
@@ -16486,7 +16486,7 @@ aliases add scope telescope
 
 ## `aliases ls`
 
-List the command alias.
+List command aliases.
 
 
 ### Syntax
@@ -16524,13 +16524,13 @@ The base command of GEF maintenance.
 ### Syntax
 
 ```text
-usage: gef [-h] {missing,config,save,restore,reload,reset-breakpoint,reset-cache,arch-list,raise-exception,pyobj-list,avail-comm-list,set-arch,status,version,check-update,tmux-setup,dump-commands} ...
+usage: gef [-h] {help,config,save,restore,missing,reload,reset-cache,reset-breakpoint,arch-list,raise-exception,pyobj-list,avail-comm-list,dump-commands,set-arch,status,version,check-update,tmux-setup} ...
 
 options:
   -h, --help            show this help message and exit
 
 command:
-  {missing,config,save,restore,reload,reset-breakpoint,reset-cache,arch-list,raise-exception,pyobj-list,avail-comm-list,set-arch,status,version,check-update,tmux-setup,dump-commands}
+  {help,config,save,restore,missing,reload,reset-cache,reset-breakpoint,arch-list,raise-exception,pyobj-list,avail-comm-list,dump-commands,set-arch,status,version,check-update,tmux-setup}
 ```
 
 ## `gef arch-list`
@@ -16604,6 +16604,15 @@ options:
                         show only changed settings.
 ```
 
+### Examples
+
+```gdb
+gef config context                    # show the settings starting with `context`
+gef config context_stack.nb_lines 16  # set the value
+gef config gef.less_option -- -R      # use `--` for the value starting with `-`
+gef config context.redirect ""        # set an empty string
+```
+
 ## `gef dump-commands`
 
 Dump GEF command documentation as Markdown.
@@ -16654,13 +16663,13 @@ options:
 
 ```text
 This command only detects commands that could not be loaded when GEF started.
-To speed up startup, some commands lazy load required modules and dependencies.
-These command cannot be detected.
+To speed up startup, some commands lazily load required modules and dependencies.
+These commands cannot be detected.
 ```
 
 ## `gef pyobj-list`
 
-Display defined global python object.
+Display defined global python objects.
 
 
 ### Syntax
@@ -16703,7 +16712,7 @@ options:
 
 ## `gef reset-breakpoint`
 
-Show and reset all breakpoints (include internal breakpoints).
+Show and reset all breakpoints (including GEF's internal breakpoints).
 
 - Alias: `reset-breakpoint`
 
@@ -16714,7 +16723,7 @@ usage: gef reset-breakpoint [-h] [-c]
 
 options:
   -h, --help    show this help message and exit
-  -c, --commit  actually perform delete.
+  -c, --commit  actually delete them.
 ```
 
 ## `gef reset-cache`
@@ -16798,7 +16807,7 @@ options:
 
 ## `gef tmux-setup`
 
-Setup a comfortable tmux environment.
+Set up a comfortable tmux environment.
 
 - Alias: `tmux-setup`
 

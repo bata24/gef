@@ -145,7 +145,8 @@ def update_gef(argv):
     hash_gef_local = hashlib.sha512(open(gef_local, "rb").read()).digest()
     gef_remote = "https://raw.githubusercontent.com/bata24/gef/dev/gef.py"
     gef_remote_data = http_get(gef_remote)
-    if gef_remote_data is None:
+    # a captive portal etc. may return an HTML page with 200
+    if gef_remote_data is None or b"def update_gef(" not in gef_remote_data:
         print("[-] Failed to get remote gef")
         return 1
 
@@ -178,19 +179,22 @@ except ImportError:
 
 
 # Very important global variables.
-__gef_commands__            = [] # gef command classes for registering
-__gef_command_instances__   = {} # gef command instances
-GCI                         = __gef_command_instances__ # short cut for debug # noqa: F841
-__gef_alias_instances__     = {} # gef alias instances
-GAI                         = __gef_alias_instances__ # short cut for debug # noqa: F841
-__gef_registered_aliases__  = set() # names registered with GDB, including removed aliases
+GEF_COMMANDS                = [] # gef command classes for registering
+GEF_COMMAND_INSTANCES       = {} # gef command instances
+GCI                         = GEF_COMMAND_INSTANCES # short cut for debug # noqa: F841
+GEF_ALIAS_INSTANCES         = {} # gef alias instances
+GAI                         = GEF_ALIAS_INSTANCES # short cut for debug # noqa: F841
+GEF_REGISTERED_ALIASES      = set() # names registered with GDB, including removed aliases
 current_arch                = None # keep Architecture instance
 current_arch_context        = None # the target which current_arch is resolved for
 
-GEF_RC                      = os.getenv("GEF_RC") or os.path.join(os.getenv("HOME") or "~", ".gef.rc")
+GEF_RC                      = os.path.abspath(os.path.expanduser(os.getenv("GEF_RC") or "~/.gef.rc"))
 GEF_TEMP_DIR                = os.path.join(tempfile.gettempdir(), "gef")
 GEF_FILEPATH                = os.path.abspath(os.path.expanduser(http_get.__code__.co_filename)) # the full path of GEF
                             # note: __file__ will no longer be available from gdb 15
+GEF_SHA1                    = hashlib.sha1(open(GEF_FILEPATH, "rb").read()).hexdigest() # the SHA1 of the loaded GEF
+                            # note: gef.py may be rewritten after loading (e.g., `--upgrade` from another terminal)
+GEF_MTIME                   = os.stat(GEF_FILEPATH).st_mtime # the mtime of the loaded GEF
 GDB_VERSION                 = tuple(map(int, re.search(r"(\d+)[^\d]+(\d+)", gdb.VERSION).groups()))
 
 
@@ -907,6 +911,9 @@ class Config:
 
     __gef_config__ = {} # keep gef configs
 
+    # the int settings which take an address are displayed in hex
+    address_settings = ["gef.physmap_base_for_read_physmem_kgdb_work_around"]
+
     @staticmethod
     def add(name, value, description=""):
         Config.__gef_config__[name] = {
@@ -955,6 +962,30 @@ class Config:
         return
 
     @staticmethod
+    def convert(name, value):
+        """Convert the string given by `gef config` or the rc file to the type of the setting.
+        Raise ValueError with the reason if it is invalid."""
+        type_ = Config.__gef_config__[name]["type"]
+        if type_ is bool:
+            if value.upper() in ("TRUE", "T", "1"):
+                return True
+            if value.upper() in ("FALSE", "F", "0"):
+                return False
+            raise ValueError("Expected a boolean value: true/t/1 or false/f/0")
+
+        try:
+            if type_ is int:
+                # an address may be given in hex
+                new_value = int(value, 0)
+            else:
+                new_value = type_(value)
+        except ValueError:
+            raise ValueError("{:s} expects type '{:s}'".format(name, type_.__name__)) from None
+        if name == "context_stack.nb_lines" and new_value < 0:
+            raise ValueError("context_stack.nb_lines must be non-negative")
+        return new_value
+
+    @staticmethod
     def save(filepath):
         cfg = configparser.RawConfigParser()
         cfg.optionxform = str # noqa: V101
@@ -965,6 +996,11 @@ class Config:
             sect, optname = key.split(".", 1)
             value = Config.__gef_config__[key]["value"]
 
+            # the tty of the pane split by `gef tmux-setup` is gone at the next launch
+            before, after = GefTmuxSetupCommand.saved_configs.get(key, (value, value))
+            if value == after:
+                value = before
+
             if old_sect != sect:
                 cfg.add_section(sect)
                 old_sect = sect
@@ -974,7 +1010,7 @@ class Config:
         # save the aliases
         cfg.add_section("user-defined-aliases")
         cfg.add_section("user-defined-aliases.repeat")
-        for alias in __gef_alias_instances__.values():
+        for alias in GEF_ALIAS_INSTANCES.values():
             # check pre-defined alias or not
             if alias._pre_defined_:
                 continue
@@ -982,29 +1018,49 @@ class Config:
             cfg.set("user-defined-aliases", alias._alias_, alias._command_)
             cfg.set("user-defined-aliases.repeat", alias._alias_, str(alias._repeat_))
 
-        with open(filepath, "w") as fd:
-            cfg.write(fd)
+        # A failure while writing must not leave a truncated rc, so a temporary file replaces it.
+        # The rc is UTF-8 regardless of the locale (GDB's Python may be ASCII under LANG=C).
+        filepath = os.path.realpath(filepath) # replace the target of the symlink
+        try:
+            tmp_fd, tmp_path = tempfile.mkstemp(dir=os.path.dirname(filepath), prefix=".gef.rc-")
+        except PermissionError:
+            # the directory is not writable, so the rc itself is rewritten
+            with open(filepath, "w", encoding="utf-8") as fd:
+                cfg.write(fd)
+            return
+        try:
+            with os.fdopen(tmp_fd, "w", encoding="utf-8") as fd:
+                cfg.write(fd)
+            if os.path.exists(filepath):
+                os.chmod(tmp_path, os.stat(filepath).st_mode & 0o7777)
+            os.replace(tmp_path, filepath)
+        finally:
+            if os.path.exists(tmp_path):
+                os.unlink(tmp_path)
         return
 
     @staticmethod
     def load(filepath):
         cfg = configparser.RawConfigParser()
         cfg.optionxform = str # noqa: V101
-        cfg.read(filepath)
+        # cfg.read() ignores the file which cannot be opened, so open it here to raise the reason
+        with open(filepath, encoding="utf-8") as fd:
+            cfg.read_file(fd)
 
         if cfg.has_section("user-defined-aliases"):
             for key in cfg.options("user-defined-aliases"):
-                cfg.getboolean("user-defined-aliases.repeat", key, fallback=False)
+                cfg.getboolean("user-defined-aliases.repeat", key, fallback=None)
 
         for section in cfg.sections():
             if section == "user-defined-aliases.repeat":
                 continue
 
             if section == "user-defined-aliases":
-                # load the aliases
+                # load the aliases with the same checks as `aliases add`
                 for key in cfg.options(section):
-                    repeat = cfg.getboolean("user-defined-aliases.repeat", key, fallback=False)
-                    GefAlias(key, cfg.get("user-defined-aliases", key), force_repeat=repeat)
+                    # without the repeat setting, it follows the aliased command
+                    repeat = cfg.getboolean("user-defined-aliases.repeat", key, fallback=None)
+                    AliasesAddCommand.add_alias(key, cfg.get("user-defined-aliases", key), repeat)
                 continue
 
             # load the other options
@@ -1016,20 +1072,8 @@ class Config:
                     continue
 
                 # restore type
-                Type = Config.__gef_config__[key]["type"]
-                new_value = cfg.get(section, optname)
                 try:
-                    if Type is bool:
-                        if new_value == "True":
-                            new_value = True
-                        elif new_value == "False":
-                            new_value = False
-                        else:
-                            raise ValueError
-                    else:
-                        new_value = Type(new_value)
-                    if key == "context_stack.nb_lines" and new_value < 0:
-                        raise ValueError
+                    new_value = Config.convert(key, cfg.get(section, optname))
                 except ValueError:
                     err("Config '{:s}' has bad value, skipping...".format(Color.boldify(key)))
                     continue
@@ -7552,6 +7596,8 @@ class ModuleLoader:
                 msg = "Missing `capstone` package for Python, try installing with `pip install capstone`"
                 raise ImportWarning(msg) from err
 
+        # gef avail-comm-list reads it, since the source on disk may be updated after loading
+        wrapper.gef_decorators = [("ModuleLoader.load_capstone", ())] + getattr(f, "gef_decorators", [])
         return wrapper
 
     def load_unicorn(f):
@@ -7585,6 +7631,7 @@ class ModuleLoader:
                 msg = "Missing `unicorn` package for Python, try installing with `pip install unicorn`"
                 raise ImportWarning(msg) from err
 
+        wrapper.gef_decorators = [("ModuleLoader.load_unicorn", ())] + getattr(f, "gef_decorators", [])
         return wrapper
 
     def load_keystone(f):
@@ -7599,6 +7646,7 @@ class ModuleLoader:
                 msg = "Missing `keystone-engine` package for Python, try installing with `pip install keystone-engine`"
                 raise ImportWarning(msg) from err
 
+        wrapper.gef_decorators = [("ModuleLoader.load_keystone", ())] + getattr(f, "gef_decorators", [])
         return wrapper
 
     def load_ropper(f):
@@ -7613,6 +7661,7 @@ class ModuleLoader:
                 msg = "Missing `ropper` package for Python, try installing with `pip install ropper`"
                 raise ImportWarning(msg) from err
 
+        wrapper.gef_decorators = [("ModuleLoader.load_ropper", ())] + getattr(f, "gef_decorators", [])
         return wrapper
 
     def load_binwalk(f):
@@ -7627,6 +7676,7 @@ class ModuleLoader:
                 msg = "Missing `binwalk` package for Python, try installing with `apt install binwalk`"
                 raise ImportWarning(msg) from err
 
+        wrapper.gef_decorators = [("ModuleLoader.load_binwalk", ())] + getattr(f, "gef_decorators", [])
         return wrapper
 
     def load_angr(f):
@@ -7652,6 +7702,7 @@ class ModuleLoader:
                 msg = "Missing `angr` package for Python, try installing with `pip install angr`"
                 raise ImportWarning(msg) from err
 
+        wrapper.gef_decorators = [("ModuleLoader.load_angr", ())] + getattr(f, "gef_decorators", [])
         return wrapper
 
 
@@ -8657,17 +8708,31 @@ class ARM(Architecture):
         "ARMV2",
         "ARMV2A",
         "ARMV3",
+        "ARMV3M",
         "ARMV4",
         "ARMV4T",
         "ARMV5",
         "ARMV5T",
         "ARMV5TE",
         "ARMV5TEJ",
+        "XSCALE",
+        "IWMMXT",
+        "IWMMXT2",
         "ARMV6",
         "ARMV6K",
         "ARMV6KZ",
         "ARMV6T2",
+        "ARMV6-M",
+        "ARMV6S-M",
         "ARMV7",
+        "ARMV7E-M",
+        # gdb uses armv8-a and armv9-a for AArch32 (32-bit pointers), and aarch64 for AArch64
+        "ARMV8-A",
+        "ARMV8-R",
+        "ARMV8-M.BASE",
+        "ARMV8-M.MAIN",
+        "ARMV8.1-M.MAIN",
+        "ARMV9-A",
     ]
 
     # the condition code of a mnemonic, e.g. `popne`, `ldmiane.w`
@@ -9087,9 +9152,7 @@ class AARCH64(ARM):
         "AARCH64",
         "ARM64",
         "ARMV8",
-        "ARMV8-A",
         "ARMV9",
-        "ARMV9-A",
     ]
 
     all_registers = [
@@ -15570,6 +15633,8 @@ class Decorator:
                 warn("No debugging session active")
                 return
 
+        # gef avail-comm-list reads it, since the source on disk may be updated after loading
+        wrapper.gef_decorators = [("Decorator.only_if_gdb_running", ())] + getattr(f, "gef_decorators", [])
         return wrapper
 
     @staticmethod
@@ -15584,6 +15649,7 @@ class Decorator:
                 warn("This command is not supported for remote sessions")
                 return
 
+        wrapper.gef_decorators = [("Decorator.only_if_gdb_target_local", ())] + getattr(f, "gef_decorators", [])
         return wrapper
 
     @staticmethod
@@ -15598,6 +15664,7 @@ class Decorator:
                 warn("Run in kernel context")
                 return
 
+        wrapper.gef_decorators = [("Decorator.only_if_in_kernel", ())] + getattr(f, "gef_decorators", [])
         return wrapper
 
     @staticmethod
@@ -15624,6 +15691,7 @@ class Decorator:
                 warn("Run in kernel context, or disable KPTI")
                 return
 
+        wrapper.gef_decorators = [("Decorator.only_if_in_kernel_or_kpti_disabled", ())] + getattr(f, "gef_decorators", [])
         return wrapper
 
     @staticmethod
@@ -15637,6 +15705,7 @@ class Decorator:
                 return
             return f(*args, **kwargs)
 
+        wrapper.gef_decorators = [("Decorator.only_if_kvm_disabled", ())] + getattr(f, "gef_decorators", [])
         return wrapper
 
     @staticmethod
@@ -15650,6 +15719,7 @@ class Decorator:
                 return
             return f(*args, **kwargs)
 
+        wrapper.gef_decorators = [("Decorator.only_if_smp_disabled", ())] + getattr(f, "gef_decorators", [])
         return wrapper
 
     @staticmethod
@@ -15664,6 +15734,7 @@ class Decorator:
                 err("Unsupported architecture")
                 return
 
+        wrapper.gef_decorators = [("Decorator.require_arch_set", ())] + getattr(f, "gef_decorators", [])
         return wrapper
 
     @staticmethod
@@ -15684,6 +15755,7 @@ class Decorator:
                         info("For KGDB: Try `gef config gef.kgdb_force True`")
                 return
 
+            inner_f.gef_decorators = [("Decorator.only_if_specific_gdb_mode", tuple(mode))] + getattr(f, "gef_decorators", [])
             return inner_f
 
         return wrapper
@@ -15703,6 +15775,7 @@ class Decorator:
                         return
                 return f(*args, **kwargs)
 
+            inner_f.gef_decorators = [("Decorator.exclude_specific_gdb_mode", tuple(mode))] + getattr(f, "gef_decorators", [])
             return inner_f
 
         return wrapper
@@ -15722,6 +15795,7 @@ class Decorator:
                 warn("This command is not supported on this architecture")
                 return
 
+            inner_f.gef_decorators = [("Decorator.only_if_specific_arch", tuple(arch))] + getattr(f, "gef_decorators", [])
             return inner_f
 
         return wrapper
@@ -15741,6 +15815,7 @@ class Decorator:
                         return
                 return f(*args, **kwargs)
 
+            inner_f.gef_decorators = [("Decorator.exclude_specific_arch", tuple(arch))] + getattr(f, "gef_decorators", [])
             return inner_f
 
         return wrapper
@@ -15815,6 +15890,8 @@ class Decorator:
                 warn("GDB events cannot be set: {:s}".format(event_type))
                 return
 
+            decorator = ("Decorator.only_if_events_supported", (event_type,))
+            wrapped_f.gef_decorators = [decorator] + getattr(f, "gef_decorators", [])
             return wrapped_f
 
         return wrap
@@ -15999,7 +16076,8 @@ def is_container_attach():
     if not is_alive():
         return None
     filename = gdb.current_progspace().filename
-    if filename and filename.startswith("target:"):
+    # gdbserver and qemu-user also give `target:` without the local file, and qemu-user is checked by its namespace
+    if filename and filename.startswith("target:") and not is_remote_debug():
         return True
     pid = Pid.get_pid()
     if pid is None:
@@ -18587,7 +18665,7 @@ def get_arch_context():
 def set_arch(arch_str=None):
     """Set the current architecture.
     If an arch is explicitly specified, use that one. Otherwise prefer the loaded ELF and fall back to GDB.
-    Return the selected arch, or raise an OSError."""
+    Return the selected arch, or None if it is not supported."""
     global current_arch, current_arch_context
 
     current_arch = None
@@ -18617,11 +18695,26 @@ def set_arch(arch_str=None):
         ambiguous_machines = [Elf.EM_MIPS, Elf.EM_RISCV, Elf.EM_PARISC]
         if elf and elf.is_valid() and elf.e_machine in arches and elf.e_machine not in ambiguous_machines:
             key = elf.e_machine
-        elif elf and elf.is_valid() and elf.e_machine == Elf.EM_MIPS and elf.e_class == Elf.ELF_64_BITS:
-            key = "MIPS64"
+        elif elf and elf.is_valid() and elf.e_machine == Elf.EM_MIPS:
+            # gdb names the arch from EF_MIPS_ARCH (e.g., mips:3000, or mips:isa64r2 even for o32), so use the ABI instead.
+            if elf.e_class == Elf.ELF_64_BITS:
+                key = "MIPS64"
+            elif elf.e_flags & 0x20: # EF_MIPS_ABI2 (n32)
+                key = "MIPSN32"
+            else:
+                key = "MIPS"
         else:
             # Fall back when there is no usable ELF, or e_machine cannot determine the ABI.
             key = get_arch().upper()
+            # The ELF may be only on the remote target. gdb resolves the ABI from it, or uses `set mips abi`.
+            if key.startswith("MIPS"):
+                res = gdb.execute("show mips abi", to_string=True)
+                if '"n64"' in res:
+                    key = "MIPS64"
+                elif '"n32"' in res:
+                    key = "MIPSN32"
+                else:
+                    key = "MIPS"
 
     # Even if it is determined to be MIPS64, if it is in 32-bit mode, it is n32.
     if key in MIPS64.load_condition and is_32bit():
@@ -18995,16 +19088,16 @@ class EventHooking:
 
 def register_command(cls):
     """Decorator for registering new GEF (sub-)command to GDB."""
-    global __gef_commands__
-    __gef_commands__.append(cls)
+    global GEF_COMMANDS
+    GEF_COMMANDS.append(cls)
     return cls
 
 
 def register_priority_command(cls):
     """Decorator for registering new command with priority, meaning that it must
     loaded before the other generic commands."""
-    global __gef_commands__
-    __gef_commands__.insert(0, cls)
+    global GEF_COMMANDS
+    GEF_COMMANDS.insert(0, cls)
     return cls
 
 
@@ -19088,6 +19181,7 @@ class GenericCommand(gdb.Command):
         command_type = kwargs.get("command", gdb.COMMAND_NONE)
         complete_type = kwargs.get("complete", gdb.COMPLETE_NONE)
         prefix = kwargs.get("prefix", False)
+        self.complete_type = complete_type # inherited by the aliases
 
         if complete_type == "use_user_complete":
             super().__init__(self._cmdline_, command_type, prefix=prefix)
@@ -19149,7 +19243,10 @@ class GenericCommand(gdb.Command):
             max_width = max(len(x) for x in configs)
             for key in configs:
                 setting = Config.info(key)
-                gef_print("  {:{:d}} : {:s} [{}]".format(key, max_width, setting["description"], setting["value"]))
+                value = setting["value"]
+                if key in Config.address_settings:
+                    value = "{:#x}".format(value)
+                gef_print("  {:{:d}} : {:s} [{}]".format(key, max_width, setting["description"], value))
         return
 
     def add_setting(self, name, value, description=""):
@@ -29170,6 +29267,7 @@ class ReadSystemRegisterForQemuArmCommand(GenericCommand):
     @Decorator.only_if_gdb_running
     @Decorator.only_if_specific_gdb_mode(mode=("qemu-system",))
     @Decorator.only_if_specific_arch(arch=("ARM32",))
+    @ModuleLoader.load_keystone
     def do_invoke(self, args):
         if current_arch is None:
             err("current_arch is not set")
@@ -34769,8 +34867,6 @@ class GlibcHeapTryFreeCommand(GenericCommand):
             patches[start] = bytes(buf)
         return patches
 
-    @ModuleLoader.load_capstone
-    @ModuleLoader.load_unicorn
     def doit(self, name, arg1, arg2):
         """For each of free, malloc, realloc, and calloc, generate a patch to memory,
         emulate the execution, read the result directly from the emulator, then undo the patch."""
@@ -34874,6 +34970,8 @@ class GlibcHeapTryFreeCommand(GenericCommand):
     @Decorator.only_if_gdb_running
     @Decorator.exclude_specific_gdb_mode(mode=("qemu-system", "kgdb", "vmware", "wine"))
     @Decorator.only_if_specific_arch(arch=("x86_32", "x86_64", "ARM32", "ARM64"))
+    @ModuleLoader.load_capstone
+    @ModuleLoader.load_unicorn
     def do_invoke(self, args):
         self.doit("free", args.address, None)
         return
@@ -34909,6 +35007,8 @@ class GlibcHeapTryMallocCommand(GlibcHeapTryFreeCommand):
     @Decorator.only_if_gdb_running
     @Decorator.exclude_specific_gdb_mode(mode=("qemu-system", "kgdb", "vmware", "wine"))
     @Decorator.only_if_specific_arch(arch=("x86_32", "x86_64", "ARM32", "ARM64"))
+    @ModuleLoader.load_capstone
+    @ModuleLoader.load_unicorn
     def do_invoke(self, args):
         self.doit("malloc", args.size, None)
         return
@@ -34946,6 +35046,8 @@ class GlibcHeapTryReallocCommand(GlibcHeapTryFreeCommand):
     @Decorator.only_if_gdb_running
     @Decorator.exclude_specific_gdb_mode(mode=("qemu-system", "kgdb", "vmware", "wine"))
     @Decorator.only_if_specific_arch(arch=("x86_32", "x86_64", "ARM32", "ARM64"))
+    @ModuleLoader.load_capstone
+    @ModuleLoader.load_unicorn
     def do_invoke(self, args):
         self.doit("realloc", args.address, args.size)
         return
@@ -34983,6 +35085,8 @@ class GlibcHeapTryCallocCommand(GlibcHeapTryFreeCommand):
     @Decorator.only_if_gdb_running
     @Decorator.exclude_specific_gdb_mode(mode=("qemu-system", "kgdb", "vmware", "wine"))
     @Decorator.only_if_specific_arch(arch=("x86_32", "x86_64", "ARM32", "ARM64"))
+    @ModuleLoader.load_capstone
+    @ModuleLoader.load_unicorn
     def do_invoke(self, args):
         self.doit("calloc", args.size, args.nmemb)
         return
@@ -124387,10 +124491,14 @@ class MemoryCompareCommand(GenericCommand, BufferingOutput):
             lambda pos: ProcessMap.lookup(self.args.location2 + pos),
             full=self.args.full,
         )
-        self.out.extend(lines)
 
-        if all(line == "*" for line in lines):
+        # identical lines are omitted as "*" unless full
+        if from1data == from2data:
+            if self.args.full:
+                self.out.extend(lines)
             self.info_add_out("No difference")
+            return
+        self.out.extend(lines)
         return
 
     @Decorator.parse_args
@@ -244722,7 +244830,12 @@ class XrefToStringCommand(GenericCommand):
             no_pager = "--no-pager"
         else:
             no_pager = ""
-        gdb.execute("xref-telescope {:s} -- {:s} 2".format(no_pager, GefUtil.quote_gdb_argument(args.string)))
+
+        # xref-telescope takes "0x..." as a value, so escape the first character to keep it a string
+        string = args.string
+        if String.is_hex(string):
+            string = "\\x{:02x}{:s}".format(ord(string[0]), string[1:])
+        gdb.execute("xref-telescope {:s} -- {:s} 2".format(no_pager, GefUtil.quote_gdb_argument(string)))
         return
 
 
@@ -245452,11 +245565,13 @@ class BinwalkMemoryCommand(GenericCommand):
         import binwalk
 
         maps = ProcessMap.get_process_maps_exclude_special_regions(allow_vdso=True)
-        if maps is None:
+        if not maps:
             err("Failed to get maps")
             return
 
         addr_len = current_arch.ptrsize * 2
+        # GefUtil.mkstemp appends "-DATETIME-XXXXXXXX" and the suffix to the prefix
+        name_limit = os.pathconf(GEF_TEMP_DIR, "PC_NAME_MAX") - len("-{:s}-XXXXXXXX.raw".format(GefUtil.now_str()))
         for entry in maps:
             start = entry.page_start
             end = entry.page_end
@@ -245481,7 +245596,10 @@ class BinwalkMemoryCommand(GenericCommand):
                 data = read_memory(start, end - start, safe=True)
                 if data is None:
                     continue
-                with ContextManager.temporary_file(data, prefix=dumpfile_name[:-4], suffix=".raw") as filepath:
+                prefix = dumpfile_name[:-4]
+                while len(os.fsencode(prefix)) > name_limit:
+                    prefix = prefix[:-1]
+                with ContextManager.temporary_file(data, prefix=prefix, suffix=".raw") as filepath:
                     binwalk.scan(filepath, signature=True)
             else:
                 gef_print(dumpfile_name)
@@ -245501,7 +245619,7 @@ class BinwalkMemoryCommand(GenericCommand):
 
 @register_command
 class BincompareCommand(GenericCommand, BufferingOutput):
-    """Compare an binary file with the memory position looking for badchars."""
+    """Compare a binary file with memory to look for badchars."""
 
     _cmdline_ = "bincompare"
     _category_ = "03-c. Memory - Compare"
@@ -245529,17 +245647,22 @@ class BincompareCommand(GenericCommand, BufferingOutput):
             ))
             return
 
-        width = len(hex(self.args.file_offset + size))
+        # the width of the label of the last line
+        width = len(hex(self.args.file_offset + size - 1))
         lines = GefUtil.hexdump_diff(
             from1data[:size], from2data[:size],
             lambda pos: "{:#{:d}x}".format(self.args.file_offset + pos, width),
             lambda pos: ProcessMap.lookup(self.args.address + pos),
             full=self.args.full,
         )
-        self.out.extend(lines)
 
-        if all(line == "*" for line in lines):
+        # identical lines are omitted as "*" unless full
+        if from1data[:size] == from2data[:size]:
+            if self.args.full:
+                self.out.extend(lines)
             self.info_add_out("No difference")
+            return
+        self.out.extend(lines)
         return
 
     @Decorator.parse_args
@@ -245608,6 +245731,9 @@ class SymbolsCommand(GenericCommand, BufferingOutput):
     _syntax_ = parser.format_help()
 
     def get_build_id(self, filename):
+        # an objfile may be removed after loading (e.g., add-symbol-temporary), and Elf prints an error for it
+        if not os.access(filename, os.R_OK):
+            return None
         e = Elf.get_elf(filename)
         if e is None or not e.is_valid():
             return None
@@ -245652,7 +245778,8 @@ class SymbolsCommand(GenericCommand, BufferingOutput):
                 filename = r.group(1)
                 build_id = self.get_build_id(filename)
                 if build_id in build_id_dict:
-                    if build_id_dict[build_id] != filename:
+                    # the same file may be mapped via a symlink (e.g., /lib64 -> /usr/lib/x86_64-linux-gnu)
+                    if os.path.realpath(build_id_dict[build_id]) != os.path.realpath(filename):
                         self.out.append("(={:s})".format(build_id_dict[build_id]))
                 continue
 
@@ -245686,7 +245813,8 @@ class SymbolsCommand(GenericCommand, BufferingOutput):
     @Decorator.parse_args
     @Decorator.only_if_gdb_running
     def do_invoke(self, args):
-        cache_source = (gdb.selected_inferior().num, tuple(gdb.objfiles()))
+        # the result is cached after filtering, so the filter is also a part of the key
+        cache_source = (gdb.selected_inferior().num, tuple(gdb.objfiles()), args.type)
         if args.use_cache and getattr(self, "cache_source", None) == cache_source and self.cache:
             self.out = self.cache[::]
             self.print_output()
@@ -245709,7 +245837,7 @@ class TypesCommand(GenericCommand, BufferingOutput):
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("-s", "--smart", action="store_true",
-                        help="temporarily override by `context.smart_cpp_function_name = True`.")
+                        help="override `context.smart_cpp_function_name = True` temporarily.")
     parser.add_argument("-f", "--filter", action="append", type=re.compile, default=[],
                         help="REGEXP include filter.")
     parser.add_argument("-e", "--exclude", action="append", type=re.compile, default=[],
@@ -245749,18 +245877,40 @@ class TypesCommand(GenericCommand, BufferingOutput):
             if line.startswith("File "):
                 continue
 
+            # C++ prints a namespace with the line number but without ";"
+            has_line_number = re.match(r"\d+:", line) is not None
+            has_semicolon = line.endswith(";")
+            if has_line_number and not has_semicolon:
+                continue
+
             line = re.sub(r"^\d+:|;$", "", line).strip()
             if line in basic_types:
                 continue
             if not GefUtil.matches_regex(line, self.args.filter, self.args.exclude):
                 continue
-            if self.args.no_enum and line.startswith("enum "):
-                continue
-            if self.args.no_struct and line.startswith("struct "):
-                continue
             if self.args.no_typedef and line.startswith("typedef "):
                 continue
-            if self.args.no_union and line.startswith("union "):
+
+            # C++ prints a struct, class, union or enum without the keyword
+            type_code = None
+            if line.startswith("struct "):
+                type_code = gdb.TYPE_CODE_STRUCT
+            elif line.startswith("union "):
+                type_code = gdb.TYPE_CODE_UNION
+            elif line.startswith("enum "):
+                type_code = gdb.TYPE_CODE_ENUM
+            elif line.startswith("typedef "):
+                pass
+            elif has_semicolon and (self.args.no_enum or self.args.no_struct or self.args.no_union):
+                try:
+                    type_code = gdb.lookup_type(line).code
+                except gdb.error:
+                    pass
+            if self.args.no_enum and type_code == gdb.TYPE_CODE_ENUM:
+                continue
+            if self.args.no_struct and type_code == gdb.TYPE_CODE_STRUCT:
+                continue
+            if self.args.no_union and type_code == gdb.TYPE_CODE_UNION:
                 continue
             type_names.append(line)
 
@@ -245788,7 +245938,11 @@ class TypesCommand(GenericCommand, BufferingOutput):
     @Decorator.parse_args
     @Decorator.only_if_gdb_running
     def do_invoke(self, args):
-        cache_source = (gdb.selected_inferior().num, tuple(gdb.objfiles()))
+        # the result is cached after filtering, so the options are also a part of the key
+        options = [
+            args.smart, args.filter, args.exclude, args.no_enum, args.no_struct, args.no_typedef, args.no_union, args.verbose,
+        ]
+        cache_source = (gdb.selected_inferior().num, tuple(gdb.objfiles()), options)
         if args.use_cache and getattr(self, "cache_source", None) == cache_source and self.cache:
             self.out = self.cache[::]
             self.print_output()
@@ -245811,23 +245965,24 @@ class GefCommand(GenericCommand):
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
     subparsers = parser.add_subparsers(title="command")
-    subparsers.add_parser("missing")
+    subparsers.add_parser("help")
     subparsers.add_parser("config")
     subparsers.add_parser("save")
     subparsers.add_parser("restore")
+    subparsers.add_parser("missing")
     subparsers.add_parser("reload")
-    subparsers.add_parser("reset-breakpoint")
     subparsers.add_parser("reset-cache")
+    subparsers.add_parser("reset-breakpoint")
     subparsers.add_parser("arch-list")
     subparsers.add_parser("raise-exception")
     subparsers.add_parser("pyobj-list")
     subparsers.add_parser("avail-comm-list")
+    subparsers.add_parser("dump-commands")
     subparsers.add_parser("set-arch")
     subparsers.add_parser("status")
     subparsers.add_parser("version")
     subparsers.add_parser("check-update")
     subparsers.add_parser("tmux-setup")
-    subparsers.add_parser("dump-commands")
     _syntax_ = parser.format_help()
 
     def __init__(self):
@@ -245835,8 +245990,8 @@ class GefCommand(GenericCommand):
         self.add_setting("follow_child", False, "Automatically set GDB to follow child when forking")
         self.add_setting("disable_color", False, "Disable all colors in GEF")
         self.add_setting("always_no_pager", False, "Always disable pager in gef_print()")
-        self.add_setting("pager_min_lines", 11, "Show pager only if output is longer than this value")
-        self.add_setting("keep_pager_result", False, "Leaves temporary files in gef_print()")
+        self.add_setting("pager_min_lines", 11, "Show pager only if output has at least this number of lines")
+        self.add_setting("keep_pager_result", False, "Keep temporary files of gef_print()")
         self.add_setting("less_option", "-Rf -j.5", "LESS command option used in gef_print()")
         # binutils for cross-arch
         self.add_setting("nm_command", "nm", "nm command (executable name or path)")
@@ -245877,11 +246032,11 @@ class GefHelpCommand(GenericCommand, BufferingOutput):
     def generate_help(self):
         """Generate builtin commands documentation."""
         # get maxlen of cmdline
-        maxlen = max(len(x) for x in __gef_command_instances__.keys())
+        maxlen = max(len(x) for x in GEF_COMMAND_INSTANCES.keys())
 
         # docs of each command
         docs = []
-        for cmdline, instance in __gef_command_instances__.items():
+        for cmdline, instance in GEF_COMMAND_INSTANCES.items():
             # category
             category = getattr(instance, "_category_", "Uncategorized")
 
@@ -245957,6 +246112,13 @@ class GefConfigCommand(GenericCommand):
     parser.add_argument("-s", "--show-only-changes", action="store_true", help="show only changed settings.")
     _syntax_ = parser.format_help()
 
+    _example_ = "\n".join([
+        "{0:s} context                    # show the settings starting with `context`",
+        "{0:s} context_stack.nb_lines 16  # set the value",
+        "{0:s} gef.less_option -- -R      # use `--` for the value starting with `-`",
+        '{0:s} context.redirect ""        # set an empty string',
+    ]).format(_cmdline_)
+
     def __init__(self):
         super().__init__(complete="use_user_complete")
         return
@@ -245983,6 +246145,9 @@ class GefConfigCommand(GenericCommand):
         if type_name == "str":
             value = '"{:s}"'.format(Color.colorify(value, string_color))
             value_orig = '"{:s}"'.format(Color.colorify(value_orig, string_color))
+        elif config_name in Config.address_settings:
+            value = Color.colorify("{:#x}".format(value), misc_color)
+            value_orig = Color.colorify("{:#x}".format(value_orig), misc_color)
         else:
             value = Color.colorify(value, misc_color)
             value_orig = Color.colorify(value_orig, misc_color)
@@ -246010,7 +246175,7 @@ class GefConfigCommand(GenericCommand):
             err("Invalid command format")
             return
 
-        loaded_cmdlines = [x.replace(" ", "_").replace("-", "_") for x in __gef_command_instances__.keys()]
+        loaded_cmdlines = [x.replace(" ", "_").replace("-", "_") for x in GEF_COMMAND_INSTANCES.keys()]
         command_name = config_name.split(".", 1)[0]
         if command_name not in loaded_cmdlines:
             err("Unknown command '{:s}'".format(command_name))
@@ -246026,19 +246191,18 @@ class GefConfigCommand(GenericCommand):
             return
 
         try:
-            if type_ is bool:
-                value = config_value.upper()
-                if value not in ("TRUE", "T", "1", "FALSE", "F", "0"):
-                    err("Expected a boolean value: true/t/1 or false/f/0")
-                    return
-                config_value = value in ("TRUE", "T", "1")
-            if config_name == "context_stack.nb_lines" and int(config_value) < 0:
-                err("context_stack.nb_lines must be non-negative")
-                return
-            Config.set(config_name, config_value, reset_all=True)
-        except Exception:
-            err("{} expects type '{}'".format(config_name, type_.__name__))
+            value = Config.convert(config_name, config_value)
+        except ValueError as e:
+            err("{!s}".format(e))
             return
+        Config.set(config_name, value, reset_all=True)
+
+        # GDB is set by this at startup, so it is also set when changed
+        if config_name == "gef.follow_child":
+            if value:
+                gdb.execute("set follow-fork-mode child")
+            else:
+                gdb.execute("set follow-fork-mode parent")
         return
 
     def complete(self, text, word):
@@ -246059,8 +246223,9 @@ class GefConfigCommand(GenericCommand):
 
         # show name-matched config(s)
         if args.setting_name and args.setting_value is None:
-            names = Config.names(args.setting_name)
+            names = sorted(Config.names(args.setting_name))
             if not names:
+                err("No setting starts with '{:s}'".format(args.setting_name))
                 return
             if len(names) == 1 or (args.setting_name in names): # uniquely identified or exact match
                 if args.setting_name in names:
@@ -246093,7 +246258,11 @@ class GefSaveCommand(GenericCommand):
 
     @Decorator.parse_args
     def do_invoke(self, args):
-        Config.save(GEF_RC)
+        try:
+            Config.save(GEF_RC)
+        except OSError as e:
+            err("Failed to save the configuration to {:s}: {!s}".format(GEF_RC, e))
+            return
         self.quiet_ok("Configuration saved to '{:s}'".format(GEF_RC))
         return
 
@@ -246111,15 +246280,22 @@ class GefRestoreCommand(GenericCommand):
 
     @Decorator.parse_args
     def do_invoke(self, args):
-        if not os.access(GEF_RC, os.R_OK):
+        if not os.path.exists(GEF_RC):
             self.quiet_info("Could not find {:s}, GEF uses default settings".format(GEF_RC))
             return
 
         try:
             Config.load(GEF_RC)
+        except OSError as e: # e.g., unreadable or a directory
+            err("Could not read {:s}: {!s}".format(GEF_RC, e))
+            return
         except (configparser.Error, ValueError) as e:
             err("Invalid configuration in {:s}: {!s}".format(GEF_RC, e))
             return
+
+        # follow mode
+        if Config.get("gef.follow_child"):
+            gdb.execute("set follow-fork-mode child")
 
         # ensure that the temporary directory always exists
         abspath = os.path.expanduser(GEF_TEMP_DIR)
@@ -246143,8 +246319,8 @@ class GefMissingCommand(GenericCommand):
 
     _note_ = "\n".join([
         "This command only detects commands that could not be loaded when GEF started.",
-        "To speed up startup, some commands lazy load required modules and dependencies.",
-        "These command cannot be detected.",
+        "To speed up startup, some commands lazily load required modules and dependencies.",
+        "These commands cannot be detected.",
     ])
 
     @Decorator.parse_args
@@ -246155,7 +246331,7 @@ class GefMissingCommand(GenericCommand):
             return
         for missing_command in missing_commands:
             reason = Gef.missing_commands[missing_command]
-            warn("Command `{}` is missing, reason  ->  {}".format(missing_command, reason))
+            warn("Command `{}` is missing, reason  ->  {}: {}".format(missing_command, type(reason).__name__, reason))
         return
 
 
@@ -246171,25 +246347,59 @@ class GefReloadCommand(GenericCommand):
 
     @Decorator.parse_args
     def do_invoke(self, args):
+        # the new GEF cannot take over the breakpoints and the hooks of these commands
+        resets = []
+        if GlibcHeapTracerCommand.heap_states:
+            resets.append("heap tracer -r")
+        for state in GlibcHeapTimelineCommand.states.values():
+            if state["enabled"] or state["server"] is not None:
+                resets.append("heap timeline clear")
+                break
+        if any(bp.is_valid() for bp in FormatStringSearchCommand.breakpoints):
+            resets.append("format-string-helper -r")
+        if resets:
+            err("Reload aborted, run `{:s}` first".format("`, `".join(resets)))
+            return
+
         info("Check syntax {:s}".format(GEF_FILEPATH))
 
+        # GDB's Python may differ from python3 in PATH, so it compiles the file
         try:
-            pythonbin = GefUtil.which("python3")
-        except FileNotFoundError as e:
-            err("{}, failed to reload".format(e))
-            return
-
-        try:
-            subprocess.check_output([pythonbin, GEF_FILEPATH])
-        except subprocess.CalledProcessError:
+            with open(GEF_FILEPATH, "rb") as fd:
+                compile(fd.read(), GEF_FILEPATH, "exec")
+        except (OSError, SyntaxError, ValueError) as e:
+            err("{!s}".format(e))
             err("Reload aborted")
             return
+
+        # the new GEF starts with its own globals, so the state not saved in the rc is taken over
+        configs = {name: setting["value"] for name, setting in Config.__gef_config__.items()}
+        user_aliases = []
+        for alias in GEF_ALIAS_INSTANCES.values():
+            if not alias._pre_defined_:
+                user_aliases.append((alias._alias_, alias._command_, alias._repeat_))
+        registered_aliases = set(GEF_REGISTERED_ALIASES)
+        hiding_aliases = set(GefAlias.hiding_aliases)
+        patch_history = PatchCommand.patch_history
+        redo_history = PatchCommand.redo_history
+        history_epochs = PatchCommand.history_epochs
 
         EventHandler.disconnect()
         Cache.reset_gef_caches(all=True)
 
         info("Reload {:s}".format(GEF_FILEPATH))
-        s = gdb.execute("source {:s}".format(GEF_FILEPATH), to_string=True)
+        # `source` runs GEF in __main__, which is GEF itself when it was loaded by `source`
+        main_dict = sys.modules["__main__"].__dict__
+        snapshot = main_dict.copy()
+        try:
+            s = gdb.execute("source {:s}".format(GEF_FILEPATH), to_string=True)
+        except gdb.error as e:
+            # an exception at loading leaves the old GEF, so undo the globals overwritten halfway
+            main_dict.update(snapshot)
+            EventHandler.connect()
+            err("{!s}".format(e))
+            err("Reload aborted")
+            return
         for line in s.splitlines():
             if ".gnu_debugaltlink" in line:
                 continue
@@ -246197,13 +246407,28 @@ class GefReloadCommand(GenericCommand):
                 continue
             gef_print(line)
 
+        new = sys.modules["__main__"]
+        for name, value in configs.items():
+            setting = new.Config.__gef_config__.get(name)
+            if setting is not None and setting["type"] is type(value):
+                setting["value"] = value
+        new.GEF_REGISTERED_ALIASES.update(registered_aliases)
+        new.GefAlias.hiding_aliases.update(hiding_aliases)
+        for alias, command, repeat in user_aliases:
+            new.AliasesAddCommand.add_alias(alias, command, repeat)
+        new.PatchCommand.patch_history = patch_history
+        new.PatchCommand.redo_history = redo_history
+        new.PatchCommand.history_epochs = history_epochs
+
         if current_arch is None:
             set_arch()
 
+        # restore `c` only if it is the wrapper registered for qemu-user or pin before the reload
         if not (is_qemu_user() or is_pin()):
-            gdb.execute("define c\ncontinue\nend")
+            if "continue-for-qemu-user" in gdb.execute("help c", to_string=True):
+                gdb.execute("define c\nif $argc == 0\ncontinue\nelse\ncontinue $arg0\nend\nend")
 
-        Cache.reset_gef_caches(all=True)
+        new.Cache.reset_gef_caches(all=True)
         return
 
 
@@ -246230,42 +246455,53 @@ class GefResetCacheCommand(GenericCommand):
 
 @register_command
 class GefResetBreakpointsCommand(GenericCommand):
-    """Show and reset all breakpoints (include internal breakpoints)."""
+    """Show and reset all breakpoints (including GEF's internal breakpoints)."""
 
     _cmdline_ = "gef reset-breakpoint"
     _category_ = "99. GEF Maintenance Command"
     _aliases_ = ["reset-breakpoint"]
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
-    parser.add_argument("-c", "--commit", action="store_true", help="actually perform delete.")
+    parser.add_argument("-c", "--commit", action="store_true", help="actually delete them.")
     _syntax_ = parser.format_help()
 
     @Decorator.parse_args
     def do_invoke(self, args):
         breakpoints = gdb.breakpoints()
-        n = len(breakpoints)
+        if not breakpoints:
+            info("No breakpoint")
+            return
+
+        type_names = {
+            gdb.BP_BREAKPOINT: "breakpoint",
+            gdb.BP_WATCHPOINT: "watchpoint",
+            gdb.BP_HARDWARE_WATCHPOINT: "hw watchpoint",
+            gdb.BP_READ_WATCHPOINT: "read watchpoint",
+            gdb.BP_ACCESS_WATCHPOINT: "acc watchpoint",
+        }
+        # GDB 13 and later
+        if hasattr(gdb, "BP_HARDWARE_BREAKPOINT"):
+            type_names[gdb.BP_HARDWARE_BREAKPOINT] = "hw breakpoint"
+        if hasattr(gdb, "BP_CATCHPOINT"):
+            type_names[gdb.BP_CATCHPOINT] = "catchpoint"
 
         for bp in breakpoints:
-            bp_str = repr(bp)
-            bp_addrs = GefUtil.get_breakpoint_addresses(bp)
-            if bp_addrs:
-                bp_addr = bp_addrs[0]
-            else:
-                bp_addr = None
+            # repr(bp) of GDB 12 and older has neither the number nor the type
+            type_name = type_names.get(bp.type, "type {:d}".format(bp.type))
+            bp_str = "#{:d} {:s} {:s}".format(bp.number, type_name, bp.location or bp.expression or "").rstrip()
+            # the locations of a watchpoint and a catchpoint are not their addresses (GDB 17 returns 0)
+            if type_name in ("breakpoint", "hw breakpoint"):
+                bp_addrs = GefUtil.get_breakpoint_addresses(bp)
+                if bp_addrs:
+                    bp_str += " (@{:s})".format(", ".join("{:#x}".format(x) for x in bp_addrs))
             if args.commit:
                 bp.delete()
-                if bp_addr is not None:
-                    gef_print("Delete successfully: {:s} (@{:#x})".format(bp_str, bp_addr))
-                else:
-                    gef_print("Delete successfully: {:s}".format(bp_str))
+                info("Deleted: {:s}".format(bp_str))
             else:
-                if bp_addr is not None:
-                    info("Breakpoint is found: {:s} (@{:#x})".format(bp_str, bp_addr))
-                else:
-                    info("Breakpoint is found: {:s}".format(bp_str))
+                info("Found breakpoint: {:s}".format(bp_str))
 
-        if not args.commit and n > 0:
-            warn('This dry run mode skips deleting breakpoint; add "--commit" to proceed')
+        if not args.commit:
+            warn('This dry run mode skips deleting breakpoints; add "--commit" to proceed')
         return
 
 
@@ -246323,6 +246559,8 @@ class GefArchListCommand(GenericCommand, BufferingOutput):
 
         if arch.arch == "CSKY":
             sreg = "ABIv1:$r1 / ABIv2:$r7"
+        elif arch.arch == "S390X":
+            sreg = "the immediate of svc ({:s} for svc 0)".format(arch.syscall_register[1])
         else:
             sreg = arch.syscall_register
         self.out.append("{:30s}  ->  {!s}".format("syscall register", sreg))
@@ -246346,6 +246584,12 @@ class GefArchListCommand(GenericCommand, BufferingOutput):
         return
 
     def listup_arch_info(self):
+        # capstone_support of some architectures depends on the version of capstone, which is checked at loading
+        try:
+            ModuleLoader.load_capstone(lambda: None)()
+        except ImportWarning:
+            pass
+
         queue = Architecture.__subclasses__()
         while queue:
             cls = queue.pop(0)
@@ -246378,7 +246622,7 @@ class GefRaiseExceptionCommand(GenericCommand):
 
 @register_command
 class GefPyObjListCommand(GenericCommand, BufferingOutput):
-    """Display defined global python object."""
+    """Display defined global python objects."""
 
     _cmdline_ = "gef pyobj-list"
     _category_ = "99. GEF Maintenance Command"
@@ -246396,6 +246640,9 @@ class GefPyObjListCommand(GenericCommand, BufferingOutput):
             "__package__",
             "__annotations__",
             "__warningregistry__",
+            "__builtins__",
+            "__cached__",
+            "__file__",
             "GdbRemoveReadlineFinder",
             "MetaPathFinder",
         ]
@@ -246426,6 +246673,7 @@ class GefPyObjListCommand(GenericCommand, BufferingOutput):
         syscall_defines = []
         gef_print_wrappers = []
         read_write_mems = []
+        other_functions = []
         others = []
 
         for gobj in dir(sys.modules[__name__]): # for global object
@@ -246445,6 +246693,8 @@ class GefPyObjListCommand(GenericCommand, BufferingOutput):
                 global_configs.append("{!s} {!s}".format(t, gobj))
             elif gobj in ["current_arch"]:
                 t = type(get_current_arch())
+                global_configs.append("{!s} {!s}".format(t, gobj))
+            elif gobj in ["current_arch_context"]:
                 global_configs.append("{!s} {!s}".format(t, gobj))
             elif gobj.upper() == gobj and t is not class_type:
                 global_configs.append("{!s} {!s}".format(t, gobj))
@@ -246478,6 +246728,8 @@ class GefPyObjListCommand(GenericCommand, BufferingOutput):
                 gef_print_wrappers.append("{!s} {!s}".format(t, gobj))
             elif re.match(r"(read|write)_.*(memory|physmem).*", gobj):
                 read_write_mems.append("{!s} {!s}".format(t, gobj))
+            elif t is function_type:
+                other_functions.append("{!s} {!s}".format(t, gobj))
             else:
                 others.append("{!s} {!s}".format(t, gobj))
 
@@ -246504,6 +246756,8 @@ class GefPyObjListCommand(GenericCommand, BufferingOutput):
         self.out.append(titlify("read/write memory functions"))
         self.out.extend(sorted(read_write_mems))
         self.out.append(titlify("Other functions"))
+        self.out.extend(sorted(other_functions))
+        self.out.append(titlify("Others"))
         self.out.extend(sorted(others))
         return
 
@@ -246535,35 +246789,19 @@ class GefAvailableCommandListCommand(GenericCommand, BufferingOutput):
     _syntax_ = parser.format_help()
 
     @staticmethod
-    def get_decorators(function):
-        """Return [(name, args), ...] of the decorators of function, e.g., ("Decorator.only_if_specific_arch", ("x86_64",))."""
-        import ast
-        import textwrap
-
-        def get_name(node):
-            if isinstance(node, ast.Name):
-                return node.id
-            if isinstance(node, ast.Attribute):
-                return get_name(node.value) + "." + node.attr
-            return ""
-
-        tree = ast.parse(textwrap.dedent(GefUtil.get_source(function)))
-        decorators = []
-        for node in tree.body[0].decorator_list:
-            if not isinstance(node, ast.Call):
-                decorators.append((get_name(node), ()))
-                continue
-            args = ()
-            for arg in node.args + [keyword.value for keyword in node.keywords]:
-                try:
-                    value = ast.literal_eval(arg)
-                except ValueError:
-                    continue
-                if isinstance(value, (tuple, list)):
-                    args = tuple(value)
-                else:
-                    args = (value,)
-            decorators.append((get_name(node.func), args))
+    def get_decorators(instance):
+        """Return [(name, args), ...] of the decorators of instance, e.g., ("Decorator.only_if_specific_arch", ("x86_64",))."""
+        # Read what the decorators recorded when loaded, since the source on disk may be updated after loading.
+        decorators = getattr(instance.do_invoke, "gef_decorators", [])
+        # Their do_invoke handles some arguments (e.g., -h) without a session, then calls the decorated method.
+        delegates = {
+            HexdumpCommand: "hexdump",
+            SlubDumpCommand: "slub_dump",
+            PagewalkCommand: "invoke_subcommand",
+        }
+        method = delegates.get(type(instance))
+        if method is not None:
+            decorators = decorators + getattr(instance, method).gef_decorators
         return decorators
 
     @staticmethod
@@ -246707,8 +246945,8 @@ class GefAvailableCommandListCommand(GenericCommand, BufferingOutput):
 
     def listup_avail_comms(self):
         checks = {}
-        for cmdline, instance in __gef_command_instances__.items():
-            available, reason = self.get_availability(self.get_decorators(instance.do_invoke), checks)
+        for cmdline, instance in GEF_COMMAND_INSTANCES.items():
+            available, reason = self.get_availability(self.get_decorators(instance), checks)
             self.add_out(cmdline, available, reason)
         return
 
@@ -246723,24 +246961,32 @@ class GefAvailableCommandListCommand(GenericCommand, BufferingOutput):
                 left = columns[mid - 1 - i]
             self.out.append("{:>{:d}s}{:s} {:s}".format(left, 33 + (mid - i) * 2, " |" * (i * 2), right))
 
-        instances = __gef_command_instances__.items()
+        instances = GEF_COMMAND_INSTANCES.items()
         if self.args.sort:
             instances = sorted(instances)
         for cmdline, instance in instances:
             supported = set(columns)
-            for name, args in self.get_decorators(instance.do_invoke):
+            local_only = False
+            for name, args in self.get_decorators(instance):
                 if name == only_name:
                     supported &= set(args)
                 elif name == exclude_name:
                     supported -= set(args)
+                elif name == "Decorator.only_if_gdb_target_local":
+                    local_only = True
+            if local_only and "normal" in columns:
+                # The GDB modes other than core and normal connect to a remote target (e.g., qemu-user and rr).
+                supported &= {"core", "normal"}
             if self.args.only_unavailable and len(supported) == len(columns):
                 continue
             marks = []
             for column in columns:
-                if column in supported:
-                    marks.append(Color.colorify("O", "bold green"))
-                else:
+                if column not in supported:
                     marks.append(Color.grayify("."))
+                elif column == "normal" and local_only:
+                    marks.append(Color.colorify("L", "bold yellow"))
+                else:
+                    marks.append(Color.colorify("O", "bold green"))
             self.out.append("{:<34s}{:s}".format(cmdline, " ".join(marks)))
         return
 
@@ -246754,6 +247000,7 @@ class GefAvailableCommandListCommand(GenericCommand, BufferingOutput):
             # kdb is a sub-mode of kgdb. normal is none of the others (e.g., run, attach and gdbserver).
             modes = [mode for mode in GDB_MODE_CHECKERS if mode != "kdb"] + ["normal"]
             self.listup_table("GDB mode", modes, "Decorator.only_if_specific_gdb_mode", "Decorator.exclude_specific_gdb_mode")
+            self.out.append("L: local targets only (gdbserver is unsupported)")
         if not args.arch_table and not args.mode_table:
             self.listup_avail_comms()
             if args.sort:
@@ -246779,7 +247026,8 @@ class GefDumpCommandsCommand(GenericCommand):
         if value is None:
             return ""
 
-        text = str(value).strip()
+        # some _note_ are colored at the class definition
+        text = Color.remove_color(str(value)).strip()
         return text
 
     def make_code_block(self, value, lang="text"):
@@ -246886,7 +247134,7 @@ class GefDumpCommandsCommand(GenericCommand):
 
         commands = []
         categories = set()
-        for command_name, instance in __gef_command_instances__.items():
+        for command_name, instance in GEF_COMMAND_INSTANCES.items():
             if not getattr(instance, "_cmdline_", None):
                 continue
             category = instance._category_
@@ -246918,8 +247166,14 @@ class GefDumpCommandsCommand(GenericCommand):
     @Decorator.parse_args
     def do_invoke(self, args):
         output = self.render_commands()
-        with open(args.output, "w", encoding="utf-8") as f:
-            f.write(output)
+        path = os.path.abspath(os.path.expanduser(args.output))
+        try:
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(output)
+        except OSError as e:
+            err("Failed to write {!r}: {!s}".format(path, e))
+            return
+        info("Saved to {!r} ({:d} commands)".format(path, len(GEF_COMMAND_INSTANCES)))
         return
 
 
@@ -246957,12 +247211,30 @@ class GefSetArchCommand(GenericCommand):
             self.arch_listup()
             return
 
+        # set_arch() discards the current arch before it looks up the name. "" selects the arch automatically.
+        names = []
+        queue = Architecture.__subclasses__()
+        while queue:
+            cls = queue.pop(0)
+            names.extend(cls.load_condition)
+            queue.extend(cls.__subclasses__())
+        if args.arch and args.arch.upper() not in names:
+            err("Specified arch {:s} is not supported (use `gef set-arch -l` for available names)".format(args.arch.upper()))
+            return
+
         try:
             if set_arch(args.arch) is None:
                 err("set_arch({:s}) failed".format(args.arch))
                 return
             info("set_arch({:s}) succeeded".format(args.arch))
             Cache.reset_gef_caches(all=True)
+            # e.g., `gef set-arch aarch64` for a 32-bit target. gdb has no 16-bit pointer even for i8086.
+            bits = AddressUtil.ptr_width() * 8
+            if is_x86_16():
+                pass
+            elif current_arch.bit_length != bits:
+                name = current_arch.__class__.__name__
+                warn("{:s} is {:d}-bit, but the pointer of gdb is {:d}-bit".format(name, current_arch.bit_length, bits))
         except OSError:
             err("set_arch({:s}) failed".format(args.arch))
         return
@@ -247025,6 +247297,11 @@ class GefStatusCommand(GenericCommand):
             gef_print("{:30s}  ->  {!s}".format("get_current_mmu_mode()", QemuMonitor.get_current_mmu_mode()))
 
         gef_print(titlify("GEF architecture information"))
+        # capstone_support of some architectures depends on the version of capstone, which is checked at loading
+        try:
+            ModuleLoader.load_capstone(lambda: None)()
+        except ImportWarning:
+            pass
         if current_arch is None:
             gef_print("{:30s}  ->  None".format("current_arch"))
             gef_print("{:30s}  ->  {!s}".format("ptrsize", AddressUtil.ptr_width()))
@@ -247052,7 +247329,11 @@ class GefStatusCommand(GenericCommand):
             fparams += " (passing via stack)"
         gef_print("{:30s}  ->  {!s}".format("function parameters", fparams))
 
-        gef_print("{:30s}  ->  {!s}".format("syscall register", current_arch.syscall_register))
+        if is_s390x():
+            sreg = "the immediate of svc ({:s} for svc 0)".format(current_arch.syscall_register[1])
+        else:
+            sreg = current_arch.syscall_register
+        gef_print("{:30s}  ->  {!s}".format("syscall register", sreg))
 
         if current_arch.syscall_parameters is None:
             sparams = "different for each system call"
@@ -247061,7 +247342,12 @@ class GefStatusCommand(GenericCommand):
         gef_print("{:30s}  ->  {!s}".format("syscall parameters", sparams))
 
         if is_x86() or is_arm32() or is_arm64():
-            gef_print("{:30s}  ->  {!s}".format("32bit-emulated (compat mode)", is_emulated32()))
+            emulated32 = is_emulated32()
+            # is_emulated32() cannot determine it for 32-bit under qemu
+            if is_32bit():
+                if is_qemu_user() or is_qemu_system():
+                    emulated32 = "unknown"
+            gef_print("{:30s}  ->  {!s}".format("32bit-emulated (compat mode)", emulated32))
         gef_print("{:30s}  ->  {!s}".format("Has a call/jump delay slot", current_arch.has_delay_slot))
         gef_print("{:30s}  ->  {!s}".format("Has a syscall delay slot", current_arch.has_syscall_delay_slot))
         gef_print("{:30s}  ->  {!s}".format("Has a ret delay slot", current_arch.has_ret_delay_slot))
@@ -247092,8 +247378,16 @@ class GefVersionCommand(GenericCommand):
             for line in res:
                 if line.startswith("Description:"):
                     return line.split(":")[1].strip()
-        except FileNotFoundError:
+        except (OSError, subprocess.CalledProcessError):
             pass
+
+        # before /etc/issue*, since they may have escapes for getty (e.g., `\S{PRETTY_NAME} \r (\l)` on Arch Linux)
+        if os.path.exists("/etc/os-release"):
+            content = open("/etc/os-release").read()
+            for line in content.splitlines():
+                r = re.search(r'PRETTY_NAME="(.+)"', line)
+                if r:
+                    return r.group(1)
 
         if os.path.exists("/etc/issue.net"):
             content = open("/etc/issue.net").read().strip()
@@ -247106,13 +247400,6 @@ class GefVersionCommand(GenericCommand):
             if content:
                 return content
 
-        if os.path.exists("/etc/os-release"):
-            content = open("/etc/os-release").read()
-            for line in content.splitlines():
-                r = re.search(r'PRETTY_NAME="(.+)"', line)
-                if r:
-                    return r.group(1)
-
         return "Not found"
 
     def kernel_version_from_uname(self):
@@ -247120,7 +247407,7 @@ class GefVersionCommand(GenericCommand):
             uname_command = GefUtil.which("uname")
             res = GefUtil.gef_execute_external([uname_command, "-a"], as_list=True)
             return res[0]
-        except FileNotFoundError:
+        except (OSError, subprocess.CalledProcessError):
             return "Not found"
 
     def kernel_version_from_proc(self):
@@ -247146,7 +247433,10 @@ class GefVersionCommand(GenericCommand):
 
     @staticmethod
     def qemu_system_version():
-        return gdb.execute("monitor info version", to_string=True).strip()
+        try:
+            return gdb.execute("monitor info version", to_string=True).strip()
+        except gdb.error: # e.g., Cannot execute this command while the target is running.
+            return "Not recognized"
 
     @staticmethod
     def qemu_user_version():
@@ -247160,9 +247450,8 @@ class GefVersionCommand(GenericCommand):
             return "Not recognized"
 
     def gef_version(self):
-        gef_hash = hashlib.sha1(open(GEF_FILEPATH, "rb").read()).hexdigest()
-        dt = datetime.datetime.fromtimestamp(os.stat(GEF_FILEPATH).st_mtime)
-        return "Last modified: {} SHA1: {}".format(dt.strftime("%Y-%m-%d %H:%M:%S"), gef_hash)
+        dt = datetime.datetime.fromtimestamp(GEF_MTIME)
+        return "Last modified: {} SHA1: {}".format(dt.strftime("%Y-%m-%d %H:%M:%S"), GEF_SHA1)
 
     def gdb_version(self):
         try:
@@ -247178,7 +247467,9 @@ class GefVersionCommand(GenericCommand):
         @ModuleLoader.load_capstone
         def _capstone_version():
             capstone = sys.modules["capstone"]
-            return ".".join(map(str, capstone.cs_version()))
+            # the 3rd is (major << 8) + minor. `__version__` is not used, since it is still 5.0.7 in capstone 5.0.9
+            major, minor, _ = capstone.cs_version()
+            return "{:d}.{:d}".format(major, minor)
 
         try:
             return _capstone_version()
@@ -247190,7 +247481,8 @@ class GefVersionCommand(GenericCommand):
         @ModuleLoader.load_keystone
         def _keystone_version():
             keystone = sys.modules["keystone"]
-            return ".".join(map(str, keystone.ks_version()))
+            major, minor, _ = keystone.ks_version() # the 3rd is (major << 8) + minor
+            return "{:d}.{:d}".format(major, minor)
 
         try:
             return _keystone_version()
@@ -247236,57 +247528,59 @@ class GefVersionCommand(GenericCommand):
     def gcc_version(self):
         try:
             gcc_command = GefUtil.which("gcc")
-        except FileNotFoundError:
+            res = GefUtil.gef_execute_external([gcc_command, "--version"], as_list=True)
+        except (OSError, subprocess.CalledProcessError):
             return "Not found"
-        res = GefUtil.gef_execute_external([gcc_command, "--version"], as_list=True)
         return res[0]
 
     def readelf_version(self):
         try:
             readelf_command = GefUtil.which(Config.get("gef.readelf_command"))
-        except FileNotFoundError:
+            # not `-v`, which llvm-readelf and eu-readelf reject
+            res = GefUtil.gef_execute_external([readelf_command, "--version"], as_list=True)
+        except (OSError, subprocess.CalledProcessError):
             return "Not found"
-        res = GefUtil.gef_execute_external([readelf_command, "-v"], as_list=True)
         return res[0]
 
     def objdump_version(self):
         try:
             objdump_command = GefUtil.which(Config.get("gef.objdump_command"))
-        except FileNotFoundError:
+            # not `-v`, which eu-objdump rejects
+            res = GefUtil.gef_execute_external([objdump_command, "--version"], as_list=True)
+        except (OSError, subprocess.CalledProcessError):
             return "Not found"
-        res = GefUtil.gef_execute_external([objdump_command, "-v"], as_list=True)
         return res[0]
 
     def seccomp_tools_version(self):
         try:
             seccomp_tools_command = GefUtil.which("seccomp-tools")
-        except FileNotFoundError:
+            res = GefUtil.gef_execute_external([seccomp_tools_command, "--version"], as_list=True)
+        except (OSError, subprocess.CalledProcessError):
             return "Not found"
-        res = GefUtil.gef_execute_external([seccomp_tools_command, "--version"], as_list=True)
         return res[0]
 
     def ceccomp_version(self):
         try:
             ceccomp_command = GefUtil.which("ceccomp")
-        except FileNotFoundError:
+            res = GefUtil.gef_execute_external([ceccomp_command, "version"], as_list=True)
+        except (OSError, subprocess.CalledProcessError):
             return "Not found"
-        res = GefUtil.gef_execute_external([ceccomp_command, "version"], as_list=True)
         return res[0]
 
     def one_gadget_version(self):
         try:
             one_gadget_command = GefUtil.which("one_gadget")
-        except FileNotFoundError:
+            res = GefUtil.gef_execute_external([one_gadget_command, "--version"], as_list=True)
+        except (OSError, subprocess.CalledProcessError):
             return "Not found"
-        res = GefUtil.gef_execute_external([one_gadget_command, "--version"], as_list=True)
         return res[0]
 
     def rp_version(self):
         try:
             rp_lin_command = GefUtil.which("rp-lin")
-        except FileNotFoundError:
+            res = GefUtil.gef_execute_external([rp_lin_command, "--version", "--file", "a"], as_list=True)
+        except (OSError, subprocess.CalledProcessError):
             return "Not found"
-        res = GefUtil.gef_execute_external([rp_lin_command, "--version", "--file", "a"], as_list=True)
         if "You are currently using " in res[0]:
             return res[0].replace("You are currently using ", "")
         return "Not found"
@@ -247354,23 +247648,30 @@ class GefCheckUpdateCommand(GenericCommand):
         gef_remote = "https://raw.githubusercontent.com/bata24/gef/dev/gef.py"
         gef_remote_data = http_get(gef_remote)
 
-        if gef_remote_data is None:
-            err("[-] Failed to get remote gef")
+        # a captive portal etc. may return an HTML page with 200
+        if gef_remote_data is None or b"def update_gef(" not in gef_remote_data:
+            err("Failed to get remote gef")
             return
 
-        hash_gef_local = hashlib.sha512(open(GEF_FILEPATH, "rb").read()).digest()
-        hash_gef_remote = hashlib.sha512(gef_remote_data).digest()
+        hash_gef_local = hashlib.sha1(open(GEF_FILEPATH, "rb").read()).hexdigest()
+        hash_gef_remote = hashlib.sha1(gef_remote_data).hexdigest()
 
+        if hash_gef_local != GEF_SHA1:
+            warn("{:s} has been changed since GDB loaded it, restart GDB to use it".format(GEF_FILEPATH))
+
+        # `--upgrade` compares the file, not the loaded one
         if hash_gef_local == hash_gef_remote:
             info("No update")
         else:
-            info("Update found, try `python3 {:s} --upgrade`".format(GEF_FILEPATH))
+            info("Local gef differs from remote, try `python3 {:s} --upgrade` (local changes will be lost)".format(
+                GEF_FILEPATH,
+            ))
         return
 
 
 @register_command
 class GefTmuxSetupCommand(GenericCommand):
-    """Setup a comfortable tmux environment."""
+    """Set up a comfortable tmux environment."""
 
     _cmdline_ = "gef tmux-setup"
     _category_ = "99. GEF Maintenance Command"
@@ -247391,6 +247692,9 @@ class GefTmuxSetupCommand(GenericCommand):
         "- Try starting `zellij-wrapper.py` in your shell (before starting `zellij` and `gdb`).",
         "- It can be found in https://github.com/bata24/gef/blob/dev/dev/zellij/zellij-wrapper.py.",
     ])
+
+    split_panes = {} # {pane_id: pane_tty} of the panes split by this command
+    saved_configs = {} # {config: (value before this command, value after it)} for `gef save`
 
     @staticmethod
     def get_redirect_configs():
@@ -247420,25 +247724,33 @@ class GefTmuxSetupCommand(GenericCommand):
     @staticmethod
     def reset_panes():
         """Reset tmux panes used by GEF, killing relevant panes and clearing related configurations."""
-        # list panes
+        # list panes in the window of gdb, which may not be the current window
         tmux = GefUtil.which("tmux")
+        gdb_pane = os.getenv("TMUX_PANE")
         res = subprocess.check_output([
-            tmux, "list-panes", "-F#{pane_active}:#{pane_id}:#{pane_tty}"
+            tmux, "list-panes", "-t", gdb_pane, "-F#{pane_id}:#{pane_tty}"
         ]).decode("utf-8").strip()
 
         # kill panes
         tty_gef_used = GefTmuxSetupCommand.get_tty_gef_used()
         for line in res.splitlines():
-            pane_active, pane_id, pane_tty = line.split(":")
-            if pane_active == "1":
+            pane_id, pane_tty = line.split(":")
+            if pane_id == gdb_pane:
                 continue
-            if pane_tty not in tty_gef_used:
+            if GefTmuxSetupCommand.split_panes:
+                # the tty of a closed pane is reused by the next pane, so the id is also checked
+                if GefTmuxSetupCommand.split_panes.get(pane_id) != pane_tty:
+                    continue
+            elif pane_tty not in tty_gef_used:
+                # the panes split by tmux_setup.py are known only by their ttys
                 continue
             subprocess.run([tmux, "kill-pane", "-t", pane_id])
+        GefTmuxSetupCommand.split_panes.clear()
 
         # reset config
         for config in GefTmuxSetupCommand.get_redirect_configs():
             gdb.execute('gef config {:s} ""'.format(config))
+        GefTmuxSetupCommand.saved_configs.clear()
 
         # remove destructor
         import atexit
@@ -247449,29 +247761,34 @@ class GefTmuxSetupCommand(GenericCommand):
         return
 
     def tmux_setup(self):
-        """Prepare the tmux environment by vertically splitting and redirect context output."""
+        """Prepare the tmux environment by splitting horizontally and redirecting context output."""
+        # the values which `gef save` writes instead of the ttys split by this command (kept from the previous run)
+        saved_configs = {}
+        for config in GefTmuxSetupCommand.get_redirect_configs():
+            before, _ = GefTmuxSetupCommand.saved_configs.get(config, (Config.get(config), None))
+            saved_configs[config] = before
+
         # reset previous settings
         tmux = GefUtil.which("tmux")
         if self.get_tty_gef_used():
-            warn("Since it is already split, discard previous screen")
+            warn("Already split, discarding the previous panes")
             GefTmuxSetupCommand.reset_panes()
 
-        # split
+        # split the pane of gdb (not the active one) without moving the focus, and let it wait for input forever
         pane_id, pane_tty = subprocess.check_output([
-            tmux, "splitw", "-h", "-F#{pane_id}:#{pane_tty}", "-P",
+            tmux, "splitw", "-h", "-d", "-t", os.getenv("TMUX_PANE"), "-F#{pane_id}:#{pane_tty}", "-P", "cat",
         ], stderr=subprocess.PIPE).decode("utf-8").strip().split(":")
         ok("tmux session found, window split")
+        GefTmuxSetupCommand.split_panes[pane_id] = pane_tty
 
         # add destructor
         import atexit
         atexit.register(GefTmuxSetupCommand.reset_panes)
 
-        # clear the screen and let it wait for input forever
-        gdb.execute(f"!{shlex.quote(tmux)} send-keys -t {shlex.quote(pane_id)} 'clear ; cat' C-m")
-        gdb.execute(f"!{shlex.quote(tmux)} select-pane -L")
-
         ok(f"Setting `context.redirect` to '{pane_tty}'...")
         gdb.execute(f"gef config context.redirect {pane_tty}")
+        for config, before in saved_configs.items():
+            GefTmuxSetupCommand.saved_configs[config] = (before, Config.get(config))
 
         Cache.reset_gef_caches(all=True)
         return
@@ -247508,10 +247825,22 @@ class GefAlias(gdb.Command):
 
     _category_ = "99. GEF Maintenance Command"
 
+    hiding_aliases = set() # pre-defined aliases which hide a GDB command (e.g., start)
+
     def __init__(self, alias, command, force_repeat=None, pre_defined=False):
         p = command.split()
         if not p:
             return
+
+        # GDB cannot remove a command, so `aliases rm` must not remove the alias which hides a GDB command
+        if pre_defined and alias not in GEF_REGISTERED_ALIASES:
+            try:
+                hidden = gdb.execute("help {:s}".format(alias), to_string=True)
+            except gdb.error:
+                hidden = None
+            # the alias registered before `gef reload` is not a GDB command
+            if hidden and not hidden.startswith("Alias for"):
+                GefAlias.hiding_aliases.add(alias)
 
         # initialize
         self._alias_ = alias
@@ -247523,8 +247852,13 @@ class GefAlias(gdb.Command):
         self._pre_defined_ = pre_defined # default alias settings of GEF
         self.__doc__ = "Alias for '{:s}'".format(Color.greenify(command))
 
-        # Inherit settings from the aliased command
-        instance = __gef_command_instances__.get(command, None)
+        # Inherit settings from the aliased command, which may be reached via aliases
+        target = command
+        seen = set()
+        while target in GEF_ALIAS_INSTANCES and target not in seen:
+            seen.add(target)
+            target = GEF_ALIAS_INSTANCES[target]._command_
+        instance = GEF_COMMAND_INSTANCES.get(target, None)
         if instance:
             # repeat settings
             if force_repeat is None:
@@ -247539,19 +247873,19 @@ class GefAlias(gdb.Command):
 
         # define aliased command
         if hasattr(instance, "complete"):
-            # Aliased commands support only user completion.
             super().__init__(alias, gdb.COMMAND_NONE)
+        elif instance:
+            super().__init__(alias, gdb.COMMAND_NONE, instance.complete_type)
         else:
             super().__init__(alias, gdb.COMMAND_NONE, gdb.COMPLETE_NONE)
 
         # add or overwrite
-        global __gef_alias_instances__
-        __gef_alias_instances__[alias] = self
-        __gef_registered_aliases__.add(alias)
+        GEF_ALIAS_INSTANCES[alias] = self
+        GEF_REGISTERED_ALIASES.add(alias)
         return
 
     def invoke(self, args, from_tty): # noqa: V105
-        if __gef_alias_instances__.get(self._alias_) is not self:
+        if GEF_ALIAS_INSTANCES.get(self._alias_) is not self:
             err("Alias '{:s}' has been removed".format(self._alias_))
             return
         if getattr(self, "running", False):
@@ -247616,22 +247950,46 @@ class AliasesAddCommand(AliasesCommand):
         super().__init__(prefix=False)
         return
 
+    @staticmethod
+    def add_alias(alias, command, repeat=None):
+        """Add an alias after the checks, which are shared with `gef restore`. Return None if failed."""
+        if alias in GEF_COMMAND_INSTANCES:
+            err("Command name is already in use: {:s}".format(alias))
+            return None
+        if alias not in GEF_REGISTERED_ALIASES:
+            try:
+                res = gdb.execute("help {:s}".format(alias), to_string=True)
+            except gdb.error:
+                res = None
+            # the alias registered before `gef reload` is not a GDB command (e.g., restored from the rc while reloading)
+            if res and not res.startswith("Alias for"):
+                err("Command name is already in use: {:s}".format(alias))
+                return None
+        seen = {alias}
+        target = command
+        names = sorted(set(GEF_ALIAS_INSTANCES) | seen, key=len, reverse=True)
+        while target:
+            name = next((name for name in names if target == name or target.startswith(name + " ")), None)
+            if name is None:
+                break
+            if name in seen:
+                err("Not allowed due to circular references")
+                return None
+            seen.add(name)
+            target = GEF_ALIAS_INSTANCES[name]._command_
+        try:
+            return GefAlias(alias, command, force_repeat=repeat)
+        except RuntimeError as e: # e.g., "foo bar" whose prefix "foo" is not a command
+            err("Invalid alias name '{:s}': {!s}".format(alias, e))
+            return None
+
     @Decorator.parse_args
     def do_invoke(self, args):
-        if not args.command:
+        # GDB registers the name stripped
+        args.alias = args.alias.strip()
+        if not args.alias or not args.command:
             self.usage()
             return
-        if args.alias in __gef_command_instances__:
-            err("Not allowed due to circular references")
-            return
-        if args.alias not in __gef_registered_aliases__:
-            try:
-                gdb.execute("help {:s}".format(args.alias), to_string=True)
-            except gdb.error:
-                pass
-            else:
-                err("Command name is already in use: {:s}".format(args.alias))
-                return
         lexer = shlex.shlex(self.command_args, posix=True)
         lexer.whitespace_split = True # noqa: V101
         lexer.commenters = "" # noqa: V101
@@ -247645,19 +248003,9 @@ class AliasesAddCommand(AliasesCommand):
         if not command.strip():
             self.usage()
             return
-        seen = {args.alias}
-        target = command
-        names = sorted(set(__gef_alias_instances__) | seen, key=len, reverse=True)
-        while target:
-            name = next((name for name in names if target == name or target.startswith(name + " ")), None)
-            if name is None:
-                break
-            if name in seen:
-                err("Not allowed due to circular references")
-                return
-            seen.add(name)
-            target = __gef_alias_instances__[name]._command_
-        GefAlias(args.alias, command, force_repeat=args.repeat)
+        # without -r, it follows the aliased command
+        if self.add_alias(args.alias, command, args.repeat or None) is None:
+            return
         gef_print("{:s} = {:s}".format(args.alias, command))
         return
 
@@ -247679,18 +248027,25 @@ class AliasesRmCommand(AliasesCommand):
 
     @Decorator.parse_args
     def do_invoke(self, args):
-        global __gef_alias_instances__
+        global GEF_ALIAS_INSTANCES
 
-        if args.alias in __gef_alias_instances__:
-            del __gef_alias_instances__[args.alias]
-        else:
+        if args.alias not in GEF_ALIAS_INSTANCES:
             err("Could not find {:s} in aliases".format(args.alias))
+            return
+        if args.alias in GefAlias.hiding_aliases:
+            err("Could not remove {:s}, since GDB cannot restore the command it hides".format(args.alias))
+            return
+        del GEF_ALIAS_INSTANCES[args.alias]
+
+        for alias in GEF_ALIAS_INSTANCES.values():
+            if alias._command_ == args.alias or alias._command_.startswith(args.alias + " "):
+                warn("{:s} refers to the removed alias".format(alias._alias_))
         return
 
 
 @register_command
 class AliasesListCommand(AliasesCommand, BufferingOutput):
-    """List the command alias."""
+    """List command aliases."""
 
     _cmdline_ = "aliases ls"
     _category_ = "99. GEF Maintenance Command"
@@ -247705,16 +248060,16 @@ class AliasesListCommand(AliasesCommand, BufferingOutput):
 
     @Decorator.parse_args
     def do_invoke(self, args):
-        width = max((len(x) for x in __gef_alias_instances__.keys()), default=0)
+        width = max((len(x) for x in GEF_ALIAS_INSTANCES.keys()), default=0)
 
         self.out = []
         self.out.append(titlify("Pre-defined aliases"))
-        for _, a in sorted(__gef_alias_instances__.items(), key=lambda x:x[0]):
+        for _, a in sorted(GEF_ALIAS_INSTANCES.items(), key=lambda x:x[0]):
             if a._pre_defined_:
                 self.out.append("{:{:d}s}  ->  {:s}".format(a._alias_, width, a._command_))
 
-        self.out.append(titlify("User defined aliases"))
-        for _, a in sorted(__gef_alias_instances__.items(), key=lambda x:x[0]):
+        self.out.append(titlify("User-defined aliases"))
+        for _, a in sorted(GEF_ALIAS_INSTANCES.items(), key=lambda x:x[0]):
             if not a._pre_defined_:
                 self.out.append("{:{:d}s}  ->  {:s}".format(a._alias_, width, a._command_))
 
@@ -248002,6 +248357,7 @@ class GefUtil:
 
     user_bases = {}
     namedtuple_classes = {}
+    showing_runtime_environment = False
 
     @staticmethod
     def get_libc():
@@ -248879,6 +249235,9 @@ class GefUtil:
         if code is not None and code.co_filename == http_get.__code__.co_filename and code.co_filename != GEF_FILEPATH:
             # GDB can load gef.py by a relative path and change directories later.
             function = code.replace(co_filename=GEF_FILEPATH)
+        # inspect reads the file on disk, whose lines no longer match the loaded functions after an update
+        if os.stat(GEF_FILEPATH).st_mtime != GEF_MTIME:
+            raise OSError("{:s} has been changed since GDB loaded it, restart GDB".format(GEF_FILEPATH))
         s = inspect.getsource(function)
         return s.rstrip()
 
@@ -248985,10 +249344,18 @@ class GefUtil:
             gef_print('File "{}", line {:d}, in {}()'.format(filename_c, lineno, method_c))
             gef_print("    ->     {}".format(code))
 
+        # an exception in `gef version --compact` below comes here again, so do not call it recursively
+        if GefUtil.showing_runtime_environment:
+            return
+
         gef_print(" Last 10 GDB commands ".center(80, HORIZONTAL_LINE))
         gdb.execute("show commands")
         gef_print(" Runtime environment ".center(80, HORIZONTAL_LINE))
-        gdb.execute("gef version --compact")
+        GefUtil.showing_runtime_environment = True
+        try:
+            gdb.execute("gef version --compact")
+        finally:
+            GefUtil.showing_runtime_environment = False
         gef_print(HORIZONTAL_LINE * 80)
         gef_print("")
         return
@@ -249109,21 +249476,30 @@ class GefUtil:
             if not keep_root:
                 os.remove(directory)
             return
+        # GEF_TEMP_DIR is shared with other users, so an entry may not be removable, and the others are still removed
         for root, dirs, files in os.walk(directory, topdown=False):
             for file in files:
                 file_path = os.path.join(root, file)
+                try:
+                    os.remove(file_path)
+                except OSError as e:
+                    warn("Could not remove: {!s}".format(e))
+                    continue
                 if verbose:
                     info("Removed: {:s}".format(file_path))
-                os.remove(file_path)
 
             for dir in dirs:
                 dir_path = os.path.join(root, dir)
+                try:
+                    if os.path.islink(dir_path):
+                        os.remove(dir_path)
+                    else:
+                        os.rmdir(dir_path)
+                except OSError as e:
+                    warn("Could not remove: {!s}".format(e))
+                    continue
                 if verbose:
                     info("Removed: {:s}".format(dir_path))
-                if os.path.islink(dir_path):
-                    os.remove(dir_path)
-                else:
-                    os.rmdir(dir_path)
 
         if not keep_root:
             os.rmdir(directory)
@@ -249344,7 +249720,7 @@ class Gef:
     @staticmethod
     def load_commands():
         """Load all the commands and functions defined by GEF into GDB."""
-        global __gef_command_instances__
+        global GEF_COMMAND_INSTANCES
 
         DEBUG_PERF_TIME = False
         DEBUG_CHECK_COMMAND_CONFLICT = False
@@ -249355,7 +249731,7 @@ class Gef:
 
         nb_missing = 0
         time_elapsed = []
-        for cmd_class in __gef_commands__:
+        for cmd_class in GEF_COMMANDS:
             try:
                 if DEBUG_PERF_TIME:
                     start_time_real = time.perf_counter()
@@ -249366,7 +249742,7 @@ class Gef:
                         warn("{:s} is already loaded".format(Color.boldify(cmd_class._cmdline_)))
 
                 instance = cmd_class() # command loading is here
-                __gef_command_instances__[cmd_class._cmdline_] = instance
+                GEF_COMMAND_INSTANCES[cmd_class._cmdline_] = instance
 
                 if DEBUG_PERF_TIME:
                     end_time_real = time.perf_counter()
@@ -249411,8 +249787,8 @@ class Gef:
 
         ver = "{:d}.{:d}".format(sys.version_info.major, sys.version_info.minor)
         gef_print("Loaded {:s} commands (+{:s} aliases) for GDB {:s} using Python engine {:s}".format(
-            Color.colorify(len(__gef_command_instances__), "bold green"),
-            Color.colorify(len(__gef_alias_instances__), "bold green"),
+            Color.colorify(len(GEF_COMMAND_INSTANCES), "bold green"),
+            Color.colorify(len(GEF_ALIAS_INSTANCES), "bold green"),
             Color.colorify(gdb.VERSION, "bold yellow"),
             Color.colorify(ver, "bold red"),
         ))
@@ -249544,10 +249920,6 @@ class Gef:
 
         # load the saved settings
         gdb.execute("gef restore")
-
-        # follow mode
-        if Config.get("gef.follow_child"):
-            gdb.execute("set follow-fork-mode child")
 
         # index file
         index_fd = os.open(GEF_TEMP_DIR, os.O_RDONLY | os.O_DIRECTORY)
