@@ -6403,15 +6403,17 @@ stack-recover -v                      # also show rejected candidates
 The link register and each code pointer on the stack are candidates only if the instruction
 before it is a call. Among them, the most consistent chain is selected by scoring:
   - the direct call target matches the function of the callee frame (strong).
+  - the direct call target is just before the callee, and no symbol tells their functions (near).
   - the call target is unknown (indirect call, PLT, thunk) (weak).
   - the direct call target differs, i.e., some frames may be missing (penalty).
   - a saved frame pointer links to the frame (bonus; x86, ARM, RISC-V, LoongArch).
   - the frame is inside the callee frame according to its frame pointer (penalty).
   - the same function appears again across an unconfirmed link (penalty; stale sub-chain).
+On x86, the frame of a signal handler leads to the context interrupted by the signal.
 confidence=high:   the call target matches the callee, or a frame pointer links to it.
-confidence=medium: the call target is unknown, or the caller is confirmed by the next frame.
+confidence=medium: the call target is near or unknown, or the caller is confirmed by the next frame.
 confidence=low:    only the preceding call instruction supports it.
-On SPARC, frames still held in the register windows are not found.
+On SPARC and Xtensa, frames still held in the register windows are not found.
 ```
 
 ## `vdump`

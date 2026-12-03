@@ -9273,7 +9273,9 @@ class AARCH64(ARM):
         if is_rr(): # unsupported ExecAsm when rr
             return None
         codes = [b"\x40\xd0\x3b\xd5"] # mrs x0, tpidr_el0
-        ret = ExecAsm(codes).exec_code()
+        ret = ExecAsm(codes).exec_code(check_complete=True)
+        if ret is None:
+            return None
         return ret["reg"]["$x0"]
 
 
@@ -10919,7 +10921,9 @@ class MIPS(Architecture):
             return x - TLS_TCB_OFFSET
 
         codes = [b"\x3b\xe8\x03\x7c"] # rdhwr v1, $29
-        ret = ExecAsm(codes).exec_code()
+        ret = ExecAsm(codes).exec_code(check_complete=True)
+        if ret is None:
+            return None
         tls = ret["reg"]["$v1"]
         return adjust_offset(tls)
 
@@ -11804,7 +11808,9 @@ class M68K(Architecture):
                 return x
             return x - TLS_TCB_OFFSET
 
-        ret = ExecSyscall(0x14d, []).exec_code() # get_thread_area
+        ret = ExecSyscall(0x14d, []).exec_code(check_complete=True) # get_thread_area
+        if ret is None:
+            return None
         tls = ret["reg"]["$d0"]
         return adjust_offset(tls)
 
@@ -11948,7 +11954,9 @@ class ALPHA(Architecture):
             return tls
 
         codes = [b"\x9e\x00\x00\x00"] # rduniq
-        ret = ExecAsm(codes).exec_code()
+        ret = ExecAsm(codes).exec_code(check_complete=True)
+        if ret is None:
+            return None
         return ret["reg"]["$v0"]
 
     def decode_cookie_legacy(self, value, cookie):
@@ -12303,7 +12311,9 @@ class HPPA(Architecture):
             return tls
 
         codes = [b"\xbc\x08\x60\x03"] # mfctl tr3, ret0
-        ret = ExecAsm(codes).exec_code()
+        ret = ExecAsm(codes).exec_code(check_complete=True)
+        if ret is None:
+            return None
         return ret["reg"]["$ret0"]
 
     def decode_cookie_legacy(self, value, cookie):
@@ -21540,7 +21550,9 @@ class SignalHandlersCommand(GenericCommand, BufferingOutput):
             args = [signal_number, 0, address, 0, sigsetsize] # the restorer precedes sigsetsize
         else:
             args = [signal_number, 0, address, sigsetsize]
-        state = ExecSyscall(syscall_number, args).exec_code()
+        state = ExecSyscall(syscall_number, args).exec_code(check_complete=True)
+        if state is None: # e.g., the page of $pc is not executable
+            return None
         errno = ExecSyscall.get_errno(state)
         if errno is not None:
             return errno, None
@@ -21618,7 +21630,11 @@ class SignalHandlersCommand(GenericCommand, BufferingOutput):
             actions = []
             with ContextManager.gdb_parameter("suppress-cli-notifications", "on", ignore_error=True):
                 for signal_number in range(1, layout["nsig"] + 1):
-                    errno, action = self.query(syscall_number, signal_number, address, layout)
+                    ret = self.query(syscall_number, signal_number, address, layout)
+                    if ret is None:
+                        err("Failed to execute rt_sigaction (e.g., the page of $pc is not executable)")
+                        return
+                    errno, action = ret
                     if errno == 22 and names[signal_number] in ("SIGKILL", "SIGSTOP"): # they cannot be queried
                         action = {"handler": 0, "flags": 0, "mask": 0}
                     elif errno is not None:
@@ -22339,6 +22355,19 @@ class VvarCommand(GenericCommand, BufferingOutput):
         # Before 6.13, +0x20-0x7f is unused (jiffies and vgetcpu_mode used +0x0-0x13 until 3.18).
         # A breakpoint in the code injected at pc interrupts the read, but enabling it again resets `enable count`.
         pc = current_arch.pc
+        # gdb deletes a watchpoint on a local variable at its internal breakpoint on the return address of the frame.
+        # Python cannot disable it, and gdb does not disable it with the watchpoint.
+        if is_x86_64():
+            code_size = 46 # injected by read112, including the infinite loop
+        elif is_x86_32():
+            code_size = 14 # injected by read24, including the infinite loop
+        res = gdb.execute("maintenance info breakpoints", to_string=True)
+        for addr in re.findall(r"(?m)^-\d+\s+watchpoint scope\s+\S+\s+y\s+(0x[0-9a-f]+)", res):
+            addr = int(addr, 16)
+            # gdb deletes it when it resumes there (the frame differs). The end of the code is where the read stops.
+            if pc < addr < pc + code_size:
+                err("The code injected at $pc reaches {:#x}, where gdb deletes a watchpoint going out of scope".format(addr))
+                return
         breakpoints = []
         for bp in gdb.breakpoints() or []:
             if not bp.enabled or bp.number <= 0:
@@ -22830,7 +22859,9 @@ class IouringDumpCommand(GenericCommand, BufferingOutput):
         else:
             mmap_name = "mmap2"
         mmap_args = [0, size, 0x3, 0x22, (1 << current_arch.ptrsize * 8) - 1, 0] # RW, MAP_PRIVATE|MAP_ANONYMOUS, fd=-1
-        ret = ExecSyscall(syscall_table.name_table[mmap_name].nr, mmap_args).exec_code()
+        ret = ExecSyscall(syscall_table.name_table[mmap_name].nr, mmap_args).exec_code(check_complete=True)
+        if ret is None: # e.g., the page of $pc is not executable
+            return None
         tmp = ret["reg"][current_arch.return_register]
         if -0x1000 < u2i(tmp, current_arch.ptrsize * 8) < 0:
             return None
@@ -24544,7 +24575,9 @@ class HijackFdCommand(GenericCommand):
                 formatted_args.append(str(arg))
         self.quiet_info("{:s}({:s})".format(syscall_name, ", ".join(formatted_args)))
         # not via call-syscall, whose highlighted output is hard to parse and whose stop lines leak to a non-terminal
-        ret = ExecSyscall(entry.nr, args).exec_code()
+        ret = ExecSyscall(entry.nr, args).exec_code(check_complete=True)
+        if ret is None:
+            return None, "the syscall was not executed (e.g., the page of $pc is not executable)"
         value = ret["reg"][entry.ret_regs[0]]
         errno = ExecSyscall.get_errno(ret)
         if errno is None:
@@ -24563,14 +24596,17 @@ class HijackFdCommand(GenericCommand):
         if isinstance(data, str):
             data = os.fsencode(data)
 
-        # get stack address
-        vmmap = ProcessMap.get_process_maps()
-        stack_addrs = [entry.page_start for entry in vmmap if entry.path == "[stack]"]
-        if len(stack_addrs) == 0:
-            err("Could not find the stack")
-            yield None
-            return
-        stack_addr = stack_addrs[0]
+        # get stack address, not the start of [stack], which may be the guard page of qemu-user in the explored maps
+        # ExecSyscall runs in the innermost frame even if another frame is selected
+        frame = gdb.newest_frame()
+        sp = int(frame.read_register("sp")) & AddressUtil.get_vmem_end_mask()
+        # below the stack pointer, since ExecSyscall restores the stack argument slots above it on MIPS o32
+        stack_addr = (sp - 0x100 - len(data)) & ~0xf
+        # apart from the code that ExecSyscall writes at pc and restores (e.g., shellcode on the stack)
+        pc = frame.pc()
+        code_size = len(ExecSyscall(0, []).code)
+        if stack_addr < pc + code_size and pc < stack_addr + len(data):
+            stack_addr = (pc - len(data)) & ~0xf
 
         with ContextManager.temporary_memory(stack_addr, length=len(data), safe=True) as original_contents:
             if original_contents is None:
@@ -25994,7 +26030,17 @@ class SearchPatternCommand(GenericCommand):
         """Search for a pattern within selected (or whole) memory."""
         if is_qemu_system():
             maps_generator = []
-            for entry in AddrMap.get_maps():
+            command = None
+            if is_s390x():
+                # The kernel and the user address spaces overlap, and gdb reads only one of them.
+                # QEMU translates with the home space (CR13) if the PSW selects it, otherwise the primary space (CR1).
+                pswm = get_register("$pswm")
+                if (pswm >> 46) & 0b11 == 0b11: # PSW_ASC_HOME
+                    asce = get_register("$cr13")
+                else:
+                    asce = get_register("$cr1")
+                command = "pagewalk --asce {:#x} --quiet --no-pager --no-merge --disable-color".format(asce)
+            for entry in AddrMap.get_maps(command=command):
                 # reading MMIO has side effects, and qemu-system-ppc64 (pseries) crashes on some of them
                 if "NON-IDEMPOTENT" in entry.flags:
                     continue
@@ -26707,7 +26753,7 @@ class PtrDemangleCommand(GenericCommand):
         return start, end
 
     @staticmethod
-    def get_cookie_from_rtld_relro(libc_version):
+    def get_cookie_from_rtld_relro():
         # Find _dl_argv and nearby guard variables in rtld RELRO when available.
         try:
             auxv = Auxv.get_auxiliary_values()
@@ -26719,13 +26765,40 @@ class PtrDemangleCommand(GenericCommand):
         if relro is None:
             return None
 
+        # Since glibc 2.44, libc refers to __pointer_chk_guard of rtld through its GOT (pointer_guard.h),
+        # but not to start_time and load_time of rtld, which are also near _dl_argv and look random.
+        libc_base = ProcessMap.get_section_base_address_by_basename(r"libc\.so\.6(\.1)?") # libc.so.6.1 is for Alpha
+        if libc_base is None:
+            return None
+        elf = Elf.get_elf(libc_base)
+        if elf is None:
+            return None
+
         def is_stack_address(addr):
             return ProcessMap.lookup(addr).is_in_stack_segment()
 
         start, end = relro
         ptrsize = current_arch.ptrsize
-        # _dl_skip_args occupied one slot between _dl_argv and the guards until glibc 2.35.
-        guard_distance = 1 + int(libc_version < (2, 36)) + int(current_arch.get_canary_offset() is None)
+        bits = ptrsize * 8
+
+        # MIPS places the GOT after .data, outside of RELRO, so the whole writable segment is read.
+        # The segment may start unaligned (e.g., .tdata of MIPS n32).
+        got_entries = set()
+        for phdr in elf.phdrs:
+            if phdr.p_type != Elf.Phdr.PT_LOAD:
+                continue
+            if not phdr.p_flags & Elf.Phdr.PF_W:
+                continue
+            segment_start = align_to_ptrsize(libc_base + phdr.p_vaddr)
+            segment_end = libc_base + phdr.p_vaddr + phdr.p_filesz
+            data = read_memory(segment_start, (segment_end - segment_start) // ptrsize * ptrsize, safe=True)
+            if data is not None:
+                got_entries.update(slice_unpack(data, ptrsize))
+
+        canary = None
+        res = CanaryCommand.gef_read_canary()
+        if res is not None:
+            canary, _ = res
 
         """
         x86_64 glibc 2.44
@@ -26738,6 +26811,26 @@ class PtrDemangleCommand(GenericCommand):
         0x7ffff7ffcab8|+0x0008|+001: _dl_skip_args            : 0x0000000000000000
         0x7ffff7ffcac0|+0x0010|+002: _dl_argv                 : 0x00007fffffffe738  ->  0x00007fffffffe93e  ->  ...
         0x7ffff7ffcac8|+0x0018|+003: _dl_argc                 : 0x0000000000000001
+
+        aarch64 glibc 2.44
+        0x7356b3e1fc78|+0x0000|+000: __pointer_chk_guard_local: 0x593df46de59759d6
+        0x7356b3e1fc80|+0x0008|+001: _dl_argv                 : 0x00007356b2dfcca8  ->  0x00007356b2dfd0ff  ->  ...
+        0x7356b3e1fc88|+0x0010|+002: _dl_argc                 : 0x0000000000000001
+        0x7356b3e1fc90|+0x0018|+003: __stack_chk_guard        : 0xca849fe141bc9f00
+
+        ppc64le glibc 2.44
+        0x73e94c99fbd0|+0x0000|+000: _dl_argv                 : 0x000073e94bbfcc68  ->  0x000073e94bbfd0ff  ->  ...
+        0x73e94c99fbd8|+0x0008|+001: _dl_argc                 : 0x0000000000000001
+        0x73e94c99fbe0|+0x0010|+002: load_time                : 0x000000000120dfee
+        0x73e94c99fbe8|+0x0018|+003: start_time               : 0x0003816dd2a4155e
+        0x73e94c99fbf0|+0x0020|+004: __pointer_chk_guard_local: 0x55bf7f91347c07de
+
+        s390x glibc 2.44
+        0x753e9a21cc48|+0x0000|+000: _dl_argc                 : 0x0000000100000000
+        0x753e9a21cc50|+0x0008|+001: _dl_argv                 : 0x0000753e9957bcd8  ->  0x0000753e9957c103  ->  ...
+        0x753e9a21cc58|+0x0010|+002: load_time                : 0x0000000000e809a5
+        0x753e9a21cc60|+0x0018|+003: __pointer_chk_guard_local: 0xa4d972f45c7542c3
+        0x753e9a21cc68|+0x0020|+004: start_time               : 0xe3ac35ebe855bfc6
         """
 
         for argv_slot in range(start, end, ptrsize):
@@ -26763,12 +26856,27 @@ class PtrDemangleCommand(GenericCommand):
                     if read_int_from_memory(argv + argc * ptrsize) != 0:
                         continue
 
-                    guard_slot = argv_slot - direction * ptrsize * guard_distance
-                    if not start <= guard_slot or guard_slot + ptrsize > end:
-                        continue
-                    cookie = read_int_from_memory(guard_slot)
-                    if cookie != 0:
-                        return cookie
+                    # The order of the variables near _dl_argv differs between architectures and versions
+                    # (and _dl_skip_args was there until glibc 2.35), so check every slot within 8 slots.
+                    candidates = []
+                    for guard_slot in range(argv_slot - ptrsize * 8, argv_slot + ptrsize * 9, ptrsize):
+                        if not start <= guard_slot or guard_slot + ptrsize > end:
+                            continue
+                        if guard_slot not in got_entries:
+                            continue
+                        cookie = read_int_from_memory(guard_slot)
+                        # e.g., _dl_argv, __libc_stack_end, __libc_enable_secure and __stack_chk_guard
+                        if cookie == 0 or cookie == canary or is_valid_addr(cookie):
+                            continue
+                        ones = bin(cookie).count("1")
+                        if not bits // 4 <= ones <= bits * 3 // 4:
+                            continue
+                        # without the canary, skip __stack_chk_guard, whose first byte is zero (_dl_setup_stack_chk_guard)
+                        if canary is None and read_memory(guard_slot, 1) == b"\0":
+                            continue
+                        candidates.append(cookie)
+                    if len(candidates) == 1:
+                        return candidates[0]
                 except (gdb.error, gdb.MemoryError, TypeError):
                     pass
         return None
@@ -26893,9 +27001,9 @@ class PtrDemangleCommand(GenericCommand):
 
         if libc_version >= (2, 44):
             # rtld keeps a RELRO copy of the pointer guard.
-            # Before 2.44, AT_RANDOM[1] is used instead, since the slot next to _dl_argv is estimated from
-            # the x86 layout (e.g., ppc64 has __libc_stack_end there).
-            cookie = PtrDemangleCommand.get_cookie_from_rtld_relro(libc_version)
+            # Before 2.44, AT_RANDOM[1] is used instead, since it still holds the guard and libc on x86 did not
+            # refer to the copy in rtld.
+            cookie = PtrDemangleCommand.get_cookie_from_rtld_relro()
             if cookie is not None:
                 return cookie
             return PtrDemangleCommand.get_cookie_from_static_relro()
@@ -29657,9 +29765,10 @@ class UnicornEmulator:
                 self.munmap_entry = name_table["munmap"]
                 self.brk_entry = name_table["brk"]
                 if self.current_brk is None:
-                    self.current_brk = ExecSyscall(
-                        self.brk_entry.nr, [0x0],
-                    ).exec_code()["reg"][self.brk_entry.ret_regs[0]]
+                    ret = ExecSyscall(self.brk_entry.nr, [0x0]).exec_code(check_complete=True)
+                    if ret is None:
+                        raise gdb.error("brk(0) was not executed (e.g., the page of $pc is not executable)")
+                    self.current_brk = ret["reg"][self.brk_entry.ret_regs[0]]
             return
 
         def read_gdb_register(self, name):
@@ -31527,7 +31636,11 @@ class UnicornEmulateScriptCommand(GenericCommand):
             content += "\n"
 
             brk_entry = name_table["brk"]
-            current_brk = ExecSyscall(brk_entry.nr, [0x0]).exec_code()["reg"][brk_entry.ret_regs[0]]
+            ret = ExecSyscall(brk_entry.nr, [0x0]).exec_code(check_complete=True)
+            if ret is None:
+                err("brk(0) was not executed (e.g., the page of $pc is not executable)")
+                return
+            current_brk = ret["reg"][brk_entry.ret_regs[0]]
             content += "current_brk = {:#x}\n".format(current_brk)
             content += "\n"
             content += "# for main_arena expansion\n"
@@ -189930,7 +190043,9 @@ class V8ListMapsCommand(GenericCommand, BufferingOutput):
     @staticmethod
     def stdout_syscall(name, args):
         syscall_table = Syscall.get_syscall_table()
-        ret = ExecSyscall(syscall_table.name_table[name].nr, args).exec_code()
+        ret = ExecSyscall(syscall_table.name_table[name].nr, args).exec_code(check_complete=True)
+        if ret is None:
+            raise gdb.error("V8 stdout {:s} was not executed (e.g., the page of $pc is not executable)".format(name))
         value = u2i(ret["reg"][current_arch.return_register])
         if value < 0:
             raise gdb.error("V8 stdout {:s} failed: {:d}".format(name, value))
@@ -240661,8 +240776,17 @@ class KernelLocks(KernelLayoutReader):
                 continue
             if not insn or not current_arch.is_call(insn):
                 continue
-            if expected_end is not None and (address + insn.size) & ~1 != expected_end & ~1:
-                continue
+            if expected_end is not None:
+                end = address + insn.size
+                if is_arm32() or is_arm32_cortex_m():
+                    # the return address of Thumb has the low bit
+                    end = (end & ~1) | (expected_end & 1)
+                if end != expected_end:
+                    continue
+                # a call with the delay slot returns after it, and the one without it (e.g., `balc` of MIPS R6) right after it
+                delayed = expected_end != ip
+                if XUntilCommand.is_delayed_branch(insn) != delayed:
+                    continue
             # A historical indirect call cannot be resolved using the current CPU registers.
             target = StackRecoverCommand.get_direct_target(insn)
             break
@@ -244105,15 +244229,17 @@ class StackRecoverCommand(GenericCommand, BufferingOutput):
         "The link register and each code pointer on the stack are candidates only if the instruction",
         "before it is a call. Among them, the most consistent chain is selected by scoring:",
         "  - the direct call target matches the function of the callee frame (strong).",
+        "  - the direct call target is just before the callee, and no symbol tells their functions (near).",
         "  - the call target is unknown (indirect call, PLT, thunk) (weak).",
         "  - the direct call target differs, i.e., some frames may be missing (penalty).",
         "  - a saved frame pointer links to the frame (bonus; x86, ARM, RISC-V, LoongArch).",
         "  - the frame is inside the callee frame according to its frame pointer (penalty).",
         "  - the same function appears again across an unconfirmed link (penalty; stale sub-chain).",
+        "On x86, the frame of a signal handler leads to the context interrupted by the signal.",
         "confidence=high:   the call target matches the callee, or a frame pointer links to it.",
-        "confidence=medium: the call target is unknown, or the caller is confirmed by the next frame.",
+        "confidence=medium: the call target is near or unknown, or the caller is confirmed by the next frame.",
         "confidence=low:    only the preceding call instruction supports it.",
-        "On SPARC, frames still held in the register windows are not found.",
+        "On SPARC and Xtensa, frames still held in the register windows are not found.",
     ])
 
     SCORE_EXACT = 3
@@ -244130,6 +244256,8 @@ class StackRecoverCommand(GenericCommand, BufferingOutput):
     X86_CALL_LENGTHS = [5, 6, 2, 3, 7, 4, 8, 9]
     # brasl, bras/bas/bal, basr/balr; the longer first, since the tail of `brasl` may be decoded as `bal`
     S390X_CALL_LENGTHS = [6, 4, 2]
+    # jl with limm, bl_s with s32 (ARCv3), bl/jl, bl_s/jl_s; the longer first, since the tail of `bl` may be decoded as `bl_s`
+    ARC_CALL_LENGTHS = [8, 6, 4, 2]
 
     def get_thread_size(self):
         if self.in_kernel:
@@ -244214,13 +244342,16 @@ class StackRecoverCommand(GenericCommand, BufferingOutput):
         return ret
 
     def strip_pac(self, addr):
-        if not is_arm64() or self.is_code(addr):
+        if not is_arm64():
             return addr
+        # the PAC is above VA_BITS, and bit 55 selects the kernel or the user
+        va_mask = (1 << self.va_bits) - 1
         if (addr >> 55) & 1:
-            stripped = addr | 0xffff_0000_0000_0000
+            stripped = addr | (0xffff_ffff_ffff_ffff & ~va_mask)
         else:
-            stripped = addr & 0x0000_ffff_ffff_ffff
-        if self.is_code(stripped):
+            stripped = addr & va_mask
+        # check the stripped one first, since a signed address may look valid (gdb reads memory there without the PAC)
+        if stripped != addr and self.is_code(stripped):
             return stripped
         return addr
 
@@ -244229,6 +244360,9 @@ class StackRecoverCommand(GenericCommand, BufferingOutput):
         """Return [(call_address, expected_end_address), ...]."""
         if is_sparc():
             # %o7 (and the spilled %i7) holds the address of the call itself
+            return [(ret_addr, None)]
+        if is_microblaze():
+            # r15 holds the address of the call itself, and `rtsd r15, 8` returns after the delay slot
             return [(ret_addr, None)]
         if is_arm32() or is_arm32_cortex_m():
             if ret_addr & 1:
@@ -244240,12 +244374,29 @@ class StackRecoverCommand(GenericCommand, BufferingOutput):
             return [(ret_addr - n, ret_addr) for n in StackRecoverCommand.S390X_CALL_LENGTHS]
         if is_riscv():
             return [(ret_addr - 4, ret_addr), (ret_addr - 2, ret_addr)]
+        if is_arc32() or is_arc64():
+            callsites = [(ret_addr - n, ret_addr) for n in StackRecoverCommand.ARC_CALL_LENGTHS]
+            # `bl.d`, `jl.d` and `jl_s.d` return after the delay slot, which is a 16-bit or 32-bit instruction
+            for slot_size in [2, 4]:
+                for n in StackRecoverCommand.ARC_CALL_LENGTHS:
+                    callsites.append((ret_addr - slot_size - n, ret_addr - slot_size))
+            return callsites
+        if is_cris():
+            # `bsr` (6 bytes) and `jsr` (2 bytes) return after the delay slot, which is a 16-bit instruction
+            return [(ret_addr - 8, ret_addr - 2), (ret_addr - 4, ret_addr - 2)]
         length = current_arch.instruction_length
         if length:
+            if is_mips():
+                # the compact calls of R6 (e.g., `balc` and `jalrc`) have no delay slot
+                return [(ret_addr - length * 2, ret_addr - length), (ret_addr - length, ret_addr)]
+            if ret_addr % length:
+                # the middle of an instruction
+                return []
             if current_arch.has_delay_slot:
                 return [(ret_addr - length * 2, ret_addr - length)]
             return [(ret_addr - length, ret_addr)]
-        return [(ret_addr - n, ret_addr) for n in range(2, 11)]
+        # the longer first, since the tail of a long call may be decoded as a short call
+        return [(ret_addr - n, ret_addr) for n in range(10, 1, -1)]
 
     def get_call_insn(self, ret_addr):
         if ret_addr in self.call_cache:
@@ -244256,13 +244407,29 @@ class StackRecoverCommand(GenericCommand, BufferingOutput):
                 # a small value is regarded as code if address 0 is mapped (e.g., s390x kernel lowcore)
                 continue
             try:
-                insn = next(Disasm.gdb_disassemble(addr, nb_insn=1), None)
+                # gdb decodes x86_16 as i386 with the target description of QEMU, so it uses capstone (X86_16.__init__)
+                insns = list(Disasm.gef_disassemble(addr, 2))
             except (gdb.error, ValueError, TypeError):
                 continue
-            if insn is None or not current_arch.is_call(insn):
+            if not insns:
                 continue
-            if expected_end is not None and (insn.address + insn.size) & ~1 != expected_end & ~1:
+            insn = insns[0]
+            if not current_arch.is_call(insn):
                 continue
+            if expected_end is not None:
+                end = insn.address + insn.size
+                if is_arm32() or is_arm32_cortex_m():
+                    # the return address of Thumb has the low bit
+                    end = (end & ~1) | (expected_end & 1)
+                if end != expected_end:
+                    continue
+                if XUntilCommand.is_delayed_branch(insn):
+                    # it returns after the instruction in the delay slot
+                    if len(insns) < 2 or insns[1].address + insns[1].size != ret_addr:
+                        continue
+                elif expected_end != ret_addr:
+                    # a call without the delay slot (e.g., `balc` of MIPS R6) returns right after it
+                    continue
             call_insn = insn
             break
         self.call_cache[ret_addr] = call_insn
@@ -244272,10 +244439,36 @@ class StackRecoverCommand(GenericCommand, BufferingOutput):
     def get_direct_target(insn):
         if not insn.operands:
             return None
-        last = re.sub(r"<.*?>", "", insn.operands[-1]).strip()
+        if is_alpha() and insn.mnemonic == "jsr":
+            # e.g., jsr ra,(t12),0x120000a08; the last is the hint for the branch prediction, not the target
+            return None
+        if is_hppa32():
+            # e.g., b,l 0x10918 <stop_here>,rp
+            last = insn.operands[0]
+        else:
+            last = insn.operands[-1]
+        last = re.sub(r"<.*?>", "", last).strip()
         if is_loongarch64():
             # e.g., bl -64 # 0x120000890 <helper>
             last = last.split("#")[-1].strip()
+        elif is_csky():
+            # e.g., bsr 0x88f0 // 0x88f0 <d>
+            last = last.split("//")[-1].strip()
+        elif is_arc32() or is_arc64():
+            # e.g., bl 356 ;0x104e8 <a>
+            last = last.split(";")[-1].strip()
+        elif is_microblaze():
+            # e.g., brlid r15, -40 (relative to the call itself) and bralid r15, 256 (absolute)
+            if not re.fullmatch(r"-?\d+", last):
+                return None
+            offset = int(last)
+            prev_insn = get_insn_prev(insn.address)
+            if prev_insn is not None and prev_insn.mnemonic == "imm":
+                # the preceding `imm` gives the upper 16 bits, which gdb does not merge into the call
+                offset = ((int(prev_insn.operands[0]) & 0xffff) << 16) | (offset & 0xffff)
+            if insn.mnemonic == "brlid":
+                return (insn.address + offset) & 0xffff_ffff
+            return offset & 0xffff_ffff
         r = re.fullmatch(r"#?(0x[0-9a-fA-F]+)", last)
         if not r:
             return None
@@ -244303,7 +244496,8 @@ class StackRecoverCommand(GenericCommand, BufferingOutput):
             return self.stub_cache[target]
         ret = False
         func = self.get_function(target)
-        if func and ("@plt" in func[0] or func[0].startswith(("__x86_indirect", "__llvm_retpoline"))):
+        # $$dyncall is the millicode of HPPA to call a function pointer
+        if func and ("@plt" in func[0] or func[0].startswith(("__x86_indirect", "__llvm_retpoline", "$$dyncall"))):
             ret = True
         else:
             try:
@@ -244410,6 +244604,22 @@ class StackRecoverCommand(GenericCommand, BufferingOutput):
             return ["$r14"]
         if is_sparc():
             return ["$o7", "$i7"]
+        if is_sh4():
+            return ["$pr"]
+        if is_alpha() or is_nios2():
+            return ["$ra"]
+        if is_or1k():
+            return ["$r9"]
+        if is_csky() or is_microblaze():
+            return ["$r15"]
+        if is_arc32() or is_arc64():
+            return ["$blink"]
+        if is_cris():
+            return ["$srp"]
+        if is_hppa32():
+            return ["$rp"]
+        if is_xtensa():
+            return ["$a0"]
         return []
 
     def resolve_fp_links(self, frames):
@@ -244471,12 +244681,59 @@ class StackRecoverCommand(GenericCommand, BufferingOutput):
 
         def add_candidate(slot, reg, value):
             pc = self.strip_pac(value)
+            pac = pc != value
+            if is_hppa32():
+                # the low 2 bits are the privilege level, as HPPA.get_ra drops
+                pc &= ~0b11
+            elif is_xtensa():
+                # the upper 2 bits are the window increment of callN, so take them from pc as XTENSA.get_ra does
+                pc = (pc & 0x3fff_ffff) | (current_arch.pc & 0xc000_0000)
+            elif is_x86_16():
+                # a near call pushes only IP, which is relative to CS
+                pc = current_arch.real2phys("$cs", pc)
             if not self.is_code(pc):
-                return
+                return None
             call_insn = self.get_call_insn(pc)
+            if call_insn is None and slot is not None and (is_x86_64() or is_x86_32()):
+                # A signal handler returns to the sigreturn trampoline (e.g., __restore_rt) at the start of the frame,
+                # which has the context interrupted by the signal (arch/x86/kernel/signal_{32,64}.c)
+                code = read_memory(pc, 9, safe=True) or b""
+                layout = UcontextCommand.get_layout()
+                mcontext = None
+                if is_x86_64():
+                    pc_name, sp_name = "rip", "rsp"
+                    if code == b"\x48\xc7\xc0\x0f\x00\x00\x00\x0f\x05": # mov rax, 15 (rt_sigreturn); syscall
+                        # pretcode comes before uc
+                        mcontext = slot + 8 + layout["mcontext"]
+                elif is_x86_32():
+                    pc_name, sp_name = "eip", "esp"
+                    if code[:7] == b"\xb8\xad\x00\x00\x00\xcd\x80": # mov eax, 173 (rt_sigreturn); int 0x80
+                        # pretcode, sig, pinfo, puc and info come before uc
+                        mcontext = slot + 16 + 128 + layout["mcontext"]
+                    elif code[:8] == b"\x58\xb8\x77\x00\x00\x00\xcd\x80": # pop eax; mov eax, 119 (sigreturn); int 0x80
+                        # pretcode and sig come before sc, which is the same as mcontext
+                        mcontext = slot + 8
+                if mcontext is not None:
+                    regs = {name: offset for name, offset, _, _ in layout["regs"]}
+                    interrupted_pc = read_int_from_memory(mcontext + regs[pc_name], safe=True)
+                    interrupted_sp = read_int_from_memory(mcontext + regs[sp_name], safe=True)
+                    if interrupted_pc is not None and self.is_code(interrupted_pc) and interrupted_sp:
+                        candidates.append({
+                            "slot": slot,
+                            "reg": None,
+                            "pc": interrupted_pc,
+                            "func_pc": interrupted_pc,
+                            "pac": False,
+                            "call": None,
+                            "target": None,
+                            # the handler pushes the frame pointer of the interrupted function
+                            "fp_link": slot_values.get(slot - ptrsize),
+                        })
+                        # the frame may have stale values (e.g., in the xsave area), so skip it
+                        return interrupted_sp
             if call_insn is None:
                 rejected.append((slot, reg, pc, "no call instruction before it"))
-                return
+                return None
             if slot is None:
                 # a leaf function does not update the frame pointer
                 fp_link = fp_value
@@ -244488,12 +244745,12 @@ class StackRecoverCommand(GenericCommand, BufferingOutput):
                 "pc": pc,
                 # the return address of a noreturn call may be the start of the next function
                 "func_pc": call_insn.address,
-                "pac": pc != value,
+                "pac": pac,
                 "call": call_insn,
                 "target": self.get_direct_target(call_insn),
                 "fp_link": fp_link,
             })
-            return
+            return None
 
         for reg in self.get_link_registers():
             if reg not in current_arch.all_registers:
@@ -244502,9 +244759,29 @@ class StackRecoverCommand(GenericCommand, BufferingOutput):
             if value:
                 add_candidate(None, reg, value)
 
-        for slot, value in slots:
-            if value:
-                add_candidate(slot, None, value)
+        signal_sp = None
+        slots = list(slots)
+        index = 0
+        while index < len(slots):
+            slot, value = slots[index]
+            index += 1
+            if signal_sp is not None and slot < signal_sp:
+                # inside the signal frame
+                continue
+            if not value:
+                continue
+            next_sp = add_candidate(slot, None, value)
+            if next_sp is None:
+                continue
+            signal_sp = next_sp
+            if slots[0][0] <= signal_sp <= slots[-1][0]:
+                continue
+            # the handler runs on the alternate signal stack, so move to the interrupted one
+            more_slots = self.get_scan_slots(signal_sp)
+            if more_slots:
+                self.info_add_out("Continued scanning from {:#x}, where the signal interrupted".format(signal_sp))
+            slots[index:] = more_slots
+            slot_values.update(more_slots)
         return candidates, rejected
 
     def is_duplicated(self, frames, best, i, j, match):
@@ -244595,6 +244872,7 @@ class StackRecoverCommand(GenericCommand, BufferingOutput):
     @Decorator.parse_args
     @Decorator.only_if_gdb_running
     @Decorator.require_arch_set
+    @Decorator.switch_to_intel_syntax
     def do_invoke(self, args):
         pc = current_arch.pc
         sp = current_arch.sp
@@ -244608,6 +244886,18 @@ class StackRecoverCommand(GenericCommand, BufferingOutput):
         self.in_kernel = is_in_kernel()
         if self.in_kernel and not is_kgdb():
             Ksym.get_kallsyms()
+        self.va_bits = 48
+        if is_arm64():
+            # VA_BITS may be less than 48 (e.g., 39 of Android GKI), and the PAC uses the bits above it
+            if self.in_kernel:
+                consts = KernelAddressHeuristicFinder.consts()
+                if consts and consts.CONFIG_ARM64_VA_BITS:
+                    self.va_bits = consts.CONFIG_ARM64_VA_BITS
+            else:
+                # the mask of the user PAC (NT_ARM_PAC_MASK), which QEMU-user also has
+                cmask = get_register("$pauth_cmask")
+                if cmask:
+                    self.va_bits = (cmask & -cmask).bit_length() - 1
         self.pc_msb = AddressUtil.is_msb_on(pc)
         if self.in_kernel and is_s390x():
             # The MSB tells nothing, since the kernel also uses the low addresses, where the identity mapping
@@ -244655,7 +244945,10 @@ class StackRecoverCommand(GenericCommand, BufferingOutput):
             if j == 0:
                 rows.append([idx, pc_str, loc_str, "", ""])
                 continue
-            notes = ["after `{:s}`".format(self.format_call(frame["call"], frame["target"]))]
+            if frame["call"] is None:
+                notes = ["interrupted by a signal"]
+            else:
+                notes = ["after `{:s}`".format(self.format_call(frame["call"], frame["target"]))]
             if frame["fp_linked"]:
                 notes.append("fp-linked")
             if frame["edge"] == "mismatch":
@@ -244685,9 +244978,12 @@ class StackRecoverCommand(GenericCommand, BufferingOutput):
             if unused or rejected:
                 self.out.append(titlify("Not adopted"))
             for frame in unused:
-                self.out.append("     {:s}  {:s}  after `{:s}`, not in the best chain".format(
-                    self.format_pc(frame["pc"], frame["func_pc"]), self.format_location(frame, sp),
-                    self.format_call(frame["call"], frame["target"]),
+                if frame["call"] is None:
+                    note = "interrupted by a signal"
+                else:
+                    note = "after `{:s}`".format(self.format_call(frame["call"], frame["target"]))
+                self.out.append("     {:s}  {:s}  {:s}, not in the best chain".format(
+                    self.format_pc(frame["pc"], frame["func_pc"]), self.format_location(frame, sp), note,
                 ))
             for slot, reg, value, reason in rejected:
                 frame = {"slot": slot, "reg": reg}
