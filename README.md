@@ -487,7 +487,7 @@ For the usage and options of each command, see [docs/COMMANDS.md](docs/COMMANDS.
 - `kdiff`: compares kernel information (function pointers, etc.) at two points in time.
     - ![](images/kdiff.png)
 - `uefi-ovmf-info`: dumps addresses of some important structures in each boot phase of UEFI when OVMF is used.
-    - Supported on x64.
+    - Supported on x64, x86, ARM64, RISCV64 and LOONGARCH64.
     - ![](images/uefi-ovmf-info.png)
 - `qemu-device-info`: dumps device information for qemu-escape.
     - ![](images/qemu-device-info.png)
@@ -799,11 +799,11 @@ For the supported architectures, see [docs/QEMU-USER-SUPPORTED-ARCH.md](docs/QEM
 <summary><code>si</code>, <code>ni</code>, <code>c</code></summary>
 
 - `si`/`ni`: are wrappers for native `si`/`ni` if OpenRISC 1000 or CRIS.
-    - On OpenRISC 1000 architecture, branch operations don't work well, so GEF uses breakpoints to simulate.
-    - On CRIS architecture, `stepi`/`nexti` commands don't work well, so GEF uses breakpoints to simulate.
+    - On OpenRISC 1000 architecture, branch operations don't work well, so GEF puts breakpoints and runs native `stepi`/`nexti`.
+    - On CRIS architecture, `stepi`/`nexti` commands don't work well, so GEF puts breakpoints and runs `c` instead.
     - If you want to use native `si`/`ni`, use the full form `stepi`/`nexti`.
 - `c` wraps GDB's continue command for `qemu-user`, `Intel Pin`, and `Intel SDE`.
-    - When you press Ctrl+C, GEF sends `SIGTRAP` to a local `qemu-user` process so GDB can interrupt it.
+    - When you press Ctrl+C during `c` (not `c &`), GEF sends `SIGTRAP` to a local `qemu-user` process so GDB can interrupt it.
     - GEF gives Pin and SDE time to handle Ctrl+C before sending `SIGTRAP`.
     - GEF uses native `continue` when it cannot identify the local target process.
     - If you want to use native `c`, use the full form `continue`.
@@ -858,7 +858,7 @@ For the supported architectures, see [docs/QEMU-USER-SUPPORTED-ARCH.md](docs/QEM
 <details>
 <summary><code>break-rva</code>, <code>command-break</code>, <code>main-break</code>, <code>entry-break</code>, <code>load-break</code>, <code>regdump-break</code>, <code>multi-break</code>, <code>break-if-taken</code>, <code>break-if-not-taken</code></summary>
 
-- `break-rva`: sets a breakpoint at relative offset from codebase.
+- `break-rva`: sets a breakpoint at a relative offset from the codebase.
     - ![](images/break-rva.png)
 - `command-break`: sets a breakpoint which executes user defined command if hit.
     - ![](images/command-break.png)
@@ -878,13 +878,13 @@ For the supported architectures, see [docs/QEMU-USER-SUPPORTED-ARCH.md](docs/QEM
 <summary><code>up</code>, <code>down</code>, <code>time</code>, <code>timeout</code>, <code>multi-line</code>, <code>stepi-for-kgdb</code></summary>
 
 - `up`/`down`: are wrappers for native `up`/`down`.
-    - It shows also backtrace.
+    - They also show the backtrace.
 - `time`: measures the time of the GDB command.
     - ![](images/time.png)
 - `timeout`: aborts the GDB command if it does not finish within the specified seconds.
 - `multi-line`: executes multiple GDB commands in sequence.
     - ![](images/multi-line.png)
-- `stepi-for-kgdb`: is a wrapper for ARM32/AArch64 KGDB that avoids stepping into pending IRQ handlers.
+- `stepi-for-kgdb`: is a wrapper for ARM32 (ARM state)/AArch64 KGDB that avoids stepping into pending IRQ handlers.
 
 </details>
 
@@ -1486,7 +1486,7 @@ For the supported architectures, see [docs/QEMU-USER-SUPPORTED-ARCH.md](docs/QEM
 - `gef check-update`: checks for GEF updates.
 - `gef dump-commands`: dumps GEF command documentation as Markdown.
 - `aliases`: manages GEF command aliases.
-- `history`: shows gdb command history easily.
+- `history`: shows all entries of the GDB command history in memory, with their numbers.
     - ![](images/history.png)
 
 </details>

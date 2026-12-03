@@ -54,6 +54,7 @@
 - [99. GEF Maintenance Command](#99-gef-maintenance-command)
 
 # 01-a. Debugging Support - Context
+
 ## `context`
 
 Display various information every time GDB hits a breakpoint.
@@ -87,7 +88,6 @@ There are various configuration options that modify the behavior of context. You
 
 Context internal command to display arguments.
 
-
 ### Syntax
 
 ```text
@@ -102,7 +102,6 @@ options:
 ## `context-code`
 
 Context internal command to display code.
-
 
 ### Syntax
 
@@ -119,7 +118,6 @@ options:
 
 Context internal command to display extra information or execute user commands.
 
-
 ### Syntax
 
 ```text
@@ -134,7 +132,6 @@ options:
 ## `context-legend`
 
 Context internal command to display the legend.
-
 
 ### Syntax
 
@@ -185,7 +182,6 @@ options:
 
 Context internal command to display registers.
 
-
 ### Syntax
 
 ```text
@@ -200,7 +196,6 @@ options:
 ## `context-source`
 
 Context internal command to display source.
-
 
 ### Syntax
 
@@ -220,7 +215,6 @@ options:
 
 Context internal command to display stack.
 
-
 ### Syntax
 
 ```text
@@ -235,7 +229,6 @@ options:
 ## `context-threads`
 
 Context internal command to display threads.
-
 
 ### Syntax
 
@@ -254,7 +247,6 @@ options:
 ## `context-trace`
 
 Context internal command to display backtrace.
-
 
 ### Syntax
 
@@ -372,7 +364,6 @@ registers $eax $eip $esp
 
 Get the syscall name and arguments based on the register values in the current state.
 
-
 ### Syntax
 
 ```text
@@ -386,10 +377,10 @@ options:
 ```
 
 # 01-b. Debugging Support - Breakpoint
+
 ## `break-if-not-taken`
 
 Set a breakpoint which breaks if branch is not taken.
-
 
 ### Syntax
 
@@ -408,7 +399,6 @@ options:
 
 Set a breakpoint which breaks if branch is taken.
 
-
 ### Syntax
 
 ```text
@@ -424,26 +414,40 @@ options:
 
 ## `break-rva`
 
-Set a breakpoint at relative offset from codebase.
+Set a breakpoint at a relative offset from the codebase.
 
 - Alias: `brva`
 
 ### Syntax
 
 ```text
-usage: break-rva [-h] OFFSET
+usage: break-rva [-h] OFFSET [OFFSET ...]
 
 positional arguments:
-  OFFSET      the offset from codebase to set a breakpoint.
+  OFFSET      the offset in bytes from the codebase, which can be an expression.
 
 options:
   -h, --help  show this help message and exit
 ```
 
+### Examples
+
+```gdb
+break-rva 0x1149       # break at codebase+0x1149
+break-rva $ofs + 0x10  # OFFSET is evaluated as an expression
+x/i $gef_rva(0x1149)   # $gef_rva(OFFSET) returns codebase+OFFSET, also in other commands
+```
+
+### Notes
+
+```text
+The codebase is the start of the main executable (e.g., 0x400000 of non-PIE), or the address of `codebase -s`.
+Before the run, it is set at the linked address, and resolved again at each run, attach or connection.
+```
+
 ## `command-break`
 
 Set a breakpoint which executes user-defined command silently and continues, if hit.
-
 
 ### Syntax
 
@@ -500,7 +504,6 @@ or at the ELF entry point (after ld.so maps a PIE).
 
 Break if something is loaded (wrapper of `set stop-on-solib-events 1`).
 
-
 ### Syntax
 
 ```text
@@ -514,7 +517,6 @@ options:
 
 Set a breakpoint at the beginning of main with or without symbols, then continue.
 
-
 ### Syntax
 
 ```text
@@ -524,7 +526,6 @@ usage: main-break
 ## `multi-break`
 
 Set multiple breakpoints easily.
-
 
 ### Syntax
 
@@ -545,7 +546,6 @@ by allowing you to set multiple breakpoints on a single line.
 ## `regdump-break`
 
 Set a breakpoint which dumps registers silently and continues, if hit.
-
 
 ### Syntax
 
@@ -569,30 +569,30 @@ regdump-break 0x55555555aab9 -t "state changed" -r rax
 ```
 
 # 01-c. Debugging Support - Basic Command Extension
+
 ## `continue-for-qemu-user`
 
-`c` wrapper to resolve the Ctrl+C problem for qemu-user or Intel Pin.
-
+`c` wrapper to resolve the Ctrl+C problem for qemu-user, Intel Pin or Intel SDE.
 
 ### Syntax
 
 ```text
-usage: continue-for-qemu-user [-h] [-a] [IGNORE-COUNT]
+usage: continue-for-qemu-user [-h] [-a] [N ...]
 
 positional arguments:
-  IGNORE-COUNT  Ignore the current breakpoint N-1 times.
+  N           Ignore the current breakpoint N-1 times.
 
 options:
-  -h, --help    show this help message and exit
-  -a            Continue all stopped threads in non-stop mode.
+  -h, --help  show this help message and exit
+  -a          Continue all stopped threads in non-stop mode.
 ```
 
 ### Notes
 
 ```text
-Only when qemu-user or pin, the `c` command is redirected to `continue-for-qemu-user`.
-This setting is done only once, when hook_stop_handler is called for the first time.
+GEF redirects `c` when it first stops in qemu-user, Intel Pin or Intel SDE.
 An independent process monitors SIGINT and sends at most one SIGTRAP.
+It takes Ctrl+C on the terminal during `c`, but not during `c &` or SIGINT sent only to GDB.
 Pin and SDE are given time to handle Ctrl+C before the monitor sends SIGTRAP.
 For qemu-user in a terminal, GEF enables GDB's disconnect confirmation during continue.
 GEF uses native continue when it cannot identify the local target or a monitor is already active.
@@ -600,19 +600,32 @@ GEF uses native continue when it cannot identify the local target or a monitor i
 
 ## `down`
 
-`down` wrapper.
-
+`down` wrapper that also shows the backtrace.
 
 ### Syntax
 
 ```text
-usage: down [-h] [N]
+usage: down [-h] [N ...]
 
 positional arguments:
-  N           Number of frames to move. (default: 1)
+  N           Number of frames to move, up if negative. (default: 1)
 
 options:
   -h, --help  show this help message and exit
+```
+
+### Examples
+
+```gdb
+down 0          # show the selected frame again
+down -- -0x1    # `--` is needed for a negative value other than decimal
+```
+
+### Notes
+
+```text
+With the context enabled, it shows the backtrace with the selected frame instead of the `frame` output.
+Unlike the builtin, it does not fail at the end of the stack.
 ```
 
 ## `multi-line`
@@ -649,11 +662,10 @@ multi-line x/4xg $rax; ---t TAG; x/4xg $rbx  # `---t TAG`: bold white line (`=`)
 
 Step over machine instructions with delay-slot handling for OpenRISC 1000 and CRIS under qemu-user.
 
-
 ### Syntax
 
 ```text
-usage: nexti-for-qemu-user [-h] [COUNT]
+usage: nexti-for-qemu-user [-h] [COUNT ...]
 
 positional arguments:
   COUNT       Instruction count. Omit in qemu-user on OpenRISC 1000 or CRIS.
@@ -665,20 +677,23 @@ options:
 ### Notes
 
 ```text
-GEF redirects `ni` at the first stop if the target is OpenRISC 1000 or CRIS under qemu-user.
-On these targets, GEF uses breakpoints to handle delay slots. Run without COUNT.
-On other targets, COUNT is passed to GDB's `nexti` command.
+GEF redirects `ni` when it first stops in OpenRISC 1000 or CRIS under qemu-user.
+On OpenRISC 1000, GEF puts breakpoints for the delay slot and runs native `nexti`.
+On CRIS, GEF puts breakpoints for the next instructions and runs `c` instead.
+Run without COUNT on these targets. On other targets, COUNT is passed to GDB's `nexti` command.
 ```
 
 ## `stepi-for-kgdb`
 
-`si` wrapper for ARM32/AArch64 KGDB that avoids stepping into pending IRQ handlers.
-
+`si` wrapper for ARM32 (ARM state)/AArch64 KGDB that avoids stepping into pending IRQ handlers.
 
 ### Syntax
 
 ```text
-usage: stepi-for-kgdb [-h]
+usage: stepi-for-kgdb [-h] [COUNT ...]
+
+positional arguments:
+  COUNT       the number of instructions to step, like `stepi`. (default: 1)
 
 options:
   -h, --help  show this help message and exit
@@ -687,10 +702,10 @@ options:
 ### Notes
 
 ```text
-Only for ARM32/AArch64 + kgdb.
+Only for ARM32/AArch64 + KGDB.
 Temporarily masks IRQ before `stepi`, then restores the original state
 unless the stepped instruction intentionally modified DAIF.I/CPSR.I or entered an exception.
-On ARM32, gdb steps by temporary breakpoints, which a pending IRQ handler may hit first.
+On ARM32, GDB steps by temporary breakpoints, which a pending IRQ handler may hit first.
 On ARM32, Thumb code is stepped without the mask.
 ```
 
@@ -698,11 +713,10 @@ On ARM32, Thumb code is stepped without the mask.
 
 Step into machine instructions with delay-slot handling for OpenRISC 1000 and CRIS under qemu-user.
 
-
 ### Syntax
 
 ```text
-usage: stepi-for-qemu-user [-h] [COUNT]
+usage: stepi-for-qemu-user [-h] [COUNT ...]
 
 positional arguments:
   COUNT       Instruction count. Omit in qemu-user on OpenRISC 1000 or CRIS.
@@ -714,15 +728,15 @@ options:
 ### Notes
 
 ```text
-GEF redirects `si` at the first stop if the target is OpenRISC 1000 or CRIS under qemu-user.
-On these targets, GEF uses breakpoints to handle delay slots. Run without COUNT.
-On other targets, COUNT is passed to GDB's `stepi` command.
+GEF redirects `si` when it first stops in OpenRISC 1000 or CRIS under qemu-user.
+On OpenRISC 1000, GEF puts breakpoints for the delay slot and runs native `stepi`.
+On CRIS, GEF puts breakpoints for the next instructions and runs `c` instead.
+Run without COUNT on these targets. On other targets, COUNT is passed to GDB's `stepi` command.
 ```
 
 ## `time`
 
 Measure the time of the GDB command.
-
 
 ### Syntax
 
@@ -740,7 +754,6 @@ options:
 ## `timeout`
 
 Abort the GDB command if it does not finish within the specified seconds.
-
 
 ### Syntax
 
@@ -774,26 +787,39 @@ A command that resumes the inferior again (e.g., user-defined `c; c`) is interru
 
 ## `up`
 
-`up` wrapper.
-
+`up` wrapper that also shows the backtrace.
 
 ### Syntax
 
 ```text
-usage: up [-h] [N]
+usage: up [-h] [N ...]
 
 positional arguments:
-  N           Number of frames to move. (default: 1)
+  N           Number of frames to move, down if negative. (default: 1)
 
 options:
   -h, --help  show this help message and exit
 ```
 
+### Examples
+
+```gdb
+up 0          # show the selected frame again
+up -- -0x1    # `--` is needed for a negative value other than decimal
+```
+
+### Notes
+
+```text
+With the context enabled, it shows the backtrace with the selected frame instead of the `frame` output.
+Unlike the builtin, it does not fail at the end of the stack.
+```
+
 # 01-d. Debugging Support - Execution
+
 ## `call-trace`
 
 Trace call, ret, and syscall using exec-until.
-
 
 ### Syntax
 
@@ -810,7 +836,6 @@ options:
 ## `continue-after`
 
 Continue after the specified seconds.
-
 
 ### Syntax
 
@@ -842,7 +867,6 @@ Waiting can be canceled with Ctrl+C.
 ## `exec-until`
 
 The base command to execute until specific condition.
-
 
 ### Syntax
 
@@ -1181,7 +1205,6 @@ options:
 
 Continue and interrupt after the specified seconds.
 
-
 ### Syntax
 
 ```text
@@ -1214,7 +1237,6 @@ Only when qemu-user or pin, SIGTRAP is sent instead of `interrupt`, as with `con
 
 Single-step and print ASCII strings referenced by general-purpose registers.
 
-
 ### Syntax
 
 ```text
@@ -1240,7 +1262,6 @@ Duplicate strings are suppressed for each invocation.
 ## `xskip`
 
 Skip instructions easily.
-
 
 ### Syntax
 
@@ -1274,10 +1295,10 @@ options:
 ```
 
 # 01-e. Debugging Support - Assemble
+
 ## `asm`
 
 Assemble inline code using Keystone.
-
 
 ### Syntax
 
@@ -1327,7 +1348,6 @@ asm -i code.asm
 ## `asm-list`
 
 List general instructions by capstone (x64/x86 only).
-
 
 ### Syntax
 
@@ -1411,7 +1431,6 @@ Available architectures and modes:
 
 Disassemble inline code using Capstone.
 
-
 ### Syntax
 
 ```text
@@ -1467,7 +1486,6 @@ dasm -i code.hex
 
 Shortcut `x/50i $pc` with opcode bytes.
 
-
 ### Syntax
 
 ```text
@@ -1482,10 +1500,10 @@ options:
 ```
 
 # 01-f. Debugging Support - Context Extension
+
 ## `comment`
 
 The base command to add, remove, list or clear the comment.
-
 
 ### Syntax
 
@@ -1510,7 +1528,6 @@ and is also shown at the same address of another inferior.
 ## `comment add`
 
 Add a comment to a specific address.
-
 
 ### Syntax
 
@@ -1537,7 +1554,6 @@ and is also shown at the same address of another inferior.
 
 Clear all comments.
 
-
 ### Syntax
 
 ```text
@@ -1559,7 +1575,6 @@ and is also shown at the same address of another inferior.
 
 List the comments.
 
-
 ### Syntax
 
 ```text
@@ -1580,7 +1595,6 @@ and is also shown at the same address of another inferior.
 ## `comment remove`
 
 Remove the specified comment.
-
 
 ### Syntax
 
@@ -1607,7 +1621,6 @@ and is also shown at the same address of another inferior.
 
 The base command to add, remove, list or clear user-specified commands of `context extra`.
 
-
 ### Syntax
 
 ```text
@@ -1623,7 +1636,6 @@ command:
 ## `extra add`
 
 Add a user-specified command to execute each time the context is displayed.
-
 
 ### Syntax
 
@@ -1642,7 +1654,6 @@ options:
 
 Clear all user-specified commands to execute each time the context is displayed.
 
-
 ### Syntax
 
 ```text
@@ -1656,7 +1667,6 @@ options:
 
 List user-specified commands to execute each time the context is displayed.
 
-
 ### Syntax
 
 ```text
@@ -1669,7 +1679,6 @@ options:
 ## `extra remove`
 
 Remove a user-specified command to execute each time the context is displayed.
-
 
 ### Syntax
 
@@ -1687,7 +1696,6 @@ options:
 
 The base command to highlight user-defined text matches in most GEF output.
 
-
 ### Syntax
 
 ```text
@@ -1700,10 +1708,15 @@ command:
   {add,remove,list,clear}
 ```
 
+### Notes
+
+```text
+The highlight table is kept until GDB exits (`gef save` does not save it), and is shared by all inferiors.
+```
+
 ## `highlight add`
 
 Add a match to the highlight table.
-
 
 ### Syntax
 
@@ -1722,20 +1735,22 @@ options:
 
 ```gdb
 highlight add "call   rcx" bold yellow
+highlight add -- -h red                 # use `--` for MATCH starting with `-`
 ```
 
 ### Notes
 
 ```text
 Use `gef config highlight.regex true` to enable regex matching.
+The regex is of Python `re`, where ^ and $ match at each line. An empty match (e.g., \b) colors nothing.
 Enclose MATCH in double quotes, and put a backslash before each backslash and double quote (e.g., "\\d+", "a\"b").
+Changing the color of an existing MATCH keeps its place in the applied order (see `highlight list`).
 bold_off and highlight_off reset both bold and highlight.
 ```
 
 ## `highlight clear`
 
 Clear the highlight table.
-
 
 ### Syntax
 
@@ -1750,20 +1765,25 @@ options:
 
 Display the current highlight table with matches to colors and styles.
 
-
 ### Syntax
 
 ```text
-usage: highlight list [-h]
+usage: highlight list [-h] [-n]
 
 options:
-  -h, --help  show this help message and exit
+  -h, --help      show this help message and exit
+  -n, --no-pager  do not use the pager.
+```
+
+### Notes
+
+```text
+The matches are applied from the top, and a later one overrides the color of an earlier one.
 ```
 
 ## `highlight remove`
 
 Remove a match from the highlight table.
-
 
 ### Syntax
 
@@ -1771,7 +1791,7 @@ Remove a match from the highlight table.
 usage: highlight remove [-h] MATCH
 
 positional arguments:
-  MATCH       the match to remove from the highlight table.
+  MATCH       the MATCH given to `highlight add` (not the highlighted text).
 
 options:
   -h, --help  show this help message and exit
@@ -1781,12 +1801,13 @@ options:
 
 ```gdb
 highlight remove "call   rcx"
+highlight remove "\\d+"         # MATCH as shown by `highlight list`
+highlight remove -- -h           # use `--` for MATCH starting with `-`
 ```
 
 ## `memory`
 
 The base command to watch the memory.
-
 
 ### Syntax
 
@@ -1804,7 +1825,6 @@ command:
 
 List all memory watches shown in context.
 
-
 ### Syntax
 
 ```text
@@ -1818,7 +1838,6 @@ options:
 
 Remove all memory watches.
 
-
 ### Syntax
 
 ```text
@@ -1831,7 +1850,6 @@ options:
 ## `memory unwatch`
 
 Remove address ranges from the memory view.
-
 
 ### Syntax
 
@@ -1855,7 +1873,6 @@ memory unwatch $sp
 ## `memory watch`
 
 Add address ranges to the memory view.
-
 
 ### Syntax
 
@@ -1895,10 +1912,10 @@ options:
 ```
 
 # 01-g. Debugging Support - Syscall
+
 ## `call-syscall`
 
 A wrapper for calling syscall easily.
-
 
 ### Syntax
 
@@ -1922,7 +1939,6 @@ call-syscall write 1 "*(void**)($rsp+0x18)" 15
 ## `hijack-fd`
 
 Redirect the file descriptor during execution.
-
 
 ### Syntax
 
@@ -1959,7 +1975,6 @@ IPv6 socket destinations accept `::1:PORT` and `[::1]:PORT`.
 
 Invoke pthread_exit(0) for a specific THREAD_ID.
 
-
 ### Syntax
 
 ```text
@@ -1994,7 +2009,6 @@ kill-threads 2 3 --commit   # kill threads that `Thread Id` is 2 or 3
 
 Allocate a new memory.
 
-
 ### Syntax
 
 ```text
@@ -2019,7 +2033,6 @@ mmap 0 0x1000 _wx        # '_' means '-'
 ## `mprotect`
 
 Change the permission of a memory mapping (default: rwx).
-
 
 ### Syntax
 
@@ -2053,7 +2066,6 @@ If a size is specified, the permissions will only be changed for SIZE bytes star
 ## `munmap`
 
 Unmap a memory mapping.
-
 
 ### Syntax
 
@@ -2145,7 +2157,6 @@ syscall-search -a CSKY            "^writev?"  # csky
 
 Tap read/write syscalls on specific file descriptors and hexdump the transferred data.
 
-
 ### Syntax
 
 ```text
@@ -2183,10 +2194,10 @@ Hooked syscalls:
 ```
 
 # 01-h. Debugging Support - Emulation
+
 ## `angr`
 
 Use angr to find simple constraints.
-
 
 ### Syntax
 
@@ -2336,7 +2347,6 @@ see: https://www.kernel.org/doc/Documentation/arm/kernel_user_helpers.txt
 
 Use Unicorn-Engine to emulate the behavior of the binary (generates and runs a standalone script).
 
-
 ### Syntax
 
 ```text
@@ -2381,10 +2391,10 @@ see: https://www.kernel.org/doc/Documentation/arm/kernel_user_helpers.txt
 ```
 
 # 01-i. Debugging Support - Other
+
 ## `add-symbol-temporary`
 
 Add symbol from command temporarily.
-
 
 ### Syntax
 
@@ -2417,7 +2427,6 @@ To remove the symbol, use `remove-symbol-file -a ADDRESS`.
 ## `follow`
 
 View / modify the follow-fork-mode setting of GDB.
-
 
 ### Syntax
 
@@ -2454,7 +2463,6 @@ options:
 
 Invoke `one_gadget`.
 
-
 ### Syntax
 
 ```text
@@ -2471,7 +2479,6 @@ options:
 ## `ropper`
 
 Invoke ropper to search rop gadgets.
-
 
 ### Syntax
 
@@ -2497,7 +2504,6 @@ ropper --search "pop r?x"  # filter by pop registers
 ## `rp`
 
 Invoke rp++ (v2) command to search rop gadgets (x64/x86 only).
-
 
 ### Syntax
 
@@ -2559,10 +2565,10 @@ The process also uses `show environment` and `show cwd`, as `run` does.
 ```
 
 # 02-a. Process Information - General
+
 ## `elf-info`
 
 Display a limited subset of ELF header information.
-
 
 ### Syntax
 
@@ -2593,7 +2599,6 @@ elf-info -e -f /bin/ls      # show `readelf -a FILE | less`
 ## `fds`
 
 Display opened file descriptors.
-
 
 ### Syntax
 
@@ -2639,7 +2644,6 @@ options:
 
 Display a smart list of processes.
 
-
 ### Syntax
 
 ```text
@@ -2663,6 +2667,7 @@ ps ./a.out
 ```
 
 # 02-b. Process Information - Base Address
+
 ## `codebase`
 
 Display various base addresses.
@@ -2721,7 +2726,6 @@ options:
 
 Display heap base address.
 
-
 ### Syntax
 
 ```text
@@ -2737,7 +2741,6 @@ options:
 ## `ld`
 
 Display ld base address.
-
 
 ### Syntax
 
@@ -2755,7 +2758,6 @@ options:
 
 Display libc base address.
 
-
 ### Syntax
 
 ```text
@@ -2771,7 +2773,6 @@ options:
 ## `tls`
 
 Display TLS base address. Requires glibc.
-
 
 ### Syntax
 
@@ -2803,10 +2804,10 @@ because ExecAsm/ExecSyscall can fail after thread switches.
 ```
 
 # 02-c. Process Information - Memory/Section
+
 ## `vmmap`
 
 Display a comprehensive layout of the virtual memory mapping.
-
 
 ### Syntax
 
@@ -2845,7 +2846,6 @@ vmmap --outer          # show qemu-user memory map; only valid in qemu-user mode
 
 Display all libraries (and sections) loaded by binary.
 
-
 ### Syntax
 
 ```text
@@ -2871,7 +2871,6 @@ xfiles IO_vtables
 
 Retrieve and display runtime information for the location(s) given as parameter.
 
-
 ### Syntax
 
 ```text
@@ -2891,10 +2890,10 @@ xinfo $pc
 ```
 
 # 02-d. Process Information - Trivial Information
+
 ## `argv`
 
 Display the program's argv array.
-
 
 ### Syntax
 
@@ -2914,7 +2913,6 @@ options:
 ## `auxv`
 
 Display ELF auxiliary vectors.
-
 
 ### Syntax
 
@@ -2955,7 +2953,6 @@ Guesses use default integer argument locations; function ABI and argument types 
 
 Display the current envp from __environ, the envp arrays managed by libc, and the initial envp.
 
-
 ### Syntax
 
 ```text
@@ -2975,7 +2972,6 @@ options:
 
 Convert errno (or argument) to its string representation.
 
-
 ### Syntax
 
 ```text
@@ -2994,7 +2990,6 @@ options:
 
 Display the filename of the program being debugged.
 
-
 ### Syntax
 
 ```text
@@ -3010,7 +3005,6 @@ options:
 
 Display the local PID or remote PID.
 
-
 ### Syntax
 
 ```text
@@ -3023,7 +3017,6 @@ options:
 ## `stack-frame`
 
 Display the entire stack of the current frame.
-
 
 ### Syntax
 
@@ -3038,7 +3031,6 @@ options:
 
 Display the Thread ID.
 
-
 ### Syntax
 
 ```text
@@ -3051,7 +3043,6 @@ options:
 ## `vdso`
 
 Disassemble the text area of vdso smartly.
-
 
 ### Syntax
 
@@ -3067,7 +3058,6 @@ options:
 
 Dump the vvar area (x64/x86 only).
 
-
 ### Syntax
 
 ```text
@@ -3079,10 +3069,10 @@ options:
 ```
 
 # 02-e. Process Information - Complex Structure Information
+
 ## `cpp-vtable`
 
 Dump C++ virtual tables and RTTI from an object or base subobject.
-
 
 ### Syntax
 
@@ -3147,7 +3137,6 @@ dtor-dump --tdl 0xffffffffffffffa8  # specify negative offset
 ## `dwarf-exception-handler`
 
 Dump the DWARF exception handler information with the byte code itself.
-
 
 ### Syntax
 
@@ -3239,7 +3228,6 @@ initialized the first time they are used.                |
 
 Display current status of the _DYNAMIC area.
 
-
 ### Syntax
 
 ```text
@@ -3267,7 +3255,6 @@ dynamic -d 0x555555575a98 --size 0x1c0          # dump specified address with sp
 ## `fpchain`
 
 Dump chains from _IO_list_all.
-
 
 ### Syntax
 
@@ -3320,7 +3307,6 @@ got -f /bin/ls -e 0x4000000000              # use specified address, it is usefu
 
 Show got entries for all libraries.
 
-
 ### Syntax
 
 ```text
@@ -3341,7 +3327,6 @@ options:
 ## `iouring-dump`
 
 Dump the userland io_uring rings.
-
 
 ### Syntax
 
@@ -3379,7 +3364,6 @@ They are searched in writable memory. Their SQEs are guessed from the liburing l
 
 Dump useful members of each link_map by iterating over the chain.
 
-
 ### Syntax
 
 ```text
@@ -3390,7 +3374,7 @@ options:
   -e ELF_ADDRESS       the ELF header address of the executable to parse.
   -l LINK_MAP_ADDRESS  the link_map address to parse.
   -n, --no-pager       do not use the pager.
-  -v, --verbose        verbose output.
+  -v, --verbose        verbose output (glibc only).
 ```
 
 ### Examples
@@ -3424,7 +3408,6 @@ options:
 
 Show the effective DWARF unwind rules at the current or specified PC.
 
-
 ### Syntax
 
 ```text
@@ -3448,10 +3431,10 @@ unwind-info 0x55555555529a
 ```
 
 # 02-f. Process Information - Security
+
 ## `aslr`
 
 View / modify the ASLR setting of GDB.
-
 
 ### Syntax
 
@@ -3469,7 +3452,6 @@ options:
 
 Display the canary value of the current process.
 
-
 ### Syntax
 
 ```text
@@ -3484,7 +3466,6 @@ options:
 ## `capability`
 
 Display the capabilities of the debugged process.
-
 
 ### Syntax
 
@@ -3525,7 +3506,6 @@ checksec -r
 
 Heuristically classify the exploitability of the current crash.
 
-
 ### Syntax
 
 ```text
@@ -3555,7 +3535,6 @@ faulting instruction class), not a proof. Userland x86/x86-64 only.
 
 Display the MTE tag for the specified address (ARM64 only).
 
-
 ### Syntax
 
 ```text
@@ -3572,7 +3551,6 @@ options:
 ## `ptr-demangle`
 
 Demangle a mangled value by PTR_MANGLE.
-
 
 ### Syntax
 
@@ -3592,7 +3570,6 @@ options:
 ## `ptr-mangle`
 
 Mangle a pointer value by PTR_MANGLE.
-
 
 ### Syntax
 
@@ -3654,10 +3631,10 @@ Reads dispositions by running rt_sigaction in the inferior; seccomp may block or
 ```
 
 # 02-g. Process Information - Symbol
+
 ## `magic`
 
 Display useful userland addresses and offsets.
-
 
 ### Syntax
 
@@ -3678,7 +3655,6 @@ options:
 
 List all symbols (shortcut for `maintenance print msymbols`) with coloring.
 
-
 ### Syntax
 
 ```text
@@ -3693,10 +3669,10 @@ options:
 ```
 
 # 02-h. Process Information - Type
+
 ## `dt`
 
 Make it easier to use `ptype /ox TYPE` and `p ((TYPE*) ADDRESS)[0]`.
-
 
 ### Syntax
 
@@ -3705,11 +3681,11 @@ usage: dt [-h] [-s] [-n] TYPE [ADDRESS]
 
 positional arguments:
   TYPE            the type name.
-  ADDRESS         the address to apply the type.
+  ADDRESS         the start address of the object to read as TYPE. (default: show the layout of TYPE)
 
 options:
   -h, --help      show this help message and exit
-  -s, --smart     override `context.smart_cpp_function_name = True` temporarily.
+  -s, --smart     override `context.smart_cpp_function_name = True` temporarily (not for ADDRESS).
   -n, --no-pager  do not use the pager.
 ```
 
@@ -3717,6 +3693,7 @@ options:
 
 ```gdb
 dt "struct malloc_state"       # shortcut for `ptype /ox struct malloc_state`
+dt struct malloc_state         # the same as above
 dt "struct malloc_state" $rsp  # shortcut for `p ((struct malloc_state*) $rsp)[0]`
 ```
 
@@ -3726,21 +3703,22 @@ dt "struct malloc_state" $rsp  # shortcut for `p ((struct malloc_state*) $rsp)[0
 This command is designed for several purposes.
 1. When displaying a very large struct, you may want to use a pager because the results will not fit on one screen.
    However, using a pager, the color information disappears. This command calls the pager while preserving colors.
-2. When `ptype /ox TYPE`, expanding member types recursively often makes the result too long and difficult to read.
-   This command keeps the result compact by displaying only top-level members.
-3. When `p ((TYPE*) ADDRESS)[0]` for a large struct, the gdb setting of `max-value-size` is too small to display.
+2. With `ptype /ox TYPE`, expanding member types recursively often makes the result too long and difficult to read.
+   This command keeps the result compact by displaying only top-level members (and those of anonymous members).
+3. With `p ((TYPE*) ADDRESS)[0]` for a large struct, the GDB setting `max-value-size` is too small to display it.
    This command adjusts it automatically.
 4. When debugging a binary written in Go, the offset information of the type is not displayed.
    This command also displays the offset.
 5. When debugging a binary written in Go, the `p ((TYPE*) ADDRESS)[0]` command fails with a syntax error.
-   This is because the expression parser of gdb for Go does not accept the C-style cast.
-   This command creates the display results on the python side, so we can display it without any problems.
+   This is because the expression parser of GDB for Go does not accept the C-style cast.
+   This command creates the display results on the Python side, so we can display it without any problems.
+The offset of a bit-field is `byte:bit`, its size is that of the declared type, and `: N` is its width in bits.
+Unlike `p`, the value is not recorded in the value history (e.g., `$`).
 ```
 
 ## `types`
 
 List all types (shortcut for `info types`) with compaction.
-
 
 ### Syntax
 
@@ -3763,10 +3741,10 @@ options:
 ```
 
 # 03-a. Memory - Search
+
 ## `find-syscall`
 
 Find the syscall gadget.
-
 
 ### Syntax
 
@@ -3844,7 +3822,6 @@ HAYSTACK and NEEDLE are `any`, `binary` (or `bin`), a region name (e.g., `heap`,
 ## `search-cfi-gadgets`
 
 Search for CFI-valid, controllable gadgets in the executable area.
-
 
 ### Syntax
 
@@ -3932,7 +3909,6 @@ because it is difficult to implement regular expression searches that span multi
 
 Search ASCII strings recursively from a location or all userland regions.
 
-
 ### Syntax
 
 ```text
@@ -3970,7 +3946,6 @@ strings -f "GLIBC" 0x00007ffffffde000 0x00007ffffffff000  # filter by keywords (
 
 The base command to narrow down the addresses by the value.
 
-
 ### Syntax
 
 ```text
@@ -4005,7 +3980,6 @@ The candidates are discarded when the process exits or is restarted.
 
 Display the remaining candidates.
 
-
 ### Syntax
 
 ```text
@@ -4033,7 +4007,6 @@ The candidates are discarded when the process exits or is restarted.
 ## `value-scan new`
 
 Search writable memory for the value to start a new scan.
-
 
 ### Syntax
 
@@ -4074,7 +4047,6 @@ The candidates are discarded when the process exits or is restarted.
 
 Narrow down the candidates by the current value.
 
-
 ### Syntax
 
 ```text
@@ -4108,7 +4080,6 @@ The candidates are discarded when the process exits or is restarted.
 
 Discard the candidates.
 
-
 ### Syntax
 
 ```text
@@ -4140,7 +4111,6 @@ The candidates are discarded when the process exits or is restarted.
 
 Undo the last `value-scan next`.
 
-
 ### Syntax
 
 ```text
@@ -4171,7 +4141,6 @@ The candidates are discarded when the process exits or is restarted.
 ## `xref-telescope`
 
 Recursively search for cross-references to a pattern in memory.
-
 
 ### Syntax
 
@@ -4210,7 +4179,6 @@ because it is difficult to implement regular expression searches that span multi
 
 Find xref to specified string (shortcut for `xref-telescope STRING 2`).
 
-
 ### Syntax
 
 ```text
@@ -4225,6 +4193,7 @@ options:
 ```
 
 # 03-b. Memory - View
+
 ## `hexdump`
 
 Display the hexdump from the memory location specified.
@@ -4255,7 +4224,6 @@ options:
 
 Display the hexdump with user-defined format.
 
-
 ### Syntax
 
 ```text
@@ -4284,7 +4252,6 @@ hexdump-flexible "4Q-2Q" $rsp 4     # "Show qword*4 and skip qword*2" from $rsp 
 
 Display the registers saved in a jmp_buf or sigjmp_buf of glibc, with PTR_MANGLE decoded.
 
-
 ### Syntax
 
 ```text
@@ -4310,7 +4277,6 @@ jmpbuf $rdi                 # the 1st argument of setjmp, longjmp, siglongjmp, e
 
 The base command to pretty print for JSON.
 
-
 ### Syntax
 
 ```text
@@ -4326,7 +4292,6 @@ command:
 ## `json memory`
 
 Pretty print JSON from memory values.
-
 
 ### Syntax
 
@@ -4354,7 +4319,6 @@ json memory $rdi --max-read 0x20_0000
 
 Pretty print JSON from specified value.
 
-
 ### Syntax
 
 ```text
@@ -4378,7 +4342,6 @@ json value '["foo", {"bar": ["baz", null, 1.0, 2]}]'
 
 Display stack values for sigreturn syscall.
 
-
 ### Syntax
 
 ```text
@@ -4396,7 +4359,6 @@ options:
 ## `ucontext`
 
 Display the register state saved in a ucontext_t or mcontext_t.
-
 
 ### Syntax
 
@@ -4432,44 +4394,58 @@ SPARC64 passes &sf->info to the 3rd argument of a SA_SIGINFO handler, which is n
 
 Dump address like x/x command, but with coloring at some intervals.
 
-
 ### Syntax
 
 ```text
 usage: xc [-h] [-i INTERVAL] [-c COLOR_NUM] [-n] [-q] [FMT] ADDRESS
 
 positional arguments:
-  FMT                   dump format.
+  FMT                   the format of `x` like /16gx, whose `/` may be omitted.
   ADDRESS               dump address.
 
 options:
   -h, --help            show this help message and exit
   -i, --interval INTERVAL
-                        the line of interval for coloring.
+                        change the color every INTERVAL lines. (default: not changed)
   -c, --color-num COLOR_NUM
                         the number of colors used (1-5).
   -n, --no-pager        do not use the pager.
   -q, --quiet           quiet mode.
 ```
 
+### Examples
+
+```gdb
+xc /32gx -i 2 $rsp  # x/32gx $rsp, changing the color every 2 lines
+```
+
+### Notes
+
+```text
+Memory is read by `x` of GDB, so the address that GEF reads in other ways is not readable
+(e.g., a module of MIPS out of the TLB under qemu-system). Use `hexdump` or `xs` for it.
+```
+
 ## `xs`
 
 Dump string like x/s command, but with hex-string style.
 
-
 ### Syntax
 
 ```text
-usage: xs [-h] [-l MAX_LENGTH] [-r MAX_READ] [-H] [-n] [-q] [COUNT] ADDRESS
+usage: xs [-h] [--phys] [-w {1,2,4}] [-u] [-l MAX_LENGTH] [-r MAX_READ] [-H] [-n] [-q] [COUNT] ADDRESS
 
 positional arguments:
-  COUNT                 repeat count for displaying.
+  COUNT                 the number of strings to display, also as /Ns or Ns like x/s. (default: 1)
   ADDRESS               dump target address.
 
 options:
   -h, --help            show this help message and exit
+  --phys                treat ADDRESS as a physical address (qemu-system, vmware and kgdb only).
+  -w, --width {1,2,4}   the size of a character. 2 and 4 are UTF-16 and UTF-32 in the target endianness. (default: 1)
+  -u, --utf8            decode the string as UTF-8.
   -l, --max-length MAX_LENGTH
-                        maximum number of characters to display. 0 means unlimited.
+                        maximum number of characters to display. 0 means unlimited. (default: context.nb_max_string_length)
   -r, --max-read MAX_READ
                         maximum bytes to inspect per string. 0 means unlimited. (default: 0)
   -H, --hex             show in hex style.
@@ -4477,10 +4453,18 @@ options:
   -q, --quiet           quiet mode.
 ```
 
+### Examples
+
+```gdb
+xs $rdi       # like x/s $rdi
+xs 4 $rdi     # like x/4s $rdi
+xs -u $rdi    # show the characters of UTF-8
+xs -w 4 $rdi  # like x/ws $rdi for wchar_t of Linux
+```
+
 ## `xxd`
 
 Display the hexdump from the memory location specified (shortcut for `hexdump byte`).
-
 
 ### Syntax
 
@@ -4501,10 +4485,10 @@ options:
 ```
 
 # 03-c. Memory - Compare
+
 ## `bincompare`
 
 Compare a binary file with memory to look for badchars.
-
 
 ### Syntax
 
@@ -4528,7 +4512,6 @@ options:
 
 Compare the memory contents of two locations.
 
-
 ### Syntax
 
 ```text
@@ -4549,10 +4532,10 @@ options:
 ```
 
 # 03-d. Memory - Patch
+
 ## `memcpy`
 
 Copy the contents of one memory to another.
-
 
 ### Syntax
 
@@ -4595,7 +4578,6 @@ meminsert dst src 16 8
 ## `meminsert`
 
 Insert the contents of one memory into another.
-
 
 ### Syntax
 
@@ -4640,7 +4622,6 @@ meminsert dst src 16 8
 
 Set the value to the memory range.
 
-
 ### Syntax
 
 ```text
@@ -4671,7 +4652,6 @@ If you want to specify a large value for `VALUE`, use the `patch string` command
 ## `memswap`
 
 Swap the contents of one memory with another.
-
 
 ### Syntax
 
@@ -4714,7 +4694,6 @@ meminsert dst src 16 8
 ## `patch`
 
 The base command to write specified values to the specified address.
-
 
 ### Syntax
 
@@ -4788,7 +4767,6 @@ patch dword -e $rip 0x41424344  # write `ABCD` to [rip]
 
 Write specified hex string to the specified address.
 
-
 ### Syntax
 
 ```text
@@ -4831,7 +4809,6 @@ options:
 ## `patch inf`
 
 Patch the instruction(s) at the given address with an infinite loop.
-
 
 ### Syntax
 
@@ -4884,7 +4861,6 @@ patch nop $pc -i 2
 ## `patch pattern`
 
 Write a pattern string to the specified memory address.
-
 
 ### Syntax
 
@@ -4941,7 +4917,6 @@ patch qword -e $rip 0x4142434445464748  # write `ABCDEFGH` to [rip]
 
 Replace all occurrences of a specific byte sequence in the specified range with another byte sequence.
 
-
 ### Syntax
 
 ```text
@@ -4967,7 +4942,6 @@ patch range-replace 0x400000 0x401000 "ebfe" "9090"
 ## `patch redo`
 
 Reapply the most recently undone patch groups.
-
 
 ### Syntax
 
@@ -5000,7 +4974,6 @@ A new patch or a successful patch revert discards the redo history for the curre
 
 Patch the instruction(s) at the given address with a return instruction.
 
-
 ### Syntax
 
 ```text
@@ -5029,7 +5002,6 @@ patch ret $pc
 
 Revert patches recorded in the patch history stack.
 
-
 ### Syntax
 
 ```text
@@ -5053,7 +5025,6 @@ patch revert 2  # roll back to history state [2].
 ## `patch string`
 
 Write specified string to the specified memory address.
-
 
 ### Syntax
 
@@ -5082,7 +5053,6 @@ patch string $sp "\\x41\\x41\\x41\\x41\\x42\\x42\\x42\\x42"
 
 Patch the instruction(s) at the given address with a syscall instruction.
 
-
 ### Syntax
 
 ```text
@@ -5107,7 +5077,6 @@ patch syscall $pc
 
 Patch the instruction(s) at the given address with a breakpoint or trap instruction (if available).
 
-
 ### Syntax
 
 ```text
@@ -5131,7 +5100,6 @@ patch trap $pc
 ## `patch undo`
 
 Undo the most recent patch groups.
-
 
 ### Syntax
 
@@ -5214,10 +5182,10 @@ stub -r 0 fork
 ```
 
 # 03-e. Memory - Calculation
+
 ## `base-n-decode`
 
 The base command to decode baseN.
-
 
 ### Syntax
 
@@ -5240,7 +5208,6 @@ For integer bases other than base1, each leading zero symbol represents one zero
 ## `base-n-decode file`
 
 Decode baseN from file.
-
 
 ### Syntax
 
@@ -5274,7 +5241,6 @@ For integer bases other than base1, each leading zero symbol represents one zero
 
 Decode baseN from memory values.
 
-
 ### Syntax
 
 ```text
@@ -5304,7 +5270,6 @@ For integer bases other than base1, each leading zero symbol represents one zero
 ## `base-n-decode value`
 
 Decode baseN from specified values.
-
 
 ### Syntax
 
@@ -5337,7 +5302,6 @@ For integer bases other than base1, each leading zero symbol represents one zero
 
 The base command to encode baseN.
 
-
 ### Syntax
 
 ```text
@@ -5359,7 +5323,6 @@ For integer bases other than base1, each leading zero symbol represents one zero
 ## `base-n-encode file`
 
 Encode file to baseN.
-
 
 ### Syntax
 
@@ -5393,7 +5356,6 @@ For integer bases other than base1, each leading zero symbol represents one zero
 
 Encode memory values to baseN.
 
-
 ### Syntax
 
 ```text
@@ -5423,7 +5385,6 @@ For integer bases other than base1, each leading zero symbol represents one zero
 ## `base-n-encode value`
 
 Encode specified values to baseN.
-
 
 ### Syntax
 
@@ -5456,7 +5417,6 @@ For integer bases other than base1, each leading zero symbol represents one zero
 
 The base command to calculate crc.
 
-
 ### Syntax
 
 ```text
@@ -5478,7 +5438,6 @@ command:
 ## `crc file`
 
 Calculate crc from file.
-
 
 ### Syntax
 
@@ -5505,7 +5464,6 @@ options:
 ## `crc memory`
 
 Calculate crc from memory values.
-
 
 ### Syntax
 
@@ -5537,7 +5495,6 @@ crc memory $rsp 0x20
 ## `crc value`
 
 Calculate crc from specified values.
-
 
 ### Syntax
 
@@ -5571,7 +5528,6 @@ crc value --hex "41 42 43 44"
 
 The base command to calculate hash.
 
-
 ### Syntax
 
 ```text
@@ -5598,7 +5554,6 @@ To calculate FSB hash, install `gmpy2` into the Python environment used by GEF.
 ## `hash file`
 
 Calculate hash from file.
-
 
 ### Syntax
 
@@ -5635,7 +5590,6 @@ To calculate FSB hash, install `gmpy2` into the Python environment used by GEF.
 
 Show known hash collision examples.
 
-
 ### Syntax
 
 ```text
@@ -5649,7 +5603,6 @@ options:
 ## `hash list`
 
 List hash supported by GEF.
-
 
 ### Syntax
 
@@ -5668,7 +5621,6 @@ options:
 ## `hash memory`
 
 Calculate hash from memory values.
-
 
 ### Syntax
 
@@ -5710,7 +5662,6 @@ To calculate FSB hash, install `gmpy2` into the Python environment used by GEF.
 
 Calculate and check hash from constant inputs.
 
-
 ### Syntax
 
 ```text
@@ -5733,7 +5684,6 @@ options:
 ## `hash value`
 
 Calculate hash from specified values.
-
 
 ### Syntax
 
@@ -5776,7 +5726,6 @@ To calculate FSB hash, install `gmpy2` into the Python environment used by GEF.
 
 Check if all the memory in the specified range is 0x00 or 0xff.
 
-
 ### Syntax
 
 ```text
@@ -5794,7 +5743,6 @@ options:
 ## `morse-decode`
 
 The base command to decode morse code.
-
 
 ### Syntax
 
@@ -5817,7 +5765,6 @@ Uses one space between letters and three spaces between words.
 ## `morse-decode memory`
 
 Decode morse code from memory values.
-
 
 ### Syntax
 
@@ -5848,7 +5795,6 @@ Uses one space between letters and three spaces between words.
 
 Decode morse code from specified values.
 
-
 ### Syntax
 
 ```text
@@ -5877,7 +5823,6 @@ Uses one space between letters and three spaces between words.
 
 The base command to encode morse code.
 
-
 ### Syntax
 
 ```text
@@ -5899,7 +5844,6 @@ Uses one space between letters and three spaces between words.
 ## `morse-encode memory`
 
 Encode morse code from memory values.
-
 
 ### Syntax
 
@@ -5930,7 +5874,6 @@ Uses one space between letters and three spaces between words.
 
 Encode morse code from specified values.
 
-
 ### Syntax
 
 ```text
@@ -5959,7 +5902,6 @@ Uses one space between letters and three spaces between words.
 
 Detect consecutive length of the same sequence.
 
-
 ### Syntax
 
 ```text
@@ -5978,7 +5920,6 @@ options:
 
 Detect the length of the string.
 
-
 ### Syntax
 
 ```text
@@ -5996,7 +5937,6 @@ options:
 
 Apply XOR to memory or a file.
 
-
 ### Syntax
 
 ```text
@@ -6012,7 +5952,6 @@ command:
 ## `xor file`
 
 Display or save the result of applying XOR to a file with a repeating key.
-
 
 ### Syntax
 
@@ -6040,7 +5979,6 @@ xor file /tmp/data.bin 41414141 -o /tmp/xored.bin
 
 Display or patch a block of memory by applying XOR with a repeating key.
 
-
 ### Syntax
 
 ```text
@@ -6065,10 +6003,10 @@ xor memory $sp 16 41414141 --patch
 ```
 
 # 03-f. Memory - Dump/Load
+
 ## `load-file`
 
 Load the file into memory.
-
 
 ### Syntax
 
@@ -6110,7 +6048,6 @@ If there is not enough space, the load will fail halfway.
 
 Load the file into memory that is allocated by `mmap`.
 
-
 ### Syntax
 
 ```text
@@ -6150,29 +6087,38 @@ options:
 
 Dump the memory of the entire process smartly.
 
-
 ### Syntax
 
 ```text
-usage: smart-memory-dump [-h] [-p PREFIX] [-s SUFFIX] [-f FILTER] [-e EXCLUDE] [-c] [-m MAX_REGION_SIZE]
+usage: smart-memory-dump [-h] [-p PREFIX] [-s SUFFIX] [-f FILTER] [-e EXCLUDE] [-o DIR] [-c] [-m MAX_REGION_SIZE]
 
 options:
   -h, --help            show this help message and exit
   -p, --prefix PREFIX   use this name for the dump destination file prefix. (default: '')
   -s, --suffix SUFFIX   use this name for the dump destination file suffix. (default: '')
-  -f, --filter FILTER   REGEXP include filter.
+  -f, --filter FILTER   REGEXP include filter of the file name.
   -e, --exclude EXCLUDE
-                        REGEXP exclude filter.
+                        REGEXP exclude filter of the file name.
+  -o, --output-dir DIR  the directory to make the dump directory in. (default: /tmp/gef)
   -c, --commit          actually perform the dump.
   -m, --max-region-size MAX_REGION_SIZE
                         maximum size of dump region. (default: 0x10000000; 0: infinity)
 ```
 
+### Notes
+
+```text
+The file name is `PREFIX_START-END_PERM_NAME_SUFFIX.raw`, where NAME is the basename of the mapped file
+(e.g., `0000555555554000-0000555555555000_r--_a.out.raw`). -f and -e match it.
+Under qemu-system, the kernel mappings of the page tables are dumped instead, without NAME.
+Unreadable pages and the I/O regions of QEMU (e.g., UART) are filled with zeros without reading them.
+```
+
 # 03-g. Memory - Investigation
+
 ## `binwalk-memory`
 
 Scan memory by binwalk.
-
 
 ### Syntax
 
@@ -6193,7 +6139,6 @@ options:
 
 Scan memory by file and magika.
 
-
 ### Syntax
 
 ```text
@@ -6210,7 +6155,6 @@ options:
 ## `freq-analysis`
 
 Visualize the frequency of occurrence of each byte.
-
 
 ### Syntax
 
@@ -6244,7 +6188,6 @@ freq-analysis $rax 0x1000 -e 00 -e 01   # exclude some characters
 
 Show images from memory or files in the terminal using imagemagick.
 
-
 ### Syntax
 
 ```text
@@ -6260,7 +6203,6 @@ command:
 ## `lsix file`
 
 Show an image file in the terminal using imagemagick.
-
 
 ### Syntax
 
@@ -6278,7 +6220,6 @@ options:
 ## `lsix memory`
 
 Show an image from memory in the terminal using imagemagick.
-
 
 ### Syntax
 
@@ -6374,7 +6315,6 @@ On Linux 3.11-4.1, bits 55-60 are decoded only when the entry identifies the for
 
 Heuristically recover the call chain from the stack when `bt` is unusable.
 
-
 ### Syntax
 
 ```text
@@ -6422,7 +6362,6 @@ On SPARC and Xtensa, frames still held in the register windows are not found.
 
 Visualize memory data like an image.
 
-
 ### Syntax
 
 ```text
@@ -6461,6 +6400,7 @@ vdump -A -Ab 0x100 -Ae 0x200 -As 0x10 $rsp 0x1000 # bruteforce the width (w=0x10
 ```
 
 # 04-a. Register - View
+
 ## `avx`
 
 Display AVX registers.
@@ -6495,7 +6435,6 @@ options:
 
 Get cpuid result.
 
-
 ### Syntax
 
 ```text
@@ -6522,7 +6461,6 @@ Disable `-enable-kvm` option for qemu-system.
 
 Display fpu registers (x86/x64: x87 FPU, ARM/ARM64: VFP/NEON).
 
-
 ### Syntax
 
 ```text
@@ -6537,7 +6475,6 @@ options:
 
 Display MMX registers.
 
-
 ### Syntax
 
 ```text
@@ -6550,7 +6487,6 @@ options:
 ## `pac-keys`
 
 Pretty-print PAC keys from qemu registers (ARM64 only).
-
 
 ### Syntax
 
@@ -6581,7 +6517,6 @@ options:
 
 Pretty-print system registers (not general purpose) from `info register`.
 
-
 ### Syntax
 
 ```text
@@ -6596,10 +6531,10 @@ options:
 ```
 
 # 04-b. Register - Modify
+
 ## `edit-flags`
 
 Edit flags in a human friendly way.
-
 
 ### Syntax
 
@@ -6635,7 +6570,6 @@ Place -v before or after all flag names; it cannot appear between flag names.
 
 Simply set the value to mm register.
 
-
 ### Syntax
 
 ```text
@@ -6664,7 +6598,6 @@ Disable `-enable-kvm` option for qemu-system.
 
 Simply set the value to xmm, ymm or zmm register.
 
-
 ### Syntax
 
 ```text
@@ -6684,10 +6617,10 @@ xmmset $ymm0=0x11223344556677889900aabbccddeeff9876543210
 ```
 
 # 05-a. Heap - Glibc
+
 ## `heap`
 
 The base command to get information about the Glibc heap structure.
-
 
 ### Syntax
 
@@ -6937,7 +6870,6 @@ The meaning of the tcache expression:
 
 Calculate a valid value as protected `fd` pointer of single linked-list (glibc 2.32~).
 
-
 ### Syntax
 
 ```text
@@ -7072,7 +7004,6 @@ and then resized to the terminal; small chunks may disappear.
 
 Extract heap address from protected `fd` pointer of single linked-list (glibc 2.32~).
 
-
 ### Syntax
 
 ```text
@@ -7095,7 +7026,6 @@ heap extract-heap-addr 0x000055500000C7F9
 ## `heap find-fake-fast`
 
 Find candidate fake fast chunks from RW memory.
-
 
 ### Syntax
 
@@ -7168,7 +7098,6 @@ about the annotation:
 
 Take a snapshot of heap.
 
-
 ### Syntax
 
 ```text
@@ -7184,7 +7113,6 @@ options:
 ## `heap snapshot-compare`
 
 Compare current heap with a previously saved heap-snapshot.
-
 
 ### Syntax
 
@@ -7223,7 +7151,6 @@ Usually, it is saved in /tmp/gef/heap-snashot-arenaN-...
 
 Helper for calculating tcache index etc.
 
-
 ### Syntax
 
 ```text
@@ -7243,7 +7170,6 @@ options:
 ## `heap timeline`
 
 Record and inspect glibc heap states and emulated allocator calls.
-
 
 ### Syntax
 
@@ -7528,10 +7454,10 @@ options:
 ```
 
 # 05-b. Heap - uClibc-ng
+
 ## `uclibc-ng-arena`
 
 Display information on the malloc_state for uClibc-ng.
-
 
 ### Syntax
 
@@ -7548,7 +7474,6 @@ options:
 ## `uclibc-ng-bins-simple`
 
 Simply display information on the bins for uClibc-ng.
-
 
 ### Syntax
 
@@ -7568,7 +7493,6 @@ options:
 ## `uclibc-ng-chunk`
 
 Display information on a heap chunk for uClibc-ng.
-
 
 ### Syntax
 
@@ -7590,7 +7514,6 @@ options:
 ## `uclibc-ng-chunks`
 
 Display information on all heap chunks for uClibc-ng.
-
 
 ### Syntax
 
@@ -7631,7 +7554,6 @@ about the annotation:
 
 Visualize chunks on a heap as composition image for uClibc-ng.
 
-
 ### Syntax
 
 ```text
@@ -7670,7 +7592,6 @@ and then resized to the terminal; small chunks may disappear.
 
 uclibc-ng (libc/stdlib/malloc-standard) heap reusable chunks viewer.
 
-
 ### Syntax
 
 ```text
@@ -7706,7 +7627,6 @@ this command should also be usable with uclibc.
 
 Display information on all heap chunks as Pwngdb style for uClibc-ng.
 
-
 ### Syntax
 
 ```text
@@ -7739,7 +7659,6 @@ about the annotation:
 
 Take a snapshot of heap for uClibc-ng.
 
-
 ### Syntax
 
 ```text
@@ -7762,7 +7681,6 @@ The snapshot can be compared by `uclibc-ng-snapshot-compare`, or by `heap snapsh
 ## `uclibc-ng-snapshot-compare`
 
 Compare current heap with a previously saved uclibc-ng-snapshot.
-
 
 ### Syntax
 
@@ -7803,7 +7721,6 @@ Usually, it is saved in /tmp/gef/uclibc-ng-heap-ss-...
 
 Display heap top chunk for uClibc-ng.
 
-
 ### Syntax
 
 ```text
@@ -7818,7 +7735,6 @@ options:
 ## `uclibc-ng-visual-heap`
 
 Visualize chunks on a heap for uClibc-ng.
-
 
 ### Syntax
 
@@ -7841,10 +7757,10 @@ options:
 ```
 
 # 05-c. Heap - Chromium/V8
+
 ## `cage`
 
 Display v8 (Chromium and d8) ubercage area.
-
 
 ### Syntax
 
@@ -7867,7 +7783,6 @@ options:
 ## `partition-alloc-dump`
 
 PartitionAlloc free-list viewer for Chromium v160.
-
 
 ### Syntax
 
@@ -7979,7 +7894,6 @@ Simplified partition alloc structure:
 
 Print v8 tagged object, or load more commands from internet.
 
-
 ### Syntax
 
 ```text
@@ -7999,7 +7913,6 @@ options:
 ## `v8-dump-space`
 
 Dump v8 (Chromium and d8) heap objects in each space.
-
 
 ### Syntax
 
@@ -8029,7 +7942,6 @@ it is highly likely that it will not work depending on the version of v8.
 ## `v8-list-maps`
 
 List v8 (Chromium and d8) built-in maps.
-
 
 ### Syntax
 
@@ -8076,10 +7988,10 @@ Also, since it uses V8 commands internally, `_v8_internal_Print_Object` must be 
 ```
 
 # 05-d. Heap - Other
+
 ## `bmalloc-heap-dump`
 
 bmalloc (the old WebKit allocator, before it was replaced by mimalloc) heap viewer.
-
 
 ### Syntax
 
@@ -8136,7 +8048,6 @@ Simplified bmalloc structure:
 
 dlmalloc heap free-list viewer.
 
-
 ### Syntax
 
 ```text
@@ -8185,7 +8096,6 @@ Simplified dlmalloc structure:
 ## `go-heap-dump`
 
 Go mheap dumper.
-
 
 ### Syntax
 
@@ -8258,7 +8168,6 @@ Simplified Go heap structure:
 
 Hoard v3.10 (2013/10/18) ~ v3.2 (2025/12/31) heap free-list viewer.
 
-
 ### Syntax
 
 ```text
@@ -8326,7 +8235,6 @@ Simplified Hoard structure:
 ## `jemalloc-heap-dump`
 
 jemalloc (v3.0~) arena/bin/slab(run)/large/tcache viewer.
-
 
 ### Syntax
 
@@ -8428,7 +8336,6 @@ Simplified jemalloc (v3.x/v4.x) structure:
 
 libpas (the WebKit allocator, a.k.a. bmalloc/fastMalloc since 2.38) heap viewer.
 
-
 ### Syntax
 
 ```text
@@ -8484,7 +8391,6 @@ Simplified libpas structure:
 ## `mesh-heap-dump`
 
 Mesh (as of October 2026) heap free-list viewer.
-
 
 ### Syntax
 
@@ -8542,7 +8448,6 @@ Simplified Mesh structure:
 ## `mimalloc-heap-dump`
 
 mimalloc heap free-list viewer.
-
 
 ### Syntax
 
@@ -8620,7 +8525,6 @@ Simplified mimalloc structure:
 
 mozjemalloc (Firefox 58~) arena/bin/run/large/huge viewer.
 
-
 ### Syntax
 
 ```text
@@ -8690,7 +8594,6 @@ Simplified mozjemalloc structure:
 ## `musl-heap-dump`
 
 musl heap reusable chunks viewer (mallocng and the legacy malloc).
-
 
 ### Syntax
 
@@ -8782,7 +8685,6 @@ Simplified musl legacy malloc structure:
 
 newlib heap free-list viewer (the default malloc and the nano malloc).
 
-
 ### Syntax
 
 ```text
@@ -8832,7 +8734,6 @@ Simplified newlib-nano malloc structure:
 ## `obmalloc-heap-dump`
 
 obmalloc (pymalloc, the small object allocator of CPython) heap viewer.
-
 
 ### Syntax
 
@@ -8897,7 +8798,6 @@ Simplified obmalloc structure:
 ## `rpmalloc-heap-dump`
 
 rpmalloc heap free-list viewer.
-
 
 ### Syntax
 
@@ -8986,7 +8886,6 @@ Simplified rpmalloc v2.0.x structure:
 
 scalloc heap free-list viewer.
 
-
 ### Syntax
 
 ```text
@@ -9052,7 +8951,6 @@ Simplified scalloc structure:
 
 Scudo (the standalone allocator of LLVM) heap free-list viewer.
 
-
 ### Syntax
 
 ```text
@@ -9113,7 +9011,6 @@ Simplified Scudo structure (64-bit):
 ## `sfmalloc-heap-dump`
 
 SFMalloc heap free-list viewer (x64 only).
-
 
 ### Syntax
 
@@ -9179,7 +9076,6 @@ Simplified SFMalloc structure:
 
 snmalloc (as of June 2025) heap free-list viewer.
 
-
 ### Syntax
 
 ```text
@@ -9229,7 +9125,6 @@ This command dumps the following four categories:
 ## `ssmalloc-heap-dump`
 
 SSMalloc heap free-list viewer (x64 only).
-
 
 ### Syntax
 
@@ -9291,7 +9186,6 @@ Simplified SSMalloc structure:
 ## `streamflow-heap-dump`
 
 StreamFlow heap free-list viewer (x64/x86/PPC64 only).
-
 
 ### Syntax
 
@@ -9362,7 +9256,6 @@ Simplified StreamFlow structure:
 
 SuperMalloc heap free-list viewer (x64 only).
 
-
 ### Syntax
 
 ```text
@@ -9420,7 +9313,6 @@ Simplified SuperMalloc structure:
 ## `tbbmalloc-heap-dump`
 
 oneTBB scalable allocator (tbbmalloc) free-list viewer.
-
 
 ### Syntax
 
@@ -9480,7 +9372,6 @@ Simplified tbbmalloc structure:
 ## `tcmalloc-heap-dump`
 
 tcmalloc (google-perftools/gperftools) free-list viewer.
-
 
 ### Syntax
 
@@ -9547,7 +9438,6 @@ Thread cache list
 
 TLSF (Two-Level Segregated Fit) v2.2.0 (2006/06/30) ~ v2.4.6 (2009/09/10) free-list viewer.
 
-
 ### Syntax
 
 ```text
@@ -9597,7 +9487,6 @@ Simplified TLSF structure:
 ## `zend-heap-dump`
 
 Zend MM (the PHP allocator, PHP 7.0~) heap viewer.
-
 
 ### Syntax
 
@@ -9658,7 +9547,6 @@ Simplified Zend MM structure:
 
 Zig GeneralPurposeAllocator/DebugAllocator heap dumper.
 
-
 ### Syntax
 
 ```text
@@ -9706,6 +9594,7 @@ Simplified Zig heap structure:
 ```
 
 # 06-a. Qemu-system/KGDB Cooperation - Memory Map
+
 ## `kvmmap`
 
 Print kernel memory map.
@@ -10042,10 +9931,10 @@ options:
 ```
 
 # 06-b. Qemu-system/KGDB Cooperation - Register
+
 ## `cet`
 
 Display Intel CET settings.
-
 
 ### Syntax
 
@@ -10059,7 +9948,6 @@ options:
 ## `gdtinfo`
 
 Print GDT/LDT entries. If user-land, show sample entries.
-
 
 ### Syntax
 
@@ -10092,7 +9980,6 @@ Use --ldt-base with a known full address to override this inference.
 
 Print IDT entries. If user-land, show sample entries.
 
-
 ### Syntax
 
 ```text
@@ -10116,7 +10003,6 @@ so this is just to show you an example of what information is stored there.
 ## `msr`
 
 Read or write MSR value.
-
 
 ### Syntax
 
@@ -10151,7 +10037,6 @@ Disable `-enable-kvm` option for qemu-system.
 
 Get registers via qemu-monitor and show the detail of x64/x86 system registers.
 
-
 ### Syntax
 
 ```text
@@ -10166,7 +10051,6 @@ options:
 ## `read-system-register-for-kgdb`
 
 Read system register for kgdb / kdb.
-
 
 ### Syntax
 
@@ -10191,7 +10075,6 @@ read-system-register-for-kgdb TTBR0_EL1
 ## `read-system-register-for-qemu-arm`
 
 Read system register for old qemu-system-arm.
-
 
 ### Syntax
 
@@ -10223,7 +10106,6 @@ Context-dependent EL0 timer aliases CNTHPS_*, CNTHV_* and CNTHVS_* are not accep
 
 Switch EL (Exception Level) on ARM64 architecture.
 
-
 ### Syntax
 
 ```text
@@ -10240,7 +10122,6 @@ options:
 
 Pretty-print ARM/ARM64 vector table.
 
-
 ### Syntax
 
 ```text
@@ -10255,10 +10136,10 @@ options:
 ```
 
 # 06-c. Qemu-system/KGDB Cooperation - Linux Basic
+
 ## `kbase`
 
 Display kernel base address.
-
 
 ### Syntax
 
@@ -10275,7 +10156,6 @@ options:
 
 Check the security properties of the current kernel.
 
-
 ### Syntax
 
 ```text
@@ -10288,7 +10168,6 @@ options:
 ## `kcmdline`
 
 Display kernel command-line string.
-
 
 ### Syntax
 
@@ -10305,7 +10184,6 @@ options:
 
 Display current task.
 
-
 ### Syntax
 
 ```text
@@ -10319,7 +10197,6 @@ options:
 ## `kmagic`
 
 Display useful kernel addresses and offsets.
-
 
 ### Syntax
 
@@ -10336,7 +10213,6 @@ options:
 ## `kpercpu`
 
 Resolve the per-cpu variables and the per-cpu areas.
-
 
 ### Syntax
 
@@ -10391,7 +10267,6 @@ which are recovered from `init_cpu_*()`/`set_cpu_online()` without the symbols.
 
 Compare kernel-address heuristic finders with kallsyms results.
 
-
 ### Syntax
 
 ```text
@@ -10428,7 +10303,6 @@ $ks_selftest_failures is nonzero if the test cannot run, otherwise it is the num
 
 Display or override the kernel version.
 
-
 ### Syntax
 
 ```text
@@ -10444,10 +10318,10 @@ options:
 ```
 
 # 06-d. Qemu-system/KGDB Cooperation - Virt/Phys/Page
+
 ## `highmem-dump`
 
 Dump HighMem mappings made by kmap().
-
 
 ### Syntax
 
@@ -10499,7 +10373,6 @@ p2v 0x55041e0
 ## `page`
 
 The base command to convert between virtual addresses, physical addresses, and page addresses.
-
 
 ### Syntax
 
@@ -10685,7 +10558,6 @@ In x86_64/AArch64 KGDB, known linear-map and kernel-image aliases are preferred.
 
 Dump struct page flags and page_type.
 
-
 ### Syntax
 
 ```text
@@ -10702,7 +10574,6 @@ options:
 ## `slab-virtual`
 
 Convert between slab-virtual addresses and page addresses.
-
 
 ### Syntax
 
@@ -10806,7 +10677,6 @@ v2p 0xffffffff855041e0
 
 Dump physical memory taking into account ROM mapping.
 
-
 ### Syntax
 
 ```text
@@ -10827,10 +10697,10 @@ xp /16xg 0x11223344
 ```
 
 # 06-e. Qemu-system/KGDB Cooperation - Linux Symbol/Type
+
 ## `kload`
 
 Load the vmlinux without a load address.
-
 
 ### Syntax
 
@@ -10865,7 +10735,6 @@ A clear mismatch is not loaded without `--force`.
 ## `kmod-load`
 
 Load the symbols of a kernel module file at the addresses of the loaded module.
-
 
 ### Syntax
 
@@ -10977,7 +10846,6 @@ options:
 
 Display kernel type information from scanning kernel memory.
 
-
 ### Syntax
 
 ```text
@@ -11023,7 +10891,6 @@ CONFIG_KALLSYMS_ALL=y is not required.
 
 Apply symbols from kallsyms in memory using vmlinux-to-elf.
 
-
 ### Syntax
 
 ```text
@@ -11035,10 +10902,10 @@ options:
 ```
 
 # 06-f. Qemu-system/KGDB Cooperation - Linux Task
+
 ## `kbt`
 
 Scan the saved kernel stacks of inactive tasks for text addresses.
-
 
 ### Syntax
 
@@ -11089,7 +10956,6 @@ This command requires CONFIG_RANDSTRUCT=n unless vmlinux with debug information 
 ## `kcred`
 
 Dump the credentials of each task.
-
 
 ### Syntax
 
@@ -11164,7 +11030,6 @@ while the task acts on behalf of another (e.g., inside override_creds()).
 
 Display open files for each process (shortcut for `ktask -quF`).
 
-
 ### Syntax
 
 ```text
@@ -11178,7 +11043,6 @@ options:
 ## `kmem-task`
 
 Dump the user-land memory of a task through the page table of its mm.
-
 
 ### Syntax
 
@@ -11219,7 +11083,6 @@ This command requires CONFIG_RANDSTRUCT=n unless vmlinux with debug information 
 
 Display namespaces for each process (shortcut for `ktask -quN`).
 
-
 ### Syntax
 
 ```text
@@ -11234,7 +11097,6 @@ options:
 
 Display saved registers for each process (shortcut for `ktask -qur`).
 
-
 ### Syntax
 
 ```text
@@ -11248,7 +11110,6 @@ options:
 ## `ksched`
 
 Dump the scheduler state of each task (cpu, state, class, priority, policy).
-
 
 ### Syntax
 
@@ -11294,7 +11155,6 @@ The exit state is included when its offset can be resolved; `--meta` reports a w
 
 Display signal handlers for each process (shortcut for `ktask -qus`).
 
-
 ### Syntax
 
 ```text
@@ -11308,7 +11168,6 @@ options:
 ## `ktask`
 
 Display process list.
-
 
 ### Syntax
 
@@ -11409,10 +11268,10 @@ Other tasks (such as `swapper/1` if thread 1 is running some task) will not be d
 ```
 
 # 06-g. Qemu-system/KGDB Cooperation - Linux Advanced
+
 ## `kbdev`
 
 Display block device list.
-
 
 ### Syntax
 
@@ -11451,7 +11310,6 @@ If it cannot be resolved, the name is guessed from the major/minor number and ma
 ## `kbinder`
 
 Display the binder_proc, binder_thread, binder_node, binder_ref and binder_transaction of Android binder.
-
 
 ### Syntax
 
@@ -11523,7 +11381,6 @@ work, and the members of data are in binder_ref itself (debug_id first, desc, st
 
 Dump the BPF information.
 
-
 ### Syntax
 
 ```text
@@ -11590,7 +11447,6 @@ Simplified bpf structure:
 
 Display character device list.
 
-
 ### Syntax
 
 ```text
@@ -11650,7 +11506,6 @@ Block devices are excluded from them.
 
 List the functions that share a kCFI type hash with a given call target.
 
-
 ### Syntax
 
 ```text
@@ -11706,7 +11561,6 @@ the plain kCFI form and the FineIBT form installed by boot-time patching when th
 ## `kcgroup`
 
 Display the cgroup hierarchies, the cgroups of each task and the settings of the main controllers.
-
 
 ### Syntax
 
@@ -11765,7 +11619,6 @@ cg_link_list, cg}, and until v3.10, the controllers are linked to cgroupfs_root-
 
 Dump the clocksource list.
 
-
 ### Syntax
 
 ```text
@@ -11804,7 +11657,6 @@ Simplified clocksource structure:
 
 Dump the kernel config if available.
 
-
 ### Syntax
 
 ```text
@@ -11821,7 +11673,6 @@ options:
 ## `kdevio`
 
 Dump I/O-port and I/O-memory information.
-
 
 ### Syntax
 
@@ -11882,7 +11733,6 @@ Simplified iomem structure:
 
 Dump DMA-BUF information.
 
-
 ### Syntax
 
 ```text
@@ -11933,7 +11783,6 @@ Simplified DMA-BUF structure:
 ## `kdmesg`
 
 Dump the ring buffer of the dmesg area.
-
 
 ### Syntax
 
@@ -12052,7 +11901,6 @@ log_buf points to active storage, which may differ from the initial __log_buf.
 
 Display the epitems of the epoll instances, and the counters of the watched eventfd and timerfd.
 
-
 ### Syntax
 
 ```text
@@ -12156,7 +12004,6 @@ Simplified epoll structure:
 
 Dump filesystems.
 
-
 ### Syntax
 
 ```text
@@ -12203,7 +12050,6 @@ Simplified file_systems structure:
 ## `kio-uring`
 
 Display the kernel-side io_uring object graph.
-
 
 ### Syntax
 
@@ -12269,7 +12115,6 @@ io_ring_ctx
 
 Dump IPCs information (System V semaphore, message queue and shared memory).
 
-
 ### Syntax
 
 ```text
@@ -12316,7 +12161,6 @@ Simplified ipc structure:
 ## `kirq`
 
 Dump IRQ (interrupt request) information.
-
 
 ### Syntax
 
@@ -12367,7 +12211,6 @@ Simplified irq structure:
 ## `kkeyring`
 
 Display the keyrings referenced by tasks, or inspect an arbitrary struct key.
-
 
 ### Syntax
 
@@ -12474,7 +12317,6 @@ The request-key authorisation key held by an upcall helper is shown as the `requ
 
 Display the KVM virtual machines, vcpus, VMCS (VMCB) and EPT (NPT) roots of the L1 kernel.
 
-
 ### Syntax
 
 ```text
@@ -12552,7 +12394,6 @@ EPT root (physical)
 
 Display mutex/rwsem owners and the locks held by each task. Useful for investigating hangs and deadlocks.
 
-
 ### Syntax
 
 ```text
@@ -12603,7 +12444,6 @@ With PREEMPT_RT, the owner is in mutex.rtmutex or rw_semaphore.rwbase.rtmutex.
 ## `klsm`
 
 Dump the registered Linux Security Module hooks.
-
 
 ### Syntax
 
@@ -12697,7 +12537,6 @@ CONFIG_RANDSTRUCT=n unless vmlinux with debug information is loaded.
 
 Display kernel module list.
 
-
 ### Syntax
 
 ```text
@@ -12769,7 +12608,6 @@ Notes for -a option:
 ## `kmount`
 
 Dump the mount tree of each mount namespace.
-
 
 ### Syntax
 
@@ -12843,7 +12681,6 @@ Simplified mount tree structure:
 
 Dump net device information.
 
-
 ### Syntax
 
 ```text
@@ -12880,7 +12717,6 @@ Simplified net_device structure:
 ## `knft`
 
 Dump the nftables (netfilter) object graph.
-
 
 ### Syntax
 
@@ -12970,7 +12806,6 @@ only when type information (e.g., vmlinux and nf_tables.ko debug info) is loaded
 
 Display the members of commonly used function table (like struct file_operations) in the kernel.
 
-
 ### Syntax
 
 ```text
@@ -13018,7 +12853,6 @@ Supported structure:
 ## `kpacket`
 
 Display the rings (pg_vec) of AF_PACKET sockets and the AF_NETLINK sockets.
-
 
 ### Syntax
 
@@ -13102,7 +12936,6 @@ e.g., `ksock -d --fd 3` hexdumps the skbs queued in the socket of fd 3.
 
 Dump the cached contents of a file from its inode.
 
-
 ### Syntax
 
 ```text
@@ -13169,7 +13002,6 @@ Simplified page cache structure:
 ## `kpath`
 
 Reconstruct the pathname of a dentry, path, file, mount or inode.
-
 
 ### Syntax
 
@@ -13256,7 +13088,6 @@ Simplified path structure:
 
 Dump the PCI devices.
 
-
 ### Syntax
 
 ```text
@@ -13310,7 +13141,6 @@ Simplified pcidev structure:
 ## `kpipe`
 
 Dump pipe information.
-
 
 ### Syntax
 
@@ -13372,7 +13202,6 @@ Simplified pipe structure:
 
 Display the proc_dir_entry tree. It helps to find the entries a rootkit hides.
 
-
 ### Syntax
 
 ```text
@@ -13431,7 +13260,6 @@ Until v3.18, subdir points to the first child, and next links the siblings.
 ## `krcu`
 
 Display the RCU callbacks waiting for a grace period. Useful for tracing delayed frees.
-
 
 ### Syntax
 
@@ -13502,7 +13330,6 @@ Simplified kvfree_rcu() batches:
 
 Search for kernel pointers that reference the specified address.
 
-
 ### Syntax
 
 ```text
@@ -13557,7 +13384,6 @@ krefs -t 0x100 0xffff888012345600               # also catch the interior pointe
 ## `kskb`
 
 Parse a single sk_buff and show its buffer layout, refcount and fragment information.
-
 
 ### Syntax
 
@@ -13622,7 +13448,6 @@ truesize is an accounting value (e.g., 2 for a local TCP pure ACK), not the buff
 ## `ksock`
 
 Walk from a file descriptor (or a raw struct sock) through socket, sock and its skb queues.
-
 
 ### Syntax
 
@@ -13730,7 +13555,6 @@ This command shows a table for readability; remaining syscall tables are used fo
 
 Dump the sysctl parameters.
 
-
 ### Syntax
 
 ```text
@@ -13801,7 +13625,6 @@ Simplified sysctl_table structure:
 
 Dump the timer.
 
-
 ### Syntax
 
 ```text
@@ -13869,7 +13692,6 @@ Simplified hrtimer structure (per-cpu):
 ## `kuffd`
 
 Display the kernel-side userfaultfd object graph.
-
 
 ### Syntax
 
@@ -13948,7 +13770,6 @@ Simplified userfaultfd structure:
 
 Display the VFS object graph of a file descriptor or VFS object.
 
-
 ### Syntax
 
 ```text
@@ -14015,7 +13836,6 @@ Simplified VFS object graph:
 ## `kwalk`
 
 The base command to dump the entries held by the well-known kernel data structures.
-
 
 ### Syntax
 
@@ -14289,7 +14109,6 @@ auto-detected, because no internal node proves the offset; pass `--head-offset` 
 
 Dump workqueue items and inspect embedded work_struct objects.
 
-
 ### Syntax
 
 ```text
@@ -14361,10 +14180,10 @@ Simplified workqueue structures (`==>` shows where each column comes from):
 ```
 
 # 06-h. Qemu-system/KGDB Cooperation - Linux Allocator
+
 ## `buddy-contains`
 
 Resolves which buddy block an address belongs to.
-
 
 ### Syntax
 
@@ -14507,7 +14326,6 @@ You can combine this result with information of in-use space. Try using `kvmmap`
 
 Resolve the slab cache (kmem_cache) alias.
 
-
 ### Syntax
 
 ```text
@@ -14535,7 +14353,6 @@ CONFIG_SLUB_TINY=y is unsupported because slab sysfs is unavailable.
 ## `kobj`
 
 Identify an arbitrary kernel address: mapping, allocator, slab cache, object base/offset and a type candidate.
-
 
 ### Syntax
 
@@ -14617,7 +14434,6 @@ Simplified page/slab structure:
 ## `slab-dump`
 
 Dump SLAB free-list reachable from slab_caches.
-
 
 ### Syntax
 
@@ -14709,7 +14525,6 @@ Simplified SLAB structure:
 
 Dump SLOB free-list reachable from slab_caches.
 
-
 ### Syntax
 
 ```text
@@ -14777,7 +14592,6 @@ Simplified SLOB structure:
 ## `slub-dump`
 
 Dump SLUB free-list reachable from slab_caches.
-
 
 ### Syntax
 
@@ -14936,7 +14750,6 @@ Simplified SLUB structure:
 
 Dump SLUB-TINY free-list reachable from slab_caches.
 
-
 ### Syntax
 
 ```text
@@ -15014,7 +14827,6 @@ Simplified SLUB-TINY structure:
 
 Dump vmalloc used list and freed list.
 
-
 ### Syntax
 
 ```text
@@ -15072,10 +14884,10 @@ or linked to vmap_purge_list (v5.4~v5.10), purge_vmap_area_list (v5.11~v6.8) or 
 ```
 
 # 06-i. Qemu-system/KGDB Cooperation - Linux Dynamic Inspection
+
 ## `kmalloc-allocated-by`
 
 Call predefined system-calls and print kmalloc-N chunks allocated and freed.
-
 
 ### Syntax
 
@@ -15110,7 +14922,6 @@ This command requires CONFIG_RANDSTRUCT=n.
 ## `kmalloc-tracer`
 
 Collect and display information when kmalloc/kfree is called.
-
 
 ### Syntax
 
@@ -15149,7 +14960,6 @@ This command requires CONFIG_RANDSTRUCT=n.
 ## `kpage-watch`
 
 Track the alloc/free/slab lifecycle of a physical page (PFN) for cross-cache analysis.
-
 
 ### Syntax
 
@@ -15193,7 +15003,6 @@ This command requires CONFIG_RANDSTRUCT=n.
 
 Trace arguments and returns of the specified kernel functions.
 
-
 ### Syntax
 
 ```text
@@ -15225,7 +15034,6 @@ Tail calls and non-local exits may have no observed return.
 ## `kuaf-watch`
 
 Track the alloc/free/reuse lifecycle of a slab object (or an entire cache) for UAF analysis.
-
 
 ### Syntax
 
@@ -15265,7 +15073,6 @@ This command requires CONFIG_RANDSTRUCT=n.
 
 Collect and display the callers and targets of the indirect call thunks (x64/x86 only).
 
-
 ### Syntax
 
 ```text
@@ -15278,7 +15085,6 @@ options:
 ## `usermodehelper-tracer`
 
 Collect and display the usermode helpers (path and argv) started via call_usermodehelper_setup.
-
 
 ### Syntax
 
@@ -15297,10 +15103,10 @@ Executing a file containing four 0xff bytes no longer triggers a usermode helper
 ```
 
 # 06-j. Qemu-system/KGDB Cooperation - TrustZone
+
 ## `bsm`
 
 Set a breakpoint in virtual memory by specifying the physical memory of the secure world.
-
 
 ### Syntax
 
@@ -15324,7 +15130,6 @@ bsm 0xe1008d8
 ## `optee-bget-dump`
 
 Dump bget allocator of OPTEE-Trusted-App.
-
 
 ### Syntax
 
@@ -15385,7 +15190,6 @@ Simplified heap structure:
 
 Set a breakpoint to OPTEE-TA.
 
-
 ### Syntax
 
 ```text
@@ -15435,7 +15239,6 @@ The internal breakpoint is deleted after arming the target once; --persistent ke
 
 List dynamic shared-memory buffers currently registered in OP-TEE (for OP-TEE v4.3.0~).
 
-
 ### Syntax
 
 ```text
@@ -15450,7 +15253,6 @@ options:
 ## `optee-smc-service-dump`
 
 Dump the OPTEE SMC (EL3) service (specifically, the arm-trusted-firmware implementation).
-
 
 ### Syntax
 
@@ -15467,7 +15269,6 @@ options:
 
 The base command to dump OPTEE Trusted Application.
 
-
 ### Syntax
 
 ```text
@@ -15483,7 +15284,6 @@ command:
 ## `optee-ta-dump dir`
 
 Dump the OPTEE-Trusted-App list from host directory.
-
 
 ### Syntax
 
@@ -15502,7 +15302,6 @@ options:
 ## `optee-ta-dump memory`
 
 Dump the OPTEE-Trusted-App list from OPTEE kernel memory.
-
 
 ### Syntax
 
@@ -15534,7 +15333,6 @@ Walk the global TEE context list (`tee_ctxes`) and print `struct tee_ta_ctx` cur
 ## `wsm`
 
 Write secure memory via qemu-system memory map.
-
 
 ### Syntax
 
@@ -15568,7 +15366,6 @@ wsm byte 0x41 --virt 0x783ae3d0           # secure memory ASLR is supported
 
 Dump secure memory via qemu-system memory map.
 
-
 ### Syntax
 
 ```text
@@ -15595,10 +15392,10 @@ xsm /16xw --virt 0x783ae3d0  # secure memory ASLR is supported
 ```
 
 # 06-k. Qemu-system/KGDB Cooperation - SMM
+
 ## `smm-dump`
 
 Dump the detected SMRAM range to a file.
-
 
 ### Syntax
 
@@ -15630,7 +15427,6 @@ A forced dump outside SMM is best-effort because chipset access controls may ret
 
 Display the current SMM status and an SMRAM preview.
 
-
 ### Syntax
 
 ```text
@@ -15658,10 +15454,10 @@ The preview uses the physical instruction address in SMRAM, or the detected SMRA
 ```
 
 # 06-l. Qemu-system/KGDB Cooperation - Other
+
 ## `kdiff`
 
 Compare kernel information at two points in time.
-
 
 ### Syntax
 
@@ -15707,7 +15503,6 @@ Use -c to include address-specific tables such as `kops file_operations ADDRESS`
 
 Search for code pointers in the kernel data area.
 
-
 ### Syntax
 
 ```text
@@ -15725,7 +15520,6 @@ options:
 ## `qemu-device-info`
 
 Dump device information for qemu-escape.
-
 
 ### Syntax
 
@@ -15765,11 +15559,10 @@ Use `qemu-system-memory-region-dump` for more detailed physical memory-region in
 
 Print UEFI OVMF info.
 
-
 ### Syntax
 
 ```text
-usage: uefi-ovmf-info [-h] [--start START] [--end END] [--pei-bits {32,64}] [--dxe-bits {32,64}]
+usage: uefi-ovmf-info [-h] [--start START] [--end END] [--pei-bits {32,64}] [--dxe-bits {32,64}] [--images] [--hobs] [-n]
 
 options:
   -h, --help          show this help message and exit
@@ -15777,13 +15570,16 @@ options:
   --end END           physical search range end (exclusive).
   --pei-bits {32,64}  override PEI table pointer width.
   --dxe-bits {32,64}  override DXE table pointer width.
+  --images            also print the loaded images.
+  --hobs              also print the HOB list.
+  -n, --no-pager      do not use the pager.
 ```
 
 # 07-a. Misc - Conversion
+
 ## `addressify`
 
 Convert hex bytes to an address using the specified byte order.
-
 
 ### Syntax
 
@@ -15811,7 +15607,6 @@ addressify --byte-order big 7f ff f7 e0 30 00
 
 The base command to convert values to various formats.
 
-
 ### Syntax
 
 ```text
@@ -15827,7 +15622,6 @@ command:
 ## `convert memory`
 
 Convert memory values to various formats.
-
 
 ### Syntax
 
@@ -15853,7 +15647,6 @@ convert memory $rsp 0x20
 ## `convert value`
 
 Convert values to various formats.
-
 
 ### Syntax
 
@@ -15882,7 +15675,6 @@ convert value -- -0x10  # `--` is needed for a negative value other than decimal
 ## `cpp-demangle`
 
 Demangle C++ names by the Itanium C++ ABI.
-
 
 ### Syntax
 
@@ -15914,7 +15706,6 @@ Uses the demangler of GDB (`demangle -l c++`).
 ## `cpp-mangle`
 
 Mangle a C++ name by the Itanium C++ ABI.
-
 
 ### Syntax
 
@@ -15954,7 +15745,6 @@ Lambdas, unnamed types and expressions in template arguments are unsupported.
 
 Compare bit reinterpretation and numeric conversion for double/float and unsigned integers.
 
-
 ### Syntax
 
 ```text
@@ -15973,6 +15763,7 @@ options:
 u2d 0xdeadbeef
 u2d 0.12345
 u2d 1.2345e-1
+u2d -- -1.5e-3
 ```
 
 ### Notes
@@ -15986,7 +15777,6 @@ Integer round trips outside the unsigned range are marked <out of range>.
 ## `unsigned`
 
 Convert the negative number to unsigned.
-
 
 ### Syntax
 
@@ -16014,10 +15804,10 @@ and the others are masked to the width.
 ```
 
 # 07-b. Misc - Search
+
 ## `constgrep`
 
 Grep for lines with #define in header files (default: host /usr/include).
-
 
 ### Syntax
 
@@ -16040,10 +15830,10 @@ constgrep -r /path/to/sysroot/usr/include '__NR_*'
 ```
 
 # 07-c. Misc - Generation
+
 ## `bytearray`
 
 Generate a bytearray to be compared with possible badchars (ported from mona.py).
-
 
 ### Syntax
 
@@ -16145,14 +15935,14 @@ Print memory as hex or as data literals for Python, C, JavaScript, or assembly.
 ### Syntax
 
 ```text
-usage: print-format [-h] [-f {py,c,js,asm,hex,hexn,hexs,hexsn}] [-b {8,16,32,64}] [-l LENGTH | -t TO_ADDR] LOCATION
+usage: print-format [-h] [-f {py,c,js,asm,gas,hex,hexn,hexs,hexsn}] [-b {8,16,32,64}] [-l LENGTH | -t TO_ADDR] LOCATION
 
 positional arguments:
   LOCATION              the address of data to dump.
 
 options:
   -h, --help            show this help message and exit
-  -f {py,c,js,asm,hex,hexn,hexs,hexsn}
+  -f {py,c,js,asm,gas,hex,hexn,hexs,hexsn}
                         the output format. (default: hex)
   -b {8,16,32,64}       the bit width of each element. (default: 8)
   -l LENGTH             the number of elements. (default: 256)
@@ -16171,15 +15961,15 @@ print-format -f py -b 8 -l 256 $rsp
 "hexn" means hex with new-line.
 "hexs" means hex with separator.
 JavaScript uses BigInt for 64-bit values.
-Assembly output uses NASM directives (db/dw/dd/dq).
+"asm" uses NASM directives (db/dw/dd/dq), and "gas" uses GNU as directives (.byte/.2byte/.4byte/.8byte).
 On big-endian targets, use -f asm -b 8 to preserve the original byte order.
 ```
 
 # 07-d. Misc - Show Example
+
 ## `ret2dl-hint`
 
 Hint for return-to-dl-resolve.
-
 
 ### Syntax
 
@@ -16193,7 +15983,6 @@ options:
 ## `srop-hint`
 
 Hint for sigreturn oriented programming.
-
 
 ### Syntax
 
@@ -16211,10 +16000,10 @@ options:
 ```
 
 # 07-e. Misc - Calculation
+
 ## `crc32rev`
 
 Perform CRC32 reverse calculation limited to ASCII character range.
-
 
 ### Syntax
 
@@ -16274,7 +16063,6 @@ wanted_crc == crc(prefix + bridge + suffix).
 
 Calculate the offset from its base address.
 
-
 ### Syntax
 
 ```text
@@ -16289,10 +16077,10 @@ options:
 ```
 
 # 07-f. Misc - Diff
+
 ## `diffo`
 
 The base command to diff the command outputs.
-
 
 ### Syntax
 
@@ -16310,7 +16098,6 @@ command:
 
 Clear saved outputs.
 
-
 ### Syntax
 
 ```text
@@ -16327,7 +16114,6 @@ options:
 ## `diffo colordiff`
 
 Diff the two outputs by colordiff.
-
 
 ### Syntax
 
@@ -16359,7 +16145,6 @@ You can check the available indexes with `diffo list`.
 
 Diff the two outputs by git.
 
-
 ### Syntax
 
 ```text
@@ -16390,7 +16175,6 @@ You can check the available indexes with `diffo list`.
 
 List saved outputs.
 
-
 ### Syntax
 
 ```text
@@ -16403,7 +16187,6 @@ options:
 ## `saveo`
 
 Save the command outputs.
-
 
 ### Syntax
 
@@ -16425,10 +16208,10 @@ Saving the output of external commands is unsupported (e.g., pipe, !ls).
 ```
 
 # 07-g. Misc - Qemu-system
+
 ## `qemu-system-memory-region-dump`
 
 Dump memory regions for qemu-system.
-
 
 ### Syntax
 
@@ -16446,10 +16229,10 @@ options:
 ```
 
 # 99. GEF Maintenance Command
+
 ## `aliases`
 
 The base command to add, remove or list aliases.
-
 
 ### Syntax
 
@@ -16466,7 +16249,6 @@ command:
 ## `aliases add`
 
 Add the command alias.
-
 
 ### Syntax
 
@@ -16492,7 +16274,6 @@ aliases add scope telescope
 
 List command aliases.
 
-
 ### Syntax
 
 ```text
@@ -16506,7 +16287,6 @@ options:
 ## `aliases rm`
 
 Remove the command alias.
-
 
 ### Syntax
 
@@ -16524,7 +16304,6 @@ options:
 
 The base command of GEF maintenance.
 
-
 ### Syntax
 
 ```text
@@ -16541,7 +16320,6 @@ command:
 
 Display defined architecture information.
 
-
 ### Syntax
 
 ```text
@@ -16556,11 +16334,10 @@ options:
 
 List command availability, with the reasons and requirements for unavailable commands.
 
-
 ### Syntax
 
 ```text
-usage: gef avail-comm-list [-h] [-s] [-a] [-u] [-v] [-A] [-M] [-n]
+usage: gef avail-comm-list [-h] [-s] [-a | -u] [-v] [-A] [-M] [-n]
 
 options:
   -h, --help            show this help message and exit
@@ -16578,7 +16355,6 @@ options:
 
 Check for gef updates.
 
-
 ### Syntax
 
 ```text
@@ -16591,7 +16367,6 @@ options:
 ## `gef config`
 
 Display or change GEF configuration.
-
 
 ### Syntax
 
@@ -16621,7 +16396,6 @@ gef config context.redirect ""        # set an empty string
 
 Dump GEF command documentation as Markdown.
 
-
 ### Syntax
 
 ```text
@@ -16638,7 +16412,6 @@ options:
 
 Display GEF command list.
 
-
 ### Syntax
 
 ```text
@@ -16652,7 +16425,6 @@ options:
 ## `gef missing`
 
 Display the GEF commands that could not be loaded with the reason.
-
 
 ### Syntax
 
@@ -16668,13 +16440,12 @@ options:
 ```text
 This command only detects commands that could not be loaded when GEF started.
 To speed up startup, some commands lazily load required modules and dependencies.
-These commands cannot be detected.
+These commands cannot be detected. Use `gef avail-comm-list -u` to check them.
 ```
 
 ## `gef pyobj-list`
 
 Display defined global python objects.
-
 
 ### Syntax
 
@@ -16690,7 +16461,6 @@ options:
 
 Raise an exception for development.
 
-
 ### Syntax
 
 ```text
@@ -16703,7 +16473,6 @@ options:
 ## `gef reload`
 
 Reload the GEF.
-
 
 ### Syntax
 
@@ -16750,7 +16519,6 @@ options:
 
 Load settings from '~/.gef.rc'.
 
-
 ### Syntax
 
 ```text
@@ -16765,21 +16533,20 @@ options:
 
 Save the current settings to '~/.gef.rc'.
 
-
 ### Syntax
 
 ```text
-usage: gef save [-h] [-q]
+usage: gef save [-h] [-c] [-q]
 
 options:
-  -h, --help   show this help message and exit
-  -q, --quiet  quiet execution.
+  -h, --help          show this help message and exit
+  -c, --only-changes  save only the settings changed from the default.
+  -q, --quiet         quiet execution.
 ```
 
 ## `gef set-arch`
 
 Set a specific architecture to gef.
-
 
 ### Syntax
 
@@ -16787,11 +16554,17 @@ Set a specific architecture to gef.
 usage: gef set-arch [-h] (-l | ARCH)
 
 positional arguments:
-  ARCH        target architecture.
+  ARCH        target architecture, or `auto` to detect it.
 
 options:
   -h, --help  show this help message and exit
   -l, --list  show supported architecture words.
+```
+
+### Notes
+
+```text
+The architecture is detected again when the inferior or its architecture in GDB changes.
 ```
 
 ## `gef status`
@@ -16857,8 +16630,7 @@ options:
 
 ## `history`
 
-Show gdb command history easily.
-
+Show all entries of the GDB command history in memory, with their numbers.
 
 ### Syntax
 
@@ -16873,7 +16645,6 @@ options:
 ## `theme`
 
 Customize GEF appearance.
-
 
 ### Syntax
 
