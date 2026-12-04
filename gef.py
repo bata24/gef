@@ -16093,35 +16093,47 @@ class Decorator:
     def parse_args(f):
         """Decorator wrapper to parse args for command."""
 
+        # The checks of the inner decorators (e.g., only_if_gdb_running) wrapping nothing, from what they record
+        check = lambda *_: True
+        for name, params in reversed(getattr(f, "gef_decorators", [])):
+            class_name, method_name = name.split(".")
+            decorator = getattr(globals()[class_name], method_name)
+            # e.g., only_if_specific_arch(arch=("x86_64",)) records ("x86_64",)
+            if params:
+                decorator = decorator(params)
+            check = decorator(check)
+
         @functools.wraps(f)
         def wrapper(self, argv, **kwargs):
-            try:
-                self.parser.exit = lambda *_: exec("raise(GefUtil.ArgparseExitProxyException(_))")
-                # Parse once without evaluating the expressions (AddressUtil.parse_address), since they may change
-                # the state (e.g., `$n++`) even if --help or an invalid argument ends the command.
-                parse_only = AddressUtil.parse_only
-                AddressUtil.parse_only = True
+            # Parse once without evaluating the expressions (AddressUtil.parse_address), and evaluate them after the checks,
+            # since they may change the state (e.g., `$n++`) even if --help, an invalid argument or a check ends the command.
+            for parse_only in [True, False]:
                 try:
-                    args = self.parser.parse_args(argv)
-                finally:
+                    self.parser.exit = lambda *_: exec("raise(GefUtil.ArgparseExitProxyException(_))")
+                    saved_parse_only = AddressUtil.parse_only
                     AddressUtil.parse_only = parse_only
-                if not getattr(args, "help_simple", False):
-                    args = self.parser.parse_args(argv)
-            except GefUtil.ArgparseExitProxyException as e:
-                if not e.args[0]: # when --help or -h
-                    self.usage(after_syntax_only=True)
+                    try:
+                        args = self.parser.parse_args(argv)
+                    finally:
+                        AddressUtil.parse_only = saved_parse_only
+                except GefUtil.ArgparseExitProxyException as e:
+                    if not e.args[0]: # when --help or -h
+                        self.usage(after_syntax_only=True)
+                        return
+                    # fail like a builtin command, so that a script or a batch notices it; gdb prints it to stderr
+                    raise gdb.GdbError(e.args[0][1].strip()) from None
+                except SystemExit as e: # error or help of a subparser, which has its own exit
+                    if e.code:
+                        raise gdb.GdbError("Invalid argument") from None
                     return
-                # fail like a builtin command, so that a script or a batch notices it; gdb prints it to stderr
-                raise gdb.GdbError(e.args[0][1].strip()) from None
-            except SystemExit as e: # error or help of a subparser, which has its own exit
-                if e.code:
-                    raise gdb.GdbError("Invalid argument") from None
-                return
-            except Exception as e:
-                raise gdb.GdbError("Invalid argument: {}".format(e)) from None
-            if hasattr(args, "help_simple") and args.help_simple:
-                self.usage(simple=True)
-                return
+                except Exception as e:
+                    raise gdb.GdbError("Invalid argument: {}".format(e)) from None
+                if hasattr(args, "help_simple") and args.help_simple:
+                    self.usage(simple=True)
+                    return
+                # the checks print why they refuse it
+                if parse_only and check(self) is not True:
+                    return
             self.args = args
             return f(self, args, **kwargs)
 
@@ -17213,6 +17225,14 @@ class Pid:
                 if tids:
                     # even through a relay, but another PID namespace may have the same numbers (e.g., another container)
                     pid = Pid.get_pid_from_thread_ids(tids, "qemu")
+                    if pid is not None:
+                        # A readable relay (e.g., `ssh -L` or socat of the user) must be connected to this QEMU process,
+                        # since another debugger may use a local QEMU of the same numbers while the relay goes to another host.
+                        relay_pid = Pid.get_pid_from_tcp_session()
+                        if relay_pid is not None:
+                            relay_sessions = {(s["raddr"], s["laddr"]) for s in Pid.get_tcp_sess(relay_pid)}
+                            if not any((s["laddr"], s["raddr"]) in relay_sessions for s in Pid.get_tcp_sess(pid)):
+                                pid = None
                 else:
                     pid = Pid.get_pid_from_name("qemu") # ambiguous way
                 if pid is not None and strict:
@@ -20578,6 +20598,7 @@ class QemuUserStepBreakpointGroup:
     def __init__(self):
         self.breakpoints = []
         self.delayed_branch = None # the same tuple for the branch to step
+        self.callee_entered = None # called by CalleeEntryBreakpoint
         return
 
     def add(self, bp):
@@ -20699,6 +20720,9 @@ class CalleeEntryBreakpoint(gdb.Breakpoint):
         self.enabled = False
         # the call saves the return address in a register (e.g., $srp of CRIS), so $sp is the same at the return
         SimpleInternalTemporaryBreakpoint(loc=self.return_loc, group=self.group, sp=current_arch.sp)
+        # the breakpoints at the call, disabled to step over it, are enabled for a recursive call
+        if self.group is not None and self.group.callee_entered is not None:
+            self.group.callee_entered()
         return False
 
 
@@ -20860,11 +20884,12 @@ class NextiForQemuUserCommand(GenericCommand):
                         return
                 else:
                     # gdb steps over a breakpoint at $pc by `stepi`, which needs register 18 that qemu-cris lacks on CRISv10.
-                    # A recursive call does not stop at the call while it is disabled.
+                    # The entry of the called function enables it again, so that a recursive call stops at the call.
                     for bp in gdb.breakpoints() or []:
                         if bp.enabled and insn.address in GefUtil.get_breakpoint_addresses(bp):
                             breakpoints.append(bp)
-                with ContextManager.disabled_breakpoints(breakpoints):
+                with ContextManager.disabled_breakpoints(breakpoints) as restore:
+                    group.callee_entered = restore
                     # `set scheduler-locking step` locks the other threads also during this continue
                     if gdb.parameter("scheduler-locking") == "step":
                         with ContextManager.gdb_parameter("scheduler-locking", "on"):
@@ -21084,7 +21109,7 @@ class ContinueForQemuUserCommand(GenericCommand):
 
     _note_ = "\n".join([
         "GEF redirects `c` when it first stops in qemu-user, Intel Pin or Intel SDE.",
-        "An independent process monitors SIGINT and sends at most one signal (SIGTRAP by default).",
+        "An independent process monitors SIGINT and sends a signal (SIGTRAP by default) until the program stops.",
         "It takes Ctrl+C on the terminal during `c`, but not during `c &` or SIGINT sent only to GDB.",
         "Pin and SDE are given time to handle Ctrl+C before the monitor sends the signal.",
         "For qemu-user in a terminal, GEF enables GDB's disconnect confirmation during continue.",
@@ -21136,14 +21161,22 @@ class ContinueForQemuUserCommand(GenericCommand):
                 readable, _, _ = select.select([0], [], [], delay)
                 if readable:
                     return
-                try:
-                    os.kill(target_pid, signum)
-                except ProcessLookupError:
-                    return
-                # GDB cancels the monitor at the stop, which does not come if the program blocks or ignores the signal
-                readable, _, _ = select.select([0], [], [], 2)
-                if not readable:
-                    os.write(2, message)
+                # It is sent until GDB cancels the monitor at the stop, since GDB takes SIGTRAP for the end of the step over
+                # a breakpoint whose condition is false (QEMU reports the pending signal for the step). The interval keeps
+                # it from being left pending at the stop, which GDB handles before the monitor is cancelled.
+                count = 0
+                while True:
+                    try:
+                        os.kill(target_pid, signum)
+                    except ProcessLookupError:
+                        return
+                    readable, _, _ = select.select([0], [], [], 0.5)
+                    if readable:
+                        return
+                    # the stop does not come if the program blocks or ignores the signal
+                    count += 1
+                    if count == 4:
+                        os.write(2, message)
             return
 
         signame = Config.get("continue_for_qemu_user.interrupt_signal")
@@ -23074,7 +23107,9 @@ class SignalHandlersCommand(GenericCommand, BufferingOutput):
 
     @Decorator.parse_args
     @Decorator.only_if_gdb_running
-    @Decorator.exclude_specific_gdb_mode(mode=("qemu-system", "kgdb", "vmware", "rr", "wine", "core"))
+    # the Qiling 1.4.5 stub drops the low zero bytes of a written register (e.g., $pc 0x401a00 -> 0x401a),
+    # which breaks the arguments of rt_sigaction and the registers restored after it
+    @Decorator.exclude_specific_gdb_mode(mode=("qemu-system", "kgdb", "vmware", "rr", "wine", "core", "qiling"))
     @Decorator.exclude_specific_arch(arch=("CRIS", "x86_16", "ARM32M"))
     @Decorator.require_arch_set
     def do_invoke(self, args):
@@ -23093,6 +23128,27 @@ class SignalHandlersCommand(GenericCommand, BufferingOutput):
             names.update(LinuxSignal.get_libc_names(libc, rtmax=127)) # the libc leaves the 128th signal unused
         else:
             names.update(LinuxSignal.get_libc_names(libc))
+        # Linux 3.17 and earlier numbered the signals of HPPA differently (SIGEMT 7, SIGSYS 12, SIGLOST 30, SIGUNUSED 31,
+        # SIGXCPU 33, SIGXFSZ 34, SIGSTKFLT 36 and SIGRTMIN 37), and glibc 2.21 followed the change. QEMU-user uses the new
+        # ones. On an older or unknown kernel, the renumbered signals are shown by the number.
+        if is_hppa32() and not is_qemu_user():
+            if is_remote_debug():
+                release = Path.read_remote_file("/proc/sys/kernel/osrelease", as_byte=False)
+            else:
+                release = os.uname().release
+            version = re.match(r"(\d+)\.(\d+)", release)
+            if version is None or (int(version.group(1)), int(version.group(2))) < (3, 18):
+                for number in list(names):
+                    if number in (7, 12, 30, 31) or number >= 32:
+                        names.pop(number)
+
+        # ExecSyscall cancels the signal to be delivered while running rt_sigaction, and queues it again with its siginfo.
+        # A target that cannot write the siginfo (e.g., qemu-user) would deliver the signal with another one.
+        stop_signal = ExecAsm.get_stop_signal()
+        if stop_signal is not None:
+            siginfo = GefUtil.get_siginfo()
+            if siginfo is None or not ExecAsm.write_siginfo(siginfo):
+                raise gdb.GdbError("Cannot keep the siginfo of the pending {:s} on this target".format(stop_signal[1]))
 
         # ExecSyscall runs in the innermost frame even if another frame is selected
         frame = gdb.newest_frame()
@@ -23102,6 +23158,9 @@ class SignalHandlersCommand(GenericCommand, BufferingOutput):
             sp += 0x7ff
         pc = frame.pc()
         code_size = len(ExecSyscall(syscall_number, []).code)
+        # ExecSyscall writes the code at pc
+        if read_memory(pc, code_size, safe=True) is None:
+            raise gdb.GdbError("The code to run rt_sigaction ({:d} bytes) does not fit in the memory at $pc".format(code_size))
         # below the stack pointer, since ExecSyscall restores the stack argument slots above it on MIPS o32,
         # or just below it if the stack has less than 0x100 bytes there
         for address in [(sp - 0x100) & ~0xf, (sp - layout["size"]) & ~0xf]:
@@ -125620,7 +125679,7 @@ class ExecAsm:
             self.code = b"".join(codes)
         return
 
-    def get_state(self):
+    def get_state(self, backup=True):
         gdb.newest_frame().select()
         d = {}
 
@@ -125632,7 +125691,9 @@ class ExecAsm:
                 d["pc"] -= 1
 
         # code
-        d["code"] = read_memory(d["pc"], len(self.code))
+        # only to restore it, since the code from pc after the execution may cross the end of the mapping
+        if backup:
+            d["code"] = read_memory(d["pc"], len(self.code))
 
         # reg
         d["reg"] = {}
@@ -125713,11 +125774,28 @@ class ExecAsm:
         return thread, signal
 
     @staticmethod
-    def queue_signal(thread, signal):
+    def write_siginfo(siginfo):
+        """Write the siginfo of the selected thread, or return False if the target cannot (e.g., qemu-user)."""
+        gdb.set_convenience_variable("_gef_siginfo", siginfo)
+        try:
+            # `=` of another language may not assign (e.g., Pascal and Ada)
+            with ContextManager.gdb_parameter("language", "c"):
+                gdb.execute("set $_siginfo = $_gef_siginfo", to_string=True)
+        except gdb.error:
+            return False
+        return True
+
+    @staticmethod
+    def queue_signal(thread, signal, siginfo=None):
         current = gdb.selected_thread()
         thread.switch()
         try:
             gdb.execute("queue-signal {:s}".format(signal), to_string=True)
+            # Linux delivers the queued signal with the siginfo of the last stop if the numbers match, and otherwise
+            # with a new one from the tracer (ptrace_signal of kernel/signal.c). So write back the original one,
+            # like gdb does after an inferior call (restore_infcall_suspend_state), which also ignores the error.
+            if siginfo is not None:
+                ExecAsm.write_siginfo(siginfo)
         finally:
             current.switch()
         return
@@ -125833,7 +125911,7 @@ class ExecAsm:
                         gdb.execute("context")
                     if check_complete and not self.is_complete():
                         return None
-                    return self.get_state()
+                    return self.get_state(backup=False)
 
         def restore_breakpoint_stop():
             if not self.stops or not original_stop or original_stop["reason"] != "BREAKPOINT":
@@ -125885,7 +125963,7 @@ class ExecAsm:
             if check_complete and gdb.selected_thread() != self.thread:
                 self.thread.switch()
             if stop_signal:
-                self.queue_signal(*stop_signal)
+                self.queue_signal(*stop_signal, stop_reason["siginfo"][self.thread])
                 ExecAsm.queued_signals[stop_signal[0]] = stop_signal[1]
             elif self.stops and isinstance(self.stops[-1], gdb.SignalEvent):
                 event = self.stops[-1]
@@ -125908,6 +125986,12 @@ class ExecAsm:
                 if check_complete:
                     return None
                 raise gdb.error("Cannot execute instructions in a core file")
+            # the Qiling 1.4.5 stub drops the low zero bytes of a written register (e.g., $pc 0x401a00 -> 0x401a),
+            # which breaks the registers restored after the run
+            if is_qiling():
+                if check_complete:
+                    return None
+                raise gdb.error("Cannot execute instructions on Qiling")
             if not gdb.selected_thread().is_stopped():
                 raise gdb.error("Cannot execute instructions in a running thread")
             if ExecAsm.in_bp_stop:
@@ -125943,8 +126027,11 @@ class ExecAsm:
 
             with ContextManager.disabled_breakpoints(uninsertable_bps):
                 # do not deliver the pending stop signal or let other threads pass it while executing,
-                # and set the registers in C, since `=` of another language may not assign (e.g., Pascal and Ada)
-                with ContextManager.gdb_parameter("scheduler-locking", "on"), ContextManager.gdb_parameter("language", "c"):
+                # and set the registers in C, since `=` of another language may not assign (e.g., Pascal and Ada).
+                # After writing a register, gdb looks for the frame selected before by unwinding the whole stack.
+                # It does not end without the debug frames of a kernel over KGDB (e.g., ARM64 with a stripped vmlinux).
+                with ContextManager.gdb_parameter("scheduler-locking", "on"), ContextManager.gdb_parameter("language", "c"), \
+                        ContextManager.gdb_parameter("backtrace limit", "1"):
                     try:
                         ret = run_injected_code()
                     except gdb.error:
@@ -126043,13 +126130,20 @@ class ExecSyscall(ExecAsm):
         super().__init__(codes, step=step, use_bp=use_bp, debug=debug)
         return
 
-    def get_state(self):
-        d = super().get_state()
+    def get_state(self, backup=True):
+        d = super().get_state(backup)
+        if not backup:
+            return d
 
         # mem
         if is_mips32():
             d["mem"] = {}
-            for offset in [0x10, 0x14, 0x18, 0x1c]:
+            # only the stack arguments that modify_regs writes, since the slots above sp may be unmapped
+            for reg in current_arch.syscall_parameters[:len(self.syscall_args)]:
+                if "+" not in reg:
+                    continue
+                _, off = reg.split("+")
+                offset = int(off, 16)
                 d["mem"][offset] = read_memory(current_arch.sp + offset, 4)
         if is_cris():
             d["mem"] = {}
@@ -126062,10 +126156,10 @@ class ExecSyscall(ExecAsm):
 
         # mem
         if is_mips32():
-            for offset in [0x10, 0x14, 0x18, 0x1c]:
-                if read_memory(current_arch.sp + offset, 4) == d["mem"][offset]:
+            for offset, data in d["mem"].items():
+                if read_memory(current_arch.sp + offset, 4) == data:
                     continue
-                write_memory(current_arch.sp + offset, d["mem"][offset])
+                write_memory(current_arch.sp + offset, data)
         if is_cris():
             for offset in [0x1c]:
                 if read_memory(current_arch.sp + offset, 4) == d["mem"][offset]:
@@ -247460,16 +247554,16 @@ class StackRecoverCommand(GenericCommand, BufferingOutput):
         "  - the direct call target is the nearest one before the callee, and no symbol tells their functions (near).",
         "  - the call target is unknown (indirect call, PLT, thunk) (weak).",
         "  - the direct call target differs, i.e., some frames may be missing (penalty).",
-        "  - a saved frame pointer links to the frame (bonus; x86, ARM, RISC-V, LoongArch).",
+        "  - a saved frame pointer links to the frame (bonus; x86, ARM, RISC-V, LoongArch, m68k, Nios II, ARC).",
         "  - the frame is inside the callee frame according to its frame pointer (penalty),",
         "    or is not at the end of the callee frame according to its size (stronger penalty;",
-        "    x86, m68k, MIPS, Alpha, OR1K, MicroBlaze, Nios II, ARC).",
+        "    x86, m68k, MIPS, Alpha, OR1K, MicroBlaze, Nios II, ARC, and Xtensa by the register windows).",
         "  - the same function appears again across an unconfirmed link (penalty; stale sub-chain).",
-        "The frame of a signal handler leads to the context interrupted by the signal (except SPARC64 and Xtensa).",
+        "The frame of a signal handler leads to the context interrupted by the signal (except SPARC64).",
         "confidence=high:   the call target matches the callee, or a frame pointer links to it.",
         "confidence=medium: the call target is near or unknown, or the caller is confirmed by the next frame.",
         "confidence=low:    only the preceding call instruction supports it.",
-        "On SPARC and Xtensa, frames still held in the register windows are not found.",
+        "On SPARC, frames still held in the register windows are not found.",
     ])
 
     SCORE_EXACT = 3
@@ -247706,17 +247800,19 @@ class StackRecoverCommand(GenericCommand, BufferingOutput):
             # e.g., bl 356 ;0x104e8 <a>
             last = last.split(";")[-1].strip()
         elif is_microblaze():
-            # e.g., brlid r15, -40 (relative to the call itself) and bralid r15, 256 (absolute)
+            # e.g., brlid r15, -40 and `brid -12 // 10000ab4` (relative to the branch itself, with the target after `//`
+            # only for the branches without the link), and bralid r15, 256 (absolute)
+            last = last.split("//")[0].strip()
             if not re.fullmatch(r"-?\d+", last):
                 return None
             offset = int(last)
             prev_insn = get_insn_prev(insn.address)
             if prev_insn is not None and prev_insn.mnemonic == "imm":
-                # the preceding `imm` gives the upper 16 bits, which gdb does not merge into the call
+                # the preceding `imm` gives the upper 16 bits, which gdb does not merge into the branch
                 offset = ((int(prev_insn.operands[0]) & 0xffff) << 16) | (offset & 0xffff)
-            if insn.mnemonic == "brlid":
-                return (insn.address + offset) & 0xffff_ffff
-            return offset & 0xffff_ffff
+            if insn.mnemonic.startswith("bra"):
+                return offset & 0xffff_ffff
+            return (insn.address + offset) & 0xffff_ffff
         r = re.fullmatch(r"#?(0x[0-9a-fA-F]+)", last)
         if not r:
             return None
@@ -247729,8 +247825,8 @@ class StackRecoverCommand(GenericCommand, BufferingOutput):
             return target
         # The target of an indirect call is found if the register is loaded from the literal pool or GOT just before it.
         # Otherwise, a stale return address after such a call fits between the frames as well as the real one.
-        # `l32r` and `callx8` of Xtensa are not used, since the frames held in the register windows are missing
-        # and the call target of the frame after them does not match, which drops the real frame.
+        # `l32r` and `callx8` of Xtensa are not used, since the instructions before the call are guessed for the variable
+        # length (e.g., `l32r a8, func; or a10, a2, a2; callx8 a8` is not found), and a wrong target drops the real frame.
         if is_sh4() and insn.mnemonic in ["jsr", "bsrf"]:
             # e.g., `mov.l 0x445378 <btree_insert.isra+772>, r10 ! fffffb34; mov.l @(4, r15), r14; bsrf r10`
             reg = insn.operands[0].lstrip("@")
@@ -247875,6 +247971,13 @@ class StackRecoverCommand(GenericCommand, BufferingOutput):
             return "$fp", ["s0", "fp", "x8"], ptrsize * 2
         if is_loongarch64():
             return "$r22", ["$fp", "$r22", "fp", "r22"], ptrsize * 2
+        # -O0 makes the frame record of x86 (e.g., `linkw %fp,#-128` of m68k, `stw fp,136(sp); addi fp,sp,136` of Nios II)
+        if is_m68k():
+            return "$fp", ["%fp", "%a6"], 0
+        if is_nios2():
+            return "$fp", ["fp", "r28"], 0
+        if is_arc32() or is_arc64():
+            return "$fp", ["fp", "r27"], 0
         return None, [], None
 
     def is_fp_established(self, pc):
@@ -247897,6 +248000,9 @@ class StackRecoverCommand(GenericCommand, BufferingOutput):
         for insn in insns:
             if insn.address >= pc:
                 break
+            if is_m68k() and insn.mnemonic.startswith("link") and insn.operands[:1] == ["%fp"]:
+                # e.g., `linkw %fp,#-128` pushes the frame pointer and sets it to sp
+                return True
             if len(insn.operands) < 2 or insn.operands[0] not in self.fp_names:
                 continue
             if any(op in sp_names for op in insn.operands[1:]):
@@ -247982,6 +248088,7 @@ class StackRecoverCommand(GenericCommand, BufferingOutput):
         prev_insn = None
         # where to go after the instruction in the delay slot of the branch (-1 for the return)
         delayed = None
+        noreturn = False
         # the fall-through path may be a check that goes to the error path and back (e.g., UBSan of zig on MIPS)
         for _ in range(128):
             if not insns:
@@ -247999,6 +248106,7 @@ class StackRecoverCommand(GenericCommand, BufferingOutput):
             func = self.get_function(insn.address)
             if func and func[1] == insn.address and insn.address != start:
                 # the next function after a noreturn call
+                noreturn = True
                 break
             # a conditional branch has the same stack on both paths, and a call returns with it
             text = ",".join(insn.operands)
@@ -248146,6 +248254,38 @@ class StackRecoverCommand(GenericCommand, BufferingOutput):
                     continue
                 addr = start = target
                 insns = []
+        else:
+            # the path loops without the return (e.g., `br` back to the exit syscall)
+            noreturn = True
+        func = self.get_function(ret_addr)
+        if noreturn and func and (is_mips() or is_alpha() or is_or1k() or is_microblaze() or is_nios2()):
+            # The function may be noreturn (e.g., __libc_start_call_main and __libc_start_main of glibc), which has no
+            # epilogue. Then the prologue until the first call tells the frame (e.g., `addiu sp,sp,-160; sw ra,156(sp)`),
+            # since sp at a call is the one after the prologue (unless alloca)
+            size = 0
+            ra_offset = None
+            try:
+                insns = list(Disasm.gdb_disassemble(func[1], nb_insn=32))
+            except (gdb.error, ValueError, TypeError):
+                insns = []
+            for insn in insns:
+                if insn.address >= ret_addr or current_arch.is_call(insn) or current_arch.is_jump(insn):
+                    break
+                if is_or1k() and insn.mnemonic == "l.sw":
+                    # e.g., `l.sw 92(r1),r9`, whose source is the last
+                    text = ",".join(reversed(insn.operands))
+                else:
+                    text = ",".join(insn.operands)
+                r = re.fullmatch(r"(\w+),(?:{0:s},(-?\d+)|(-?\d+)\({0:s}\))".format(sp_name), text)
+                if not r:
+                    continue
+                value = int(r.group(2) or r.group(3))
+                if r.group(1) == sp_name and insn.mnemonic in ["addiu", "daddiu", "addi", "daddi", "lda", "l.addi", "addik"]:
+                    size += value
+                elif r.group(1) in ra_names and insn.mnemonic in ["sw", "sd", "stq", "stw", "l.sw", "swi"]:
+                    ra_offset = size + value
+            if ra_offset is not None and size < 0:
+                ret = (ra_offset - size, -size)
         self.frame_size_cache[ret_addr] = ret
         return ret
 
@@ -248167,6 +248307,19 @@ class StackRecoverCommand(GenericCommand, BufferingOutput):
         slots = set()
         for frame in frames:
             slots.add(frame["slot"])
+        if is_xtensa():
+            # The return address to the caller is still in the register windows, or is in the base save area below sp of
+            # the callee (fp_link), since the older windows are spilled first. It is not a candidate if there is no caller
+            # (e.g., 0 of _start), and then the others are stale
+            for k, frame in enumerate(frames):
+                if k != 0 and frame["call"] is None:
+                    # interrupted by a signal
+                    continue
+                if frame["slot"] is None:
+                    frame["frame_end"] = self.window_frame_ends.get(frame["reg"])
+                elif frame["fp_link"] is not None:
+                    frame["frame_end"] = frame["fp_link"] - 16
+            return
         # {the slot of a return address (None for the link register): sp after returning to it}
         caller_sps = {}
         for k, frame in enumerate(frames):
@@ -248406,9 +248559,10 @@ class StackRecoverCommand(GenericCommand, BufferingOutput):
                     names = ["erp", "usp", "srp"]
                 elif is_sparc32() or is_sparc32plus():
                     names = ["pc", "sp", "o7"]
+                elif is_xtensa():
+                    names = ["pc", "a1", "a0"]
                 else:
-                    # SPARC64 has pt_regs instead of ucontext_t. Xtensa keeps the trampoline in the register window of
-                    # the handler, which is not on the stack until it is spilled
+                    # SPARC64 has pt_regs instead of ucontext_t
                     names = []
 
                 insns = []
@@ -248455,7 +248609,8 @@ class StackRecoverCommand(GenericCommand, BufferingOutput):
                 if has_syscall:
                     syscalls = Syscall.get_syscall_table().name_table
                     if "rt_sigreturn" in syscalls and syscalls["rt_sigreturn"].nr in numbers:
-                        if is_arm64() or is_arm32() or is_or1k() or is_microblaze() or is_nios2() or is_arc32() or is_arc64():
+                        if is_arm64() or is_arm32() or is_or1k() or is_microblaze() or is_nios2() or is_arc32() or is_arc64() \
+                                or is_xtensa():
                             # rt_sigframe has siginfo before uc
                             uc_offset = 128
                         elif is_csky():
@@ -248588,6 +248743,10 @@ class StackRecoverCommand(GenericCommand, BufferingOutput):
                         # pt_regs of psr, pc, npc, y and u_regs of g0-g7 and o0-o7 (arch/sparc/include/uapi/asm/ptrace.h),
                         # whose g0 is 0
                         regs = {"zero": (16, 4), "pc": (4, 4), "sp": (72, 4), "o7": (76, 4)}
+                    elif is_xtensa():
+                        # pc, ps, lbeg, lend, lcount, sar, acclo, acchi and a[16] of the current window
+                        # (arch/xtensa/include/uapi/asm/sigcontext.h)
+                        regs = {"pc": (0, 4), "a0": (32, 4), "a1": (36, 4)}
                     fp_name = None
                     for name in self.fp_names:
                         if name in regs:
@@ -248713,8 +248872,14 @@ class StackRecoverCommand(GenericCommand, BufferingOutput):
                     })
                     # the return address of the interrupted function, which is only in the link register if it is a leaf
                     if lr:
+                        if is_xtensa():
+                            # the upper 2 bits are the window increment
+                            lr = (lr & 0x3fff_ffff) | (current_arch.pc & 0xc000_0000)
                         lr_pc = self.strip_pac(lr)
                         lr_insn = self.get_call_insn(lr_pc)
+                        if is_xtensa():
+                            # sp of the interrupted function, below which its caller is spilled (fp_link of the others)
+                            fp = interrupted_sp
                         if lr_insn is not None:
                             candidates.append({
                                 "slot": lr_slot,
@@ -248726,6 +248891,10 @@ class StackRecoverCommand(GenericCommand, BufferingOutput):
                                 "target": self.get_call_target(lr_insn),
                                 "fp_link": fp,
                             })
+                    if is_xtensa():
+                        # the caller of the interrupted function, which is spilled before the frame is set up, has saved
+                        # a0-a3 to the base save area below the interrupted sp (window[4] at the end of rt_sigframe)
+                        return interrupted_sp - 16
                     # the frame may have stale values, so skip it
                     return interrupted_sp
             if call_insn is None:
@@ -248735,6 +248904,13 @@ class StackRecoverCommand(GenericCommand, BufferingOutput):
             if slot is None:
                 # a leaf function does not update the frame pointer
                 fp_link = fp_value
+                if fp_value is not None and self.fp_offset == 0:
+                    # the current function has set up its own one, and saved the one of the caller at it (e.g., -O0 of
+                    # Nios II and ARC, also in a leaf function)
+                    fp_link = read_int_from_memory(fp_value, safe=True)
+            elif is_xtensa():
+                # sp of the callee, which is saved next to the return address in the base save area
+                fp_link = slot_values.get(slot + ptrsize)
             else:
                 fp_link = slot_values.get(slot - ptrsize)
             candidates.append({
@@ -248752,9 +248928,47 @@ class StackRecoverCommand(GenericCommand, BufferingOutput):
 
         # (slot, reg, value); the link registers are newer than the stack, and may lead to a signal frame as well
         items = []
-        for reg in self.get_link_registers():
+        link_regs = self.get_link_registers()
+        for reg in link_regs:
             if reg in current_arch.all_registers:
                 items.append((None, reg, get_register(reg)))
+        if is_xtensa():
+            # The frames held in the register windows are not on the stack until they are spilled, but QEMU-user and
+            # ptrace of Linux give the physical registers. a0 of a window has the return address, whose upper 2 bits are
+            # the window increment of callN, i.e., the caller's window is that many windows before, and is still held if
+            # its bit of windowstart is set (e.g., the signal handler, whose a0 is the sigreturn trampoline).
+            # Otherwise, it is spilled to the base save area 16 bytes below sp of its callee
+            windowbase = get_register("$windowbase")
+            windowstart = get_register("$windowstart")
+            nwindows = 0
+            if windowbase is not None and windowstart is not None:
+                for nareg in [64, 32, 16]:
+                    if get_register("$ar{:d}".format(nareg - 1)) is not None:
+                        nwindows = nareg // 4
+                        break
+            # the current function and the one being entered by `entry` are called from the current window
+            for reg, caller_reg in zip(["$pc"] + link_regs, link_regs):
+                self.window_frame_ends[reg] = caller_reg
+            reg = "$a0"
+            a0 = get_register(reg)
+            sp = get_register("$a1")
+            distance = 0
+            for _ in range(nwindows):
+                if not a0 or a0 >> 30 == 0:
+                    break
+                distance += a0 >> 30
+                windowbase = (windowbase - (a0 >> 30)) % nwindows
+                # The hardware spills a window before another one uses its registers, and clears its bit. The one that
+                # wraps around to the current window has been spilled
+                if distance >= nwindows or (windowstart >> windowbase) & 1 == 0:
+                    self.window_frame_ends[reg] = sp - 16
+                    break
+                caller_reg = "$ar{:d}".format(windowbase * 4)
+                self.window_frame_ends[reg] = caller_reg
+                reg = caller_reg
+                a0 = get_register(reg)
+                sp = get_register("$ar{:d}".format(windowbase * 4 + 1))
+                items.append((None, reg, a0))
         items += [(slot, None, value) for slot, value in slots]
 
         signal_sp = None
@@ -248937,6 +249151,7 @@ class StackRecoverCommand(GenericCommand, BufferingOutput):
         self.match_cache = {}
         self.stub_cache = {}
         self.frame_size_cache = {}
+        self.window_frame_ends = {}
         self.out = []
 
         slots = self.get_scan_slots(start)
@@ -252567,6 +252782,9 @@ class ContextManager:
             elif isinstance(original, int):
                 # a number in decimal is read in `set input-radix`
                 original = "{:#x}".format(original)
+            elif original is None:
+                # e.g., an unlimited `backtrace limit` (an auto-boolean one is also None, but it is not used here)
+                original = "unlimited"
             gdb.execute("set {:s} {:s}".format(name, value), to_string=True)
             restore = "set {:s} {!s}".format(name, original)
         except (gdb.error, RuntimeError):
@@ -252592,6 +252810,19 @@ class ContextManager:
         """
         disabled = []
         counts = {}
+
+        # yielded to enable them earlier (e.g., at the entry of the called function)
+        def restore():
+            while disabled:
+                bp = disabled.pop()
+                if not bp.is_valid():
+                    continue
+                if bp in counts:
+                    gdb.execute("enable count {:d} {:d}".format(counts[bp], bp.number), to_string=True)
+                else:
+                    bp.enabled = True
+            return
+
         try:
             for bp in breakpoints:
                 if not bp.enabled:
@@ -252604,15 +252835,9 @@ class ContextManager:
                         counts[bp] = int(m.group(1))
                 bp.enabled = False
                 disabled.append(bp)
-            yield
+            yield restore
         finally:
-            for bp in disabled:
-                if not bp.is_valid():
-                    continue
-                if bp in counts:
-                    gdb.execute("enable count {:d} {:d}".format(counts[bp], bp.number), to_string=True)
-                else:
-                    bp.enabled = True
+            restore()
         return
 
     @staticmethod
@@ -252787,8 +253012,16 @@ class GefUtil:
             if is_x86_64():
                 try:
                     tls = current_arch.get_tls()
-                    if tls is not None and read_int_from_memory(tls + 0x30) == gdb.selected_thread().ptid[1]:
-                        return "musl"
+                    if tls is not None:
+                        # struct pthread of musl has `int tid`, followed by `int errno_val`
+                        tid = u32(read_memory(tls + 0x30, 4))
+                        ptid = gdb.selected_thread().ptid
+                        tids = [ptid[1]]
+                        # the process in another PID namespace (e.g., a container) has its own TID, the last of NSpid
+                        if not is_remote_debug():
+                            tids += Pid.get_nspid(ptid[0], ptid[1])[-1:]
+                        if tid in tids:
+                            return "musl"
                 except (gdb.error, gdb.MemoryError, AttributeError):
                     pass
         return None

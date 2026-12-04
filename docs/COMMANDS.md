@@ -591,7 +591,7 @@ options:
 
 ```text
 GEF redirects `c` when it first stops in qemu-user, Intel Pin or Intel SDE.
-An independent process monitors SIGINT and sends at most one signal (SIGTRAP by default).
+An independent process monitors SIGINT and sends a signal (SIGTRAP by default) until the program stops.
 It takes Ctrl+C on the terminal during `c`, but not during `c &` or SIGINT sent only to GDB.
 Pin and SDE are given time to handle Ctrl+C before the monitor sends the signal.
 For qemu-user in a terminal, GEF enables GDB's disconnect confirmation during continue.
@@ -6345,16 +6345,16 @@ before it is a call. Among them, the most consistent chain is selected by scorin
   - the direct call target is the nearest one before the callee, and no symbol tells their functions (near).
   - the call target is unknown (indirect call, PLT, thunk) (weak).
   - the direct call target differs, i.e., some frames may be missing (penalty).
-  - a saved frame pointer links to the frame (bonus; x86, ARM, RISC-V, LoongArch).
+  - a saved frame pointer links to the frame (bonus; x86, ARM, RISC-V, LoongArch, m68k, Nios II, ARC).
   - the frame is inside the callee frame according to its frame pointer (penalty),
     or is not at the end of the callee frame according to its size (stronger penalty;
-    x86, m68k, MIPS, Alpha, OR1K, MicroBlaze, Nios II, ARC).
+    x86, m68k, MIPS, Alpha, OR1K, MicroBlaze, Nios II, ARC, and Xtensa by the register windows).
   - the same function appears again across an unconfirmed link (penalty; stale sub-chain).
-The frame of a signal handler leads to the context interrupted by the signal (except SPARC64 and Xtensa).
+The frame of a signal handler leads to the context interrupted by the signal (except SPARC64).
 confidence=high:   the call target matches the callee, or a frame pointer links to it.
 confidence=medium: the call target is near or unknown, or the caller is confirmed by the next frame.
 confidence=low:    only the preceding call instruction supports it.
-On SPARC and Xtensa, frames still held in the register windows are not found.
+On SPARC, frames still held in the register windows are not found.
 ```
 
 ## `vdump`
