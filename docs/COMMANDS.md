@@ -3717,6 +3717,7 @@ This command is designed for several purposes.
    This command creates the display results on the Python side, so we can display it without any problems.
 The offset of a bit-field is `byte:bit`, its size is that of the declared type, and `: N` is its width in bits.
 Unlike `p`, the value is not recorded in the value history (e.g., `$`).
+TYPE of a pointer or an array means its element, so ADDRESS is that of the struct, not of a pointer to it.
 ```
 
 ## `types`
@@ -6351,10 +6352,10 @@ before it is a call. Among them, the most consistent chain is selected by scorin
   - the call target is unknown (indirect call, PLT, thunk) (weak).
   - the direct call target differs, i.e., some frames may be missing (penalty).
   - a saved frame pointer links to the frame (bonus; x86, ARM, RISC-V, LoongArch).
-  - the frame is inside the callee frame according to its frame pointer (penalty).
+  - the frame is inside the callee frame according to its frame pointer,
+    or is not at the end of the callee frame according to its size on x86 (penalty).
   - the same function appears again across an unconfirmed link (penalty; stale sub-chain).
-The frame of a signal handler leads to the context interrupted by the signal,
-if `ucontext` supports the signal frame (except SPARC64).
+The frame of a signal handler leads to the context interrupted by the signal (except SPARC and Xtensa).
 confidence=high:   the call target matches the callee, or a frame pointer links to it.
 confidence=medium: the call target is near or unknown, or the caller is confirmed by the next frame.
 confidence=low:    only the preceding call instruction supports it.
