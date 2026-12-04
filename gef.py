@@ -20678,8 +20678,11 @@ class SimpleInternalTemporaryBreakpoint(gdb.Breakpoint):
             return read_int32_from_memory(current_arch.sp + 21 * 8)
         return read_int32_from_memory(current_arch.sp + 21 * 4)
 
-    def __init__(self, loc, group=None, sp=None):
+    def __init__(self, loc, group=None, sp=None, rearm=None):
         self.sp = sp
+        # the breakpoint to enable again when this one is hit, which then does not stop
+        self.rearm = rearm
+        self.group = group
         super().__init__("*{:#x}".format(loc), gdb.BP_BREAKPOINT, internal=True, temporary=True)
         # the context shows the stop, otherwise only `Temporary breakpoint -N, ...` of gdb shows it
         if not ContextCommand.is_hide():
@@ -20693,8 +20696,23 @@ class SimpleInternalTemporaryBreakpoint(gdb.Breakpoint):
         return
 
     def stop(self):
+        if self.rearm is not None:
+            self.enabled = False
+            if self.rearm.is_valid():
+                self.rearm.enabled = True
+            return False
         # the return of a deeper recursive call passes the same address with a lower $sp
         if self.sp is not None and current_arch.sp < self.sp:
+            # gdb steps over this by `stepi`, which needs register 18 that qemu-cris lacks on CRISv10.
+            # So disable this until the next instruction, which enables it again, unless the instruction here branches.
+            if is_cris():
+                if current_arch.is_v32():
+                    return False
+                insn = get_insn()
+                if insn is None or current_arch.is_jump(insn) or current_arch.is_ret(insn) or current_arch.is_call(insn):
+                    return False
+                self.enabled = False
+                SimpleInternalTemporaryBreakpoint(loc=insn.address + len(insn.opcodes), group=self.group, rearm=self)
             return False
         EventHandler.__gef_check_disabled_bp__ = True
         self.enabled = False
@@ -23072,8 +23090,13 @@ class SignalHandlersCommand(GenericCommand, BufferingOutput):
             return errno, None
 
         data = read_memory(address, layout["size"])
-        if data == sentinel:
-            return None, None
+        return None, SignalHandlersCommand.parse_action(data, layout)
+
+    @staticmethod
+    def parse_action(data, layout):
+        # the sentinel that rt_sigaction has not overwritten (see query)
+        if data == b"\xff" * layout["size"]:
+            return None
         ptrsize = current_arch.ptrsize
         unpack = GefUtil.get_unpack(ptrsize)
         unpack_flags = GefUtil.get_unpack(layout["flags_size"])
@@ -23089,7 +23112,7 @@ class SignalHandlersCommand(GenericCommand, BufferingOutput):
             "flags": flags,
             "mask": mask,
         }
-        return None, action
+        return action
 
     @staticmethod
     def format_handler(handler):
@@ -23158,25 +23181,86 @@ class SignalHandlersCommand(GenericCommand, BufferingOutput):
             sp += 0x7ff
         pc = frame.pc()
         code_size = len(ExecSyscall(syscall_number, []).code)
+        length = layout["size"]
+        # Pin and SDE stop answering after about 50 runs of rt_sigaction by ExecSyscall, but not if the program or a loop
+        # in one run calls it. So a loop queries all the signals at once, each followed by the return value (x86 only).
+        stride = layout["size"] + current_arch.ptrsize
+        loop = None
+        if is_pin():
+            sigsetsize = layout["nsig"] // 8
+            if is_x86_64():
+                loop = [
+                    b"\x41\xbc\x01\x00\x00\x00", # mov r12d, 1
+                    b"\xb8" + p32(syscall_number), # mov eax, syscall_number
+                    b"\x44\x89\xe7", # mov edi, r12d
+                    b"\x31\xf6", # xor esi, esi
+                    b"\x49\x6b\xd4" + p8(stride), # imul rdx, r12, stride
+                    b"\x48\x01\xda", # add rdx, rbx
+                    b"\x41\xba" + p32(sigsetsize), # mov r10d, sigsetsize
+                    b"\x0f\x05", # syscall
+                    b"\x48\x89\x42" + p8(layout["size"]), # mov [rdx+size], rax
+                    b"\x41\xff\xc4", # inc r12d
+                    b"\x41\x83\xfc" + p8(layout["nsig"] + 1), # cmp r12d, nsig+1
+                    b"\x7c\xda", # jl (mov eax, syscall_number)
+                ]
+                base_reg = "$rbx"
+            elif is_x86_32():
+                loop = [
+                    b"\xbf\x01\x00\x00\x00", # mov edi, 1
+                    b"\xb8" + p32(syscall_number), # mov eax, syscall_number
+                    b"\x89\xfb", # mov ebx, edi
+                    b"\x31\xc9", # xor ecx, ecx
+                    b"\x6b\xd7" + p8(stride), # imul edx, edi, stride
+                    b"\x01\xea", # add edx, ebp
+                    b"\xbe" + p32(sigsetsize), # mov esi, sigsetsize
+                    b"\xcd\x80", # int 0x80
+                    b"\x89\x42" + p8(layout["size"]), # mov [edx+size], eax
+                    b"\x47", # inc edi
+                    b"\x83\xff" + p8(layout["nsig"] + 1), # cmp edi, nsig+1
+                    b"\x7c\xe2", # jl (mov eax, syscall_number)
+                ]
+                base_reg = "$ebp"
+        if loop is not None:
+            code_size = len(ExecAsm(loop).code)
+            length = stride * (layout["nsig"] + 1)
         # ExecSyscall writes the code at pc
         if read_memory(pc, code_size, safe=True) is None:
             raise gdb.GdbError("The code to run rt_sigaction ({:d} bytes) does not fit in the memory at $pc".format(code_size))
         # below the stack pointer, since ExecSyscall restores the stack argument slots above it on MIPS o32,
         # or just below it if the stack has less than 0x100 bytes there
-        for address in [(sp - 0x100) & ~0xf, (sp - layout["size"]) & ~0xf]:
+        for address in [(sp - max(0x100, length)) & ~0xf, (sp - length) & ~0xf]:
             # apart from the code that ExecSyscall writes at pc and restores (e.g., shellcode on the stack)
-            if address < pc + code_size and pc < address + layout["size"]:
-                address = (pc - layout["size"]) & ~0xf
-            if read_memory(address, layout["size"], safe=True) is not None:
+            if address < pc + code_size and pc < address + length:
+                address = (pc - length) & ~0xf
+            if read_memory(address, length, safe=True) is not None:
                 break
         else:
             raise gdb.GdbError("Could not reserve scratch space on the inferior stack")
 
-        with ContextManager.temporary_memory(address, length=layout["size"]):
+        with ContextManager.temporary_memory(address, length=length):
+            results = {}
+            if loop is not None:
+                # not zeros, which look like SIG_DFL (see query)
+                write_memory(address, b"\xff" * length)
+                with ContextManager.gdb_parameter("suppress-cli-notifications", "on", ignore_error=True):
+                    state = ExecAsm(loop, regs={base_reg: address}, step=len(loop), use_bp=True).exec_code(check_complete=True)
+                if state is None:
+                    raise gdb.GdbError("Failed to execute rt_sigaction (e.g., the page of $pc is not executable)")
+                data = read_memory(address, length)
+                for signal_number in range(1, layout["nsig"] + 1):
+                    entry = data[signal_number * stride:(signal_number + 1) * stride]
+                    value = GefUtil.get_unpack(current_arch.ptrsize)(entry[layout["size"]:])
+                    errno = None
+                    if AddressUtil.is_msb_on(value):
+                        errno = -u2i(value, current_arch.ptrsize * 8)
+                    results[signal_number] = (errno, self.parse_action(entry[:layout["size"]], layout))
             actions = []
             with ContextManager.gdb_parameter("suppress-cli-notifications", "on", ignore_error=True):
                 for signal_number in range(1, layout["nsig"] + 1):
-                    ret = self.query(syscall_number, signal_number, address, layout)
+                    if loop is not None:
+                        ret = results[signal_number]
+                    else:
+                        ret = self.query(syscall_number, signal_number, address, layout)
                     if ret is None:
                         raise gdb.GdbError("Failed to execute rt_sigaction (e.g., the page of $pc is not executable)")
                     errno, action = ret
@@ -125716,7 +125800,10 @@ class ExecAsm:
     def revert_state(self, d):
         # code
         try:
-            write_memory(d["pc"], d["code"])
+            # not written if modify_code has failed (e.g., the code of Pin started apart from gdb under ptrace_scope=1),
+            # where writing it again fails as well and hides the error
+            if read_memory(d["pc"], len(d["code"]), safe=True) != d["code"]:
+                write_memory(d["pc"], d["code"])
         finally:
             # reg
             regs = d["reg"]
@@ -247616,6 +247703,11 @@ class StackRecoverCommand(GenericCommand, BufferingOutput):
             if section:
                 if current_arch.stack_grow_down:
                     size = section.page_end - start
+                    # argc, argv, envp and auxv are above the frame of the entry point. AT_ENTRY looks like the return
+                    # address of the noreturn call at the end of the function before it (e.g., `callr r2` of Nios II)
+                    arrays = Auxv.get_initial_arrays()
+                    if arrays is not None and start < arrays[0] - ptrsize < section.page_end:
+                        size = arrays[0] - ptrsize - start
                 else:
                     size = start - section.page_start
             else:
@@ -247983,6 +248075,9 @@ class StackRecoverCommand(GenericCommand, BufferingOutput):
     def is_fp_established(self, pc):
         """Check whether the function of `pc` has already set up its frame pointer.
         Otherwise, the frame pointer register may still hold the value of an older frame."""
+        if is_arm32() or is_arm32_cortex_m():
+            # the low bit of Thumb, which is not executed yet at pc
+            pc &= ~1
         func = self.get_function(pc)
         if not func or pc - func[1] > 0x10000:
             return False
@@ -248008,6 +248103,73 @@ class StackRecoverCommand(GenericCommand, BufferingOutput):
             if any(op in sp_names for op in insn.operands[1:]):
                 return True
         return False
+
+    def get_caller_fp(self, pc, fp):
+        """Return the frame pointer of the caller, which the function of `pc` has saved when it set up its own one `fp`.
+        A leaf function may save only it, i.e., at another place than the frame record (e.g., `st.d $fp,$sp,8;
+        addi.d $fp,$sp,16` of LoongArch, `push {r11}; add r11, sp, #0` of ARM and `sd s0,8(sp); addi s0,sp,16` of RISC-V
+        by GCC 9), and r7 of Thumb (GCC) is sp after the locals, so the place is found in the prologue."""
+        if is_x86() or is_arm64() or is_m68k() or is_nios2() or is_arc32() or is_arc64():
+            # the frame record is at the frame pointer (e.g., -O0 of m68k, Nios II and ARC, also in a leaf function)
+            return read_int_from_memory(fp, safe=True)
+        if is_arm32() or is_arm32_cortex_m():
+            # the low bit of Thumb
+            pc &= ~1
+        func = self.get_function(pc)
+        if not func:
+            return None
+        try:
+            insns = list(Disasm.gdb_disassemble(func[1], nb_insn=8))
+        except (gdb.error, ValueError, TypeError):
+            return None
+        fp_names = [name.lstrip("$") for name in self.fp_names]
+        # the offsets from sp at the entry
+        sp_offset = 0
+        saved = None
+        for insn in insns:
+            if insn.address >= pc:
+                break
+            # e.g., `push {r11}  @ (str r11, [sp, #-4]!)` of ARM (`;` before binutils 2.36) and `st.d $fp, $sp, 8`
+            text = re.sub(r"[\s$#]", "", re.split(r"[@;]", ",".join(insn.operands))[0])
+            ops = text.split(",")
+            imm = None
+            if re.fullmatch(r"-?\d+", ops[-1]):
+                imm = int(ops[-1])
+            if insn.mnemonic in ["push", "push.w", "stmdb", "stmfd"]:
+                # the registers are in the ascending order from sp
+                regs = re.findall(r"\w+", text.split("{")[-1])
+                sp_offset -= current_arch.ptrsize * len(regs)
+                for i, reg in enumerate(regs):
+                    if reg in fp_names:
+                        saved = sp_offset + current_arch.ptrsize * i
+            elif ops[0] == "sp" and imm is not None:
+                # e.g., `addi sp,sp,-16` of RISC-V and `sub sp, #8` of Thumb
+                if insn.mnemonic.startswith("sub"):
+                    sp_offset -= imm
+                elif insn.mnemonic.startswith("add"):
+                    sp_offset += imm
+            elif ops[0] not in fp_names:
+                continue
+            elif insn.mnemonic in ["sd", "sw"] or insn.mnemonic.startswith("st"):
+                # e.g., `sd s0,8(sp)` of RISC-V, `st.d $fp,$sp,8` of LoongArch and `str fp, [sp, #-4]!` of ARM
+                r = re.fullmatch(r"\w+,(?:(-?\d+)\(sp\)|sp,(-?\d+)|\[sp(?:,(-?\d+))?\](!?))", text)
+                if r:
+                    offset = int(r.group(1) or r.group(2) or r.group(3) or "0")
+                    if r.group(4):
+                        sp_offset += offset
+                        offset = 0
+                    saved = sp_offset + offset
+            elif ops[1:2] == ["sp"]:
+                # e.g., `addi s0,sp,16`, `add r7, sp, #0` and `mov r11, sp`
+                if saved is None:
+                    return None
+                fp_at = sp_offset
+                if imm is not None and insn.mnemonic.startswith("sub"):
+                    fp_at -= imm
+                elif imm is not None:
+                    fp_at += imm
+                return read_int_from_memory(fp + saved - fp_at, safe=True)
+        return None
 
     def get_link_registers(self):
         if is_arm64():
@@ -248363,11 +248525,34 @@ class StackRecoverCommand(GenericCommand, BufferingOutput):
         for k, frame in enumerate(frames):
             if frame["slot"] is not None:
                 records[frame["slot"] - ptrsize + self.fp_offset] = k
+        sp_names = ["rsp", "esp", "sp", "%sp"]
         for i, frame in enumerate(frames):
             k = records.get(frame["fp_link"])
-            if k is not None and k > i:
-                frames[k]["fp_linked"] = True
-                frame["fp_verified"] = frame["slot"] is None or self.is_fp_established(frame["func_pc"])
+            if k is None or k <= i:
+                continue
+            frames[k]["fp_linked"] = True
+            frame["fp_verified"] = frame["slot"] is None or self.is_fp_established(frame["func_pc"])
+            if frame["fp_verified"] or self.get_function(frame["func_pc"]):
+                continue
+            # Without the symbol (e.g., stripped), the epilogue that restores sp from the frame pointer (e.g., `unlk %fp` of
+            # m68k, `leave` of x86 and `mov sp,fp` of Nios II) tells that the function has set it up before the call.
+            # The prologue of the next function after a noreturn call ends the search
+            try:
+                insns = list(Disasm.gdb_disassemble(frame["pc"], nb_insn=32))
+            except (gdb.error, ValueError, TypeError):
+                insns = []
+            for insn in insns:
+                if current_arch.is_ret(insn) or insn.mnemonic.startswith("link"):
+                    break
+                ops = insn.operands[:2]
+                if len(ops) == 2 and ops[0] in self.fp_names and ops[1] in sp_names:
+                    break
+                if insn.mnemonic in ["leave", "unlk"]:
+                    frame["fp_verified"] = True
+                    break
+                if len(ops) == 2 and ops[0] in sp_names and ops[1] in self.fp_names:
+                    frame["fp_verified"] = True
+                    break
         return
 
     def is_fp_skipped(self, callee, caller):
@@ -248481,6 +248666,10 @@ class StackRecoverCommand(GenericCommand, BufferingOutput):
                 call_insn = self.get_call_insn(pc)
             elif is_microblaze() and not self.in_kernel and self.is_code(pc + 8):
                 # r15 has the sigreturn trampoline - 8 for `rtsd r15, 8`, which may be on the page before it
+                call_insn = None
+            elif not self.in_kernel and self.stack_lo <= pc < self.stack_hi:
+                # Linux writes the sigreturn trampoline into the signal frame on the stack (e.g., retcode of m68k, OR1K and
+                # Xtensa) unless SA_RESTORER or the vdso gives one, so only the trampoline is checked
                 call_insn = None
             elif self.in_kernel or not ProcessMap.uses_explored_regions() or ProcessMap.process_lookup_address(pc) is None:
                 return None
@@ -248880,6 +249069,9 @@ class StackRecoverCommand(GenericCommand, BufferingOutput):
                         if is_xtensa():
                             # sp of the interrupted function, below which its caller is spilled (fp_link of the others)
                             fp = interrupted_sp
+                        elif fp is not None and self.is_fp_established(interrupted_pc):
+                            # the frame pointer of the caller saved by the interrupted function, as for the current function
+                            fp = self.get_caller_fp(interrupted_pc, fp)
                         if lr_insn is not None:
                             candidates.append({
                                 "slot": lr_slot,
@@ -248904,15 +249096,29 @@ class StackRecoverCommand(GenericCommand, BufferingOutput):
             if slot is None:
                 # a leaf function does not update the frame pointer
                 fp_link = fp_value
-                if fp_value is not None and self.fp_offset == 0:
-                    # the current function has set up its own one, and saved the one of the caller at it (e.g., -O0 of
-                    # Nios II and ARC, also in a leaf function)
-                    fp_link = read_int_from_memory(fp_value, safe=True)
+                if fp_value is not None:
+                    # the current function has set up its own one, and saved the one of the caller (e.g., -O0)
+                    fp_link = self.get_caller_fp(current_arch.pc, fp_value)
             elif is_xtensa():
                 # sp of the callee, which is saved next to the return address in the base save area
                 fp_link = slot_values.get(slot + ptrsize)
             else:
                 fp_link = slot_values.get(slot - ptrsize)
+            target = self.get_call_target(call_insn)
+            entry = current_arch.pc
+            if is_arm32() or is_arm32_cortex_m():
+                # the low bit of Thumb
+                entry &= ~1
+            if self.fp_register is not None and target == entry:
+                # The call has just entered the current function (e.g., `break *func`, also without the symbol), so the frame
+                # pointer is still the one of the caller. The return address is at sp (pushed by the call) or in the link
+                # register
+                if is_x86() or is_m68k():
+                    entered = slot == current_arch.sp
+                else:
+                    entered = slot is None
+                if entered:
+                    fp_link = get_register(self.fp_register)
             candidates.append({
                 "slot": slot,
                 "reg": reg,
@@ -248921,7 +249127,7 @@ class StackRecoverCommand(GenericCommand, BufferingOutput):
                 "func_pc": call_insn.address,
                 "pac": pac,
                 "call": call_insn,
-                "target": self.get_call_target(call_insn),
+                "target": target,
                 "fp_link": fp_link,
             })
             return None
