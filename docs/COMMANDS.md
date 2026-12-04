@@ -591,9 +591,9 @@ options:
 
 ```text
 GEF redirects `c` when it first stops in qemu-user, Intel Pin or Intel SDE.
-An independent process monitors SIGINT and sends at most one SIGTRAP.
+An independent process monitors SIGINT and sends at most one signal (SIGTRAP by default).
 It takes Ctrl+C on the terminal during `c`, but not during `c &` or SIGINT sent only to GDB.
-Pin and SDE are given time to handle Ctrl+C before the monitor sends SIGTRAP.
+Pin and SDE are given time to handle Ctrl+C before the monitor sends the signal.
 For qemu-user in a terminal, GEF enables GDB's disconnect confirmation during continue.
 GEF uses native continue when it cannot identify the local target or a monitor is already active.
 ```
@@ -4723,7 +4723,7 @@ positional arguments:
 options:
   -h, --help  show this help message and exit
   -e          reverse endian.
-  --phys      treat LOCATION as a physical address (qemu-system only).
+  --phys      treat LOCATION as a physical address (qemu-system and vmware only).
 ```
 
 ### Examples
@@ -4751,7 +4751,7 @@ positional arguments:
 options:
   -h, --help  show this help message and exit
   -e          reverse endian.
-  --phys      treat LOCATION as a physical address (qemu-system only).
+  --phys      treat LOCATION as a physical address (qemu-system and vmware only).
 ```
 
 ### Examples
@@ -4777,7 +4777,7 @@ positional arguments:
 
 options:
   -h, --help    show this help message and exit
-  --phys        treat LOCATION as a physical address (qemu-system only).
+  --phys        treat LOCATION as a physical address (qemu-system and vmware only).
 ```
 
 ### Examples
@@ -4819,7 +4819,7 @@ positional arguments:
 options:
   -h, --help          show this help message and exit
   --mode {arm,thumb}  select the instruction mode at LOCATION (ARM32 only).
-  --phys              treat LOCATION as a physical address (qemu-system only).
+  --phys              treat LOCATION as a physical address (qemu-system and vmware only).
 ```
 
 ### Examples
@@ -4845,7 +4845,7 @@ positional arguments:
 options:
   -h, --help          show this help message and exit
   --mode {arm,thumb}  select the instruction mode at LOCATION (ARM32 only).
-  --phys              treat LOCATION as a physical address (qemu-system only).
+  --phys              treat LOCATION as a physical address (qemu-system and vmware only).
   -b BYTE_LENGTH      the patch length in bytes instead of -i.
   -i INST_COUNT       the number of instructions to patch. (default: 1)
 ```
@@ -4871,7 +4871,7 @@ positional arguments:
 
 options:
   -h, --help            show this help message and exit
-  --phys                treat LOCATION as a physical address (qemu-system only).
+  --phys                treat LOCATION as a physical address (qemu-system and vmware only).
   -c, --charset CHARSET
                         the charset of the pattern. (default: abc..z)
   -d, --dry-run         only generate patterns (do not patch memory).
@@ -4901,7 +4901,7 @@ positional arguments:
 options:
   -h, --help  show this help message and exit
   -e          reverse endian.
-  --phys      treat LOCATION as a physical address (qemu-system only).
+  --phys      treat LOCATION as a physical address (qemu-system and vmware only).
 ```
 
 ### Examples
@@ -4928,7 +4928,7 @@ positional arguments:
 
 options:
   -h, --help    show this help message and exit
-  --phys        treat START_ADDR and END_ADDR as physical addresses (qemu-system only).
+  --phys        treat START_ADDR and END_ADDR as physical addresses (qemu-system and vmware only).
 ```
 
 ### Examples
@@ -4983,7 +4983,7 @@ positional arguments:
 options:
   -h, --help            show this help message and exit
   --mode {arm,thumb}    select the instruction mode at LOCATION (ARM32 only).
-  --phys                treat LOCATION as a physical address (qemu-system only).
+  --phys                treat LOCATION as a physical address (qemu-system and vmware only).
   --return-mode {leaf,windowed,call0}
                         select the return form: retl/nop (leaf) or ret/restore (windowed) of SPARC, retw.n (windowed) or ret.n (call0) of Xtensa.
   --interworking        use BX LR when ARM interworking support cannot be detected.
@@ -5037,7 +5037,7 @@ positional arguments:
 
 options:
   -h, --help            show this help message and exit
-  --phys                treat LOCATION as a physical address (qemu-system only).
+  --phys                treat LOCATION as a physical address (qemu-system and vmware only).
 ```
 
 ### Examples
@@ -5062,7 +5062,7 @@ positional arguments:
 options:
   -h, --help          show this help message and exit
   --mode {arm,thumb}  select the instruction mode at LOCATION (ARM32 only).
-  --phys              treat LOCATION as a physical address (qemu-system only).
+  --phys              treat LOCATION as a physical address (qemu-system and vmware only).
 ```
 
 ### Examples
@@ -5086,7 +5086,7 @@ positional arguments:
 options:
   -h, --help          show this help message and exit
   --mode {arm,thumb}  select the instruction mode at LOCATION (ARM32 only).
-  --phys              treat LOCATION as a physical address (qemu-system only).
+  --phys              treat LOCATION as a physical address (qemu-system and vmware only).
 ```
 
 ### Examples
@@ -5144,7 +5144,7 @@ positional arguments:
 options:
   -h, --help  show this help message and exit
   -e          reverse endian.
-  --phys      treat LOCATION as a physical address (qemu-system only).
+  --phys      treat LOCATION as a physical address (qemu-system and vmware only).
 ```
 
 ### Examples
@@ -6346,10 +6346,11 @@ before it is a call. Among them, the most consistent chain is selected by scorin
   - the call target is unknown (indirect call, PLT, thunk) (weak).
   - the direct call target differs, i.e., some frames may be missing (penalty).
   - a saved frame pointer links to the frame (bonus; x86, ARM, RISC-V, LoongArch).
-  - the frame is inside the callee frame according to its frame pointer,
-    or is not at the end of the callee frame according to its size on x86 (penalty).
+  - the frame is inside the callee frame according to its frame pointer (penalty),
+    or is not at the end of the callee frame according to its size (stronger penalty;
+    x86, m68k, MIPS, Alpha, OR1K, MicroBlaze, Nios II, ARC).
   - the same function appears again across an unconfirmed link (penalty; stale sub-chain).
-The frame of a signal handler leads to the context interrupted by the signal (except SPARC and Xtensa).
+The frame of a signal handler leads to the context interrupted by the signal (except SPARC64 and Xtensa).
 confidence=high:   the call target matches the callee, or a frame pointer links to it.
 confidence=medium: the call target is near or unknown, or the caller is confirmed by the next frame.
 confidence=low:    only the preceding call instruction supports it.
@@ -9303,7 +9304,7 @@ Simplified SuperMalloc structure:
 * The last list of dsbi holds empty folios released by madvise().
 * Objects larger than 0xff000 bytes use whole chunks. Free ones are linked to free_chunks[log2(chunks)].
 * malloc() of large and huge objects returns the object (or the chunk) + a random multiple of 0x40 within a page.
-* The official build uses LTO, so static variables are found from `lea` and GOT loads, not from DWARF.
+* The official build uses LTO, so static variables are found from the DWARF definitions, or `lea` and GOT loads.
 * Without symbols, they are found by scanning, and empty ones cannot be found. `--cache` overrides the scan.
 * Supported version is the latest commit (2017/10/25) on x86_64 only, as upstream.
 ```
