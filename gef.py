@@ -590,6 +590,7 @@ class MemoryCache:
     __blocks__ = {}
     __unreadable__ = set()
     default_namespace = "virtual"
+    vmware_probing = False # see get_vmware_large_page
 
     @staticmethod
     @Cache.cache_until_next
@@ -606,8 +607,8 @@ class MemoryCache:
         # Under qemu-system, each cpu has its own page table ($cr3 differs per thread).
         # Today GDB does not switch the general thread for a memory read, so a virtual
         # address is always translated by cpu0, but do not rely on it and separate the
-        # cache by the selected thread.
-        return MemoryCache.BLOCK_SIZE, is_qemu_system()
+        # cache by the selected thread. The VMware stub translates by the vCPU of the selected thread.
+        return MemoryCache.BLOCK_SIZE, is_qemu_system() or is_vmware()
 
     @staticmethod
     def reset(namespace=None):
@@ -665,6 +666,21 @@ class MemoryCache:
             raise gdb.MemoryError("Memory read outside address space: {:#x}+{:#x}".format(addr, length))
         if QemuMonitor.check_gic_address(addr, length, physical=physical):
             raise gdb.MemoryError("Refused to read a device that QEMU cannot read: {:#x}+{:#x}".format(addr, length))
+        # The VMware stub translates a 2MB or 1GB page wrongly, so read it physically (see get_vmware_large_page)
+        if is_vmware() and not physical and not MemoryCache.vmware_probing:
+            out = bytearray()
+            while len(out) < length:
+                current = addr + len(out)
+                size = min(0x20_0000 - (current & 0x1f_ffff), length - len(out))
+                page = MemoryCache.get_vmware_large_page(current & ~0x1f_ffff)
+                if page is None:
+                    out += gdb.selected_inferior().read_memory(current, size).tobytes()
+                    continue
+                data = read_physmem(page.pstart + current - page.vstart, size)
+                if data is None:
+                    raise gdb.MemoryError("Cannot access physical memory at address {:#x}".format(page.pstart))
+                out += data
+            return bytes(out)
         if addr + length > AddressUtil.get_vmem_end():
             # gdb truncates the address to the target width unless remoteaddresssize is set,
             # and gdb.parse_and_eval() below also does. A physical address is the same on all cpus.
@@ -922,6 +938,23 @@ class MemoryCache:
                 raise gdb.MemoryError("Cannot access physical memory at address {:#x}".format(paddr))
             out += data
         return bytes(out)
+
+    @staticmethod
+    @Cache.cache_until_next(per_cpu=True)
+    def get_vmware_large_page(region):
+        """Return the mapping of the 2MB or 1GB page that contains the 2MB aligned `region`, or None if it is mapped by
+        4KB pages or not mapped. The VMware stub translates such a page wrongly: a read returns zeros, and a write goes to
+        another page (e.g., the kernel text and rodata of Linux 6.12 on Workstation), so pagewalk translates it."""
+        # pagewalk may read the virtual memory, which needs no large page
+        MemoryCache.vmware_probing = True
+        try:
+            maps = AddrMap.probe_maps("pagewalk --quiet --no-pager --no-merge --disable-color --trace {:#x}".format(region))
+        finally:
+            MemoryCache.vmware_probing = False
+        for entry in maps:
+            if entry.contains_virtual(region) and entry.pstart is not None and (entry.page_size or 0) > 0x1000:
+                return entry
+        return None
 
 
 class Config:
@@ -14522,6 +14555,22 @@ def write_memory(addr, data):
         end = 1 << 64
     if not 0 <= addr < end or not length <= end - addr:
         raise gdb.MemoryError("Memory write outside address space: {:#x}+{:#x}".format(addr, length))
+    # The VMware stub writes a 2MB or 1GB page to another page, so write it physically (see MemoryCache.get_vmware_large_page)
+    if is_vmware() and MemoryCache.default_namespace == "virtual" and not MemoryCache.vmware_probing:
+        written = 0
+        while written < length:
+            current = addr + written
+            size = min(0x20_0000 - (current & 0x1f_ffff), length - written)
+            page = MemoryCache.get_vmware_large_page(current & ~0x1f_ffff)
+            try:
+                if page is None:
+                    gdb.selected_inferior().write_memory(current, data[written:written + size], size)
+                elif write_physmem(page.pstart + current - page.vstart, data[written:written + size]) is None:
+                    raise gdb.MemoryError("Cannot access physical memory at address {:#x}".format(page.pstart))
+            finally:
+                MemoryCache.reset() # it may be written partially even on failure
+            written += size
+        return length
     if addr + length > AddressUtil.get_vmem_end():
         # it must not fall back to the truncated address below
         try:
@@ -15451,9 +15500,20 @@ class QemuMonitor:
             except gdb.error:
                 return False
         elif is_vmware():
-            # The stub has no command to tell the mode, and VA 0 is readable also in the virtual mode if it is mapped
-            # (e.g., by mmap with vm.mmap_min_addr=0). So it is the mode that gef selected last by `monitor phys` or
-            # `monitor virt`, which is virtual at first like the stub (`monitor phys` typed by the user is not known).
+            # The stub has no command to tell the mode. $pc is readable in the virtual mode, but not in the physical one
+            # unless it is below the end of the RAM (e.g., a kernel or user address is above it), which also tells
+            # `monitor phys` typed by the user. VA 0 is readable also in the virtual mode if it is mapped (e.g., by mmap with
+            # vm.mmap_min_addr=0). Otherwise, it is the mode that gef selected last, which is virtual at first like the stub.
+            pc = current_arch.pc
+            try:
+                gdb.selected_inferior().read_memory(pc, 1)
+            except gdb.MemoryError:
+                MemoryCache.set_default_namespace("physical")
+                return "phys"
+            # a kernel address is above any RAM (e.g., after `monitor virt` typed by the user)
+            if AddressUtil.is_msb_on(pc):
+                MemoryCache.set_default_namespace("virtual")
+                return "virt"
             if MemoryCache.default_namespace == "physical":
                 return "phys"
             return "virt"
@@ -16750,9 +16810,15 @@ def is_vmware():
     # https://xuanxuanblingbling.github.io/ctf/tools/2021/10/22/vmware/
     try:
         res = gdb.execute("monitor help r", to_string=True)
-        return "Dump hidden register" in res
     except gdb.error:
         return False
+    if "Dump hidden register" not in res:
+        return False
+    # The stub translates a 2MB or 1GB page wrongly (see MemoryCache.get_vmware_large_page), and gdb itself reads it through
+    # the stub (e.g., `x/i` and the disassembler of gdb), so the code is disassembled by capstone, which reads through gef.
+    if Config.get("context_code.use_capstone") is False:
+        Config.set("context_code.use_capstone", True)
+    return True
 
 
 @Cache.cache_this_session(cache_None=False, per_inferior=True)
