@@ -43351,9 +43351,9 @@ class ChecksecCommand(GenericCommand):
         return
 
     @Decorator.parse_args
-    @Decorator.exclude_specific_gdb_mode(mode=("wine", "kgdb"))
+    @Decorator.exclude_specific_gdb_mode(mode=("wine",))
     def do_invoke(self, args):
-        if is_qemu_system() or is_vmware():
+        if is_qemu_system() or is_vmware() or is_kgdb():
             info("Redirect to kchecksec")
             gdb.execute("kchecksec")
             return
@@ -43830,6 +43830,42 @@ class KernelChecksecCommand(GenericCommand):
                     runtime_str = "_text {:s} link address {:#x}".format(relation, link)
                     if self.kconfig is None:
                         runtime_str += " (assuming CONFIG_PHYSICAL_START=0x1000000)"
+            elif is_arm64():
+                # Without the seed, the kernel stays at KIMAGE_VADDR (+ TEXT_OFFSET ~5.7, which is less than 2MB).
+                # The seed moves it by 2MB (MIN_KIMG_ALIGN) or more, and 6.6~ also regards a smaller offset as disabled.
+                # kallsyms may not have _text (e.g., 5.15), but _stext is only the head (64KB) after it.
+                text = Ksym.get_addr("_text") or Kernel.layout().text_base
+                kimage_vaddr = KernelAddressHeuristicFinder.consts().KIMAGE_VADDR
+                # a negative offset means that KIMAGE_VADDR is wrong
+                if text is not None and kimage_vaddr is not None and text >= kimage_vaddr:
+                    offset = text - kimage_vaddr
+                    randomized, definite = offset >= 0x20_0000, True
+                    runtime_str = "_text - KIMAGE_VADDR: {:#x}".format(offset)
+            elif is_riscv64():
+                # The seed moves the kernel from KERNEL_LINK_ADDR by PMD_SIZE (2MB), and both _text and _stext are
+                # after the head of a few pages.
+                text = Ksym.get_addr("_text") or Kernel.layout().text_base
+                link = 0xffff_ffff_8000_0000 # KERNEL_LINK_ADDR
+                if text is not None and text >= link:
+                    offset = text - link
+                    randomized = offset >= 0x20_0000
+                    # the random offset may be 0 by chance
+                    definite = randomized
+                    runtime_str = "_text - KERNEL_LINK_ADDR: {:#x}".format(offset)
+            elif is_loongarch64():
+                # kaslr_offset() is `_text - VMLINUX_LOAD_ADDRESS`. Both the random offset and the EFI stub, which may load
+                # the kernel at a random address, make it nonzero.
+                text = Ksym.get_addr("_text")
+                link = 0x9000_0000_0020_0000 # VMLINUX_LOAD_ADDRESS
+                if text is not None:
+                    randomized = text != link
+                    # the base different from the link address is conclusive, but the same one may be by chance
+                    definite = randomized
+                    if randomized:
+                        relation = "!="
+                    else:
+                        relation = "=="
+                    runtime_str = "_text {:s} link address {:#x}".format(relation, link)
             if runtime_str is None and kcmdline:
                 runtime_str = "nokaslr is not in cmdline"
 
@@ -43849,7 +43885,8 @@ class KernelChecksecCommand(GenericCommand):
             else:
                 state = Color.colorify("Enabled (maybe)", "bold green")
         elif build:
-            state = Color.colorify("Enabled", "bold green")
+            # the runtime state is unknown (e.g., the seed may be missing)
+            state = Color.colorify("Enabled (maybe)", "bold green")
         else:
             state = Color.grayify("Unknown")
         gef_print("{:<40s}: {:s} ({:s})".format(cfg, state, additional))
@@ -44154,6 +44191,12 @@ class KernelChecksecCommand(GenericCommand):
         if self.print_kconfig_state(cfg):
             return
 
+        # SLAB has neither a member nor a function for it (only the inline check of double free)
+        if Kernel.get_slab_type() == "SLAB":
+            additional = "kconfig: Not found, SLAB has no other trace of it"
+            gef_print("{:<40s}: {:s} ({:s})".format(cfg, Color.grayify("Unknown"), additional))
+            return
+
         # Dumping the freelists reads too much memory over KGDB, so use the debug information.
         if is_kgdb():
             offset = GefUtil.offsetof("kmem_cache", "random")
@@ -44214,6 +44257,16 @@ class KernelChecksecCommand(GenericCommand):
             else:
                 additional = "offsetof(kmem_cache, random_seq): {:#x}".format(offset)
                 gef_print("{:<40s}: {:s} ({:s})".format(cfg, Color.colorify("Enabled", "bold green"), additional))
+            return
+
+        # SLAB has no resolver of random_seq, but cache_random_seq_create() of mm/slab_common.c (4.8~) is built only with it
+        if Kernel.get_slab_type() == "SLAB":
+            if Ksym.get_addr("cache_random_seq_create") is not None:
+                additional = "cache_random_seq_create: Found"
+                gef_print("{:<40s}: {:s} ({:s})".format(cfg, Color.colorify("Enabled", "bold green"), additional))
+            else:
+                additional = "cache_random_seq_create: Not found"
+                gef_print("{:<40s}: {:s} ({:s})".format(cfg, Color.colorify("Disabled", "bold red"), additional))
             return
 
         try:
@@ -45423,11 +45476,12 @@ class KernelChecksecCommand(GenericCommand):
         return
 
     def check_CONFIG_SHADOW_CALL_STACK(self):
-        if not is_arm64():
+        # RISC-V supports it since 6.7
+        if not (is_arm64() or is_riscv()):
             return
 
-        cfg = "CONFIG_SHADOW_CALL_STACK (Clang ARM64)"
-        if self.print_kconfig_state(cfg, names=["CONFIG_SHADOW_CALL_STACK"]):
+        cfg = "CONFIG_SHADOW_CALL_STACK"
+        if self.print_kconfig_state(cfg):
             return
 
         scs_alloc = Ksym.get_addr("scs_alloc")
@@ -45686,6 +45740,12 @@ class KernelChecksecCommand(GenericCommand):
                 self.check_CONFIG_SLAB_FREELIST_HARDENED,
                 self.check_CONFIG_SLAB_FREELIST_RANDOM,
                 self.check_CONFIG_SLAB_VIRTUAL,
+            )
+        elif allocator == "SLAB":
+            # CONFIG_SLAB (~6.7) also implements them (FREELIST_HARDENED since 5.9)
+            self.run_checks(
+                self.check_CONFIG_SLAB_FREELIST_HARDENED,
+                self.check_CONFIG_SLAB_FREELIST_RANDOM,
             )
         gef_print(titlify("Kernel module"))
         self.run_checks(self.check_loadable_modules)
@@ -55670,14 +55730,14 @@ class VMMapCommand(GenericCommand, BufferingOutput):
 
     @Decorator.parse_args
     @Decorator.only_if_gdb_running
-    @Decorator.exclude_specific_gdb_mode(mode=("kgdb",))
     def do_invoke(self, args):
-        if is_qemu_system() or is_vmware():
+        if is_qemu_system() or is_vmware() or is_kgdb():
             if is_arm32_cortex_m():
                 info("Redirect to `xfiles` (args are ignored)")
                 gdb.execute("xfiles")
                 return
-            if is_in_kernel():
+            # `kvmmap` does not support KGDB
+            if is_in_kernel() and not is_kgdb():
                 # `kvmmap` supports the same architectures as the other kernel commands (not x86_16)
                 if (
                     is_x86_32() or is_x86_64() or is_arm() or is_riscv() or is_mips() or is_ppc() or is_s390x()
@@ -56001,7 +56061,6 @@ class XInfoCommand(GenericCommand):
 
     @Decorator.parse_args
     @Decorator.only_if_gdb_running
-    @Decorator.exclude_specific_gdb_mode(mode=("kgdb",))
     @Decorator.require_arch_set
     def do_invoke(self, args):
         if args.location == []:
@@ -56010,17 +56069,24 @@ class XInfoCommand(GenericCommand):
             locations = args.location
 
         # kernel xinfo
-        if is_qemu_system() or is_vmware():
-            # `kvmmap` and `slab-contains` also work only on the architectures supported by `pagewalk`
-            if (
-                is_x86() or is_arm32() or is_arm64() or is_riscv() or is_mips() or is_ppc() or is_s390x()
-                or is_loongarch64() or is_sparc32()
-            ):
+        if is_qemu_system() or is_vmware() or is_kgdb():
+            # `kvmmap` and `slab-contains` also work only on the architectures supported by `pagewalk`,
+            # which supports only x86 and ARM64 over KGDB
+            if is_kgdb():
+                use_pagewalk = is_x86() or is_arm64()
+            else:
+                use_pagewalk = (
+                    is_x86() or is_arm32() or is_arm64() or is_riscv() or is_mips() or is_ppc() or is_s390x()
+                    or is_loongarch64() or is_sparc32()
+                )
+            if use_pagewalk:
                 for location in locations:
                     gef_print(titlify("xinfo (from pagewalk): {:#x}".format(location)))
                     self.xinfo_kernel_pagewalk(location)
-                    gef_print(titlify("xinfo (from kvmmap): {:#x}".format(location)))
-                    self.xinfo_kernel_kvmmap(location)
+                    # `kvmmap` does not support KGDB
+                    if not is_kgdb():
+                        gef_print(titlify("xinfo (from kvmmap): {:#x}".format(location)))
+                        self.xinfo_kernel_kvmmap(location)
                     gef_print(titlify("xinfo (from slab-contains): {:#x}".format(location)))
                     self.xinfo_kernel_slab(location)
             else:
@@ -74513,6 +74579,14 @@ class KernelMagicCommand(GenericCommand):
             sym = [sym]
         return any(filt in name for filt in self.args.filter for name in sym)
 
+    def print_line(self, line):
+        # The title of a section is printed with its first line, so that the filter does not show empty sections.
+        if self.title is not None:
+            gef_print(self.title)
+            self.title = None
+        gef_print(line)
+        return
+
     def resolve_and_print_kernel(self, sym, base, maps, external_func=None, to_string=False, value_only=False):
 
         def get_permission(addr, maps):
@@ -74530,16 +74604,16 @@ class KernelMagicCommand(GenericCommand):
             try:
                 addr = external_func()
             except Exception:
-                gef_print("{:42s} {:>{:d}s}".format(sym, "Not found", width))
+                self.print_line("{:42s} {:>{:d}s}".format(sym, "Not found", width))
                 return
             if addr is None:
-                gef_print("{:42s} {:>{:d}s}".format(sym, "Not found", width))
+                self.print_line("{:42s} {:>{:d}s}".format(sym, "Not found", width))
                 return
         else:
             if isinstance(sym, str):
                 addr = Ksym.get_addr(sym)
                 if addr is None:
-                    gef_print("{:42s} {:>{:d}s}".format(sym, "Not found", width))
+                    self.print_line("{:42s} {:>{:d}s}".format(sym, "Not found", width))
                     return
             elif isinstance(sym, list):
                 for s in sym:
@@ -74549,15 +74623,19 @@ class KernelMagicCommand(GenericCommand):
                         break
                 else:
                     sym = sym[0]
-                    gef_print("{:42s} {:>{:d}s}".format(sym, "Not found", width))
+                    self.print_line("{:42s} {:>{:d}s}".format(sym, "Not found", width))
                     return
 
         if value_only:
+            # It is used for the *_END values, some of which are inclusive as the macros of Linux (e.g., VMALLOC_END of
+            # RISC-V ~5.16, VMEMMAP_END of LoongArch). An inclusive end is odd, so show it as exclusive as the others.
+            if addr & 1:
+                addr += 1
             self.print_kernel_value(sym, addr)
             return
 
         if not is_valid_addr(addr):
-            gef_print("{:42s} {:#0{:d}x} [---]               -> Inaccessible".format(
+            self.print_line("{:42s} {:#0{:d}x} [---]               -> Inaccessible".format(
                 sym, addr, width,
             ))
             return
@@ -74565,7 +74643,7 @@ class KernelMagicCommand(GenericCommand):
         perm = get_permission(addr, maps)
         if base is None:
             val = read_int_from_memory(addr)
-            gef_print("{:42s} {:#0{:d}x} [{:3s}]               -> {:#0{:d}x}".format(
+            self.print_line("{:42s} {:#0{:d}x} [{:3s}]               -> {:#0{:d}x}".format(
                 sym, addr, width, perm, val, width,
             ))
         elif to_string:
@@ -74576,12 +74654,12 @@ class KernelMagicCommand(GenericCommand):
                 val = "???"
             elif val == "":
                 val = '""'
-            gef_print("{:42s} {:#0{:d}x} [{:3s}] ({:+#011x}) -> {:s}".format(
+            self.print_line("{:42s} {:#0{:d}x} [{:3s}] ({:+#011x}) -> {:s}".format(
                 sym, addr, width, perm, addr - base, val,
             ))
         else:
             val = read_int_from_memory(addr)
-            gef_print("{:42s} {:#0{:d}x} [{:3s}] ({:+#011x}) -> {:#0{:d}x}".format(
+            self.print_line("{:42s} {:#0{:d}x} [{:3s}] ({:+#011x}) -> {:#0{:d}x}".format(
                 sym, addr, width, perm, addr - base, val, width,
             ))
         return
@@ -74592,9 +74670,9 @@ class KernelMagicCommand(GenericCommand):
 
         width = current_arch.ptrsize * 2 + 2
         if value is None:
-            gef_print("{:42s} {:>{:d}s}".format(sym, "Not found", width))
+            self.print_line("{:42s} {:>{:d}s}".format(sym, "Not found", width))
         else:
-            gef_print("{:42s} {:#0{:d}x}".format(sym, value, width))
+            self.print_line("{:42s} {:#0{:d}x}".format(sym, value, width))
         return
 
     def magic_kernel(self):
@@ -74620,7 +74698,8 @@ class KernelMagicCommand(GenericCommand):
         legend = ["Symbol", "Addr", width, "Perm", "Offset", "Value", width]
         gef_print(GefUtil.make_legend(fmt.format(*legend)))
 
-        gef_print(titlify("Credential"))
+        # the title of each section is printed by print_line()
+        self.title = titlify("Credential")
         self.resolve_and_print_kernel("commit_creds", text_base, maps)
         self.resolve_and_print_kernel("prepare_kernel_cred", text_base, maps)
         self.resolve_and_print_kernel(
@@ -74630,7 +74709,7 @@ class KernelMagicCommand(GenericCommand):
         self.resolve_and_print_kernel(
             "init_task", text_base, maps, KernelAddressHeuristicFinder.get_init_task,
         )
-        gef_print(titlify("Usermode helper"))
+        self.title = titlify("Usermode helper")
         self.resolve_and_print_kernel("call_usermodehelper", text_base, maps)
         self.resolve_and_print_kernel("run_cmd", text_base, maps)
         self.resolve_and_print_kernel(
@@ -74643,19 +74722,25 @@ class KernelMagicCommand(GenericCommand):
         self.resolve_and_print_kernel(
             "core_pattern", text_base, maps, KernelAddressHeuristicFinder.get_core_pattern, to_string=True,
         )
-        gef_print(titlify("ROP finalizer"))
+        self.title = titlify("ROP finalizer")
         if is_x86_64():
             self.resolve_and_print_kernel(
                 "swapgs_restore_regs_and_return_to_usermode", text_base, maps,
             )
         self.resolve_and_print_kernel("msleep", text_base, maps)
-        gef_print(titlify("Memory protection modifier"))
+        self.title = titlify("Memory protection modifier")
         if is_x86():
             self.resolve_and_print_kernel("native_write_cr0", text_base, maps)
             self.resolve_and_print_kernel("native_write_cr4", text_base, maps)
-        self.resolve_and_print_kernel("set_memory_rw", text_base, maps)
-        self.resolve_and_print_kernel("set_memory_x", text_base, maps)
-        gef_print(titlify("Memory patcher"))
+        # PPC and s390x 4.11~ define set_memory_rw and set_memory_x as static inline wrappers of these with another argument
+        if is_ppc():
+            self.resolve_and_print_kernel("change_memory_attr", text_base, maps)
+        elif is_s390x() and Ksym.get_addr("__set_memory") is not None:
+            self.resolve_and_print_kernel("__set_memory", text_base, maps)
+        else:
+            self.resolve_and_print_kernel("set_memory_rw", text_base, maps)
+            self.resolve_and_print_kernel("set_memory_x", text_base, maps)
+        self.title = titlify("Memory patcher")
         if is_x86():
             self.resolve_and_print_kernel("text_poke", text_base, maps)
         self.resolve_and_print_kernel("memcpy", text_base, maps)
@@ -74668,7 +74753,25 @@ class KernelMagicCommand(GenericCommand):
         elif is_arm64():
             self.resolve_and_print_kernel("__arch_copy_to_user", text_base, maps)
             self.resolve_and_print_kernel("__arch_copy_from_user", text_base, maps)
-        gef_print(titlify("Memory remapper"))
+        elif is_riscv():
+            self.resolve_and_print_kernel(["_copy_to_user", "__asm_copy_to_user"], text_base, maps)
+            self.resolve_and_print_kernel(["_copy_from_user", "__asm_copy_from_user"], text_base, maps)
+        elif is_mips():
+            # __copy_user of old kernels copies in both directions
+            self.resolve_and_print_kernel(["_copy_to_user", "__raw_copy_to_user", "__copy_user"], text_base, maps)
+            self.resolve_and_print_kernel(["_copy_from_user", "__raw_copy_from_user", "__copy_user"], text_base, maps)
+        elif is_ppc():
+            # __copy_tofrom_user copies in both directions
+            self.resolve_and_print_kernel(["_copy_to_user", "__copy_tofrom_user"], text_base, maps)
+            self.resolve_and_print_kernel(["_copy_from_user", "__copy_tofrom_user"], text_base, maps)
+        elif is_s390x():
+            self.resolve_and_print_kernel(["_copy_to_user", "raw_copy_to_user", "__copy_to_user"], text_base, maps)
+            self.resolve_and_print_kernel(["_copy_from_user", "raw_copy_from_user", "__copy_from_user"], text_base, maps)
+        elif is_loongarch64() or is_sparc32():
+            # __copy_user copies in both directions
+            self.resolve_and_print_kernel(["_copy_to_user", "__copy_user"], text_base, maps)
+            self.resolve_and_print_kernel(["_copy_from_user", "__copy_user"], text_base, maps)
+        self.title = titlify("Memory remapper")
         # ioremap may be a macro of ioremap_nocache (x86 ~5.5), ioremap_prot (e.g., MIPS, s390x), __ioremap_prot
         # (arm64 6.19~) or __arm_ioremap (ARM32 ~4.1). ioremap_cache of arm64 maps RAM as normal memory, so it is tried last
         self.resolve_and_print_kernel([
@@ -74676,23 +74779,23 @@ class KernelMagicCommand(GenericCommand):
         ], text_base, maps)
         self.resolve_and_print_kernel(["iounmap", "__iounmap"], text_base, maps)
         if is_x86():
-            gef_print(titlify("Automatically called function pointer"))
+            self.title = titlify("Automatically called function pointer")
             self.resolve_and_print_kernel("kvm_clock", text_base, maps)
             self.resolve_and_print_kernel(
                 "clocksource_tsc", text_base, maps, KernelAddressHeuristicFinder.get_clocksource_tsc,
             )
-        gef_print(titlify("Function pointer table"))
+        self.title = titlify("Function pointer table")
         self.resolve_and_print_kernel(
-                "capability_hooks", text_base, maps, KernelAddressHeuristicFinder.get_capability_hooks,
-            )
+            "capability_hooks", text_base, maps, KernelAddressHeuristicFinder.get_capability_hooks,
+        )
         self.resolve_and_print_kernel(
             "n_tty_ops", text_base, maps, KernelAddressHeuristicFinder.get_n_tty_ops,
         )
-        gef_print(titlify("Function pointer table array"))
+        self.title = titlify("Function pointer table array")
         self.resolve_and_print_kernel(
             "tty_ldiscs", text_base, maps, KernelAddressHeuristicFinder.get_tty_ldiscs,
         )
-        gef_print(titlify("Allocator"))
+        self.title = titlify("Allocator")
         self.resolve_and_print_kernel(["__kmalloc", "__kmalloc_noprof"], text_base, maps)
         self.resolve_and_print_kernel(["kzalloc", "kzalloc.constprop.0"], text_base, maps)
         self.resolve_and_print_kernel("kfree", text_base, maps)
@@ -74700,11 +74803,11 @@ class KernelMagicCommand(GenericCommand):
         self.resolve_and_print_kernel(
             "slab_caches", text_base, maps, KernelAddressHeuristicFinder.get_slab_caches,
         )
-        gef_print(titlify("Dynamic resolver"))
+        self.title = titlify("Dynamic resolver")
         self.resolve_and_print_kernel("kallsyms_lookup_name", text_base, maps)
         if is_x86_64():
             if kversion and "3.16" <= kversion:
-                gef_print(titlify("vDSO"))
+                self.title = titlify("vDSO")
                 self.resolve_and_print_kernel(
                     "vdso_image_64", text_base, maps, KernelAddressHeuristicFinder.get_vdso_image_64,
                 )
@@ -74716,13 +74819,13 @@ class KernelMagicCommand(GenericCommand):
                 )
         elif is_x86_32():
             if kversion and "3.16" <= kversion:
-                gef_print(titlify("vDSO"))
+                self.title = titlify("vDSO")
                 self.resolve_and_print_kernel(
                     "vdso_image_32", text_base, maps, KernelAddressHeuristicFinder.get_vdso_image_32,
                 )
         elif is_arm64():
             if kversion and "5.8" <= kversion:
-                gef_print(titlify("vDSO"))
+                self.title = titlify("vDSO")
                 self.resolve_and_print_kernel(
                     "vdso_info", text_base, maps, KernelAddressHeuristicFinder.get_vdso_info,
                 )
@@ -74733,7 +74836,7 @@ class KernelMagicCommand(GenericCommand):
                     "vdso32_start", text_base, maps, KernelAddressHeuristicFinder.get_vdso32_start,
                 )
             elif kversion and "5.3" <= kversion:
-                gef_print(titlify("vDSO"))
+                self.title = titlify("vDSO")
                 self.resolve_and_print_kernel(
                     "vdso_lookup", text_base, maps, KernelAddressHeuristicFinder.get_vdso_lookup,
                 )
@@ -74744,18 +74847,22 @@ class KernelMagicCommand(GenericCommand):
                     "vdso32_start", text_base, maps, KernelAddressHeuristicFinder.get_vdso32_start,
                 )
             elif kversion and "3.7" <= kversion:
-                gef_print(titlify("vDSO"))
+                self.title = titlify("vDSO")
                 self.resolve_and_print_kernel(
                     "vdso_start", text_base, maps, KernelAddressHeuristicFinder.get_vdso_start,
                 )
         elif is_arm32():
             if kversion and "4.1" <= kversion:
-                gef_print(titlify("vDSO"))
+                self.title = titlify("vDSO")
                 self.resolve_and_print_kernel(
                     "vdso_start", text_base, maps, KernelAddressHeuristicFinder.get_vdso_start,
                 )
-        gef_print(titlify("Others"))
-        self.resolve_and_print_kernel(["do_fchmodat", "sys_fchmodat"], text_base, maps)
+        self.title = titlify("Others")
+        # do_fchmodat may be inlined into the syscall, which is named by the wrapper of the architecture (e.g., x86 4.17~)
+        self.resolve_and_print_kernel([
+            "do_fchmodat", "sys_fchmodat", "__x64_sys_fchmodat", "__ia32_sys_fchmodat", "__arm64_sys_fchmodat",
+            "__s390x_sys_fchmodat", "__riscv_sys_fchmodat",
+        ], text_base, maps)
         self.resolve_and_print_kernel(
             "mmap_min_addr", text_base, maps, KernelAddressHeuristicFinder.get_mmap_min_addr,
         )
@@ -74763,7 +74870,7 @@ class KernelMagicCommand(GenericCommand):
             "__per_cpu_offset", text_base, maps, KernelAddressHeuristicFinder.get_per_cpu_offset,
         )
         if is_x86():
-            gef_print(titlify("Descriptor Table"))
+            self.title = titlify("Descriptor Table")
             self.resolve_and_print_kernel(
                 "IDT base (fixed address?)", None, maps, KernelAddressHeuristicFinder.get_idt_base,
             )
@@ -74776,18 +74883,18 @@ class KernelMagicCommand(GenericCommand):
             self.resolve_and_print_kernel(
                 "TSS base (fixed address?)", None, maps, KernelAddressHeuristicFinder.get_tss_base,
             )
-        gef_print(titlify("Memory base"))
+        self.title = titlify("Memory base")
         self.resolve_and_print_kernel(
             "PAGE_OFFSET (physmem direct map)", None, maps, KernelAddressHeuristicFinder.get_PAGE_OFFSET,
         )
         self.resolve_and_print_kernel(
-            "PAGE_OFFSET_END", None, maps, KernelAddressHeuristicFinder.get_PAGE_OFFSET_END, value_only=True,
+            "PAGE_OFFSET_END (exclusive)", None, maps, KernelAddressHeuristicFinder.get_PAGE_OFFSET_END, value_only=True,
         )
         self.resolve_and_print_kernel(
             "VMALLOC_START", None, maps, KernelAddressHeuristicFinder.get_VMALLOC_START,
         )
         self.resolve_and_print_kernel(
-            "VMALLOC_END", None, maps, KernelAddressHeuristicFinder.get_VMALLOC_END, value_only=True,
+            "VMALLOC_END (exclusive)", None, maps, KernelAddressHeuristicFinder.get_VMALLOC_END, value_only=True,
         )
         # the array of struct page is at VMEMMAP_START only with SPARSEMEM_VMEMMAP,
         # i.e., neither FLATMEM (e.g., RV32) nor SPARSEMEM without VMEMMAP (e.g., arm64 of SPARSEMEM_VMEMMAP=n)
@@ -74803,7 +74910,7 @@ class KernelMagicCommand(GenericCommand):
                 "VMEMMAP_START (struct page[])", None, maps, KernelAddressHeuristicFinder.get_VMEMMAP_START,
             )
             self.resolve_and_print_kernel(
-                "VMEMMAP_END", None, maps, KernelAddressHeuristicFinder.get_VMEMMAP_END, value_only=True,
+                "VMEMMAP_END (exclusive)", None, maps, KernelAddressHeuristicFinder.get_VMEMMAP_END, value_only=True,
             )
         elif is_arm64():
             self.resolve_and_print_kernel(
