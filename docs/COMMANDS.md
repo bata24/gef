@@ -7470,6 +7470,13 @@ options:
   -n, --no-pager        do not use the pager.
 ```
 
+### Examples
+
+```gdb
+uclibc-ng-arena
+uclibc-ng-arena --malloc_state 0x418b80
+```
+
 ## `uclibc-ng-bins-simple`
 
 Simply display information on the bins for uClibc-ng.
@@ -7487,6 +7494,14 @@ options:
   -s, --safe-linking-decode
                         decode Safe-Linking fastbin links during traversal and display (default: plain links).
   -v, --verbose         display empty bins.
+```
+
+### Examples
+
+```gdb
+uclibc-ng-bins-simple -s
+uclibc-ng-bins-simple -s --skip-size -v
+uclibc-ng-bins-simple -s --malloc_state 0x418b80
 ```
 
 ## `uclibc-ng-chunk`
@@ -7614,9 +7629,9 @@ The main structural differences between uclibc-ng (malloc-standard) and glibc ar
 - No thread arena. Therefore, chunks do not have the NON_MAIN_ARENA flag.
 The structure of malloc-standard has remained largely unchanged from version 1.0 to the latest.
 Only libc/stdlib/malloc-standard is supported, not malloc or malloc-simple.
-Without __malloc_state symbols, non-x86 targets require --malloc_state.
-Static x86 ET_EXEC builds can also be detected without symbols.
-Links are plain by default. Use -s for builds with Safe-Linking, including uClibc-ng 1.0.54 and 1.0.58.
+Without the __malloc_state symbol, it is searched in the writable segments of libuClibc or the static binary.
+If it is not found, specify --malloc_state.
+Links are plain by default. Use -s for uClibc-ng 1.0.33 or later, which always uses Safe-Linking.
 Safe-Linking shifts by PAGE_SHIFT: 13 on alpha/cris/or1k/sparc64, the page size on aarch64/arc, 12 otherwise.
 Since the final version of uclibc (not uclibc-ng) uses the same structure,
 this command should also be usable with uclibc.
@@ -7638,6 +7653,13 @@ options:
   -s, --safe-linking-decode
                         decode Safe-Linking fastbin links during traversal and display (default: plain links).
   -n, --no-pager        do not use the pager.
+```
+
+### Examples
+
+```gdb
+uclibc-ng-parse -s
+uclibc-ng-parse -s --malloc_state 0x418b80
 ```
 
 ### Notes
@@ -7669,6 +7691,13 @@ options:
                         use specific address for malloc_state.
   -s, --safe-linking-decode
                         decode Safe-Linking fastbin links to mark freed chunks (default: plain links).
+```
+
+### Examples
+
+```gdb
+uclibc-ng-snapshot -s
+uclibc-ng-snapshot -s --malloc_state 0x418b80
 ```
 
 ### Notes
@@ -7741,13 +7770,13 @@ Visualize chunks on a heap for uClibc-ng.
 usage: uclibc-ng-visual-heap [-h] [--malloc_state MALLOC_STATE] [-c MAX_COUNT] [-f] [-d] [-s] [-n] [LOCATION]
 
 positional arguments:
-  LOCATION              the address of the first contiguous chunk (default: malloc_state.heap_base).
+  LOCATION              the address interpreted as the beginning of a contiguous chunk. (default: heap base)
 
 options:
   -h, --help            show this help message and exit
   --malloc_state MALLOC_STATE
                         use specific address for malloc_state.
-  -c MAX_COUNT          Maximum count to parse. It is used when there is a very large amount of chunks.
+  -c MAX_COUNT          maximum number of chunks to parse; use when the number of chunks is very large.
   -f, --full            display the same line without omitting.
   -d, --dark-color      use the dark color if chunk is allocated.
   -s, --safe-linking-decode
@@ -7773,9 +7802,9 @@ options:
   -h, --help            show this help message and exit
   -f, --force-heuristic
                         use heuristic detection.
-  -v, --verbose         show with zero page.
-  -vv, --vverbose       show with permission NONE.
-  -vvv, --vvverbose     show all maps (=~ vmmap).
+  -v, --verbose         also show zero-filled maps.
+  -vv, --vverbose       also show maps with no permission (implies -v).
+  -vvv, --vvverbose     show all maps (=~ vmmap, implies -vv).
   -n, --no-pager        do not use the pager.
 ```
 
@@ -7796,7 +7825,7 @@ options:
   -h, --help            show this help message and exit
   -f, --force-heuristic
                         use heuristic roots detection.
-  -r, --root ROOT       the memory address of target {buffer,array_buffer,fast_malloc}_root_.
+  -r, --root ROOT       the memory address of target {buffer,array_buffer,fast_malloc}_root_, or of the root itself.
   -n, --no-pager        do not use the pager.
   -v, --verbose         display also empty buckets, empty/decommitted slot spans, the sentinel bucket and the ring.
   --debug               [FOR DEVELOPER] enable debug print.
@@ -7919,7 +7948,7 @@ Dump v8 (Chromium and d8) heap objects in each space.
 usage: v8-dump-space [-h] [-m MAX_COUNT] [-n] [-v] [-vv] [TARGET_SPACE]
 
 positional arguments:
-  TARGET_SPACE          the space name to dump.
+  TARGET_SPACE          the space name to dump: old_space, new_space, ro_space, trusted_space or all. o, n, r, t and a are abbreviated forms. (default: all)
 
 options:
   -h, --help            show this help message and exit
@@ -7930,12 +7959,24 @@ options:
   -vv, --vverbose       display also object details for all objects (very slow!).
 ```
 
+### Examples
+
+```gdb
+v8-dump-space                  # dump all spaces
+v8-dump-space old_space -m 10  # dump the first 10 objects of old_space
+v8-dump-space o -m 10          # same above
+```
+
 ### Notes
 
 ```text
 It only works with the debug build of d8 or Chromium.
 Since many parts are detected heuristically and testing is insufficient,
 it is highly likely that it will not work depending on the version of v8.
+Large object spaces and code space are not dumped.
+
+For Chromium: this command needs `--no-sandbox` to bypass `seccomp`.
+Also, since it uses V8 commands internally, `_v8_internal_Print_Object` must be resolvable.
 ```
 
 ## `v8-list-maps`
@@ -8013,7 +8054,7 @@ options:
 ```gdb
 bmalloc-heap-dump         # dump the free lists of the heaps and the Cache of the current thread
 bmalloc-heap-dump -a -l   # dump the Cache and deallocation log of all threads
-bmalloc-heap-dump -v       # also dump empty lists and the per-size-class free line cache
+bmalloc-heap-dump -v      # also dump empty lists and the per-size-class free line cache
 ```
 
 ### Notes
@@ -8025,22 +8066,25 @@ Simplified bmalloc structure:
 | Deallocator                      |       | m_lineCache[sizeClass]               |-> SmallPage <-> ... (free lines)
 |  m_heap                          |-----> | m_freePages[pageClass]               |-> Chunk <-> ... (free page spans)
 |  m_objectLog[] (pending frees)   |       | m_chunkCache[pageClass]              |-> Chunk <-> ...
-|  m_lineCache[sizeClass]          |       | m_largeAllocated (Map ptr->size)     |-> live large objects
+|  m_lineCache[sizeClass]          |       | m_largeAllocated (Map ptr->size)     |-> live large objects and chunks
 | Allocator                        |       | m_largeFree (Vector<LargeRange>)     |-> free large ranges
 |  m_bumpAllocators[sizeClass]     |       +--------------------------------------+
 |   m_ptr, m_remaining, m_size     |
 |  m_bumpRangeCaches[sizeClass]    |       +-Chunk (1MiB aligned)-----------------+
-|   {begin, objectCount}           |       | m_refCount, m_freePages              |
+|   {begin, objectCount}           |       | m_refCount, m_freePages              |-> SmallPage <-> ... (free pages)
 |  m_heap                          |       | m_lines[chunkSize/256]               |
 +----------------------------------+       | m_pages[chunkSize/4096] (SmallPage)  |
                                            +--------------------------------------+
 
-* Small objects (<=32KiB) are carved from the lines of chunks, and large ones from the large heap.
+* Small objects (<=32KiB) are carved from the lines of chunks, and large ones and chunks from the large heap.
 * Allocation takes m_remaining objects from m_ptr, then refills from m_bumpRangeCaches and the Heap.
 * GEF finds the Cache by scanning the TLS, so debug symbols are not needed. Use -c when the scan fails.
 * The offset of the Heap free lists depends on the C++ runtime, so it is derived from memory.
-* bmalloc was replaced by mimalloc in 2026/01 (305908@main); this targets the layout before that.
-* No architecture is excluded, as upstream. libpas is not covered.
+* Supported versions are 0954a8e7ad (2019/02, WebKitGTK 2.24) - 0a23246677 (2026/01), the last one before bmalloc
+  was replaced by mimalloc (305908@main). Older ones have m_debugHeap in the Cache, and are not supported.
+* WebKitGTK 2.38~ on x86_64 and ARM64 uses libpas instead, which is dumped by libpas-heap-dump.
+* IsoHeap (IsoTLS and IsoPage), which allocates many WebCore objects with USE_ISO_MALLOC, is not covered.
+* No architecture is excluded, as upstream.
 ```
 
 ## `dlmalloc-heap-dump`
@@ -8159,7 +8203,7 @@ Simplified Go heap structure:
 * Go 1.7 or later is supported. Go 1.6 or earlier uses free-lists instead of `allocBits`.
 * Without debug types, the layout is chosen by the Go version in `runtime.buildVersion` or `.go.buildinfo`.
   Fully stripped binaries of Go 1.12 or earlier have neither, so they are assumed to be the latest layout.
-* If the runtime.mheap_ symbol is stripped, specify its address with `--mheap`.
+* If the runtime.mheap_ symbol is stripped, it is searched in `.bss`, or specify its address with `--mheap`.
 * `arenas`, `central`, and walking from `mspan.next` are currently unsupported.
 ```
 
@@ -8368,22 +8412,27 @@ Simplified libpas structure:
 | deallocation_log[] (pending free)|     | segregated_heap                     |
 | local_allocators[] (by index)    |     |   basic_size_directory_and_head     |--+
 |   payload_end, remaining (bump)  |     | large_heap                          |  |
-|   object_size, page_ish          |     |   free_heap (cartesian tree)        |--|-> free large ranges
-+----------------------------------+     +-------------------------------------+  |
+|   current_word, bits[] (1: free) |     |   free_heap (cartesian tree)        |--|-> free large ranges
+|   object_size, page_ish          |     +-------------------------------------+  |
++----------------------------------+                                              |
                                                                                   v
 +-pas_segregated_page--------------+  +-pas_segregated_size_directory (size class)-+
-| object_size                      |  | data.views[] -> exclusive_view -> page     |
-| alloc_bits[] (1: used)           |<-| data.full_alloc_bits (1: valid object)     |
-+----------------------------------+  | next_for_heap                              |--> ...
+| object_size                      |  | first_view (inline view[0])                |--> exclusive_view -> page
+| alloc_bits[] (1: used)           |<-| data -> full_alloc_bits (1: valid object)  |
++----------------------------------+  | base.data -> views[] (view[1], ...)        |--> exclusive_view -> page
+                                      | next_for_heap                              |--> ...
                                       +--------------------------------------------+
 
 * A free object of a size class is a bit set in full_alloc_bits but clear in the page alloc_bits.
 * Large objects live in the large heap; its free ranges are kept in a cartesian tree.
 * The local allocator bump region (payload_end-remaining .. payload_end) is memory not yet handed out.
+* In the free bits mode, the free objects of the page of a local allocator are in current_word and bits[].
 * GEF finds the cache by scanning the TLS, so debug symbols are not needed. Use -c when the scan fails.
-* The compact-pointer base and scale are derived from memory, so 2.50-2.54 and main all work.
-* Only small segregated pages (header at the page boundary) are enumerated; medium and marge
-  segregated pages, whose header lives in a page-header table, and bitfit pages are not.
+* The exported symbols of libpas (in .dynsym even if stripped) are used if found, to walk all the caches
+  and heaps, and the headers of medium pages. Otherwise, the compact-pointer base and scale are derived.
+* Small and medium segregated pages are enumerated, but bitfit pages are not.
+* Supported versions are WebKitGTK 2.50 - 2.54 and main. 2.38 - 2.48 have another layout of
+  thread_local_cache (PAS_DEALLOCATION_LOG_SIZE is 1000), and are not supported.
 * Supported on x86_64 and ARM64 only, as upstream (64-bit Linux uses libpas only on these).
 ```
 
@@ -8446,7 +8495,7 @@ Simplified Mesh structure:
 
 ## `mimalloc-heap-dump`
 
-mimalloc heap free-list viewer.
+mimalloc v1.6.1~ heap free-list viewer.
 
 ### Syntax
 
@@ -8518,6 +8567,7 @@ Simplified mimalloc structure:
 * Use -m with stripped binaries when automatic TLS detection is unavailable.
 * All size-class queues, including huge and full pages, are visited once per page owner.
 * --meta reports whether the layout comes from debug information or memory heuristics.
+* Pages abandoned by exited threads are not linked from any heap, so they are not shown.
 ```
 
 ## `mozjemalloc-heap-dump`
@@ -8727,7 +8777,7 @@ Simplified newlib-nano malloc structure:
 * Addresses are of chunks. malloc() returns the chunk + 2 words, or the chunk + 1 word (8-byte aligned) on nano.
 * Without symbols, GEF finds __malloc_av_ by the empty bins in the writable segments of the ELF (also bare-metal),
   and __malloc_free_list by walking the chunks from __malloc_sbrk_start next to it, unless the list is empty.
-* Use --av or --free-list when gdb has not loaded the ELF.
+* Without the ELF, GEF searches the writable mappings (the RAM on qemu-system), or use --av or --free-list.
 ```
 
 ## `obmalloc-heap-dump`
@@ -8878,12 +8928,14 @@ Simplified rpmalloc v2.0.x structure:
 * v1: `free_list_deferred` holds blocks freed by other threads, and `list_size` is its length.
 * v2: allocation pops `local_free[cl]`, then takes `local_free` of the first available page.
 * v2: blocks freed by other threads go to `thread_free` of the page, or of the heap if the page is full.
+* The global caches (`_memory_span_cache` and `_memory_global_reserve` of v1, `global_huge_cache` of v2)
+  are displayed only with symbols.
 * Supported versions are v1.4.1-v1.4.5 and v2.0.0-v2.0.1 with the default build configuration.
 ```
 
 ## `scalloc-heap-dump`
 
-scalloc heap free-list viewer.
+scalloc heap free-list viewer (x64 only).
 
 ### Syntax
 
@@ -8940,10 +8992,10 @@ Simplified scalloc structure:
 * `size_class_` is converted to object size and capacity by fixed tables.
 * `local_free_list_.list_` points to the local free-list.
 * `local_free_list_.bump_pointer_` points to the next unused object area (top).
-* `remote_free_list_.top_` is a tagged 64-bit value with a 48-bit pointer and a 16-bit tag.
-* Pointers must fit in 48 bits (with bit 47 sign-extended on 64-bit targets).
-* Upstream scalloc targets x86-64; other architectures require a compatible allocator port.
-* Layouts use debug types when available, otherwise the upstream field order and target pointer size.
+* `remote_free_list_.top_` is a 48-bit pointer (bit 47 sign-extended) tagged with the length in the upper 16 bits.
+* `owner_` is a 48-bit pointer to the owner's core tagged with the scalloc thread id in the upper 16 bits.
+* `epoch_` has the hot, full and reuse bits; a span without them is floating.
+* Layouts use debug types when available, otherwise the upstream x86-64 layout.
 ```
 
 ## `scudo-heap-dump`
@@ -9002,7 +9054,7 @@ Simplified Scudo structure (64-bit):
 * Symbols are not used. The exclusive TSD is found by scanning the TLS for the pointer to Primary,
   and the shared TSD (e.g., Android) by the TLS slot pointing to TSDs[] of the registry.
   -a also dumps TSDs[] that no thread uses now.
-* Supported versions are LLVM 11 to 23 and main (2026/10). Officially, Scudo supports x86 and x86_64,
+* Supported versions are LLVM 11 to 23 and main (2026/12). Officially, Scudo supports x86 and x86_64,
   ARM32, ARM64, MIPS32, MIPS64 and PPC64 (LLVM 13~), LoongArch64 (LLVM 16~), RISC-V64 (LLVM 17~)
   and S390X (LLVM 22~).
 ```
@@ -9064,16 +9116,21 @@ Simplified SFMalloc structure:
 * `--tlh` can be used when the scan rejects a corrupted `l_tlh`.
 * Superpages of exited threads are not reachable from any `l_tlh` and are not displayed.
 * Allocation pops `free_blk_list` first, then advances `ptr_to_unused`, then refills from `pbh_list`.
-* `remote_list` holds blocks freed by other threads; its head is a block index in the page block.
+* For classes up to 0x20 bytes, advancing `ptr_to_unused` splits a whole cache line,
+  so `free_blk_list` also has blocks that were never allocated.
+* `remote_list` holds blocks freed by other threads if the page block is `AGAINST_FALSE_SHARING`
+  (the size is not a multiple of 0x40); its head is a block index in the page block.
+  Otherwise, blocks freed by other threads go to `free_blk_list` of the freeing thread.
 * `free_pb_list[i]` holds free page blocks of i+1 pages.
 * `pb_cache` keeps up to two freed page blocks for each page count (larger than 0x8000 bytes).
-* Page blocks freed by other threads are linked to `remote_pb_list` of the owner's superpage.
+* A freed page block goes to `pb_cache` of the freeing thread first. If the owner of the superpage is
+  another thread, it is linked to `remote_pb_list` when it is evicted or its way is full.
 * Offsets follow the upstream x86_64 build with the default sf_malloc_ctrl.h.
 ```
 
 ## `snmalloc-heap-dump`
 
-snmalloc (as of June 2025) heap free-list viewer.
+snmalloc v0.7.2~ heap free-list viewer.
 
 ### Syntax
 
@@ -9136,7 +9193,7 @@ options:
   --local_heap LOCAL_HEAP
                         use specific address for local_heap.
   --global_pool GLOBAL_POOL
-                        use specific address for global_pool.
+                        use specific address for global_pool (implies -g).
   -a, --all             dump all local_heap.
   -g, --global          dump global_pool queues.
   --global-only         dump only global_pool queues without inspecting TLS.
@@ -9304,7 +9361,8 @@ Simplified SuperMalloc structure:
 * The last list of dsbi holds empty folios released by madvise().
 * Objects larger than 0xff000 bytes use whole chunks. Free ones are linked to free_chunks[log2(chunks)].
 * malloc() of large and huge objects returns the object (or the chunk) + a random multiple of 0x40 within a page.
-* The official build uses LTO, so static variables are found from the DWARF definitions, or `lea` and GOT loads.
+* The official build uses LTO, so static variables are found from the DWARF definitions or .symtab,
+  else from `lea` and GOT loads.
 * Without symbols, they are found by scanning, and empty ones cannot be found. `--cache` overrides the scan.
 * Supported version is the latest commit (2017/10/25) on x86_64 only, as upstream.
 ```
@@ -9349,7 +9407,7 @@ Simplified tbbmalloc structure:
                         +--->Block --> Block --> ... (blocks that have publicFreeList)
 
 +-MemoryPool (default pool)-----------------+
-| next, prev                                |
+| next, prev                                |-->MemoryPool <-> MemoryPool <-> ... (pools of rml::pool_create)
 | extMemPool.backend.freeLargeBlockBins[i]  |-->FreeBlock <-> FreeBlock <-> ...
 | extMemPool.backend.freeSlabAlignedBins[i] |-->FreeBlock <-> FreeBlock <-> ...
 | extMemPool.loc.hugeCache.bin[i].first     |-->LargeMemoryBlock <-> LargeMemoryBlock <-> ...
@@ -9365,7 +9423,8 @@ Simplified tbbmalloc structure:
 * `publicFreeList` holds objects freed by other threads. 0x1 terminates the list of an orphaned block.
 * Freed large objects are cached in `lloc` first, then in `loc` (except the first one of each size).
 * Empty bins of `loc` and the backend are not displayed even with `-v`.
-* Supported versions are TBB 4.4.6 (4.4.1 on 32-bit) - oneTBB 2023.1.0 and the master (2026/10).
+* The pools linked after the default pool are also displayed. Use `--tls` for their TLSData in `allLocalCaches`.
+* Supported versions are TBB 4.4.6 (4.4.1 on 32-bit) - oneTBB 2023.2.0 and the master (2026/12).
 ```
 
 ## `tcmalloc-heap-dump`
@@ -9400,7 +9459,7 @@ tcmalloc-heap-dump --central  # print freelist of central cache
 Debug types are optional; without them, known gperftools layouts are validated against target memory.
 Without symbols, SizeMap and cache addresses are detected from writable memory and TLS.
 Google's separate google/tcmalloc allocator is not supported.
---central shows transfer-cache chains, not all free objects in spans.
+--central shows transfer-cache chains and the free objects of the spans in nonempty_.
 Versions up to 0.5 have no transfer cache.
 Versions up to 0.99.2 name these TCMalloc_ThreadCache, central_cache, thread_heaps and class_to_size.
 
@@ -9413,7 +9472,8 @@ Static Area (Central Cache)
 +------------------------------+
 | Static::central_cache_[N]    |
 |  CentralFreeList[class]      |
-|   empty_ / nonempty_         |
+|   empty_                     |
+|   nonempty_                  |---> Span -> Span -> ... (Span::objects: free obj -> free obj -> NULL)
 |   tc_slots_[slot].head       |---> free obj -> free obj -> NULL
 |   used_slots_                |
 +------------------------------+
@@ -9475,6 +9535,7 @@ Simplified TLSF structure:
                             +-------------+    +-------------+
 
 * `mp` is used as the default pool pointer.
+* Without `mp` (e.g., stripped), all pools are searched by `tlsf_signature` in writable memory.
 * `--pool` can be used to specify a TLSF pool (tlsf_t) manually.
 * `fl_bitmap` and `sl_bitmap[]` show which free-list classes are non-empty.
 * `matrix[fl][sl]` points to a doubly linked free-list of `bhdr_t` chunks.
@@ -9495,7 +9556,7 @@ usage: zend-heap-dump [-h] [-hh] [--heap HEAP] [-n] [-v] [--meta]
 options:
   -h, --help          show this help message and exit
   -hh, --help-simple  show help without ASCII diagram.
-  --heap HEAP         dump only the specified zend_mm_heap (e.g. alloc_globals.mm_heap).
+  --heap HEAP         dump only the specified zend_mm_heap (e.g. alloc_globals.mm_heap, or *(zend_mm_heap**)((char*)_tsrm_ls_cache+alloc_globals_offset) on ZTS).
   -n, --no-pager      do not use the pager.
   -v, --verbose       also dump empty bins and the page runs of each chunk.
   --meta              display offset information.
@@ -9536,6 +9597,7 @@ Simplified Zend MM structure:
 * Large sizes (up to 2MiB - 4KiB) are runs of pages, and huge sizes are mmapped and linked to huge_list.
 * Free slots are linked only from free_slot[bin]; a run does not track its free slots.
 * PHP 8.4~ keeps an encoded copy of next_free_slot at the end of each free slot, and GEF checks it.
+  GEF also checks prev of the chunks, and next_shadow of the cached chunks and prev of the huge blocks (8.6~).
 * GEF finds the main chunks by scanning memory (chunk->heap points into itself), so debug symbols are not needed.
 * The offsets of free_slot, main_chunk and free_map are derived from memory, so PHP 7.0 to 8.6 all work.
 * With USE_ZEND_ALLOC=0, PHP uses the system malloc and there is nothing to dump.
@@ -9544,7 +9606,7 @@ Simplified Zend MM structure:
 
 ## `zig-heap-dump`
 
-Zig GeneralPurposeAllocator/DebugAllocator heap dumper.
+Zig 0.11~ GeneralPurposeAllocator/DebugAllocator heap dumper.
 
 ### Syntax
 
@@ -9588,7 +9650,8 @@ Simplified Zig heap structure:
 * 0.11 uses circular lists, 0.12-0.13 use treaps, and 0.14 or later uses linked buckets.
 * Freed slots are recorded in the bitmap, not in a free list. Slots never allocated are omitted.
 * Retained freed large entries are shown with --verbose; their data is not read because it may be unmapped.
-* Fully freed, unlinked buckets in 0.14 or later cannot be enumerated, even with retain_metadata.
+* Fully freed buckets kept by retain_metadata are shown with --verbose in 0.11-0.13, but not in 0.14 or later.
+* --verbose also shows the requested sizes and the symbolized stack traces of the objects if they are kept.
 * ArenaAllocator, FixedBufferAllocator, page_allocator, and smp_allocator are unsupported.
 ```
 

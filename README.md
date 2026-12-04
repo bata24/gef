@@ -555,9 +555,6 @@ For the usage and options of each command, see [docs/COMMANDS.md](docs/COMMANDS.
 - `uclibc-ng-heap-dump`: dumps uClibc-ng heap chunks.
     - Based on uClibc-ng malloc-standard, without an architecture restriction.
         - Tested on x64, x86, ARM, ARM64, MIPS, PPC, RISC-V, Alpha, SPARC64 and OR1K.
-        - Without the `__malloc_state` symbol, architectures other than x64/x86 need `--malloc_state`.
-    - Use `-s` for builds with Safe-Linking (e.g. uClibc-ng 1.0.54 and 1.0.58).
-        - The shift follows `PAGE_SHIFT` of the build (e.g. 13 on Alpha, 16 on ARM64 with 64KB pages).
     - ![](images/uclibc-ng-heap-dump.png)
     - How to test (x64):
         - Download and extract `x86-64--uclibc--stable-2025.08-1.tar.bz2` from https://toolchains.bootlin.com/
@@ -567,10 +564,6 @@ For the usage and options of each command, see [docs/COMMANDS.md](docs/COMMANDS.
     - ![](images/uclibc-ng-visual-heap.png)
 - `uclibc-ng-top`, `uclibc-ng-arena`, `uclibc-ng-chunk`, `uclibc-ng-chunks`, `uclibc-ng-parse`, `uclibc-ng-bins-simple`,
   `uclibc-ng-dump-image`, `uclibc-ng-snapshot`, `uclibc-ng-snapshot-compare`: are ports of the same-name `heap` sub-commands.
-    - `uclibc-ng-arena` displays `malloc_state`, which also holds the parameters that glibc keeps in `mp_`.
-    - `-s` means Safe-Linking decoding as in `uclibc-ng-heap-dump`,
-      so `--skip-size` of `uclibc-ng-bins-simple` and `-p` of `uclibc-ng-dump-image` replace the glibc `-s`.
-    - Snapshots have the same format as `heap snapshot`, so `heap snapshot-compare` can also compare them.
 
 </details>
 
@@ -625,13 +618,13 @@ For the usage and options of each command, see [docs/COMMANDS.md](docs/COMMANDS.
     - How to test (x64):
         - Get and extract the upstream source from http://www.gii.upv.es/tlsf/
         - Build with `cd TLSF-2.4.6/src && make && cd ../examples && make` then use `test1` etc.
-- `hoard-heap-dump`: dumps Hoard v3.10 (2013/10/18) ~ v3.2 (2025/12/31) free-list (x64 only).
+- `hoard-heap-dump`: dumps Hoard v3.10 (2013/10/18) ~ v3.2 (2025/12/31) free-list.
     - ![](images/hoard-heap-dump.png)
     - How to test (x64):
         - Get and extract the upstream source from https://github.com/emeryberger/Hoard
         - Build with `cd Hoard/src && make`.
         - Run your test program with `LD_PRELOAD=/PATH/TO/libhoard.so ./a.out`.
-- `mimalloc-heap-dump`: dumps mimalloc free-list (x64 only).
+- `mimalloc-heap-dump`: dumps mimalloc v1.6.1~ free-list.
     - ![](images/mimalloc-heap-dump.png)
     - How to test (x64):
         - Get and extract the upstream source from https://github.com/microsoft/mimalloc
@@ -645,7 +638,7 @@ For the usage and options of each command, see [docs/COMMANDS.md](docs/COMMANDS.
         - Build with `gyp --depth . scalloc.gyp && make`.
         - Enable overcommit with `echo 1 > /proc/sys/vm/overcommit_memory`.
         - Run your test program with `LD_PRELOAD=/PATH/TO/libscalloc.so ./a.out`.
-- `snmalloc-heap-dump`: dumps snmalloc free-list.
+- `snmalloc-heap-dump`: dumps snmalloc v0.7.2~ free-list.
     - Use `-r` to display remote message links and the retained tail.
     - ![](images/snmalloc-heap-dump.png)
     - How to test (x64):
@@ -660,7 +653,7 @@ For the usage and options of each command, see [docs/COMMANDS.md](docs/COMMANDS.
             - `sed -i -e 's/ throw *(std::bad_alloc)//g' -e 's/^void operator delete(void \*ptr)$/void operator delete(void *ptr) noexcept/' -e 's/^void operator delete\[\](void \*ptr)$/void operator delete[](void *ptr) noexcept/' new_delete.cpp`
         - Build with `make`
         - Run your test program with `LD_PRELOAD=/PATH/TO/libssmalloc.so ./a.out`.
-- `jemalloc-heap-dump`: dumps jemalloc v3.0~ arenas, slabs and tcache (x64 only).
+- `jemalloc-heap-dump`: dumps jemalloc v3.0~ arenas, slabs and tcache.
     - ![](images/jemalloc-heap-dump.png)
     - How to test (x64):
         - Install `libjemalloc2` (e.g. `apt install libjemalloc2`), or get and extract the upstream source from https://github.com/jemalloc/jemalloc/releases
@@ -684,7 +677,7 @@ For the usage and options of each command, see [docs/COMMANDS.md](docs/COMMANDS.
         - Get and extract the upstream source from https://github.com/uxlfoundation/oneTBB
         - Build with `mkdir build && cd build && cmake .. && make`.
         - Run your test program with `LD_PRELOAD=/PATH/TO/libtbbmalloc_proxy.so ./a.out`.
-- `zig-heap-dump`: dumps Zig Language heap.
+- `zig-heap-dump`: dumps Zig Language v0.11~ heap.
     - ![](images/zig-heap-dump.png)
 - `mesh-heap-dump`: dumps Mesh free-list (x64/ARM64 only).
     - ![](images/mesh-heap-dump.png)
@@ -750,7 +743,7 @@ For the usage and options of each command, see [docs/COMMANDS.md](docs/COMMANDS.
           /PATH/TO/tests/test.cpp bmalloc/*.o -lpthread -ldl -latomic`.
         - Run `gdb ./a.out`.
 - `libpas-heap-dump`: dumps libpas (the WebKit allocator that replaced the old bmalloc), the per-thread caches,
-  the small size-class free objects and the large free ranges.
+  the small and medium size-class free objects and the large free ranges.
     - ![](images/libpas-heap-dump.png)
     - How to test:
         - libpas is part of WebKit; a release branch works too (`webkitglib/2.50` .. `webkitglib/2.54`, or `main`):
