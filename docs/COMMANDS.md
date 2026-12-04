@@ -1936,6 +1936,13 @@ options:
 call-syscall write 1 "*(void**)($rsp+0x18)" 15
 ```
 
+### Notes
+
+```text
+The child of fork, vfork, clone and clone3 is not usable, since it continues from the injected code
+with the modified registers.
+```
+
 ## `hijack-fd`
 
 Redirect the file descriptor during execution.
@@ -2009,7 +2016,7 @@ kill-threads 2 3 --commit   # kill threads that `Thread Id` is 2 or 3
 
 ## `mmap`
 
-Allocate a new memory.
+Allocate new memory.
 
 ### Syntax
 
@@ -2017,7 +2024,7 @@ Allocate a new memory.
 usage: mmap [-h] [LOCATION] [SIZE] [PERMISSION]
 
 positional arguments:
-  LOCATION    the address to allocate. (default: None)
+  LOCATION    the address to allocate by MAP_FIXED. (default: 0, chosen by the kernel)
   SIZE        the size to allocate. (default: one target page)
   PERMISSION  the permission to allocate. `_` is interpreted as `-`. (default: rwx)
 
@@ -2043,7 +2050,7 @@ usage: mprotect [-h] [-s SIZE] LOCATION [PERMISSION]
 
 positional arguments:
   LOCATION         the address to change the permission.
-  PERMISSION       the permission you set to the LOCATION. (default: rwx)
+  PERMISSION       the permission you set to the LOCATION. `_` is interpreted as `-`. (default: rwx)
 
 options:
   -h, --help       show this help message and exit
@@ -2191,8 +2198,6 @@ Hooked syscalls:
 
 - Relies on `catch syscall`.
 - Auto-continues; stops on a user breakpoint, signal, or Ctrl+C.
-- qemu-user is unsupported: its gdbstub does not update the return-value register
-  at syscall-return, so read-like sizes are wrong. Use a native target.
 ```
 
 # 01-h. Debugging Support - Emulation
@@ -3466,6 +3471,15 @@ options:
                         maximum number of bytes to scan for canary copies (0: unlimited).
 ```
 
+### Notes
+
+```text
+Canary copies are searched for at pointer-aligned addresses in the readable and writable maps.
+Each `Found at` is a candidate, since a value equal to the canary by chance is shown as well.
+The scan size counts the bytes of the maps in order, including the unreadable pages.
+A core file is not scanned.
+```
+
 ## `capability`
 
 Display the capabilities of the debugged process.
@@ -3598,7 +3612,7 @@ Search for mangled values in RW memory.
 ### Syntax
 
 ```text
-usage: search-mangled-ptr [-h] [-f] [-v] [-s START] [-l LENGTH] [-m MAX_RESULTS]
+usage: search-mangled-ptr [-h] [-f] [-v] [-s START] [-l LENGTH] [-m MAX_RESULTS] [-x]
 
 options:
   -h, --help            show this help message and exit
@@ -3609,6 +3623,7 @@ options:
   -l, --length LENGTH   length of the search.
   -m, --max-results MAX_RESULTS
                         stop after this many matches (0: unlimited).
+  -x, --exec-or-stack   show only the values decoded into executable regions or stacks.
 ```
 
 ## `sighands`
@@ -3782,7 +3797,7 @@ find-syscall 0x400000 0x4000        # another valid format
 
 ```text
 x86 searches `int 0x80`, `syscall` and `sysenter`, ARM32 searches both ARM and Thumb `svc #0`,
-and SH4 searches `trapa #0x10`-`#0x1f`.
+PPC64 searches `sc` and `scv 0`, and SH4 searches `trapa #0x10`-`#0x1f`.
 ```
 
 ## `scan-section`
@@ -4015,7 +4030,7 @@ Search writable memory for the value to start a new scan.
 ### Syntax
 
 ```text
-usage: value-scan new [-h] [-t {byte,word,dword,qword,float,double}] [--signed] [-a ALIGNED] [-s MAX_REGION_SIZE] VALUE
+usage: value-scan new [-h] [-t {byte,word,dword,qword,float,double}] [--signed] [-a ALIGNED] [-s MAX_REGION_SIZE] [-e EPSILON] VALUE
 
 positional arguments:
   VALUE                 the value to search for.
@@ -4029,16 +4044,19 @@ options:
                         alignment unit. (default: the ABI alignment of the type)
   -s, --max-region-size MAX_REGION_SIZE
                         maximum search region size. (default: 0x10000000; 0: infinity)
+  -e, --epsilon EPSILON
+                        compare float and double values within this tolerance, also by `next`. (default: exact match)
 ```
 
 ### Examples
 
 ```gdb
-value-scan new 100              # search for the dword value 100
-value-scan new -t byte -1       # search for the byte value 0xff
-value-scan new -t float 1.5     # search for the float value 1.5
-value-scan new -a 1 0x1234      # search for the dword value 0x1234 at any alignment
-value-scan new -t word -- -0x10 # `--` is needed for a negative value other than decimal
+value-scan new 100                  # search for the dword value 100
+value-scan new -t byte -1           # search for the byte value 0xff
+value-scan new -t float 1.5         # search for the float value 1.5
+value-scan new -t double -e 1e-9 0.3 # search for the double value 0.3 within 1e-9 (e.g., 0.1 + 0.2)
+value-scan new -a 1 0x1234          # search for the dword value 0x1234 at any alignment
+value-scan new -t word -- -0x10     # `--` is needed for a negative value other than decimal
 ```
 
 ### Notes
@@ -4093,18 +4111,6 @@ options:
   -h, --help  show this help message and exit
 ```
 
-### Examples
-
-```gdb
-value-scan new 100          # search writable memory for the dword value 100
-value-scan next 99          # keep only the candidates that became 99
-value-scan next changed     # keep only the candidates changed since the last scan
-value-scan next increased   # keep only the candidates that increased since the last scan
-value-scan undo             # cancel the last `next`
-value-scan list             # show the remaining candidates
-value-scan reset            # discard the candidates
-```
-
 ### Notes
 
 ```text
@@ -4122,18 +4128,6 @@ usage: value-scan undo [-h]
 
 options:
   -h, --help  show this help message and exit
-```
-
-### Examples
-
-```gdb
-value-scan new 100          # search writable memory for the dword value 100
-value-scan next 99          # keep only the candidates that became 99
-value-scan next changed     # keep only the candidates changed since the last scan
-value-scan next increased   # keep only the candidates that increased since the last scan
-value-scan undo             # cancel the last `next`
-value-scan list             # show the remaining candidates
-value-scan reset            # discard the candidates
 ```
 
 ### Notes
@@ -10083,13 +10077,14 @@ Read system register for old qemu-system-arm.
 ### Syntax
 
 ```text
-usage: read-system-register-for-qemu-arm [-h] REGISTER_NAME
+usage: read-system-register-for-qemu-arm [-h] (-l | REGISTER_NAME)
 
 positional arguments:
   REGISTER_NAME  register name to read a value.
 
 options:
   -h, --help     show this help message and exit
+  -l, --list     show the register names and descriptions.
 ```
 
 ### Examples

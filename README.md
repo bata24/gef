@@ -950,7 +950,7 @@ For the supported architectures, see [docs/QEMU-USER-SUPPORTED-ARCH.md](docs/QEM
     - ![](images/hijack-fd.png)
 - `call-syscall`: calls system call with specified values.
     - ![](images/call-syscall.png)
-- `mmap`: allocates a new memory by `call-syscall`.
+- `mmap`: allocates new memory by `call-syscall`.
 - `munmap`: unmaps a memory by `call-syscall`.
 - `kill-threads`: kills specific or all threads (for `pthread`).
 - `syscall-search`: searches for system call by regex.
@@ -1140,7 +1140,7 @@ For the supported architectures, see [docs/QEMU-USER-SUPPORTED-ARCH.md](docs/QEM
 - `aslr`: shows or changes GDB's ASLR setting.
 - `exploitable`: classifies the current crash using heuristics for x86/x64 user-space debugging.
 - `canary` *(improved)*
-    - It displays all canary positions in memory.
+    - It displays the canary and the candidates of its copies in the writable memory.
         - ![](images/canary.png)
 - `capability`: shows the capabilities of the debugged process.
     - ![](images/capability.png)
