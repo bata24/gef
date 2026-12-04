@@ -55879,8 +55879,8 @@ class VMMapCommand(GenericCommand, BufferingOutput):
                 info("Redirect to `xfiles` (args are ignored)")
                 gdb.execute("xfiles")
                 return
-            # `kvmmap` does not support KGDB
-            if is_in_kernel() and not is_kgdb():
+            # `kvmmap` supports KGDB only on x86 and ARM64, as `pagewalk`
+            if is_in_kernel() and (not is_kgdb() or is_x86() or is_arm64()):
                 # `kvmmap` supports the same architectures as the other kernel commands (not x86_16)
                 if (
                     is_x86_32() or is_x86_64() or is_arm() or is_riscv() or is_mips() or is_ppc() or is_s390x()
@@ -56226,10 +56226,8 @@ class XInfoCommand(GenericCommand):
                 for location in locations:
                     gef_print(titlify("xinfo (from pagewalk): {:#x}".format(location)))
                     self.xinfo_kernel_pagewalk(location)
-                    # `kvmmap` does not support KGDB
-                    if not is_kgdb():
-                        gef_print(titlify("xinfo (from kvmmap): {:#x}".format(location)))
-                        self.xinfo_kernel_kvmmap(location)
+                    gef_print(titlify("xinfo (from kvmmap): {:#x}".format(location)))
+                    self.xinfo_kernel_kvmmap(location)
                     gef_print(titlify("xinfo (from slab-contains): {:#x}".format(location)))
                     self.xinfo_kernel_slab(location)
             else:
@@ -85862,7 +85860,8 @@ class KernelAddressHeuristicFinder:
         if is_x86_64():
             top = KernelAddressHeuristicFinder.consts().FIXADDR_TOP
             klayout = Kernel.layout(use_iomem=False)
-            if top and klayout.ro_base and klayout.ro_size and klayout.rw_base and klayout.rw_size:
+            # reading the image is too slow over KGDB
+            if top and klayout.ro_base and klayout.ro_size and klayout.rw_base and klayout.rw_size and not is_kgdb():
                 if is_valid_addr(klayout.ro_base) and is_valid_addr(klayout.rw_base):
                     try:
                         ro_data = read_memory(klayout.ro_base, klayout.ro_size)
@@ -173573,8 +173572,8 @@ class KernelSlub(KernelSlabAllocator):
                 x = read_int_from_memory(kmem_cache_top + candidate_offset)
                 if not is_valid_addr(x):
                     continue
-                y = read_int_from_memory(x)
-                if y != 0xdead_4ead_0000_0000: # SPINLOCK_MAGIC
+                # raw_spinlock_t has the magic after the 4-byte raw_lock, so a 64-bit read differs in BE
+                if read_int32_from_memory(x + 4) != 0xdead_4ead: # SPINLOCK_MAGIC
                     continue
 
                 # found
@@ -176602,7 +176601,7 @@ class SlubTinyDumpCommand(GenericCommand, BufferingOutput, SlabDumpCommandMixin)
 
     @Decorator.parse_args
     @Decorator.only_if_gdb_running
-    @Decorator.only_if_specific_gdb_mode(mode=("qemu-system", "vmware"))
+    @Decorator.only_if_specific_gdb_mode(mode=("qemu-system", "vmware", "kgdb"))
     @Decorator.only_if_specific_arch(arch=(
         "x86_64", "x86_32", "ARM64", "ARM32", "RISCV64", "RISCV32", "MIPS32", "MIPS64", "PPC32", "PPC64",
         "S390X", "LOONGARCH64", "SPARC32",
@@ -179089,8 +179088,11 @@ class SlabContainsCommand(GenericCommand):
             Cache.clear_cache_for(self.kslab_contains.initialize)
 
         self.allocator = Kernel.get_slab_type()
-        if self.allocator not in ["SLUB", "SLUB_TINY", "SLAB"]:
-            self.quiet_err("Unsupported: SLOB, Unknown allocator")
+        if self.allocator == "SLOB":
+            self.quiet_err("Unsupported; You should use `slob-dump`")
+            return
+        elif self.allocator not in ["SLUB", "SLUB_TINY", "SLAB"]:
+            self.quiet_err("Unsupported: Unknown allocator")
             return
 
         if not self.kslab_contains.initialize(self.allocator):
@@ -187574,7 +187576,9 @@ class VmlinuxToElfApplyCommand(GenericCommand):
         else:
             elf_suffix = ""
         symboled_vmlinux_file = os.path.join(GEF_TEMP_DIR, "dump-memory-{:s}{:s}.elf".format(h, elf_suffix))
-        if not rescan and os.path.exists(symboled_vmlinux_file) and os.path.getsize(symboled_vmlinux_file) > 0:
+        # GEF_TEMP_DIR has no sticky bit, so a file put by another user (e.g., root) is not reused
+        owned = os.path.isfile(symboled_vmlinux_file) and os.stat(symboled_vmlinux_file).st_uid == os.geteuid()
+        if not rescan and owned and os.path.getsize(symboled_vmlinux_file) > 0:
             info("A previously used file found, will be reused")
             return symboled_vmlinux_file
         if os.path.exists(symboled_vmlinux_file):
@@ -222981,7 +222985,9 @@ class KernelVMMapCommand(GenericCommand, BufferingOutput):
 
         self.quiet_info("Resolving vector")
         if is_arm32():
-            self.insert_region_range(0xffff_0000, 0xffff_1000, "vector")
+            # devicemaps_init() maps the vectors page and the stubs page (3.11~) after it.
+            # The low vectors at 0 are not handled, since the MMU setup of all CPUs but SA-110 sets SCTLR.V.
+            self.insert_region_range(0xffff_0000, 0xffff_2000, "vector")
         return
 
     def resolve_buddy(self):
@@ -223285,8 +223291,11 @@ class KernelVMMapCommand(GenericCommand, BufferingOutput):
         if not maps:
             return
 
-        for paddr, pend, _, name in regions:
+        for paddr, pend, attr, name in regions:
             if pend <= paddr:
+                continue
+            # RAM and ROM (e.g., pc.ram) are not devices, as detect_zero_page() regards
+            if "ram" in attr or "rom" in attr:
                 continue
 
             device_name = "device ({:s})".format(name)
@@ -223372,13 +223381,26 @@ class KernelVMMapCommand(GenericCommand, BufferingOutput):
 
     @Decorator.parse_args
     @Decorator.only_if_gdb_running
-    @Decorator.only_if_specific_gdb_mode(mode=("qemu-system", "vmware"))
+    @Decorator.only_if_specific_gdb_mode(mode=("qemu-system", "vmware", "kgdb"))
     @Decorator.only_if_specific_arch(arch=(
         "x86_32", "x86_64", "ARM32", "ARM64", "RISCV32", "RISCV64", "MIPS32", "MIPS64", "PPC32", "PPC64",
         "S390X", "LOONGARCH64", "SPARC32",
     ))
     @Decorator.only_if_in_kernel_or_kpti_disabled
     def do_invoke(self, args):
+        # pagewalk supports KGDB only on x86 and ARM64, and x86_32 reads the physical memory through the given physmap
+        # (or `mdp` of KDB)
+        if is_kgdb():
+            if is_x86_64() or is_arm64():
+                pass
+            elif is_x86_32():
+                if not is_kdb() and not Config.get("gef.physmap_base_for_read_physmem_kgdb_work_around"):
+                    err("Set gef.physmap_base_for_read_physmem_kgdb_work_around to read the physical memory")
+                    return
+            else:
+                err("KGDB mode is supported only on x86 and ARM64")
+                return
+
         if self.args.include_aliased_pages:
             # the arches whose pagewalk has --include-aliased-pages
             if is_x86_64() or is_loongarch64():
@@ -223398,6 +223420,9 @@ class KernelVMMapCommand(GenericCommand, BufferingOutput):
 
         # initial regions
         self.regions, self.user_regions = self.get_regions()
+        if not self.regions and not self.user_regions:
+            err("Failed to get the memory map; see `pagewalk` for the reason")
+            return
 
         # add info
         self.out = []
@@ -225385,6 +225410,7 @@ class PageInfoCommand(GenericCommand):
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument("-p", "--page", type=AddressUtil.parse_address, help="page address to dump.")
     group.add_argument("virt", metavar="VIRT", nargs="?", type=AddressUtil.parse_address, help="virtual address to dump.")
+    parser.add_argument("-r", "--rescan", action="store_true", help="do not use cache.")
     _syntax_ = parser.format_help()
 
     def dump_page_info(self, page_addr, virt_addr, user_virt_addr):
@@ -225449,13 +225475,17 @@ class PageInfoCommand(GenericCommand):
 
     @Decorator.parse_args
     @Decorator.only_if_gdb_running
-    @Decorator.only_if_specific_gdb_mode(mode=("qemu-system",))
+    @Decorator.only_if_specific_gdb_mode(mode=("qemu-system", "vmware", "kgdb"))
     @Decorator.only_if_specific_arch(arch=(
         "x86_32", "x86_64", "ARM32", "ARM64", "RISCV32", "RISCV64", "MIPS32", "MIPS64", "PPC32", "PPC64",
         "S390X", "LOONGARCH64", "SPARC32",
     ))
     @Decorator.only_if_in_kernel
     def do_invoke(self, args):
+        # the page array is resolved from the constants (e.g., vmemmap_base) and the slab pages cached for the session
+        if args.rescan:
+            Cache.reset_gef_caches(all=True)
+
         if KernelPage.get_page_layout() is None:
             err("Could not find Linux kernel")
             return
@@ -234087,7 +234117,7 @@ class KsymaddrRemoteApplyCommand(GenericCommand):
 
     @Decorator.parse_args
     @Decorator.only_if_gdb_running
-    @Decorator.only_if_specific_gdb_mode(mode=("qemu-system", "vmware"))
+    @Decorator.only_if_specific_gdb_mode(mode=("qemu-system", "vmware", "kgdb"))
     @Decorator.only_if_specific_arch(arch=(
         "x86_32", "x86_64", "ARM32", "ARM64", "RISCV32", "RISCV64", "MIPS32", "MIPS64", "PPC32", "PPC64",
         "S390X", "LOONGARCH64", "SPARC32",
@@ -234096,14 +234126,16 @@ class KsymaddrRemoteApplyCommand(GenericCommand):
     def do_invoke(self, args):
         self.quiet_info("Wait for memory scan")
 
-        if Ksym.get_kallsyms(rescan=args.rescan) is None:
+        if Ksym.get_kallsyms(rescan=args.rescan, quiet=args.quiet) is None:
             return
         h = Ksym.symbol_cache_key()
         if h is None:
             return
         # "-target1" is the ELF of the target with the data sections, which must not reuse the former ELF of the host
         sym_elf_path = os.path.join(GEF_TEMP_DIR, "ks-apply-{:s}-target1.elf".format(h))
-        if (not args.rescan) and os.path.exists(sym_elf_path) and os.path.getsize(sym_elf_path) > 0:
+        # GEF_TEMP_DIR has no sticky bit, so a file put by another user (e.g., root) is not reused
+        owned = os.path.isfile(sym_elf_path) and os.stat(sym_elf_path).st_uid == os.geteuid()
+        if (not args.rescan) and owned and os.path.getsize(sym_elf_path) > 0:
             self.quiet_info("A previously used file found, will be reused")
         else:
             if os.path.exists(sym_elf_path):
@@ -234128,7 +234160,8 @@ class KsymaddrRemoteApplyCommand(GenericCommand):
         slide = text_base - Elf(sym_elf_path).get_shdr(".text").sh_addr
         cmd = "add-symbol-file {:s} -o {:#x}".format(GefUtil.quote_gdb_argument(sym_elf_path), slide)
         self.quiet_warn("Execute `{:s}`".format(cmd))
-        gdb.execute(cmd)
+        # -q also hides the message of gdb ("add symbol table from file ...")
+        gdb.execute(cmd, to_string=args.quiet)
         return
 
 

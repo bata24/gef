@@ -10561,7 +10561,7 @@ Dump struct page flags and page_type.
 ### Syntax
 
 ```text
-usage: pageinfo [-h] (-p PAGE | VIRT)
+usage: pageinfo [-h] [-r] (-p PAGE | VIRT)
 
 positional arguments:
   VIRT             virtual address to dump.
@@ -10569,6 +10569,7 @@ positional arguments:
 options:
   -h, --help       show this help message and exit
   -p, --page PAGE  page address to dump.
+  -r, --rescan     do not use cache.
 ```
 
 ## `slab-virtual`
