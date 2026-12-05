@@ -397,6 +397,13 @@ options:
   --hw        use hardware breakpoint.
 ```
 
+### Examples
+
+```gdb
+break-if-not-taken 0x55555555aab9
+break-if-not-taken 0x55555555aab9 --hw
+```
+
 ## `break-if-taken`
 
 Set a breakpoint which breaks if branch is taken.
@@ -412,6 +419,13 @@ positional arguments:
 options:
   -h, --help  show this help message and exit
   --hw        use hardware breakpoint.
+```
+
+### Examples
+
+```gdb
+break-if-taken 0x55555555aab9
+break-if-taken 0x55555555aab9 --hw
 ```
 
 ## `break-rva`
@@ -509,10 +523,7 @@ Break if something is loaded (wrapper of `set stop-on-solib-events 1`).
 ### Syntax
 
 ```text
-usage: load-break [-h]
-
-options:
-  -h, --help  show this help message and exit
+usage: load-break
 ```
 
 ## `main-break`
@@ -535,7 +546,13 @@ Set multiple breakpoints easily.
 usage: multi-break LOCATION [LOCATION ...]
 
 positional arguments:
-  LOCATION  the address(es) to set breakpoint.
+  LOCATION  the locations to set breakpoints at (e.g., address, function or linespec).
+```
+
+### Examples
+
+```gdb
+multi-break main 0x401000 a.c:10 $pc+0x10
 ```
 
 ### Notes
@@ -543,6 +560,7 @@ positional arguments:
 ```text
 This command is intended to improve the readability of history
 by allowing you to set multiple breakpoints on a single line.
+A number is an address (e.g., 10 is 0xa), unlike `break 10` of GDB. Use FILE:LINE for a line number.
 ```
 
 ## `regdump-break`
@@ -1947,6 +1965,13 @@ options:
 ```gdb
 memory watch 0x603000 0x100 byte
 memory watch $sp
+```
+
+### Notes
+
+```text
+ADDRESS is evaluated once when registered (e.g., `$sp` is the value at that time).
+Register it again after the address changes (e.g., re-run with ASLR, or another process).
 ```
 
 ## `smart-cpp-function-name`

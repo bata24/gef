@@ -10033,6 +10033,7 @@ class X86_64(X86):
 
     return_register = "$rax"
     function_parameters = ["$rdi", "$rsi", "$rdx", "$rcx", "$r8", "$r9"]
+    function_parameters_windows = ["$rcx", "$rdx", "$r8", "$r9"]
     syscall_register = "$rax"
     syscall_parameters = ["$rdi", "$rsi", "$rdx", "$r10", "$r8", "$r9"]
 
@@ -10131,13 +10132,25 @@ class X86_64(X86):
         return None
 
     def get_ith_parameter(self, i, in_func=True, sp=None):
-        if i < len(self.function_parameters):
-            reg = self.function_parameters[i]
+        function_parameters = self.function_parameters
+        home_slots = 0
+        # PE of Wine uses the Windows x64 ABI (the stack arguments are above the home area of 4 registers);
+        # winedbg reports PE as a shared library, and the module at pc is the caller or the callee
+        if is_wine():
+            path = gdb.solib_name(current_arch.pc)
+            if path and os.path.isfile(path):
+                with open(path, "rb") as f:
+                    if f.read(2) == b"MZ":
+                        function_parameters = self.function_parameters_windows
+                        home_slots = len(function_parameters)
+        if i < len(function_parameters):
+            reg = function_parameters[i]
             val = get_register(reg)
             key = reg
             return key, val
         else:
-            i -= len(self.function_parameters)
+            i -= len(function_parameters)
+            i += home_slots
             if in_func:
                 i += 1 # Account for RA being at the top of the stack
             if sp is None:
@@ -12411,6 +12424,7 @@ class ALPHA(Architecture):
     def is_conditional_branch(self, insn):
         branch_mnemos = [
             "beq", "bge", "bgt", "blbc", "blbs", "ble", "blt", "bne",
+            "fbeq", "fbge", "fbgt", "fble", "fblt", "fbne",
         ]
         return insn.mnemonic in branch_mnemos
 
@@ -12422,23 +12436,37 @@ class ALPHA(Architecture):
             return taken, reason
 
         regname = ops[0]
-        regval = get_register(regname)
-        if regval is None:
-            return taken, reason
+        if mnemo.startswith("fb"):
+            # get_register truncates the float value (e.g., -0.5 to 0)
+            try:
+                value = gdb.parse_and_eval("$" + regname.lstrip("$"))
+            except gdb.error:
+                return taken, reason
+            if value.type.strip_typedefs().code == gdb.TYPE_CODE_FLT:
+                bits = GefUtil.d2u(float(value))
+            else:
+                bits = int(value) & 0xffff_ffff_ffff_ffff
+            # all 64 bits are tested as the sign and the magnitude regardless of the format, so -0 is also zero
+            regval = bits & 0x7fff_ffff_ffff_ffff
+            if bits >> 63:
+                regval = -regval
+        else:
+            regval = get_register(regname)
+            if regval is None:
+                return taken, reason
+            regval = u2i(regval)
 
-        regval = u2i(regval)
-
-        if mnemo == "beq":
+        if mnemo in ["beq", "fbeq"]:
             taken, reason = regval == 0, "{:s} == 0".format(regname)
-        elif mnemo == "bne":
+        elif mnemo in ["bne", "fbne"]:
             taken, reason = regval != 0, "{:s} != 0".format(regname)
-        elif mnemo == "bge":
+        elif mnemo in ["bge", "fbge"]:
             taken, reason = regval >= 0, "{:s} >= 0".format(regname)
-        elif mnemo == "bgt":
+        elif mnemo in ["bgt", "fbgt"]:
             taken, reason = regval > 0, "{:s} > 0".format(regname)
-        elif mnemo == "ble":
+        elif mnemo in ["ble", "fble"]:
             taken, reason = regval <= 0, "{:s} <= 0".format(regname)
-        elif mnemo == "blt":
+        elif mnemo in ["blt", "fblt"]:
             taken, reason = regval < 0, "{:s} < 0".format(regname)
         elif mnemo == "blbc":
             taken, reason = (regval & 1) == 0, "({:s}&1) == 0".format(regname)
@@ -49966,12 +49994,17 @@ class MultiBreakCommand(GenericCommand):
 
     parser = argparse.ArgumentParser(prog=_cmdline_, add_help=False)
     parser.add_argument("location", metavar="LOCATION", nargs="+",
-                        help="the address(es) to set breakpoint.")
+                        help="the locations to set breakpoints at (e.g., address, function or linespec).")
     _syntax_ = parser.format_help()
+
+    _example_ = "\n".join([
+        "{0:s} main 0x401000 a.c:10 $pc+0x10",
+    ]).format(_cmdline_)
 
     _note_ = "\n".join([
         "This command is intended to improve the readability of history",
         "by allowing you to set multiple breakpoints on a single line.",
+        "A number is an address (e.g., 10 is 0xa), unlike `break 10` of GDB. Use FILE:LINE for a line number.",
     ])
 
     @Decorator.parse_args
@@ -50228,12 +50261,13 @@ class LoadBreakCommand(GenericCommand):
     _category_ = "01-b. Debugging Support - Breakpoint"
     _repeat_ = True
 
-    parser = argparse.ArgumentParser(prog=_cmdline_)
+    parser = argparse.ArgumentParser(prog=_cmdline_, add_help=False)
     _syntax_ = parser.format_help()
 
     @Decorator.parse_args
     @Decorator.only_if_gdb_running
-    @Decorator.exclude_specific_gdb_mode(mode=("core",))
+    # the kernel modes have no shared library, so `continue` would not stop until Ctrl-C
+    @Decorator.exclude_specific_gdb_mode(mode=("core", "qemu-system", "kgdb", "vmware"))
     def do_invoke(self, args):
         if gdb.parameter("stop-on-solib-events"):
             err("stop-on-solib-events is already 1")
@@ -50475,15 +50509,18 @@ class CommandBreakCommand(GenericCommand):
     @Decorator.parse_args
     def do_invoke(self, args):
         location = args.location
+        # an explicit location works without current_arch (e.g., an unsupported architecture)
         if location is None:
             if current_arch:
                 location = current_arch.pc
-            else:
-                location = None
         if location is None:
             err("Specify a location")
             return
-        CommandBreakBreakpoint(location, args.command)
+        # e.g., an undefined function, and `$x` or `$pc` without current_arch (ValueError)
+        try:
+            CommandBreakBreakpoint(location, args.command)
+        except (gdb.error, ValueError) as e:
+            err(str(e))
         return
 
 
@@ -50576,7 +50613,10 @@ class RegisterDumpBreakCommand(GenericCommand):
         if location is None:
             err("Specify a location")
             return
-        RegisterDumpBreakBreakpoint(location, args.tag, args.regs)
+        try:
+            RegisterDumpBreakBreakpoint(location, args.tag, args.regs)
+        except gdb.error as e:
+            err(str(e))
         return
 
 
@@ -50634,6 +50674,11 @@ class BreakIfTakenCommand(GenericCommand):
     parser.add_argument("--hw", action="store_true", help="use hardware breakpoint.")
     _syntax_ = parser.format_help()
 
+    _example_ = "\n".join([
+        "{0:s} 0x55555555aab9",
+        "{0:s} 0x55555555aab9 --hw",
+    ]).format(_cmdline_)
+
     @Decorator.parse_args
     @Decorator.require_arch_set
     def do_invoke(self, args):
@@ -50656,6 +50701,11 @@ class BreakIfNotTakenCommand(GenericCommand):
                         help="the address to set a breakpoint.")
     parser.add_argument("--hw", action="store_true", help="use hardware breakpoint.")
     _syntax_ = parser.format_help()
+
+    _example_ = "\n".join([
+        "{0:s} 0x55555555aab9",
+        "{0:s} 0x55555555aab9 --hw",
+    ]).format(_cmdline_)
 
     @Decorator.parse_args
     @Decorator.require_arch_set
@@ -51106,8 +51156,10 @@ class ContextRegistersCommand(GenericCommand):
     RE_SUB_OPERAND2 = re.compile(r"\[.*?\]")
     RE_FINDALL_SSE = re.compile(r"(xmm\d+)")
     RE_FINDALL_AVX = re.compile(r"(ymm\d+)")
+    RE_FINDALL_AVX512 = re.compile(r"(zmm\d+)")
+    RE_FINDALL_MASK = re.compile(r"\b(k[0-7])\b") # e.g., `kmovw k1,eax` and the write mask of `zmm0{k1}`
     RE_FINDALL_MMX = re.compile(r"\b(mm\d+)\b")
-    RE_FINDALL_FPU = re.compile(r"(st\(\d\))")
+    RE_FINDALL_FPU = re.compile(r"\bst\b(?:\((\d)\))?") # `st` is st(0)
 
     def context_regs_extra(self, redirect):
         if not Config.get("context_regs.show_mmx_xmm_ymm_fpu"):
@@ -51173,6 +51225,20 @@ class ContextRegistersCommand(GenericCommand):
                             printed_extra_regs.setdefault("ymm", []).append(reg)
                         break
 
+        # avx512 register
+        to_save_regs = self.RE_FINDALL_AVX512.findall(operands) + self.RE_FINDALL_MASK.findall(operands)
+        to_print_regs = to_save_regs + self.previous_extra_regs.get("avx512", [])
+        if to_print_regs:
+            to_print_regs = sorted(set(to_print_regs))
+            lines = gdb.execute("avx512", to_string=True).splitlines()
+            for reg in to_print_regs:
+                for line in lines:
+                    if ("$" + reg) in Color.remove_color(line).split(":")[0]:
+                        gef_print(line, redirect=redirect)
+                        if reg in to_save_regs:
+                            printed_extra_regs.setdefault("avx512", []).append(reg)
+                        break
+
         # mmx register
         to_save_regs = self.RE_FINDALL_MMX.findall(operands)
         to_print_regs = to_save_regs + self.previous_extra_regs.get("mmx", [])
@@ -51189,11 +51255,37 @@ class ContextRegistersCommand(GenericCommand):
 
         # fpu register
         if insn.mnemonic[0] == "f":
-            to_save_regs = self.RE_FINDALL_FPU.findall(operands)
+            push_mnemonics = [
+                "fld", "fild", "fbld", "fld1", "fldl2t", "fldl2e", "fldpi", "fldlg2", "fldln2", "fldz",
+                "fxtract", "fsincos", "fptan",
+            ]
+            control_mnemonics = [
+                "fninit", "finit", "fnclex", "fclex", "fldcw", "fnstcw", "fstcw", "fnstsw", "fstsw", "fldenv",
+                "fnstenv", "fstenv", "fnsave", "fsave", "frstor", "fxsave", "fxsave64", "fxrstor", "fxrstor64",
+                "fwait", "fnop", "ffree", "ffreep", "fincstp", "fdecstp", "femms",
+            ]
+            indexes = [int(x or "0") for x in self.RE_FINDALL_FPU.findall(operands)]
+            to_print_regs = ["st({:d})".format(i) for i in indexes]
+            # the registers are saved in the numbering after it, since a push or a pop shifts the stack
+            if insn.mnemonic in push_mnemonics:
+                # the pushed value is the new st(0), and st(i) before it is st(i+1) after it
+                indexes = [0] + [i + 1 for i in indexes]
+            elif insn.mnemonic not in control_mnemonics:
+                # the others use st(0) implicitly (e.g., `fchs`, `fstp QWORD PTR [rsp]` and `fxch st(1)`)
+                if 0 not in indexes:
+                    indexes.append(0)
+                    to_print_regs.append("st(0)")
+                # the popped values are gone, and st(i) before it is st(i-n) after it
+                if insn.mnemonic in ["fcompp", "fucompp"]:
+                    indexes = [i - 2 for i in indexes]
+                elif insn.mnemonic.endswith("p") or insn.mnemonic in ["fpatan", "fyl2x", "fyl2xp1"]:
+                    indexes = [i - 1 for i in indexes]
+            to_save_regs = ["st({:d})".format(i) for i in indexes if i >= 0]
         else:
             # the registers of the previous fpu instruction are shown even if the current one is not
             to_save_regs = []
-        to_print_regs = to_save_regs + self.previous_extra_regs.get("fpu", [])
+            to_print_regs = []
+        to_print_regs = to_print_regs + self.previous_extra_regs.get("fpu", [])
         if to_print_regs:
             to_print_regs = sorted(set(to_print_regs))
             lines = gdb.execute("fpu", to_string=True).splitlines()
@@ -51201,9 +51293,9 @@ class ContextRegistersCommand(GenericCommand):
                 for line in lines:
                     if ("$" + re.sub(r"[()]", "", reg)) in Color.remove_color(line).split(":")[0]:
                         gef_print(line, redirect=redirect)
-                        if reg in to_save_regs:
-                            printed_extra_regs.setdefault("fpu", []).append(reg)
                         break
+        if to_save_regs:
+            printed_extra_regs["fpu"] = to_save_regs
 
         self.previous_extra_regs = printed_extra_regs
         return
@@ -51320,6 +51412,21 @@ class ContextRegistersCommand(GenericCommand):
         if not ignored_registers:
             return " ".join(all_registers)
 
+        # like `registers`, accept the names without `$` and the aliases shown in the pane (e.g., $o6 of $sp/$o6)
+        aliases = {}
+        for regname, alias in current_arch.alias_registers.items():
+            for a in alias.split("/"):
+                aliases[a] = regname
+        normalized_registers = []
+        for regname in ignored_registers:
+            regname = RegistersCommand.normalize_register(regname)
+            regname = aliases.get(regname, regname)
+            if regname not in all_registers:
+                warn("Unknown register in context_regs.ignore_registers: {:s}".format(regname))
+                continue
+            normalized_registers.append(regname)
+        ignored_registers = normalized_registers
+
         # slow path
         target_registers = []
         for regs in all_registers:
@@ -51398,6 +51505,7 @@ class ContextRegistersCommand(GenericCommand):
         return
 
     @Decorator.parse_args
+    @Decorator.switch_to_intel_syntax # the mnemonics of x87 in context_regs_extra have no suffix of AT&T (e.g., fstpl)
     def do_invoke(self, args):
         redirect = ContextCommand.get_redirect("regs", args.ignore_redirect)
         try:
@@ -52155,9 +52263,14 @@ class ContextMemoryAccessCommand(GenericCommand):
         self.add_setting("redirect", "", "The target tty name to redirect `context mem_access` to")
         return
 
-    RE_SUB_OPERAND3 = re.compile(r"<.*?>")
+    # a nested symbol (e.g., `<Foo<long>::Fields::y>`) is removed whole, or the rest `::Fields::y>` matches `ds:` of x86
+    RE_SUB_OPERAND3 = re.compile(r"<.+>")
     # `[` must start an operand, which skips seg:[reg] and the element index of ARM (e.g., `v0.d[1]`)
-    RE_FINDALL_SEG1 = re.compile(r"(?:^|[\s,])(\[.+?\])")
+    RE_FINDALL_SEG1 = re.compile(r"(?:^|[\s,])\[(.+?)\]")
+    # `D(B)` must start an operand (e.g., `8(sp)`, `($a1)`, `a3(a1)` of lwxc1 and `8(%r3,%r2)` of s390x)
+    RE_FINDALL_SEG4 = re.compile(r"(?:^|[\s,])([-$\w]*\(.+?\))")
+    # the address of the PC-relative load (e.g., `ldr x0, 0x400158`, `ldr x0, #0x400158` and `lgrl %r1,0x10011e0`)
+    RE_FINDALL_LITERAL = re.compile(r",\s*#?(0x[0-9a-f]+)\s*$")
     RE_MATCH_REG1 = re.compile(r"r\d+d?")
     RE_MATCH_REG2 = re.compile(r"r\d+")
     RE_MATCH_REG3 = re.compile(r"[xw]\d+")
@@ -52194,14 +52307,7 @@ class ContextMemoryAccessCommand(GenericCommand):
                 code = "({:s})&0xffff".format(code)
         return code_orig, code
 
-    def context_memory_access1(self, redirect):
-        if not (is_x86() or is_arm()):
-            return
-
-        insn_here = next(Disasm.gef_disassemble(current_arch.pc, 1), None)
-        if insn_here is None:
-            return
-
+    def context_memory_access1(self, insn_here, redirect):
         mnemonic = insn_here.mnemonic
         operands = insn_here.operands
         if is_x86():
@@ -52216,22 +52322,54 @@ class ContextMemoryAccessCommand(GenericCommand):
                 else:
                     operands = ["[bx+al]"]
 
-        if operands == []:
-            return
         if mnemonic == "nop" or (is_x86() and self.RE_LEA.fullmatch(mnemonic)):
             return
+        # the operand of an address computation and a branch looks the same (e.g., `la %r1,8(%r2)`, `jalr 8(a1)`)
+        if is_mips() or is_riscv() or is_ppc() or is_sparc() or is_s390x() or is_loongarch64():
+            if not ExecUntilMemaccessCommand.is_memory_access(insn_here):
+                return
 
         insn = ",".join(operands)
         insn = self.RE_SUB_OPERAND3.sub("", insn)
-        r = self.RE_FINDALL_SEG1.findall(str(insn)) # Unsupported: seg:[reg]
+        if is_arm64() and mnemonic in ["ldr", "ldrsw", "prfm"]:
+            # also the literal (e.g., `ldr x0, 0x400158 <lit>` of gdb and `ldr x0, #0x400158` of capstone)
+            r = self.RE_FINDALL_SEG1.findall(insn) or self.RE_FINDALL_LITERAL.findall(insn)
+        elif is_mips() or is_s390x():
+            # also the PC-relative load of MIPS16, R6 and s390x (e.g., `lw a0,0x40011c <lit>`, `lgrl %r1,0x10011e0`)
+            r = self.RE_FINDALL_SEG4.findall(insn) or self.RE_FINDALL_LITERAL.findall(insn)
+        elif is_riscv():
+            # the indexed access of the vector adds the offsets in the vector (e.g., `vluxei32.v v1,(a0),v2`)
+            if re.match(r"v[ls][ou]x", mnemonic):
+                return
+            r = self.RE_FINDALL_SEG4.findall(insn)
+        elif is_ppc():
+            r = self.RE_FINDALL_SEG4.findall(insn)
+            # X-form (e.g., `lwzx r3,r4,r5`), where the reservation has the hint at the last (e.g., `lwarx r3,0,r4,1`)
+            if not r and mnemonic.rstrip(".").endswith("x"):
+                r = [",".join(operands[1:3])]
+            # the string with the immediate length takes the address from rA (e.g., `lswi r6,r4,8`)
+            elif not r and mnemonic in ["lswi", "stswi"]:
+                r = [operands[1]]
+        elif is_loongarch64():
+            # the page walk of `lddir` and `ldpte` does not take the address from the operands
+            if mnemonic in ["lddir", "ldpte"]:
+                return
+            # the atomics take the address from the last (e.g., `amswap.w $a0, $a1, $a2`, `sc.q $a0, $a1, $a2`)
+            if mnemonic.startswith("am") or mnemonic == "sc.q":
+                r = [operands[-1]]
+            # the bound check takes the bound from the last (e.g., `ldgt.d $a0, $a1, $a2`)
+            elif mnemonic.split(".")[0].endswith(("gt", "le")):
+                r = [operands[1]]
+            else:
+                r = [",".join(operands[1:3])]
+        else:
+            r = self.RE_FINDALL_SEG1.findall(str(insn)) # Unsupported: seg:[reg]
         if not r:
             return
 
         codesize = insn_here.size
 
         for code in r:
-            code = code[1:-1] # skip "[" and "]"
-
             if is_x86():
                 code_orig, code = self.get_x86_memory_expression(code, codesize)
 
@@ -52313,6 +52451,82 @@ class ContextMemoryAccessCommand(GenericCommand):
                 code = re.sub(r"\$w(\d+)\b", r"($x\1&0xffffffff)", code)
                 code_orig = code
 
+            elif is_mips():
+                # e.g., `8(sp)` of gdb, `-0x10($sp)` and `($sp)` of capstone, `a3(a1)` of lwxc1 (index(base)) and `0x40011c`
+                offset, _, base = code.rstrip(")").partition("(")
+                code_parts = []
+                for part in [base, offset]:
+                    if part == "":
+                        continue
+                    # capstone shows s8 as $fp, but $fp of gdb is the frame base
+                    if part == "$fp":
+                        part = "$s8"
+                    # capstone shows r8-r15 as $t0-$t7 of o32, but gdb of n32 and n64 has $t0-$t3 for r12-r15
+                    if (is_mipsn32() or is_mips64()) and re.fullmatch(r"\$t[0-7]", part):
+                        part = "$r{:d}".format(int(part[2]) + 8)
+                    if part[0].isalpha():
+                        part = "$" + part
+                    code_parts.append(part)
+                code = "+".join(code_parts)
+                code = code.replace("+-", "-")
+                code_orig = code
+
+            elif is_riscv():
+                # e.g., `8(sp)`, and `(a0)` of the atomics
+                offset, base = code[:-1].split("(")
+                code = "$" + base
+                if offset:
+                    code += "+" + offset
+                code = code.replace("+-", "-")
+                code_orig = code
+
+            elif is_ppc():
+                # D-form (e.g., `8(r1)`) and X-form (e.g., `r4,r5`), where rA of 0 is the value 0 (e.g., `8(0)`, `0,r5`)
+                if code.endswith(")"):
+                    offset, base = code[:-1].split("(")
+                    code = [base, offset]
+                else:
+                    code = code.split(",")
+                code_parts = []
+                for part in code:
+                    if part.startswith("r"):
+                        code_parts.append("$" + part)
+                    else:
+                        code_parts.append(part)
+                code = "+".join(code_parts)
+                code = code.replace("+-", "-")
+                code_orig = code
+
+            elif is_sparc():
+                # e.g., `[ %fp + -20 ]` of gdb and `[%fp+-0x14]` of capstone
+                code = code.replace(" ", "")
+                code = code.replace("%g0", "0") # %g0 is always 0x0
+                code = code.replace("%", "$")
+                code = code.replace("+-", "-")
+                code_orig = code
+
+            elif is_s390x():
+                # D(X,B) and D(B) (e.g., `8(%r3,%r2)`), but D(L,B) has the length (e.g., `0(8,%r1)` of mvc),
+                # the register 0 is the value 0 (e.g., `8(%r2,%r0)` of gdb, `8(%r2,0)` of capstone),
+                # and the PC-relative load has the address (e.g., `0x10011e0`)
+                offset, _, regs = code.rstrip(")").partition("(")
+                code_parts = []
+                for part in regs.split(","):
+                    part = part.strip()
+                    if part.startswith("%") and part != "%r0":
+                        code_parts.append("$" + part[1:])
+                code_parts.append(offset)
+                code = "+".join(code_parts)
+                code = code.replace("+-", "-")
+                code_orig = code
+
+            elif is_loongarch64():
+                # e.g., `$sp,8` and `$a1,$a2`
+                code = code.replace("$fp", "$r22") # $fp of gdb is the frame base
+                code = code.replace(",", "+")
+                code = code.replace("+-", "-")
+                code_orig = code
+
             # print
             code_eval = code
             try:
@@ -52337,29 +52551,23 @@ class ContextMemoryAccessCommand(GenericCommand):
 
     RE_FINDALL_SEG2 = re.compile(r"((fs|gs):\[?([^,\]]+)\]?)")
 
-    def context_memory_access2(self, redirect):
+    def context_memory_access2(self, insn_here, redirect):
         if not is_x86():
             return
 
-        insn_here = next(Disasm.gef_disassemble(current_arch.pc, 1), None)
-        if insn_here is None:
-            return
-
-        if insn_here.operands == []:
-            return
         mnemonic, _ = X86.get_mnemonic_operands(insn_here)
         if mnemonic == "nop" or self.RE_LEA.fullmatch(mnemonic):
             return
 
         insn = ",".join(insn_here.operands)
-        insn = re.sub(r"<.+>", "", insn)
+        insn = self.RE_SUB_OPERAND3.sub("", insn)
 
         codesize = insn_here.size
 
         r = self.RE_FINDALL_SEG2.findall(str(insn))
         if r:
             code, fsgs, offset = r[0][0], r[0][1], r[0][2]
-            code_orig, offset = self.get_x86_memory_expression(offset, codesize)
+            _, offset = self.get_x86_memory_expression(offset, codesize)
             offset = AddressUtil.parse_address(offset)
             if is_x86_16():
                 # X86_16 has no get_fs/get_gs, and real2phys adds the base of the segment
@@ -52379,28 +52587,22 @@ class ContextMemoryAccessCommand(GenericCommand):
 
     RE_FINDALL_SEG3 = re.compile(r"((es|ds|ss|cs):\[?([^,\]]+)\]?)")
 
-    def context_memory_access3(self, redirect):
+    def context_memory_access3(self, insn_here, redirect):
         if not is_x86():
             return
 
-        insn_here = next(Disasm.gef_disassemble(current_arch.pc, 1), None)
-        if insn_here is None:
-            return
-
-        if insn_here.operands == []:
-            return
         mnemonic, _ = X86.get_mnemonic_operands(insn_here)
         # context_memory_access1 shows xlat, which reads [rbx+al]
         if mnemonic in ["nop", "xlat"] or self.RE_LEA.fullmatch(mnemonic):
             return
 
         insn = ",".join(insn_here.operands)
-        insn = re.sub(r"<.+>", "", insn)
+        insn = self.RE_SUB_OPERAND3.sub("", insn)
 
         r = self.RE_FINDALL_SEG3.findall(str(insn))
         for rr in r:
             code, addr = rr[0], rr[2]
-            code_orig, addr = self.get_x86_memory_expression(addr, insn_here.size)
+            _, addr = self.get_x86_memory_expression(addr, insn_here.size)
             addr = AddressUtil.parse_address(addr)
             if is_x86_16():
                 addr = current_arch.real2phys("$" + rr[1], addr)
@@ -52410,11 +52612,18 @@ class ContextMemoryAccessCommand(GenericCommand):
         return
 
     def context_memory_access(self, redirect):
+        # the memory operand is converted to the expression per arch, and the others (e.g., Alpha, SH4) show nothing
+        if not (is_x86() or is_arm() or is_mips() or is_riscv() or is_ppc() or is_sparc() or is_s390x() or is_loongarch64()):
+            return
+
         # a frame of another language (e.g., Rust) does not accept the C casts and `~` of the expressions
         with ContextManager.gdb_parameter("language", "c"):
-            self.context_memory_access1(redirect)
-            self.context_memory_access2(redirect) # for x86/x64 - fs/gs
-            self.context_memory_access3(redirect) # for x86/x64 - cs/ss/ds/es
+            insn_here = next(Disasm.gef_disassemble(current_arch.pc, 1), None)
+            if insn_here is None:
+                return
+            self.context_memory_access1(insn_here, redirect)
+            self.context_memory_access2(insn_here, redirect) # for x86/x64 - fs/gs
+            self.context_memory_access3(insn_here, redirect) # for x86/x64 - cs/ss/ds/es
         return
 
     @Decorator.parse_args
@@ -52582,19 +52791,6 @@ class ContextArgumentsCommand(GenericCommand):
             iterator = block.function.type.fields()
             title = "arguments (from fields)"
 
-        # helper function
-        def get_type_name(t):
-            try:
-                pointer_nest = 0
-                while t.code == gdb.TYPE_CODE_PTR:
-                    pointer_nest += 1
-                    t = t.target()
-                if not t.name:
-                    return None
-                return t.name + "*" * pointer_nest
-            except Exception:
-                return None
-
         # get each values
         integer_types = (
             gdb.TYPE_CODE_INT, gdb.TYPE_CODE_BOOL, gdb.TYPE_CODE_ENUM,
@@ -52616,19 +52812,44 @@ class ContextArgumentsCommand(GenericCommand):
                     key, raw_value = None, None
                     value = "<unavailable: cannot access memory>"
                 if raw_value is not None:
-                    value = AddressUtil.recursive_dereference_to_string(raw_value)
+                    if types[i].code in (gdb.TYPE_CODE_PTR, gdb.TYPE_CODE_REF):
+                        value = AddressUtil.recursive_dereference_to_string(raw_value)
+                    else:
+                        # the upper bits may be garbage (e.g., x86_64), or sign-extended for `unsigned int` (e.g., RISC-V64)
+                        size = types[i].sizeof
+                        data = (raw_value & ((1 << (size * 8)) - 1)).to_bytes(size, Endian.endian_str())
+                        value = gdb.Value(data, types[i])
+                        if types[i].code == gdb.TYPE_CODE_INT:
+                            # gdb.Value gives the sign of the type (e.g., -0x1 for `int`)
+                            value = "{:#x}".format(int(value))
+                        else:
+                            # e.g., the name of enum
+                            value = str(value)
                     value += self.get_delay_slot_note(key, delay_slot_insn)
 
             # name
             name = f.name or "var_{:d}".format(i)
 
             # type name
-            typ = get_type_name(f.type)
-            if typ is None:
-                typ = str(f.type)
+            typ = str(f.type)
 
             # ok
             args.append("{:s} {:s} = {:s}".format(typ, name, value))
+
+        # the variadic arguments (e.g., of printf) are not in the fields, so guess them like print_guessed_arguments
+        if can_read and str(block.function.type).endswith("...)"):
+            arg_key_color = Config.get("theme.registers_register_name")
+            nb_argument = Config.get("context_args.nb_guessed_arguments")
+            for i in range(len(types), nb_argument):
+                try:
+                    key, raw_value = current_arch.get_ith_parameter(i, in_func=False)
+                except gdb.MemoryError:
+                    break
+                if raw_value is None:
+                    break
+                value = AddressUtil.recursive_dereference_to_string(raw_value)
+                value += self.get_delay_slot_note(key, delay_slot_insn)
+                args.append("{:s} = {:s}".format(Color.colorify(key, arg_key_color), value))
 
         # output
         ContextCommand.context_title(title, redirect)
@@ -52682,7 +52903,32 @@ class ContextArgumentsCommand(GenericCommand):
 
         # non-call case
         if not current_arch.is_call(insn):
-            return
+            # a tail call (e.g., `jmp func` and `jmp func@plt` of x86, and `b func` of ARM) has the arguments like a call
+            if not current_arch.is_jump(insn):
+                return
+            if current_arch.is_conditional_branch(insn):
+                return
+            addr = ContextCodeCommand.get_branch_addr(insn)
+            if addr is None:
+                return
+            # the function pointer of Thumb has the LSB
+            if is_arm32() or is_arm32_cortex_m():
+                addr &= ~1
+            # the jumps in a function (e.g., to the epilogue) do not go to the entry of a function or PLT
+            ret = Symbol.lookup_gdb(addr)
+            if not ret:
+                return
+            func_name, offset = ret
+            if offset != 0:
+                # PPC64 (ELFv2) and Alpha jump to the local entry of a function in the same module
+                if Kernel.get_local_entry(addr - offset) != addr:
+                    return
+            # the cold part split by GCC (e.g., `main.cold`, or `main[cold]` of newer gdb) is a part of the function
+            if re.search(r"\.cold\b|\[cold\]", func_name):
+                return
+            # `jmp __x86_return_thunk` of the kernel is a return
+            if "return_thunk" in func_name:
+                return
 
         # i386 calls __kernel_vsyscall (AT_SYSINFO) for syscalls (e.g., `call DWORD PTR gs:0x10`)
         if SyscallArgsCommand.is_vsyscall_call(insn):
@@ -52817,9 +53063,16 @@ class ContextSourceCommand(GenericCommand):
                     # e.g., size_t, uint32_t
                     type_code = val.type.strip_typedefs().code
                     if type_code in (gdb.TYPE_CODE_PTR, gdb.TYPE_CODE_ARRAY):
-                        if val.address is None:
+                        if val.address is not None:
+                            addr = int(val.address)
+                        elif type_code == gdb.TYPE_CODE_PTR:
+                            # the pointer in a register (e.g., -O1) is followed from its value
+                            try:
+                                addr = int(val)
+                            except gdb.error:
+                                continue
+                        else:
                             continue
-                        addr = int(val.address)
                         val = AddressUtil.recursive_dereference_to_string(addr)
                     elif type_code == gdb.TYPE_CODE_INT:
                         try:
@@ -52849,13 +53102,30 @@ class ContextSourceCommand(GenericCommand):
             if not symtab.is_valid():
                 return
             fpath = symtab.fullname()
-            lines = self.get_source_lines(fpath)
         except Exception:
             return
 
         ContextCommand.context_title(
             "source: {}+{}".format(os.path.normpath(symtab.filename), line_num + 1), redirect,
         )
+
+        # the binary built in the container has the path in it
+        if is_container_attach() and not os.path.exists(fpath):
+            fpath = Path.append_proc_root(fpath) or fpath
+        try:
+            lines = self.get_source_lines(fpath)
+        except OSError as e:
+            # the path is the hint for `set substitute-path`, like gdb
+            warn("{:s}: {:s}".format(fpath, e.strerror), redirect=redirect)
+            return
+        if line_num >= len(lines):
+            msg = "Line number {:d} out of range; {:s} has {:d} lines".format(line_num + 1, fpath, len(lines))
+            warn(msg, redirect=redirect)
+            return
+        # like gdb, the lines of the source edited after the build may not match
+        objfile_path = symtab.objfile.filename
+        if os.path.exists(objfile_path) and os.stat(fpath).st_mtime > os.stat(objfile_path).st_mtime:
+            warn("Source file is more recent than executable", redirect=redirect)
 
         if self.args.nb_lines is not None:
             nb_lines = self.args.nb_lines
@@ -52933,13 +53203,12 @@ class ContextMemoryWatchCommand(GenericCommand):
         if current_arch is None:
             return
 
-        for address, opt in sorted(MemoryWatchCommand.mem_watches.items()):
-            count, fmt = opt[0:2]
+        for address, (count, unit) in sorted(MemoryWatchCommand.mem_watches.items()):
             ContextCommand.context_title("memory:{:#x}".format(address), redirect)
-            if fmt == "pointers":
+            if unit == "pointers":
                 cmd = "dereference {:#x} {:d} --no-pager".format(address, count)
             else:
-                cmd = "hexdump {:s} {:#x} {:d} --no-pager".format(fmt, address, count)
+                cmd = "hexdump {:s} {:#x} {:d} --no-pager".format(unit, address, count)
             ContextCommand.execute_command(cmd, redirect)
         return
 
@@ -53364,6 +53633,18 @@ class ContextExtraCommand(GenericCommand):
             err("Invalid level '{}', discarding message".format(level))
             return
         ContextExtraCommand.context_messages.append((level, message))
+
+        # the message often tells why it stopped, so show it now if the layout has no extra (e.g., `-extra`)
+        if "extra" in Config.get("context.layout").split():
+            return
+        if level == "error":
+            err(message)
+        elif level == "warn":
+            warn(message)
+        elif level == "ok":
+            ok(message)
+        elif level == "info":
+            info(message)
         return
 
     @staticmethod
@@ -53442,8 +53723,6 @@ class MemoryCommand(GenericCommand):
         return
 
     @Decorator.parse_args
-    @Decorator.only_if_gdb_running
-    @Decorator.require_arch_set
     def do_invoke(self, args):
         self.usage()
         return
@@ -53478,6 +53757,11 @@ class MemoryWatchCommand(GenericCommand):
         "{0:s} $sp",
     ]).format(_cmdline_)
 
+    _note_ = "\n".join([
+        "ADDRESS is evaluated once when registered (e.g., `$sp` is the value at that time).",
+        "Register it again after the address changes (e.g., re-run with ASLR, or another process).",
+    ])
+
     mem_watches = {}
 
     def __init__(self):
@@ -53505,9 +53789,22 @@ class MemoryWatchCommand(GenericCommand):
         elif count < 1 or count > 0x0100_0000:
             err("COUNT must be 1 to 16 MiB in bytes for {:s}".format(unit))
             return
+        else:
+            # hexdump shows the rest as a smaller unit (e.g., 4 bytes of qword as 0x00000000)
+            unit_size = {"byte": 1, "word": 2, "dword": 4, "qword": 8}[unit]
+            if count % unit_size:
+                err("COUNT must be a multiple of {:d} in bytes for {:s}".format(unit_size, unit))
+                return
 
+        # a watch is one per address, so the new one replaces the old one
+        if address in MemoryWatchCommand.mem_watches:
+            old_count, old_unit = MemoryWatchCommand.mem_watches[address]
+            fmt = "Updated memwatch of {:#x} (({}, {}) -> ({}, {}))"
+            msg = fmt.format(address, old_count, old_unit, count, unit)
+        else:
+            msg = "Adding memwatch to {:#x}".format(address)
         MemoryWatchCommand.mem_watches[address] = (count, unit)
-        ok("Adding memwatch to {:#x}".format(address))
+        ok(msg)
         return
 
 
@@ -53577,8 +53874,8 @@ class MemoryWatchListCommand(GenericCommand):
             return
 
         info("Memory watches:")
-        for address, opt in sorted(MemoryWatchCommand.mem_watches.items()):
-            gef_print("- {:#x} ({}, {})".format(address, opt[0], opt[1]))
+        for address, (count, unit) in sorted(MemoryWatchCommand.mem_watches.items()):
+            gef_print("- {:#x} ({}, {})".format(address, count, unit))
         return
 
 
@@ -77065,10 +77362,11 @@ class SseCommand(GenericCommand):
     _syntax_ = parser.format_help()
 
     def print_sse(self):
-        # xmm0-15
+        # xmm0-31
         regs = []
         if is_x86_64():
-            register_count = 16
+            # xmm16-31 exist only with AVX-512
+            register_count = 32
         else:
             register_count = 8
         for i in range(register_count):
@@ -77093,6 +77391,8 @@ class SseCommand(GenericCommand):
         for i, reg in regs:
             if i == 8:
                 gef_print("* xmm8-15 are introduced by x86-64 mode")
+            elif i == 16:
+                gef_print("* xmm16-31 are introduced by AVX-512")
             reghex = GefUtil.bytes_to_ascii(reg.to_bytes(16, "little"))
             regname = "$xmm{:<2d}".format(i)
             gef_print("{:s} : {:#034x}  |  {:s}  |".format(red(regname), reg, reghex))
@@ -77153,7 +77453,8 @@ class AvxCommand(GenericCommand):
     def print_avx(self):
         regs = []
         if is_x86_64():
-            register_count = 16
+            # ymm16-31 exist only with AVX-512
+            register_count = 32
         else:
             register_count = 8
         for i in range(register_count):
@@ -77222,6 +77523,25 @@ class Avx512Command(GenericCommand):
                 gef_print("{:s} : {:#0130x}  |  {:s}  |".format(red(regname), reg, reghex))
         else:
             err("Could not find avx512 registers")
+            return
+
+        # k0-7
+        masks = []
+        for i in range(8):
+            reg = get_register("$k{:d}".format(i))
+            if reg is None:
+                continue
+            masks.append((i, reg))
+        if masks:
+            gef_print(titlify("AVX512 Mask Register"))
+
+            fmt = "{:7s}: {:s}"
+            legend = ["Name", "64-bit hex"]
+            gef_print(GefUtil.make_legend(fmt.format(*legend)))
+
+            for i, reg in masks:
+                regname = "$k{:<4d}".format(i)
+                gef_print("{:s} : {:#018x}".format(red(regname), reg))
         return
 
     @Decorator.parse_args
@@ -78254,7 +78574,31 @@ class ErrnoCommand(GenericCommand, BufferingOutput):
         if is_ppc():
             ERRNO_DICT[58] = ["EDEADLOCK", "File locking deadlock error"]
 
-        return {**ERRNO_BASE_DICT, **ERRNO_DICT}
+        ERRNO_KERNEL_DICT = {
+            # include/linux/errno.h (e.g., the stop in a syscall interrupted by a signal has -ERESTARTNOHAND of pause)
+            512 : ["ERESTARTSYS",     "Restart syscall unless the handler lacks SA_RESTART"],
+            513 : ["ERESTARTNOINTR",  "Restart syscall always"],
+            514 : ["ERESTARTNOHAND",  "Restart syscall if no handler"],
+            515 : ["ENOIOCTLCMD",     "No ioctl command"],
+            516 : ["ERESTART_RESTARTBLOCK", "Restart by calling sys_restart_syscall"],
+            517 : ["EPROBE_DEFER",    "Driver requests probe retry"],
+            518 : ["EOPENSTALE",      "Open found a stale dentry"],
+            519 : ["ENOPARAM",        "Parameter not supported"],
+            # 520
+            521 : ["EBADHANDLE",      "Illegal NFS file handle"],
+            522 : ["ENOTSYNC",        "Update synchronization mismatch"],
+            523 : ["EBADCOOKIE",      "Cookie is stale"],
+            524 : ["ENOTSUPP",        "Operation is not supported"],
+            525 : ["ETOOSMALL",       "Buffer or request is too small"],
+            526 : ["ESERVERFAULT",    "An untranslatable error occurred"],
+            527 : ["EBADTYPE",        "Type not supported by server"],
+            528 : ["EJUKEBOX",        "Request initiated, but will not complete before timeout"],
+            529 : ["EIOCBQUEUED",     "iocb queued, will get completion event"],
+            530 : ["ERECALLCONFLICT", "Conflict with recalled state"],
+            531 : ["ENOGRACE",        "NFS file lock reclaim refused"],
+        }
+
+        return {**ERRNO_BASE_DICT, **ERRNO_DICT, **ERRNO_KERNEL_DICT}
 
     @Decorator.parse_args
     @Decorator.exclude_specific_gdb_mode(mode=("wine",))
@@ -230446,7 +230790,7 @@ class ExecUntilMemaccessCommand(ExecUntilCommand):
         if current_arch.arch == "RISCV":
             return bool(re.fullmatch(
                 r"(?:c\.)?(?:f?[ls][bdhwq](?:u|sp)?|(?:amo\w+|lr|sc)\.[wd](?:\.\w+)?)"
-                r"|v[ls](?:e\d|[ou]x|se|s?seg|[1248]r).*|v[ls]m\.v|cm\.(?:push|pop\w*)", mnemo
+                r"|v[ls](?:e\d|[ou]x|se|s?seg|[1248]r).*|v[ls]m\.v|cm\.(?:push|pop\w*)|cbo\.zero", mnemo
             ))
         if current_arch.arch == "MIPS":
             # also `save` and `restore` of MIPS16e, `lwm` and `swp` of microMIPS, and the PC-relative loads of R6
@@ -230472,7 +230816,7 @@ class ExecUntilMemaccessCommand(ExecUntilCommand):
             if current_arch.arch == "PPC" and mnemo.startswith("p"):
                 mnemo = mnemo[1:]
             return mnemo.startswith((
-                "ld", "st", "lb", "lh", "lw", "lq", "lf", "lv", "lx", "fld", "fst",
+                "ld", "st", "lb", "lh", "lw", "lq", "lf", "lv", "lx", "lmw", "lsw", "fld", "fst",
                 "vld", "vst", "xvld", "xvst", "ll.", "sc.", "am", "cas", "swap"
             ))
         if is_s390x():
