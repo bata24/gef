@@ -11063,18 +11063,17 @@ Load the symbols of a kernel module file at the addresses of the loaded module.
 ### Syntax
 
 ```text
-usage: kmod-load [-h] [--force] [--meta] [-n] [-q] name path
+usage: kmod-load [-h] [-f] [--meta] [-q] name path
 
 positional arguments:
-  name            name of the loaded module (as shown by `kmod`).
-  path            path to compiled kernel module.
+  name         name of the loaded module (as shown by `kmod`).
+  path         path to compiled kernel module.
 
 options:
-  -h, --help      show this help message and exit
-  --force         load even if the file does not match the loaded module.
-  --meta          display offset information.
-  -n, --no-pager  do not use the pager.
-  -q, --quiet     enable quiet mode.
+  -h, --help   show this help message and exit
+  -f, --force  load even if the file does not match the loaded module.
+  --meta       display offset information.
+  -q, --quiet  enable quiet mode.
 ```
 
 ### Examples
@@ -11088,6 +11087,7 @@ kmod-load sample /path/to/sample.ko
 ```text
 This command requires CONFIG_RANDSTRUCT=n, CONFIG_KALLSYMS=y and CONFIG_SYSFS=y (module->sect_attrs).
 It is useful if you have a kernel module with debuginfo at hand.
+$text, $data, $bss, etc. are set to the address of each loaded section (the name without `.` and `-`).
 ```
 
 ## `ksymaddr-remote`
@@ -12775,6 +12775,7 @@ kmod -q
 
 ```text
 This command requires CONFIG_RANDSTRUCT=n.
+-s and -a require CONFIG_KALLSYMS=y.
 
 Simplified module structure:
 
@@ -12794,6 +12795,8 @@ Simplified module structure:
                    |     ro_size                    |
                    |     ro_after_init_size (v4.8~) |
                    |     ...                        |
+                   | init_layout (v4.5~v6.3)        |
+                   | module_init    (~v4.4)         |
                    | module_core    (~v4.4)         |
                    | init_size      (~v4.4)         |
                    | core_size      (~v4.4)         |
@@ -12818,7 +12821,7 @@ Dump the mount tree of each mount namespace.
 ### Syntax
 
 ```text
-usage: kmount [-h] [-hh] [-p PID] [-T TASK] [-a] [-t] [-v] [--meta] [-n] [-q]
+usage: kmount [-h] [-hh] [-p PID | -T TASK | -a] [-t] [-v] [--meta] [-n] [-q]
 
 options:
   -h, --help          show this help message and exit
@@ -13002,6 +13005,7 @@ options:
 ```gdb
 kops file_operations
 kops -V 6.6.0 file_operations
+kops file_operations 0xffffffff82224b40
 ```
 
 ### Notes
@@ -13013,15 +13017,15 @@ Without debug information, CONFIG_RANDSTRUCT=n is required.
 Currently it supports from 3.0 to 7.3.4.
 
 Supported structure:
-  address_space_operations, ata_port_operations, btf_kind_operations, block_device_operations,
-  clk_ops, configfs_item_operations, configfs_group_operations, damon_operations,
+  address_space_operations, ata_port_operations, block_device_operations, btf_kind_operations,
+  clk_ops, configfs_group_operations, configfs_item_operations, damon_operations,
   dentry_operations, dev_pm_ops, dma_buf_ops, export_operations,
   file_operations, fs_context_operations, inode_operations, kobj_ns_type_operations,
   media_entity_operations, movable_operations, net_device_ops, page_ext_operations,
   parport_operations, pernet_operations, pipe_buf_operations, proc_ns_operations,
   proc_ops, regulator_ops, seq_operations, smp_operations,
   super_operations, tty_ldisc_ops, tty_operations, tty_port_operations,
-  ucsi_operations, vm_operations_struct,
+  ucsi_operations, vm_operations_struct
 ```
 
 ## `kpacket`
@@ -13173,7 +13177,7 @@ Reconstruct the pathname of a dentry, path, file, mount or inode.
 ### Syntax
 
 ```text
-usage: kpath [-h] [-hh] [-t {auto,dentry,path,file,mount,vfsmount,inode}] [-p PID] [-T TASK] [--meta] [-n] [-q] [ADDRESS]
+usage: kpath [-h] [-hh] [-t {auto,dentry,path,file,mount,vfsmount,inode}] [-p PID | -T TASK] [--meta] [-n] [-q] [ADDRESS]
 
 positional arguments:
   ADDRESS               the address of struct dentry, path, file, mount, vfsmount or inode, or an absolute pathname.
