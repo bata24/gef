@@ -10427,6 +10427,12 @@ options:
   -q, --quiet   enable quiet mode.
 ```
 
+### Notes
+
+```text
+$kbase, $kro_base and $kdata_base are set to the start of text, rodata and data (void if not resolved).
+```
+
 ## `kchecksec`
 
 Check the security properties of the current kernel.
@@ -10462,11 +10468,12 @@ Display current task.
 ### Syntax
 
 ```text
-usage: kcurrent [-h] [-q]
+usage: kcurrent [-h] [-r] [-q]
 
 options:
-  -h, --help   show this help message and exit
-  -q, --quiet  enable quiet mode.
+  -h, --help    show this help message and exit
+  -r, --rescan  do not use cache.
+  -q, --quiet   enable quiet mode.
 ```
 
 ## `kmagic`
@@ -10571,7 +10578,7 @@ Verdicts:
   n/a     : not compared, because direct is '-', False or None, or heuristic is False.
             The syscall table finders give up on KGDB, so their None is n/a there.
 MISS, MISMATCH and ERROR are failures. They are highlighted, and `--failures-only` shows only them.
-$ks_selftest_failures is nonzero if the test cannot run, otherwise it is the number of failed results.
+$ks_selftest_failures is -1 if the test cannot run or compares nothing, otherwise the number of failed results.
 ```
 
 ## `kversion`
@@ -11265,7 +11272,7 @@ options:
 kcred -q
 kcred 1337
 kcred 1337 --shared
-kcred -f 'sh$' -v
+kcred -f 'sh$'
 ```
 
 ### Notes
@@ -11309,11 +11316,15 @@ Display open files for each process (shortcut for `ktask -quF`).
 ### Syntax
 
 ```text
-usage: kfiles [-h] [-n]
+usage: kfiles [-h] [-f FILTER] [-t] [--init-task INIT_TASK] [-n]
 
 options:
-  -h, --help      show this help message and exit
-  -n, --no-pager  do not use the pager.
+  -h, --help            show this help message and exit
+  -f, --filter FILTER   comm string REGEXP filter.
+  -t, --print-thread    display by thread (LWP), not by process.
+  --init-task INIT_TASK
+                        specifies the address of init_task.
+  -n, --no-pager        do not use the pager.
 ```
 
 ## `kmem-task`
@@ -11351,6 +11362,7 @@ kmem-task -t 1337 /16 0x7ffd12345000    # like `telescope`
 Reads the user-land memory of a task other than current through the page table of its mm->pgd.
 The page table is walked by `pagewalk` with its root specified (--cr3, --ttbr0, --satp, --pgd, --asce or --pgdl).
 Pages that are not present (not faulted in yet, or swapped out) cannot be read.
+The pointer size (-t, the default unit) and the instruction set (/i) follow the kernel even for a 32-bit task.
 Without debug information, mm->pgd is the field whose page table maps the task's own VMAs.
 This command requires CONFIG_RANDSTRUCT=n unless vmlinux with debug information is loaded.
 ```
@@ -11362,11 +11374,15 @@ Display namespaces for each process (shortcut for `ktask -quN`).
 ### Syntax
 
 ```text
-usage: knamespaces [-h] [-n]
+usage: knamespaces [-h] [-f FILTER] [-t] [--init-task INIT_TASK] [-n]
 
 options:
-  -h, --help      show this help message and exit
-  -n, --no-pager  do not use the pager.
+  -h, --help            show this help message and exit
+  -f, --filter FILTER   comm string REGEXP filter.
+  -t, --print-thread    display by thread (LWP), not by process.
+  --init-task INIT_TASK
+                        specifies the address of init_task.
+  -n, --no-pager        do not use the pager.
 ```
 
 ## `kregs`
@@ -11376,11 +11392,15 @@ Display saved registers for each process (shortcut for `ktask -qur`).
 ### Syntax
 
 ```text
-usage: kregs [-h] [-n]
+usage: kregs [-h] [-f FILTER] [-t] [--init-task INIT_TASK] [-n]
 
 options:
-  -h, --help      show this help message and exit
-  -n, --no-pager  do not use the pager.
+  -h, --help            show this help message and exit
+  -f, --filter FILTER   comm string REGEXP filter.
+  -t, --print-thread    display by thread (LWP), not by process.
+  --init-task INIT_TASK
+                        specifies the address of init_task.
+  -n, --no-pager        do not use the pager.
 ```
 
 ## `ksched`
@@ -11419,12 +11439,9 @@ ksched -f bash    # filter the table by comm
 ```text
 This command requires CONFIG_RANDSTRUCT=n unless vmlinux with debug information is loaded.
 
-Without debug information, `state`, the prio cluster and the scheduler class are resolved on
-every supported version, `on_rq` up to v7.1, and `policy` on v5.3 or later. The scheduler class
-needs the `*_sched_class` symbols (CONFIG_KALLSYMS_ALL=y). The other fields (`on_cpu`, `cpu`)
-are shown only when debug information is loaded. The running cpu of each current task comes from
-`kcurrent`, which reads it from the cpu context rather than from `task_struct`.
-The exit state is included when its offset can be resolved; `--meta` reports a warning otherwise.
+The fields whose offset cannot be resolved are shown as `?` or omitted; see `--meta`.
+The running cpu of each current task comes from `kcurrent`, which reads it from the cpu context
+rather than from `task_struct`.
 ```
 
 ## `ksighands`
@@ -11434,11 +11451,15 @@ Display signal handlers for each process (shortcut for `ktask -qus`).
 ### Syntax
 
 ```text
-usage: ksighands [-h] [-n]
+usage: ksighands [-h] [-f FILTER] [-t] [--init-task INIT_TASK] [-n]
 
 options:
-  -h, --help      show this help message and exit
-  -n, --no-pager  do not use the pager.
+  -h, --help            show this help message and exit
+  -f, --filter FILTER   comm string REGEXP filter.
+  -t, --print-thread    display by thread (LWP), not by process.
+  --init-task INIT_TASK
+                        specifies the address of init_task.
+  -n, --no-pager        do not use the pager.
 ```
 
 ## `ktask`
@@ -12491,7 +12512,7 @@ Display the keyrings referenced by tasks, or inspect an arbitrary struct key.
 ### Syntax
 
 ```text
-usage: kkeyring [-h] [-hh] [-p PID] [-T TASK_FILTER] [-f FILTER] [-d MAX_DEPTH] [--max-keys MAX_KEYS] [--meta] [-n] [-v] [-q] [KEY_ADDR]
+usage: kkeyring [-h] [-hh] [-p PID] [-T TASK_FILTER] [-f FILTER] [-d MAX_DEPTH] [--max-keys MAX_KEYS] [--meta] [-n] [-v] [-q] [-a | KEY_ADDR]
 
 positional arguments:
   KEY_ADDR              inspect this `struct key` directly instead of walking task credentials.
@@ -12499,6 +12520,7 @@ positional arguments:
 options:
   -h, --help            show this help message and exit
   -hh, --help-simple    show help without ASCII diagram.
+  -a, --all-keys        list every key in key_serial_tree (as /proc/keys does) instead of walking task credentials.
   -p, --pid PID         filter by task pid.
   -T, --task-filter TASK_FILTER
                         filter by specific task_struct address.
@@ -12519,11 +12541,14 @@ kkeyring -p 1337
 kkeyring -p 1337 -v
 kkeyring -f 'bash$'
 kkeyring 0xffff888012345000
+kkeyring -a
 ```
 
 ### Notes
 
 ```text
+This command requires CONFIG_RANDSTRUCT=n unless vmlinux with debug information is loaded.
+
 Simplified keyring structures:
 
 [v3.8~]

@@ -354,7 +354,7 @@ For the usage and options of each command, see [docs/COMMANDS.md](docs/COMMANDS.
     - ![](images/kepitem.png)
 - `krefs`: searches for kernel pointers that reference the specified address.
     - ![](images/krefs.png)
-- `kkeyring`: displays the keyrings referenced by tasks, or inspects an arbitrary struct key.
+- `kkeyring`: displays the keyrings referenced by tasks or every key (like /proc/keys), or inspects an arbitrary struct key.
     - ![](images/kkeyring.png)
 - `kcfi-hash`: lists the functions that share a kCFI type hash with a call target.
     - ![](images/kcfi-hash.png)

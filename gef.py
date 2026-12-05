@@ -31829,7 +31829,6 @@ class ReadSystemRegisterForQemuArmCommand(GenericCommand):
             err("{:s} is not read, since reading it acknowledges an interrupt".format(reg_name))
             return None
         if wide is None:
-            # MRRC of PMCCNTR needs ARMv8 and that of DBGDRAR and DBGDSAR needs LPAE, so MRC reads their lower half
             wide = cp_info is None
             if reg_name in ("TTBR0", "TTBR1"):
                 ttbcr = self.mrc_execute("TTBCR")
@@ -31842,6 +31841,24 @@ class ReadSystemRegisterForQemuArmCommand(GenericCommand):
                 if par is None:
                     return None
                 wide = bool(par & (1 << 11))
+            elif reg_name in ("PMCCNTR", "DBGDRAR", "DBGDSAR"):
+                # MRRC of PMCCNTR needs PMUv3 of ARMv8 and that of DBGDRAR and DBGDSAR needs LPAE, otherwise it is
+                # undefined (e.g., cortex-a9, and PMCCNTR of cortex-a15). The ID registers to tell them are not readable
+                # from USR mode, where MRC reads the lower half.
+                cpsr = get_register(current_arch.flag_register)
+                if cpsr is not None and (cpsr & 0b11111) != 0b10000:
+                    if reg_name == "PMCCNTR":
+                        id_dfr0 = self.mrc_execute("ID_DFR0")
+                        if id_dfr0 is None:
+                            return None
+                        # ID_DFR0.PerfMon is 3 or more for PMUv3, and 0xf for an IMPLEMENTATION DEFINED one
+                        wide = 3 <= ((id_dfr0 >> 24) & 0xf) < 0xf
+                    else:
+                        id_mmfr0 = self.mrc_execute("ID_MMFR0")
+                        if id_mmfr0 is None:
+                            return None
+                        # ID_MMFR0.VMSA is 5 or more for the long-descriptor format
+                        wide = (id_mmfr0 & 0xf) >= 5
         if wide:
             cp_info = cp_info_64
         codes = [self.get_mrc_code(cp_info, wide=wide)]
@@ -76357,7 +76374,8 @@ class KernelMagicCommand(GenericCommand):
             except Exception:
                 self.print_line("{:42s} {:>{:d}s}".format(sym, "Not found", width))
                 return
-            if addr is None:
+            # False means that the finder does not support the arch (e.g., get_n_tty_ops on RISC-V)
+            if addr is None or addr is False:
                 self.print_line("{:42s} {:>{:d}s}".format(sym, "Not found", width))
                 return
         else:
@@ -84895,6 +84913,63 @@ class KernelAddressHeuristicFinder:
         return None
 
     @staticmethod
+    def get___current():
+        if not is_arm32():
+            return None
+
+        # plan 1 (directly)
+        if KernelAddressHeuristicFinder.USE_DIRECTLY:
+            x = Ksym.get_addr("__current")
+            if x:
+                return x
+
+        kversion = Kernel.version()
+
+        # plan 2 (available v5.18 or later)
+        # ARMv5 and ARMv6 without CONFIG_CURRENT_POINTER_IN_TPIDRURO keep the current task in `__current`, and
+        # set_current at the end of __switch_to stores to it with the group relocations of str_va:
+        #   add r2, pc, #8323072 @ 0x7f0000
+        #   add r2, r2, #228, 24 @ 0xe400
+        #   str r1, [r2, #64]    @ 0x40
+        # The store of the stack canary before it uses the literal pool, so it is not taken.
+        # Neither are the literal of a linker without the group relocations (LLD 13 or earlier)
+        # and the out-of-line store that an SMP kernel for ARMv6 patches in on UP.
+        if kversion and "5.18" <= kversion:
+            addr = Ksym.get_addr("__switch_to")
+            if addr:
+                res = KernelAddressHeuristicFinderUtil.disassemble_until_next_symbol(addr, 40)
+                bases = {}
+                found = None
+                for line in res.splitlines():
+                    m = re.search(r"^\s*(?:=>\s*)?(0x[0-9a-f]+)(?:\s+<[^>]*>)?:\s*(\S+)\s*(.*)", line)
+                    if not m:
+                        continue
+                    pos, mnemonic, operands = int(m.group(1), 16), m.group(2), m.group(3)
+                    m = re.match(r"(\w+),\s*(\w+),\s*#(\d+)(?:,\s*(\d+))?", operands)
+                    if mnemonic in ("add", "sub") and m:
+                        # the immediate is shown with its rotation if it is not the canonical encoding
+                        imm, rot = int(m.group(3)), int(m.group(4) or 0)
+                        value = ((imm >> rot) | (imm << (32 - rot))) & 0xffff_ffff
+                        if mnemonic == "sub":
+                            value = -value
+                        if m.group(2) == "pc":
+                            bases[m.group(1)] = pos + 4 * 2 + value
+                        elif m.group(2) in bases:
+                            bases[m.group(1)] = bases[m.group(2)] + value
+                        else:
+                            bases.pop(m.group(1), None)
+                        continue
+                    m = re.match(r"\w+,\s*\[(\w+)(?:,\s*#(-?\d+))?\]", operands)
+                    if mnemonic == "str" and m and m.group(1) in bases:
+                        found = AddressUtil.normalize_address(bases[m.group(1)] + int(m.group(2) or 0))
+                        continue
+                    KernelAddressHeuristicFinderUtil.drop_clobbered_regs(line, bases)
+                # set_current is the last store
+                if found and KernelAddressHeuristicFinderUtil.is_kernel_space(found):
+                    return found
+        return None
+
+    @staticmethod
     @cpu_context_dependent
     def get_current_task_for_current_thread():
         if is_kgdb():
@@ -84945,7 +85020,15 @@ class KernelAddressHeuristicFinder:
             if r and r >= page_offset and is_valid_addr(r):
                 return r
 
-            # plan 2 (from stack top)
+            # plan 2 (from `__current`)
+            # It is valid in any mode, unlike the stack. TPIDRURO is used instead on SMP hardware, where it stays NULL.
+            current = KernelAddressHeuristicFinder.get___current()
+            if current:
+                r = read_int_from_memory(current, safe=True)
+                if r and r >= page_offset and is_valid_addr(r):
+                    return r
+
+            # plan 3 (from stack top)
             # We need to consider the case where Linux and RTOS are running on different CPUs at the same time.
             # If the stack is not the address the kernel expects to use, it should not be interpreted as a task.
 
@@ -88266,6 +88349,9 @@ class KernelAddressHeuristicFinder:
                     g = (x for i, x in enumerate(built) if x in built[:i])
                 elif is_sparc32():
                     g = KernelAddressHeuristicFinderUtil.sparc32_sethi_use(res)
+                elif is_riscv():
+                    # explicitly unsupported (e.g., ks-selftest does not compare it)
+                    return False
                 else:
                     return None
                 for x in g:
@@ -88325,6 +88411,9 @@ class KernelAddressHeuristicFinder:
                     g = KernelAddressHeuristicFinderUtil.loongarch_pcalau12i_use_anchored(res)
                 elif is_sparc32():
                     g = KernelAddressHeuristicFinderUtil.sparc32_sethi_use(res)
+                elif is_riscv():
+                    # explicitly unsupported (e.g., ks-selftest does not compare it)
+                    return False
                 else:
                     return None
                 for x in g:
@@ -99766,6 +99855,8 @@ class KernelCred:
         "SECBIT_NO_SETUID_FIXUP", "SECBIT_NO_SETUID_FIXUP_LOCKED",
         "SECBIT_KEEP_CAPS", "SECBIT_KEEP_CAPS_LOCKED",
         "SECBIT_NO_CAP_AMBIENT_RAISE", "SECBIT_NO_CAP_AMBIENT_RAISE_LOCKED",
+        "SECBIT_EXEC_RESTRICT_FILE", "SECBIT_EXEC_RESTRICT_FILE_LOCKED", # v6.14~
+        "SECBIT_EXEC_DENY_INTERACTIVE", "SECBIT_EXEC_DENY_INTERACTIVE_LOCKED", # v6.14~
     ]
 
     @classmethod
@@ -99786,6 +99877,7 @@ class KernelCred:
         self.cap_is_u32_array = False
         self.cap_members = []
         self.cap_full = 0
+        self.cap_last_cap = len(self.CAP_NAMES) - 1
         self.offset_user_ns = None
         self.offset_security = None
         self.offset_group_info = None
@@ -99849,6 +99941,17 @@ class KernelCred:
             else:
                 self.offset_caps = [self.offset_cap + 8 * i for i in range(len(self.cap_members))]
             self.cap_full = self.read_cap(init_cred + self.offset_caps[1]) # init_cred has CAP_FULL_SET
+            # CAP_FULL_SET is (1 << (CAP_LAST_CAP + 1)) - 1, but all ones until v3.16
+            if self.cap_full == (1 << 64) - 1:
+                if kversion < "3.5":
+                    self.cap_last_cap = 35 # CAP_WAKE_ALARM
+                elif kversion < "3.16":
+                    self.cap_last_cap = 36 # CAP_BLOCK_SUSPEND
+                else:
+                    self.cap_last_cap = 37 # CAP_AUDIT_READ
+            elif self.cap_full and not self.cap_full & (self.cap_full + 1):
+                self.cap_last_cap = self.cap_full.bit_length() - 1
+            self.meta.append(("info", "CAP_LAST_CAP: {:d}".format(self.cap_last_cap)))
 
         self.offset_user_ns = self.get_offset_user_ns(init_cred, self.offset_uid)
         if self.offset_user_ns is None:
@@ -99921,8 +100024,11 @@ class KernelCred:
             return "none"
         if self.cap_full and value == self.cap_full:
             return "CAP_FULL_SET"
-        names, unknown = GefUtil.flags_to_names(value, {1 << i: name for i, name in enumerate(self.CAP_NAMES)})
-        names += ["CAP_{:d}".format(i) for i in range(64) if unknown & (1 << i)]
+        cap_names = self.CAP_NAMES[:self.cap_last_cap + 1]
+        names, unknown = GefUtil.flags_to_names(value, {1 << i: name for i, name in enumerate(cap_names)})
+        # the bits above CAP_LAST_CAP (e.g., left in cap_bset) are not capabilities of this kernel
+        if unknown:
+            names.append("{:#x}".format(unknown))
         return "|".join(names)
 
     def securebits_to_str(self, value):
@@ -100455,8 +100561,9 @@ class KernelMM:
         self.warnings = []
         return
 
-    def initialize(self, task_addrs, offset_task_mm):
-        """Resolve the VMA layout and initialize pathname resolution."""
+    def initialize(self, task_addrs, offset_task_mm, range_only=False):
+        """Resolve the VMA layout and initialize pathname resolution.
+        If range_only is set, only vm_start and vm_end are resolved (e.g., for get_offset_pgd())."""
         # the warnings that a command stopped by an error has not printed
         self.warnings = []
         if self.initialized:
@@ -100486,6 +100593,8 @@ class KernelMM:
             self.offset_vm_end = self.offset_vm_start + current_arch.ptrsize
         self.meta.append(("info", "offsetof(vm_area_struct, vm_start): {:#x}".format(self.offset_vm_start)))
         self.meta.append(("info", "offsetof(vm_area_struct, vm_end): {:#x}".format(self.offset_vm_end)))
+        if range_only:
+            return True
 
         self.offset_vm_flags = self.get_offset_vm_flags(self.offset_vm_mm)
         if self.offset_vm_flags is None:
@@ -105204,12 +105313,11 @@ class KernelSched:
         6: "SCHED_DEADLINE",
         7: "SCHED_EXT",
     }
-    SCHED_RESET_ON_FORK = 0x4000_0000
 
     Info = collections.namedtuple("SchedInfo", [
         "state", "state_name", "sched_class", "class_name",
         "prio", "static_prio", "normal_prio", "rt_priority",
-        "policy", "policy_name", "on_rq", "on_cpu", "cpu",
+        "policy", "policy_name", "reset_on_fork", "on_rq", "on_cpu", "cpu",
     ])
 
     @classmethod
@@ -105223,7 +105331,7 @@ class KernelSched:
         self.task_command = None
         self.task_addrs = ()
         self.class_addrs = {}
-        self.state_bits = self.get_state_bits(None)
+        self.state_bits = {}
         self.report_idle = False
         self.offset_state = None
         self.offset_state_lower = 0
@@ -105237,6 +105345,8 @@ class KernelSched:
         self.offset_on_rq = None
         self.offset_on_cpu = None
         self.offset_cpu = None
+        self.offset_stack_cpu = None
+        self.has_reset_on_fork = False
         return
 
     @staticmethod
@@ -105252,9 +105362,7 @@ class KernelSched:
         self.task_addrs = tuple(task_addrs)
         kversion = Kernel.version()
         self.state_bits = self.get_state_bits(kversion)
-        self.report_idle = kversion is not None and "4.14" <= kversion
-        if kversion is None:
-            self.meta.append(("warn", "Unknown kernel version; only common task state bits are decoded"))
+        self.report_idle = "4.14" <= kversion
 
         self.class_addrs = {}
         for name in self.CLASS_NAMES:
@@ -105282,7 +105390,7 @@ class KernelSched:
         if self.offset_state is None:
             self.offset_state = self.offsetof("state")
             # the lower half of `long state` (~v5.13) is 4 bytes after it on big-endian 64-bit
-            if current_arch.ptrsize == 8 and Endian.is_big_endian() and kversion is not None and kversion < "5.14":
+            if current_arch.ptrsize == 8 and Endian.is_big_endian() and kversion < "5.14":
                 self.offset_state_lower = 4
         if self.offset_state is None:
             self.offset_state = self.get_offset_state(kversion)
@@ -105314,7 +105422,7 @@ class KernelSched:
         # task_struct->policy
         self.offset_policy = self.offsetof("policy")
         if self.offset_policy is None:
-            self.offset_policy = self.get_offset_policy(kversion)
+            self.offset_policy = self.get_offset_policy()
         if self.offset_policy is not None:
             self.meta.append(("info", "offsetof(task_struct, policy): {:#x}".format(self.offset_policy)))
         else:
@@ -105333,10 +105441,17 @@ class KernelSched:
         self.offset_cpu = self.offsetof("cpu")
         if self.offset_cpu is None:
             self.offset_cpu = self.offsetof("thread_info.cpu")
+        # CONFIG_THREAD_INFO_IN_TASK=n has thread_info at the bottom of the kernel stack
+        if self.offset_cpu is None and task_command.offset_stack is not None:
+            self.offset_stack_cpu = GefUtil.offsetof("thread_info", "cpu")
+        # `sched_reset_on_fork` is a bitfield, which is read through the type
+        self.has_reset_on_fork = GefUtil.lookup_field("struct task_struct", "sched_reset_on_fork") is not None
         if self.offset_on_cpu is not None:
             self.meta.append(("info", "offsetof(task_struct, on_cpu): {:#x}".format(self.offset_on_cpu)))
         if self.offset_cpu is not None:
             self.meta.append(("info", "offsetof(task_struct, cpu): {:#x}".format(self.offset_cpu)))
+        if self.offset_stack_cpu is not None:
+            self.meta.append(("info", "offsetof(thread_info, cpu): {:#x}".format(self.offset_stack_cpu)))
 
         # The searches without debug information depend on the tasks of the moment (e.g., policy needs an RT or DL
         # task, which may not exist yet during boot), so they are repeated next time until all are resolved.
@@ -105346,8 +105461,6 @@ class KernelSched:
 
     @classmethod
     def get_state_bits(cls, kversion):
-        if kversion is None:
-            return {name: bit for bit, name, since in cls.STATE_BITS[:4]}
         bits = {name: bit for bit, name, since in cls.STATE_BITS if since <= kversion}
         if kversion < "3.15":
             bits.update(EXIT_DEAD=0x0020, EXIT_ZOMBIE=0x0010)
@@ -105395,7 +105508,7 @@ class KernelSched:
             return None
         if current_arch.ptrsize == 8:
             candidates = [stack - 8]
-        elif kversion is not None and "6.7" <= kversion:
+        elif "6.7" <= kversion:
             candidates = [stack - 8, stack - 4]
         else:
             candidates = [stack - 4, stack - 8]
@@ -105467,6 +105580,7 @@ class KernelSched:
         return None
 
     def get_offset_sched_class(self):
+        # the `*_sched_class` symbols are data, so they need CONFIG_KALLSYMS_ALL=y without debug information
         if not self.class_addrs:
             return None
         known = set(self.class_addrs)
@@ -105482,7 +105596,7 @@ class KernelSched:
                 return off
         return None
 
-    def get_offset_policy(self, kversion):
+    def get_offset_policy(self):
         """Locate `policy` by cross-checking it against the scheduler class of each task.
         The distance between `policy` and the following fields moves across versions and arches
         (`max_allowed_capacity` was inserted at v6.10, and alignment differs), so `policy` is not
@@ -105511,12 +105625,9 @@ class KernelSched:
         for off in range(self.offset_rt_priority + 4, start + 0x800, 4):
             for task, want in constraints:
                 v = read_int32_from_memory(task + off, safe=True)
-                if v is None:
+                if v not in self.POLICY_NAMES:
                     break
-                base = v & ~self.SCHED_RESET_ON_FORK
-                if base not in self.POLICY_NAMES:
-                    break
-                if want is not None and base not in want:
+                if want is not None and v not in want:
                     break
             else:
                 # The upper half of a u64 timestamp in `se` (e.g., `exec_start`) also holds 1 or 2 for the RT tasks
@@ -105531,7 +105642,7 @@ class KernelSched:
 
     def get_offset_on_rq(self, kversion):
         # `on_rq` is an int placed right before `prio` up to v7.1; v7.2 shrank it to u8 and moved it
-        if kversion is not None and "7.2" <= kversion:
+        if "7.2" <= kversion:
             return None
         off = self.offset_prio - 4
         if off < 0:
@@ -105586,13 +105697,6 @@ class KernelSched:
         _, letter = max(reported)
         return letter
 
-    def policy_to_str(self, v):
-        base = v & ~self.SCHED_RESET_ON_FORK
-        name = self.POLICY_NAMES.get(base, "policy={:d}".format(base))
-        if v & self.SCHED_RESET_ON_FORK:
-            name += "|SCHED_RESET_ON_FORK"
-        return name
-
     def parse(self, task):
         state = state_name = None
         if self.offset_state is not None:
@@ -105612,8 +105716,6 @@ class KernelSched:
             name = self.class_addrs.get(sched_class)
             if name:
                 class_name = self.CLASS_NAMES.get(name)
-            else:
-                class_name = None
 
         prio = static_prio = normal_prio = rt_priority = None
         if self.offset_prio is not None:
@@ -105626,7 +105728,12 @@ class KernelSched:
         if self.offset_policy is not None:
             policy = read_int32_from_memory(task + self.offset_policy, safe=True)
             if policy is not None:
-                policy_name = self.policy_to_str(policy)
+                policy_name = self.POLICY_NAMES.get(policy, "policy={:d}".format(policy))
+        # sched_setscheduler() keeps SCHED_RESET_ON_FORK in this bitfield, not in `policy`
+        if self.has_reset_on_fork:
+            reset_on_fork = GefUtil.field_int(GefUtil.typed_struct(task, "struct task_struct"), "sched_reset_on_fork")
+        else:
+            reset_on_fork = None
 
         if self.offset_on_rq is not None:
             on_rq = self.read_byte(task + self.offset_on_rq, "on_rq")
@@ -105638,12 +105745,15 @@ class KernelSched:
             on_cpu = None
         if self.offset_cpu is not None:
             cpu = read_int32_from_memory(task + self.offset_cpu, safe=True)
+        elif self.offset_stack_cpu is not None:
+            thread_info = KernelSeccomp.get_thread_info(task, self.task_command.offset_stack)
+            cpu = read_int32_from_memory(thread_info + self.offset_stack_cpu, safe=True)
         else:
             cpu = None
 
         return self.Info(
             state, state_name, sched_class, class_name, prio, static_prio,
-            normal_prio, rt_priority, policy, policy_name, on_rq, on_cpu, cpu
+            normal_prio, rt_priority, policy, policy_name, reset_on_fork, on_rq, on_cpu, cpu
         )
 
 
@@ -110614,10 +110724,8 @@ class KernelAddressHeuristicSelftestCommand(GenericCommand, BufferingOutput):
         "  n/a     : not compared, because direct is '-', False or None, or heuristic is False.",
         "            The syscall table finders give up on KGDB, so their None is n/a there.",
         "MISS, MISMATCH and ERROR are failures. They are highlighted, and `--failures-only` shows only them.",
-        "$ks_selftest_failures is nonzero if the test cannot run, otherwise it is the number of failed results.",
+        "$ks_selftest_failures is -1 if the test cannot run or compares nothing, otherwise the number of failed results.",
     ])
-
-    unsupported_riscv = {"get_n_tty_ops", "get_tty_ldiscs"}
 
     def invoke(self, args, from_tty):
         gdb.set_convenience_variable("ks_selftest_failures", -1)
@@ -110625,6 +110733,15 @@ class KernelAddressHeuristicSelftestCommand(GenericCommand, BufferingOutput):
 
     @staticmethod
     def direct_symbol_name(finder_name):
+        # PPC and s390x keep the vmalloc area in variables (see KernelConstsBase.read_variables_from_code()),
+        # except VMALLOC_START of PPC32, which is computed from high_memory
+        if finder_name in ("get_VMALLOC_START", "get_VMALLOC_END"):
+            if is_ppc64():
+                return {"get_VMALLOC_START": "__vmalloc_start", "get_VMALLOC_END": "__vmalloc_end"}[finder_name]
+            if is_ppc32() and finder_name == "get_VMALLOC_END":
+                return "ioremap_bot"
+            if is_s390x():
+                return finder_name[len("get_"):]
         if finder_name in ("get_PAGE_OFFSET", "get_VMALLOC_START", "get_VMEMMAP_START"):
             if is_x86_64():
                 return {
@@ -110722,6 +110839,11 @@ class KernelAddressHeuristicSelftestCommand(GenericCommand, BufferingOutput):
                 implementation = implementation.__wrapped__
             if "USE_DIRECTLY" in implementation.__code__.co_names:
                 finders[name] = finder
+
+        # the vmalloc area of PPC and s390x is decided at boot, and KernelConsts reads it from the variables
+        if is_ppc() or is_s390x():
+            finders["get_VMALLOC_START"] = KernelAddressHeuristicFinder.get_VMALLOC_START
+            finders["get_VMALLOC_END"] = KernelAddressHeuristicFinder.get_VMALLOC_END
 
         # get_sys_call_table_other() needs the ABI of the arch (the same ones as kchecksec)
         del finders["get_sys_call_table_other"]
@@ -110821,8 +110943,6 @@ class KernelAddressHeuristicSelftestCommand(GenericCommand, BufferingOutput):
 
     def get_direct_result(self, name, finder):
         """Return (value, error, available, finder_args) of the finder resolved from the symbol in kallsyms."""
-        if is_riscv() and name in self.unsupported_riscv:
-            return None, None, False, ()
         symbol_name = self.direct_symbol_name(name)
         if symbol_name is None:
             return None, None, False, ()
@@ -110858,7 +110978,9 @@ class KernelAddressHeuristicSelftestCommand(GenericCommand, BufferingOutput):
 
             if name in ("get_saved_command_line", "get_node_data0", "get_loadpin_enabled", "get_loadpin_enforce"):
                 value, error = symbol_address, None
-            elif name in ("get_PAGE_OFFSET", "get_VMALLOC_START", "get_VMEMMAP_START", "get_printk_ring_candidates"):
+            elif name in (
+                "get_PAGE_OFFSET", "get_VMALLOC_START", "get_VMALLOC_END", "get_VMEMMAP_START", "get_printk_ring_candidates",
+            ):
                 value, error = read_int_from_memory(symbol_address), None
             elif name == "find_per_cpu_static_range":
                 value, error = (start, end), None
@@ -110931,7 +111053,10 @@ class KernelAddressHeuristicSelftestCommand(GenericCommand, BufferingOutput):
 
         failure_verdicts = ("MISS", "MISMATCH", "ERROR")
         failure_count = sum(verdict_counts[verdict] for verdict in failure_verdicts)
-        gdb.set_convenience_variable("ks_selftest_failures", failure_count)
+        # nothing compared (e.g., none of the targets is in kallsyms) is not a pass, so the variable stays -1
+        compared_count = failure_count + verdict_counts["OK"]
+        if compared_count:
+            gdb.set_convenience_variable("ks_selftest_failures", failure_count)
         if args.failures_only:
             visible_rows = [row for row in rows if row[-1] in failure_verdicts]
         else:
@@ -110944,7 +111069,7 @@ class KernelAddressHeuristicSelftestCommand(GenericCommand, BufferingOutput):
         for row in visible_rows:
             line = row_format.format(*row).rstrip()
             if row[-1] in failure_verdicts:
-                line = Color.colorify(line, "yellow bold")
+                line = Color.colorify(line, "bold yellow")
             self.out.append(line)
         self.out.append("")
         self.out.append("  ".join(
@@ -110955,6 +111080,9 @@ class KernelAddressHeuristicSelftestCommand(GenericCommand, BufferingOutput):
             self.out.append("")
             self.out.append(GefUtil.make_legend("errors"))
             self.out.extend(errors)
+        if not compared_count:
+            self.out.append("")
+            self.warn_add_out("No finder was compared, so $ks_selftest_failures is -1")
         self.print_output(check_terminal_size=True)
         return
 
@@ -110970,6 +111098,10 @@ class KernelbaseCommand(GenericCommand):
     parser.add_argument("-r", "--rescan", action="store_true", help="do not use cache.")
     parser.add_argument("-q", "--quiet", action="store_true", help="enable quiet mode.")
     _syntax_ = parser.format_help()
+
+    _note_ = "\n".join([
+        "$kbase, $kro_base and $kdata_base are set to the start of text, rodata and data (void if not resolved).",
+    ])
 
     @Decorator.parse_args
     @Decorator.only_if_gdb_running
@@ -110998,17 +111130,17 @@ class KernelbaseCommand(GenericCommand):
             )
             gdb.set_convenience_variable("kbase", klayout.text_base)
         else:
-            err("Failed to resolve kernel text")
+            self.quiet_err("Failed to resolve kernel text")
         if klayout.ro_base:
             self.out.append("kernel rodata: {:#x}-{:#x} ({:#x} bytes)".format(klayout.ro_base, klayout.ro_end, klayout.ro_size))
             gdb.set_convenience_variable("kro_base", klayout.ro_base)
         else:
-            err("Failed to resolve kernel rodata")
+            self.quiet_err("Failed to resolve kernel rodata")
         if klayout.rw_base:
             self.out.append("kernel data:   {:#x}-{:#x} ({:#x} bytes)".format(klayout.rw_base, klayout.rw_end, klayout.rw_size))
             gdb.set_convenience_variable("kdata_base", klayout.rw_base)
         else:
-            err("Failed to resolve kernel data")
+            self.quiet_err("Failed to resolve kernel data")
         if self.out:
             gef_print("\n".join(self.out))
         return
@@ -111045,7 +111177,7 @@ class KernelVersionCommand(GenericCommand):
             match = re.fullmatch(r"v?(\d+)\.(\d+)(?:\.(\d+))?", args.version)
             if match is None:
                 message = "Invalid kernel version: {!r} (expected MAJOR.MINOR[.PATCH])"
-                self.quiet_err(message.format(args.version))
+                err(message.format(args.version))
                 return
 
             numbers = []
@@ -111130,6 +111262,7 @@ class KernelCurrentCommand(GenericCommand):
     _category_ = "06-c. Qemu-system/KGDB Cooperation - Linux Basic"
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
+    parser.add_argument("-r", "--rescan", action="store_true", help="do not use cache.")
     parser.add_argument("-q", "--quiet", action="store_true", help="enable quiet mode.")
     _syntax_ = parser.format_help()
 
@@ -111154,6 +111287,9 @@ class KernelCurrentCommand(GenericCommand):
     ))
     @Decorator.only_if_in_kernel_or_kpti_disabled
     def do_invoke(self, args):
+        if args.rescan:
+            Cache.reset_gef_caches(all=True)
+
         self.quiet_info("Wait for memory scan")
 
         tasks = KernelTask.get_current_tasks()
@@ -111177,7 +111313,11 @@ class KernelCurrentCommand(GenericCommand):
             else:
                 gef_print("current ({:s}): {:#x} {:s}".format(label, task, self.get_comm_str(task)))
         if self.comm_tried and self.offset_comm is None:
-            self.quiet_err("ktask failed")
+            # the reason that the selected CPU recorded
+            for level, line in KernelTask.get_instance().meta:
+                if level == "err":
+                    self.quiet_err(line)
+            self.quiet_err("Failed to resolve task_struct->comm")
         return
 
 
@@ -111545,6 +111685,11 @@ class KernelTask:
         pid = read_int32_from_memory(task + self.offset_pid, safe=safe)
         comm = read_cstring_from_memory(task + self.offset_comm, allow_non_ascii=True)
         return pid, comm
+
+    def get_tgid(self, task):
+        """Return the pid of the thread group leader of `task`. It needs lwp_available()."""
+        leader = read_int_from_memory(task + self.offset_group_leader)
+        return read_int32_from_memory(leader + self.offset_pid)
 
     def get_file_by_fd(self, pid, fd):
         """Return (struct file, None) of the file descriptor `fd` of `pid`, or (None, the reason) if it is unavailable.
@@ -113228,8 +113373,24 @@ class KernelTaskCommand(GenericCommand, BufferingOutput):
         "Other tasks (such as `swapper/1` if thread 1 is running some task) will not be detected.",
     ])
 
+    @staticmethod
+    def redirect(args, option):
+        """Run ktask for a shortcut (e.g., kfiles) with `option` and the options the shortcut passes through."""
+        options = ["--user-process-only", option, "--quiet"]
+        for pattern in args.filter:
+            options.append("--filter={:s}".format(GefUtil.quote_gdb_argument(pattern.pattern)))
+        if args.print_thread:
+            options.append("--print-thread")
+        if args.init_task is not None:
+            options.append("--init-task={:#x}".format(args.init_task))
+        if args.no_pager:
+            options.append("--no-pager")
+        gdb.execute("ktask {:s}".format(" ".join(options)))
+        return
+
     def show_init_task_recovery_hint(self, init_task):
-        if init_task is not None:
+        # --init-task does not help if the kernel is not found before init_task is searched
+        if init_task is not None or Kernel.version() is None:
             return
 
         if self.ktask.init_task is not None:
@@ -113292,7 +113453,7 @@ class KernelTaskCommand(GenericCommand, BufferingOutput):
     def dump_maps(self, task, comm_string):
         maps = self.ktask.kmm.get_task_maps(task)
         for message in self.ktask.kmm.pop_warnings():
-            self.quiet_warn(message)
+            self.warn_add_out(message)
         if not maps:
             return False
         self.out.append(titlify("memory map of `{:s}`".format(comm_string)))
@@ -113328,9 +113489,15 @@ class KernelTaskCommand(GenericCommand, BufferingOutput):
             nr_table = Syscall.get_syscall_table("ARM", "Emulated-32").nr_table
             syscall_nr_regs = ["x7"]
         for name, value in regs.items():
-            if name in syscall_nr_regs and value in nr_table:
+            if name in syscall_nr_regs:
+                nr = value
+            elif name == "int_code" and regs["flags"] & 1: # s390x has the number in it while PIF_SYSCALL is set
+                nr = value & 0xffff
+            else:
+                nr = None
+            if nr in nr_table:
                 self.out.append("{:16s}: {:s} ({:s})".format(
-                    name, AddressUtil.format_address(value, long_fmt=True), nr_table[value].name,
+                    name, AddressUtil.format_address(value, long_fmt=True), nr_table[nr].name,
                 ))
             else:
                 self.out.append("{:16s}: {:s}".format(
@@ -113359,7 +113526,7 @@ class KernelTaskCommand(GenericCommand, BufferingOutput):
     def dump_sighands(self, task, comm_string):
         info = self.ktask.get_sighands(task)
         for message in Kernel.mm().pop_warnings():
-            self.quiet_warn(message)
+            self.warn_add_out(message)
         libc = info["libc"]
         nsig = KernelSighand.get_nsig()
         if nsig == 128:
@@ -113421,8 +113588,8 @@ class KernelTaskCommand(GenericCommand, BufferingOutput):
             ).rstrip())
         return
 
-    def dump_seccomp(self, task, comm_string):
-        if not KernelSeccomp.is_enabled(task, self.ktask.offset_stack):
+    def dump_seccomp(self, task, comm_string, seccomp_enabled):
+        if not seccomp_enabled:
             return False
         self.out.append(titlify("seccomp of `{:s}`".format(comm_string)))
         fmt = "{:18s} {:25s} {:12s} {:18s}"
@@ -113460,22 +113627,41 @@ class KernelTaskCommand(GenericCommand, BufferingOutput):
         is_user = not task_info["is_kthread"]
         additional = False
 
-        if self.args.print_maps:
+        # a thread shares them with its leader unless it unshares them (or the leader has exited), so they are skipped
+        shared = []
+        if task_info["is_thread"]:
+            leader = read_int_from_memory(task + self.ktask.offset_group_leader)
+            members = []
+            if self.args.print_maps:
+                members.append((self.ktask.offset_mm, "memory map"))
+            if is_user and self.args.print_fd:
+                members.append((self.ktask.offset_files, "file descriptors"))
+            if is_user and self.args.print_sighand:
+                members.append((self.ktask.offset_sighand, "sighandlers"))
+            if is_user and self.args.print_namespace:
+                members.append((self.ktask.offset_nsproxy, "namespace"))
+            for offset, name in members:
+                if read_int_from_memory(task + offset) == read_int_from_memory(leader + offset):
+                    shared.append(name)
+            if shared:
+                self.info_add_out("Same as the thread group leader: {:s}".format(", ".join(shared)))
+
+        if self.args.print_maps and "memory map" not in shared:
             additional = self.dump_maps(task, comm_string) or additional
         # an exited task may have freed its kstack (NULL)
         if is_user and self.args.print_regs and task_info["kstack"] and self.ktask.offset_ptregs is not None:
             additional = self.dump_regs(task_info["kstack"], comm_string) or additional
-        if is_user and self.args.print_fd:
+        if is_user and self.args.print_fd and "file descriptors" not in shared:
             additional = True
             self.dump_files(task, comm_string)
-        if is_user and self.args.print_sighand:
+        if is_user and self.args.print_sighand and "sighandlers" not in shared:
             additional = True
             self.dump_sighands(task, comm_string)
-        if is_user and self.args.print_namespace:
+        if is_user and self.args.print_namespace and "namespace" not in shared:
             additional = True
             self.dump_namespace(task, comm_string, namespace_context)
         if is_user and self.args.print_seccomp:
-            additional = self.dump_seccomp(task, comm_string) or additional
+            additional = self.dump_seccomp(task, comm_string, task_info["seccomp_enabled"]) or additional
 
         if additional:
             self.out.append(titlify(""))
@@ -113801,6 +113987,8 @@ class KernelBacktraceCommand(GenericCommand, BufferingOutput):
         if not ret or args.meta:
             self.print_output(check_terminal_size=True)
             return
+        if "threads" in self.ktask.disabled:
+            warn("Disabled --print-thread: {:s} (see `kbt --print-thread --meta`)".format(self.ktask.disabled["threads"]))
 
         tasks = [task for task in self.tasks if GefUtil.matches_regex(task["comm"], args.filter)]
         if target is not None:
@@ -113894,6 +114082,9 @@ class KernelFilesCommand(GenericCommand):
     _category_ = "06-f. Qemu-system/KGDB Cooperation - Linux Task"
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
+    parser.add_argument("-f", "--filter", action="append", type=re.compile, default=[], help="comm string REGEXP filter.")
+    parser.add_argument("-t", "--print-thread", action="store_true", help="display by thread (LWP), not by process.")
+    parser.add_argument("--init-task", type=AddressUtil.parse_address, help="specifies the address of init_task.")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     _syntax_ = parser.format_help()
 
@@ -113907,12 +114098,7 @@ class KernelFilesCommand(GenericCommand):
     @Decorator.only_if_in_kernel_or_kpti_disabled
     def do_invoke(self, args):
         info("Redirect to `ktask -quF`")
-
-        if args.no_pager:
-            no_pager = "--no-pager"
-        else:
-            no_pager = ""
-        gdb.execute("ktask --user-process-only --print-fd --quiet {:s}".format(no_pager))
+        KernelTaskCommand.redirect(args, "--print-fd")
         return
 
 
@@ -113924,6 +114110,9 @@ class KernelSavedRegsCommand(GenericCommand):
     _category_ = "06-f. Qemu-system/KGDB Cooperation - Linux Task"
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
+    parser.add_argument("-f", "--filter", action="append", type=re.compile, default=[], help="comm string REGEXP filter.")
+    parser.add_argument("-t", "--print-thread", action="store_true", help="display by thread (LWP), not by process.")
+    parser.add_argument("--init-task", type=AddressUtil.parse_address, help="specifies the address of init_task.")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     _syntax_ = parser.format_help()
 
@@ -113937,12 +114126,7 @@ class KernelSavedRegsCommand(GenericCommand):
     @Decorator.only_if_in_kernel_or_kpti_disabled
     def do_invoke(self, args):
         info("Redirect to `ktask -qur`")
-
-        if args.no_pager:
-            no_pager = "--no-pager"
-        else:
-            no_pager = ""
-        gdb.execute("ktask --user-process-only --print-regs --quiet {:s}".format(no_pager))
+        KernelTaskCommand.redirect(args, "--print-regs")
         return
 
 
@@ -113954,6 +114138,9 @@ class KernelSignalsCommand(GenericCommand):
     _category_ = "06-f. Qemu-system/KGDB Cooperation - Linux Task"
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
+    parser.add_argument("-f", "--filter", action="append", type=re.compile, default=[], help="comm string REGEXP filter.")
+    parser.add_argument("-t", "--print-thread", action="store_true", help="display by thread (LWP), not by process.")
+    parser.add_argument("--init-task", type=AddressUtil.parse_address, help="specifies the address of init_task.")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     _syntax_ = parser.format_help()
 
@@ -113967,12 +114154,7 @@ class KernelSignalsCommand(GenericCommand):
     @Decorator.only_if_in_kernel_or_kpti_disabled
     def do_invoke(self, args):
         info("Redirect to `ktask -qus`")
-
-        if args.no_pager:
-            no_pager = "--no-pager"
-        else:
-            no_pager = ""
-        gdb.execute("ktask --user-process-only --print-sighand --quiet {:s}".format(no_pager))
+        KernelTaskCommand.redirect(args, "--print-sighand")
         return
 
 
@@ -113984,6 +114166,9 @@ class KernelNamespacesCommand(GenericCommand):
     _category_ = "06-f. Qemu-system/KGDB Cooperation - Linux Task"
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
+    parser.add_argument("-f", "--filter", action="append", type=re.compile, default=[], help="comm string REGEXP filter.")
+    parser.add_argument("-t", "--print-thread", action="store_true", help="display by thread (LWP), not by process.")
+    parser.add_argument("--init-task", type=AddressUtil.parse_address, help="specifies the address of init_task.")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     _syntax_ = parser.format_help()
 
@@ -113997,12 +114182,7 @@ class KernelNamespacesCommand(GenericCommand):
     @Decorator.only_if_in_kernel_or_kpti_disabled
     def do_invoke(self, args):
         info("Redirect to `ktask -quN`")
-
-        if args.no_pager:
-            no_pager = "--no-pager"
-        else:
-            no_pager = ""
-        gdb.execute("ktask --user-process-only --print-namespace --quiet {:s}".format(no_pager))
+        KernelTaskCommand.redirect(args, "--print-namespace")
         return
 
 
@@ -114035,7 +114215,7 @@ class KernelCredCommand(GenericCommand, BufferingOutput):
         "{0:s} -q",
         "{0:s} 1337",
         "{0:s} 1337 --shared",
-        "{0:s} -f 'sh$' -v",
+        "{0:s} -f 'sh$'",
     ]).format(_cmdline_)
 
     _note_ = "\n".join([
@@ -114072,14 +114252,14 @@ class KernelCredCommand(GenericCommand, BufferingOutput):
 
     @Cache.cache_this_session(cache_None=False, per_inferior=True, until_new_objfile=True)
     def initialize(self, print_thread):
+        """Return (meta, the reason why -t is disabled), which are cached for each `print_thread`.
+        If it fails, the meta is in self.meta."""
         self.meta = []
 
         task_command = Kernel.task()
         task_ready = task_command.initialize(threads=print_thread)
         self.meta.extend(Kernel.export_meta(self, task_command.meta))
         if not task_ready:
-            task_command = None
-        if task_command is None:
             return None
         self.task_command = task_command
 
@@ -114087,7 +114267,7 @@ class KernelCredCommand(GenericCommand, BufferingOutput):
         if self.kcred.offset_cap is None:
             self.meta.append((self.quiet_err, "Could not find cred->cap_inheritable"))
             return None
-        return True
+        return self.meta, task_command.disabled.get("threads")
 
     def dump_cred(self, task, pid, comm, cred, real_cred):
         kcred = self.kcred
@@ -114096,7 +114276,13 @@ class KernelCredCommand(GenericCommand, BufferingOutput):
             self.err_add_out("Failed to read cred {:#x} of task {:#x}".format(cred, task))
             return
 
-        self.out.append('task: {:#018x} (pid: {:d}, comm: "{:s}")'.format(task, pid, comm))
+        tgid = pid
+        if self.args.print_thread and self.task_command.lwp_available():
+            tgid = self.task_command.get_tgid(task)
+        if tgid == pid:
+            self.out.append('task: {:#018x} (pid: {:d}, comm: "{:s}")'.format(task, pid, comm))
+        else:
+            self.out.append('task: {:#018x} (pid: {:d}, tgid: {:d}, comm: "{:s}")'.format(task, pid, tgid, comm))
         self.out.append("  └─ cred " + Symbol.format(cred, ksym="prefer", show_address=True, nocolor=True))
 
         lines = []
@@ -114128,9 +114314,15 @@ class KernelCredCommand(GenericCommand, BufferingOutput):
         return
 
     def dump_table(self, entries):
+        # the pid of the process tells the threads (LWP)
+        show_tgid = self.args.print_thread and self.task_command.lwp_available()
         if not self.args.quiet:
-            fmt = "{:18s} {:>7s} {:16s} {:18s} {:18s} {:>7s} {:>6s} {:>6s} {:>6s} {:>6s} {:s}"
-            legend = ["task", "pid", "comm", "cred", "real_cred", "usage", "uid", "gid", "euid", "egid", "cap_effective"]
+            if show_tgid:
+                tgid = "{:>7s} ".format("tgid")
+            else:
+                tgid = ""
+            fmt = "{:18s} {:>7s} {:s}{:16s} {:18s} {:18s} {:>7s} {:>6s} {:>6s} {:>6s} {:>6s} {:s}"
+            legend = ["task", "pid", tgid, "comm", "cred", "real_cred", "usage", "uid", "gid", "euid", "egid", "cap_effective"]
             self.out.append(GefUtil.make_legend(fmt.format(*legend)))
 
         for task, pid, comm, cred, real_cred in entries:
@@ -114138,20 +114330,19 @@ class KernelCredCommand(GenericCommand, BufferingOutput):
             if info is None:
                 self.err_add_out("Failed to read cred {:#x} of task {:#x}".format(cred, task))
                 continue
-            self.out.append("{:#018x} {:>7d} {:16s} {:#018x} {:#018x} {:>7d} {:>6d} {:>6d} {:>6d} {:>6d} {:#018x}".format(
-                task, pid, comm, cred, real_cred, info.usage,
+            if show_tgid:
+                tgid = "{:>7d} ".format(self.task_command.get_tgid(task))
+            else:
+                tgid = ""
+            self.out.append("{:#018x} {:>7d} {:s}{:16s} {:#018x} {:#018x} {:>7d} {:>6d} {:>6d} {:>6d} {:>6d} {:#018x}".format(
+                task, pid, tgid, comm, cred, real_cred, info.usage,
                 info.ids[0], info.ids[1], info.ids[4], info.ids[5], info.caps[2],
             ))
         return
 
     def dump_shared(self, entries, cred_map):
-        seen = []
-        for _task, _pid, _comm, cred, _real_cred in entries:
-            if cred not in seen:
-                seen.append(cred)
-
-        for cred in seen:
-            sharers = cred_map.get(cred, [])
+        for cred in dict.fromkeys(entry[3] for entry in entries):
+            sharers = cred_map[cred]
             info = self.kcred.parse(cred)
             if info is None:
                 usage = "?"
@@ -114181,14 +114372,17 @@ class KernelCredCommand(GenericCommand, BufferingOutput):
         self.quiet_info("Wait for memory scan")
 
         ret = self.initialize(args.print_thread)
-        if args.meta or not ret:
+        if not ret:
             for func, line in self.meta:
                 func(line)
-        if not ret:
             return
-
+        meta, thread_reason = ret
         if args.meta:
+            for func, line in meta:
+                func(line)
             return
+        if thread_reason is not None:
+            warn("Disabled --print-thread: {:s} (see `kcred --print-thread --meta`)".format(thread_reason))
 
         entries = self.task_command.get_task_entries(
             threads=args.print_thread, user_only=args.user_process_only, cred=True,
@@ -114210,7 +114404,7 @@ class KernelCredCommand(GenericCommand, BufferingOutput):
             for entry in entries:
                 cred_map.setdefault(entry[3], []).append(entry)
             self.dump_shared(selected, cred_map)
-        elif args.verbose or len(selected) != len(entries):
+        elif args.verbose or args.pid is not None or args.task_filter or args.cred_filter or args.filter:
             for task, pid, comm, cred, real_cred in selected:
                 self.dump_cred(task, pid, comm, cred, real_cred)
         else:
@@ -114262,6 +114456,16 @@ class KernelKeyring:
         self.walk_errors = []
         self.walk_error = None
         return
+
+    def pop_walk_warnings(self):
+        """Return the warnings of the keys walked since the last call. The key limit is shared by the whole walk,
+        so it is not included (see key_limit_reached)."""
+        warnings = self.walk_errors
+        if self.depth_limit_reached:
+            warnings.insert(0, "Depth limit reached ({:d})".format(self.max_depth))
+        self.walk_errors = []
+        self.depth_limit_reached = False
+        return warnings
 
     def type_name(self, type_addr):
         if not type_addr or not is_valid_addr(type_addr):
@@ -114377,7 +114581,6 @@ class KernelKeyring:
 
     def initialize_key_layout(self, sample_key=None):
         self.sample_key = sample_key
-        self.key_type_keyring = Ksym.get_addr("key_type_keyring") # noqa: V101
         self.offset_type = self.find_type_offset(sample_key)
         if self.offset_type is None:
             self.meta.append(("err", "Could not find key->type"))
@@ -114490,8 +114693,6 @@ class KernelKeyring:
         task_ready = task_command.initialize(threads=True)
         self.meta.extend(task_command.meta)
         if not task_ready:
-            task_command = None
-        if task_command is None:
             return None
         self.task_command = task_command
         kcred = task_command.kcred
@@ -114531,13 +114732,15 @@ class KernelKeyring:
 
         if self.kversion < "3.8":
             offsets = {
-                "thread": self.cred_member_offset("thread_keyring", base),
-                "request": self.cred_member_offset("request_key_auth", base + ptrsize),
-                "tgcred": self.cred_member_offset("tgcred", base + 2 * ptrsize),
+                "thread": self.member_offset("cred", "thread_keyring", base),
+                "request": self.member_offset("cred", "request_key_auth", base + ptrsize),
+                "tgcred": self.member_offset("cred", "tgcred", base + 2 * ptrsize),
             }
             self.cred_key_offsets = offsets
-            self.tgcred_session_offset = self.tgcred_member_offset("session_keyring", align(12, ptrsize))
-            self.tgcred_process_offset = self.tgcred_member_offset("process_keyring", self.tgcred_session_offset + ptrsize)
+            self.tgcred_session_offset = self.member_offset("thread_group_cred", "session_keyring", align(12, ptrsize))
+            self.tgcred_process_offset = self.member_offset(
+                "thread_group_cred", "process_keyring", self.tgcred_session_offset + ptrsize,
+            )
             self.meta.append(("info", "offsetof(cred, thread_keyring): {:#x}".format(offsets["thread"])))
             self.meta.append(("info", "offsetof(cred, request_key_auth): {:#x}".format(offsets["request"])))
             self.meta.append(("info", "offsetof(cred, tgcred): {:#x}".format(offsets["tgcred"])))
@@ -114549,10 +114752,10 @@ class KernelKeyring:
             )
         else:
             self.cred_key_offsets = {
-                "session": self.cred_member_offset("session_keyring", base),
-                "process": self.cred_member_offset("process_keyring", base + ptrsize),
-                "thread": self.cred_member_offset("thread_keyring", base + 2 * ptrsize),
-                "request": self.cred_member_offset("request_key_auth", base + 3 * ptrsize),
+                "session": self.member_offset("cred", "session_keyring", base),
+                "process": self.member_offset("cred", "process_keyring", base + ptrsize),
+                "thread": self.member_offset("cred", "thread_keyring", base + 2 * ptrsize),
+                "request": self.member_offset("cred", "request_key_auth", base + 3 * ptrsize),
             }
             for name in ("session", "process", "thread"):
                 self.meta.append(
@@ -114564,20 +114767,11 @@ class KernelKeyring:
         return True
 
     @staticmethod
-    def cred_member_offset(member, fallback):
-        offset = GefUtil.offsetof("cred", member)
+    def member_offset(type_name, member, fallback):
+        offset = GefUtil.offsetof(type_name, member)
         if offset is not None:
             return offset
-        else:
-            return fallback
-
-    @staticmethod
-    def tgcred_member_offset(member, fallback):
-        offset = GefUtil.offsetof("thread_group_cred", member)
-        if offset is not None:
-            return offset
-        else:
-            return fallback
+        return fallback
 
     def task_roots(self, cred):
         if self.cred_key_offsets is None:
@@ -114603,33 +114797,29 @@ class KernelKeyring:
     def collect_tasks(self, pid_filter=None, task_filter=(), comm_filter=()):
         """Return [(task, pid, comm, cred, [(root name, struct key), ...]), ...] of the tasks (with threads)
         that match the pid, the task_struct addresses and the comm REGEXPs."""
-        command = self.task_command
-        task_addrs = KernelTask.get_task_list(command.init_task, command.offset_tasks)
-        if getattr(command, "offset_thread_group", None) is not None:
-            if self.kversion < "6.7" or (
-                getattr(command, "offset_signal", None) is not None and
-                getattr(command, "offset_thread_head", None) is not None
-            ):
-                task_addrs = command.add_lwp_task(task_addrs)
-
-        entries = []
-        for task in task_addrs:
-            try:
-                pid = read_int32_from_memory(task + command.offset_pid)
-                comm = read_cstring_from_memory(task + command.offset_comm, allow_non_ascii=True) or "???"
-                cred = read_int_from_memory(task + command.offset_cred)
-            except (gdb.MemoryError, OverflowError):
-                continue
-            if pid_filter is not None and pid != pid_filter:
-                continue
-            if task_filter and task not in task_filter:
-                continue
-            if not GefUtil.matches_regex(comm, comm_filter):
-                continue
+        entries = self.task_command.get_task_entries(threads=True, cred=True)
+        entries = KernelTask.filter_task_entries(entries, pid=pid_filter, task_filter=task_filter, comm_filter=comm_filter)
+        result = []
+        for task, pid, comm, cred, _real_cred in entries:
             roots = self.task_roots(cred)
             if roots is not None:
-                entries.append((task, pid, comm, cred, roots))
-        return entries
+                result.append((task, pid, comm, cred, roots))
+        return result
+
+    def collect_serial_tree(self):
+        """Return the addresses of the keys in `key_serial_tree` (what /proc/keys lists) up to the key limit,
+        or None if it is not found."""
+        tree = Ksym.get_addr("key_serial_tree")
+        if tree is None:
+            return None
+        # serial_node follows usage and serial
+        offset = GefUtil.offsetof("key", "serial_node")
+        if offset is None:
+            offset = 8
+        keys = [node - offset for node in KernelRBTree(tree).parse()]
+        if len(keys) > self.max_keys:
+            self.key_limit_reached = True
+        return keys[:self.max_keys]
 
     def read_key(self, address):
         try:
@@ -114859,8 +115049,11 @@ class KernelKeyringCommand(GenericCommand, BufferingOutput):
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("-hh", "--help-simple", action="store_true", help="show help without ASCII diagram.")
-    parser.add_argument("key", metavar="KEY_ADDR", nargs="?", type=AddressUtil.parse_address,
-                        help="inspect this `struct key` directly instead of walking task credentials.")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("key", metavar="KEY_ADDR", nargs="?", type=AddressUtil.parse_address,
+                       help="inspect this `struct key` directly instead of walking task credentials.")
+    group.add_argument("-a", "--all-keys", action="store_true",
+                       help="list every key in key_serial_tree (as /proc/keys does) instead of walking task credentials.")
     parser.add_argument("-p", "--pid", type=lambda x: int(x, 0), help="filter by task pid.")
     parser.add_argument("-T", "--task-filter", action="append", type=AddressUtil.parse_address, default=[],
                         help="filter by specific task_struct address.")
@@ -114880,9 +115073,12 @@ class KernelKeyringCommand(GenericCommand, BufferingOutput):
         "{0:s} -p 1337 -v",
         "{0:s} -f 'bash$'",
         "{0:s} 0xffff888012345000",
+        "{0:s} -a",
     ]).format(_cmdline_)
 
     _note_ = "\n".join([
+        "This command requires CONFIG_RANDSTRUCT=n unless vmlinux with debug information is loaded.",
+        "",
         "Simplified keyring structures:",
         "",
         "[v3.8~]",
@@ -115067,11 +115263,8 @@ class KernelKeyringCommand(GenericCommand, BufferingOutput):
         return
 
     def append_walk_warnings(self):
-        if self.kkeyring.key_limit_reached:
-            self.out.append("[!] key limit reached ({:d})".format(self.args.max_keys))
-        if self.kkeyring.depth_limit_reached:
-            self.out.append("[!] depth limit reached ({:d})".format(self.args.max_depth))
-        self.out.extend("[!] " + message for message in self.kkeyring.walk_errors)
+        for message in self.kkeyring.pop_walk_warnings():
+            self.warn_add_out(message)
         return
 
     @Decorator.parse_args
@@ -115087,22 +115280,34 @@ class KernelKeyringCommand(GenericCommand, BufferingOutput):
         if args.max_depth < 0 or args.max_keys <= 0:
             err("--max-depth must be non-negative and --max-keys must be positive")
             return
+        if (args.key is not None or args.all_keys) and (args.pid is not None or args.task_filter or args.filter):
+            warn("-p, -T and -f are ignored with KEY_ADDR or --all-keys")
 
-        self.args = args
         self.kkeyring = kkeyring = Kernel.keyring()
         if not kkeyring.initialize():
             for func, line in Kernel.export_meta(self, kkeyring.meta):
                 func(line)
             return
+        kkeyring.reset_walk(args.max_depth, args.max_keys)
 
         entries = []
+        keys = []
         sample_key = args.key
-        if args.key is None:
+        if args.all_keys:
+            keys = kkeyring.collect_serial_tree()
+            if keys is None:
+                err("Could not find key_serial_tree (CONFIG_KALLSYMS_ALL=n?)")
+                return
+            sample_key = next(iter(keys), None)
+        elif args.key is None:
             if not kkeyring.initialize_tasks():
                 for func, line in Kernel.export_meta(self, kkeyring.meta):
                     func(line)
                 return
             entries = kkeyring.collect_tasks(args.pid, args.task_filter, args.filter)
+            if not entries:
+                err("No task matched")
+                return
             sample_key = next((address for entry in entries for _name, address in entry[4] if address), None)
 
         if sample_key is not None:
@@ -115119,24 +115324,40 @@ class KernelKeyringCommand(GenericCommand, BufferingOutput):
             return
 
         self.out = []
-        kkeyring.reset_walk(args.max_depth, args.max_keys)
         if args.key is not None:
             records = []
             kkeyring.collect_key(records, "direct", args.key, 0, 0, set(), set())
             self.append_records(records)
+            self.append_walk_warnings()
+        elif args.all_keys:
+            # every key is listed, so the keyrings are not walked
+            records = [kkeyring.KeyRecord("tree", 0, 0, address, kkeyring.read_key(address), None) for address in keys]
+            records.sort(key=lambda record: record.info.serial if record.info else 0)
+            self.append_records(records)
         else:
             selected = [entry for entry in entries if any(address for _name, address in entry[4])]
             if not selected:
-                self.quiet_info("No task has an attached keyring")
+                if kkeyring.cred_key_offsets is None:
+                    self.quiet_info("No task has an attached keyring (CONFIG_KEYS seems to be n)")
+                else:
+                    self.quiet_info("No task has an attached keyring")
                 return
-            for task, pid, comm, cred, roots in selected:
+            # a thread shares the cred of its process unless it has a thread keyring
+            sharers = {}
+            for entry in selected:
+                sharers.setdefault(entry[3], []).append(entry)
+            for task, pid, comm, cred, roots in (tasks[0] for tasks in sharers.values()):
                 title = 'task {:#x} pid={:d} comm="{:s}"'.format(task, pid, comm)
+                if len(sharers[cred]) > 1:
+                    title += " (+{:d} tasks with the same cred)".format(len(sharers[cred]) - 1)
                 if args.verbose:
                     title += " cred={:#x}".format(cred)
                 self.out.append(titlify(title))
                 self.append_records(kkeyring.collect_roots(roots))
+                self.append_walk_warnings()
                 self.out.append("")
-        self.append_walk_warnings()
+        if kkeyring.key_limit_reached:
+            self.warn_add_out("Key limit reached ({:d})".format(args.max_keys))
         self.print_output(check_terminal_size=True)
         return
 
@@ -115168,22 +115389,17 @@ class KernelSchedCommand(GenericCommand, BufferingOutput):
     _note_ = "\n".join([
         "This command requires CONFIG_RANDSTRUCT=n unless vmlinux with debug information is loaded.",
         "",
-        "Without debug information, `state`, the prio cluster and the scheduler class are resolved on",
-        "every supported version, `on_rq` up to v7.1, and `policy` on v5.3 or later. The scheduler class",
-        "needs the `*_sched_class` symbols (CONFIG_KALLSYMS_ALL=y). The other fields (`on_cpu`, `cpu`)",
-        "are shown only when debug information is loaded. The running cpu of each current task comes from",
-        "`kcurrent`, which reads it from the cpu context rather than from `task_struct`.",
-        "The exit state is included when its offset can be resolved; `--meta` reports a warning otherwise.",
+        "The fields whose offset cannot be resolved are shown as `?` or omitted; see `--meta`.",
+        "The running cpu of each current task comes from `kcurrent`, which reads it from the cpu context",
+        "rather than from `task_struct`.",
     ])
 
-    def initialize(self):
+    def initialize(self, threads):
         self.meta = []
         task_command = Kernel.task()
-        task_ready = task_command.initialize(threads=self.args.print_thread)
+        task_ready = task_command.initialize(threads=threads)
         self.meta.extend(Kernel.export_meta(self, task_command.meta))
         if not task_ready:
-            task_command = None
-        if task_command is None:
             return None
         self.task_command = task_command
 
@@ -115228,9 +115444,15 @@ class KernelSchedCommand(GenericCommand, BufferingOutput):
 
     def dump_table(self, entries, current_map):
         ksched = self.ksched
+        # the pid of the process tells the threads (LWP)
+        show_tgid = self.args.print_thread and self.task_command.lwp_available()
         if not self.args.quiet:
-            fmt = "{:1s} {:18s} {:>7s} {:16s} {:>5s} {:>5s} {:>4s} {:>8s} {:>5s} {:>3s}"
-            legend = ["", "task", "pid", "comm", "state", "class", "prio", "policy", "on_rq", "cpu"]
+            if show_tgid:
+                tgid = "{:>7s} ".format("tgid")
+            else:
+                tgid = ""
+            fmt = "{:1s} {:18s} {:>7s} {:s}{:16s} {:>5s} {:>5s} {:>4s} {:>8s} {:>5s} {:>3s}"
+            legend = ["", "task", "pid", tgid, "comm", "state", "class", "prio", "policy", "on_rq", "cpu"]
             self.out.append(GefUtil.make_legend(fmt.format(*legend)))
 
         for task, pid, comm in entries:
@@ -115252,8 +115474,12 @@ class KernelSchedCommand(GenericCommand, BufferingOutput):
                 on_rq = "?"
             else:
                 on_rq = "{:d}".format(info.on_rq)
-            self.out.append("{:1s} {:#018x} {:>7d} {:16s} {:>5s} {:>5s} {:>4s} {:>8s} {:>5s} {:>3s}".format(
-                mark, task, pid, comm, ksched.state_to_letter(info.state), class_name,
+            if show_tgid:
+                tgid = "{:>7d} ".format(self.task_command.get_tgid(task))
+            else:
+                tgid = ""
+            self.out.append("{:1s} {:#018x} {:>7d} {:s}{:16s} {:>5s} {:>5s} {:>4s} {:>8s} {:>5s} {:>3s}".format(
+                mark, task, pid, tgid, comm, ksched.state_to_letter(info.state), class_name,
                 prio, policy, on_rq, self.cpu_str(task, info, current_map),
             ))
         return
@@ -115262,17 +115488,22 @@ class KernelSchedCommand(GenericCommand, BufferingOutput):
         ksched = self.ksched
         info = ksched.parse(task)
         lines = [("task", "{:#018x}".format(task)), ("comm", comm), ("pid", "{:d}".format(pid))]
+        if self.task_command.lwp_available():
+            tgid = self.task_command.get_tgid(task)
+            if tgid != pid:
+                lines.append(("tgid", "{:d}".format(tgid)))
         if info.state is not None:
             lines.append(("state", "{:s} ({:#x})".format(info.state_name, info.state)))
         if info.class_name is not None:
-            name = next((n for a, n in ksched.class_addrs.items() if a == info.sched_class), "")
-            lines.append(("class", "{:s} ({:s})".format(info.class_name, name)))
+            lines.append(("class", "{:s} ({:s})".format(info.class_name, ksched.class_addrs[info.sched_class])))
         for name in ("prio", "static_prio", "normal_prio", "rt_priority"):
             value = getattr(info, name)
             if value is not None:
                 lines.append((name, "{:d}".format(value)))
         if info.policy is not None:
-            lines.append(("policy", "{:s} ({:d})".format(info.policy_name, info.policy & ~ksched.SCHED_RESET_ON_FORK)))
+            lines.append(("policy", "{:s} ({:d})".format(info.policy_name, info.policy)))
+        if info.reset_on_fork is not None:
+            lines.append(("reset_on_fork", "{:d}".format(info.reset_on_fork)))
         if info.on_rq is not None:
             lines.append(("on_rq", "{:d}".format(info.on_rq)))
         if info.on_cpu is not None:
@@ -115281,7 +115512,7 @@ class KernelSchedCommand(GenericCommand, BufferingOutput):
         if cpu != "?":
             lines.append(("cpu", cpu))
         for name, value in lines:
-            self.out.append("{:<12s} {:s}".format(name, value))
+            self.out.append("{:<13s} {:s}".format(name, value))
         return
 
     def resolve_target(self, entries, current_map):
@@ -115322,7 +115553,9 @@ class KernelSchedCommand(GenericCommand, BufferingOutput):
     def do_invoke(self, args):
         self.quiet_info("Wait for memory scan")
 
-        ret = self.initialize()
+        # TARGET may be a thread even without -t
+        threads = args.print_thread or args.target is not None
+        ret = self.initialize(threads)
         if args.meta or not ret:
             for func, line in self.meta:
                 func(line)
@@ -115331,10 +115564,17 @@ class KernelSchedCommand(GenericCommand, BufferingOutput):
         if args.meta:
             return
 
-        entries = self.task_command.get_task_entries(threads=args.print_thread, user_only=args.user_process_only)
+        entries = self.task_command.get_task_entries(threads=threads, user_only=args.user_process_only)
         if not entries:
             self.quiet_info("Nothing to dump")
             return
+
+        if args.print_thread and "threads" in self.task_command.disabled:
+            warn("Disabled --print-thread: {:s} (see `ksched --print-thread --meta`)".format(
+                self.task_command.disabled["threads"],
+            ))
+        if args.target is not None and args.filter:
+            warn("--filter is ignored when PID|TASK_ADDRESS is specified")
 
         self.out = []
         current_lines, current_map = self.get_current_map()
@@ -115344,7 +115584,8 @@ class KernelSchedCommand(GenericCommand, BufferingOutput):
             if found is None:
                 err("No task matched `{:s}`".format(args.target))
                 return
-            self.dump_one(found[0], found[1], found[2], current_map)
+            task, pid, comm = found
+            self.dump_one(task, pid, comm, current_map)
             self.print_output(check_terminal_size=True)
             return
 
@@ -115391,13 +115632,22 @@ class KmemTaskCommand(GenericCommand, BufferingOutput):
         "Reads the user-land memory of a task other than current through the page table of its mm->pgd.",
         "The page table is walked by `pagewalk` with its root specified (--cr3, --ttbr0, --satp, --pgd, --asce or --pgdl).",
         "Pages that are not present (not faulted in yet, or swapped out) cannot be read.",
+        "The pointer size (-t, the default unit) and the instruction set (/i) follow the kernel even for a 32-bit task.",
         "Without debug information, mm->pgd is the field whose page table maps the task's own VMAs.",
         "This command requires CONFIG_RANDSTRUCT=n unless vmlinux with debug information is loaded.",
     ])
 
+    @staticmethod
+    def untag(value):
+        # ARM64 Linux sets TCR_EL1.TBI0, so the top byte of a user pointer is ignored (e.g., the heap of Android 11+
+        # and the tag of MTE). A kernel pointer (bit 55 set) is left as it is.
+        if is_arm64() and (value & (1 << 55)) == 0:
+            return value & 0x00ff_ffff_ffff_ffff
+        return value
+
     def format_value(self, value):
         text = AddressUtil.format_address(value, long_fmt=True)
-        entry = AddrMap.find_virtual(value, maps=self.maps)
+        entry = AddrMap.find_virtual(self.untag(value), maps=self.maps)
         if entry is None:
             return text
         # the flags of ARM and RISC-V show the user-land permission separately
@@ -115423,9 +115673,10 @@ class KmemTaskCommand(GenericCommand, BufferingOutput):
         chain = [value]
         error = None
         while len(chain) < Config.get("dereference.max_recursion") - 1:
-            if AddrMap.find_virtual(chain[-1], maps=self.maps) is None:
+            address = self.untag(chain[-1])
+            if AddrMap.find_virtual(address, maps=self.maps) is None:
                 break
-            data = KernelMM.read_task_memory(self.maps, chain[-1], ptrsize)
+            data = KernelMM.read_task_memory(self.maps, address, ptrsize)
             if len(data) != ptrsize:
                 break
             value = unpack(data)
@@ -115434,7 +115685,7 @@ class KmemTaskCommand(GenericCommand, BufferingOutput):
                 break
             chain.append(value)
         else:
-            if AddrMap.find_virtual(chain[-1], maps=self.maps) is not None:
+            if AddrMap.find_virtual(self.untag(chain[-1]), maps=self.maps) is not None:
                 error = "..."
 
         last = None
@@ -115445,7 +115696,7 @@ class KmemTaskCommand(GenericCommand, BufferingOutput):
             if len(text) >= 2 and all(chr(x) in String.STRING_PRINTABLE for x in text):
                 ustr = None
                 if len(text) == ptrsize and len(chain) >= 2:
-                    ustr = KernelMM.read_task_cstring(self.maps, chain[-2])
+                    ustr = KernelMM.read_task_cstring(self.maps, self.untag(chain[-2]))
                 fa = AddressUtil.format_address(chain[-1], long_fmt=True)
                 if ustr:
                     last = "{:s} {:s}".format(fa, Color.colorify(repr(ustr), string_color))
@@ -115503,21 +115754,22 @@ class KmemTaskCommand(GenericCommand, BufferingOutput):
         # nothing to dump, like `x/0xg`
         if dump_count == 0:
             return
+        location = self.untag(args.location)
         if args.telescope_like:
             dump_size = dump_count * current_arch.ptrsize
-            target = args.location
+            target = location
         else:
-            ret = XphysAddrCommand.fix_size_and_target(dump_type, dump_unit, dump_count, args.location)
+            ret = XphysAddrCommand.fix_size_and_target(dump_type, dump_unit, dump_count, location)
             if ret is None:
                 return
             dump_size, target = ret
 
         self.quiet_info("Wait for memory scan")
         task = None
-        offset_pgd = GefUtil.offsetof("struct mm_struct", "pgd")
+        offset_pgd = GefUtil.offsetof("mm_struct", "pgd")
         if is_kgdb() and offset_pgd is not None:
             init_task = Symbol.resolve_address("init_task")
-            offsets = [GefUtil.offsetof("struct task_struct", member) for member in ("tasks", "pid", "comm", "mm")]
+            offsets = [GefUtil.offsetof("task_struct", member) for member in ("tasks", "pid", "comm", "mm")]
             if init_task is not None and None not in offsets:
                 offset_tasks, offset_pid, offset_comm, offset_mm = offsets
                 tasks = KernelListHead(init_task + offset_tasks, offset_tasks)
@@ -115530,32 +115782,32 @@ class KmemTaskCommand(GenericCommand, BufferingOutput):
                     break
 
         if task is None:
-            self.task_command = Kernel.task()
-            if not self.task_command.initialize(threads=True):
-                for func, line in Kernel.export_meta(self, self.task_command.meta):
+            task_command = Kernel.task()
+            if not task_command.initialize(threads=True):
+                for func, line in Kernel.export_meta(self, task_command.meta):
                     func(line)
-                self.quiet_err("Failed to initialize")
+                err("Failed to initialize")
                 return
-            task = self.task_command.get_task_by_pid(args.pid, safe=True)
+            task = task_command.get_task_by_pid(args.pid, safe=True)
             if task is None:
                 err("No task matched pid {:d}".format(args.pid))
                 return
-            offset_comm = self.task_command.offset_comm
-            offset_mm = self.task_command.offset_mm
+            offset_comm = task_command.offset_comm
+            offset_mm = task_command.offset_mm
         label = "{:s}[{:d}]".format(read_cstring_from_memory(task + offset_comm, allow_non_ascii=True) or "???", args.pid)
         mm = read_int_from_memory(task + offset_mm)
-        if mm == 0 and self.task_command.lwp_available():
+        if mm == 0 and task_command.lwp_available():
             # The leader that exits before the other threads stays as a zombie without mm (exit_mm()),
             # so another thread in the group is used (also for its VMAs below).
-            for lwp in self.task_command.add_lwp_task([task]):
+            for lwp in task_command.add_lwp_task([task]):
                 mm = read_int_from_memory(lwp + offset_mm)
                 if mm:
                     task = lwp
                     break
         if mm == 0:
-            if self.task_command.offset_flags is None:
+            if task_command.offset_flags is None:
                 err("{:s} is a kernel thread or has exited, which has no user-land memory".format(label))
-            elif self.task_command.is_kernel_thread(task, mm, args.pid):
+            elif task_command.is_kernel_thread(task, mm, args.pid):
                 err("{:s} is a kernel thread, which has no user-land memory".format(label))
             else:
                 err("{:s} has exited, which has no user-land memory".format(label))
@@ -115563,17 +115815,22 @@ class KmemTaskCommand(GenericCommand, BufferingOutput):
 
         # pgd detection without DWARF validates a candidate by walking it to the task's own VMAs
         if offset_pgd is None:
-            self.kmm = Kernel.mm()
-            task_addrs = KernelTask.get_task_list(self.task_command.init_task, self.task_command.offset_tasks)
-            if not self.kmm.initialize(task_addrs, self.task_command.offset_mm):
-                for func, line in Kernel.export_meta(self, self.kmm.meta):
+            kmm = Kernel.mm()
+            task_addrs = KernelTask.get_task_list(task_command.init_task, task_command.offset_tasks)
+            # only vm_start and vm_end are needed, which do not need the path of vm_file
+            if not kmm.initialize(task_addrs, task_command.offset_mm, range_only=True):
+                for func, line in Kernel.export_meta(self, kmm.meta):
                     func(line)
                 err("Could not resolve the VMA layout to locate mm->pgd")
                 return
-            vmas = tuple((area.start, area.end) for area in self.kmm.get_task_maps(task))
-            for message in self.kmm.pop_warnings():
+            vmas = []
+            for vma in kmm.iter_vmas(mm):
+                vm_start = read_int_from_memory(vma + kmm.offset_vm_start)
+                vm_end = read_int_from_memory(vma + kmm.offset_vm_end)
+                vmas.append((vm_start, vm_end))
+            for message in kmm.pop_warnings():
                 self.quiet_warn(message)
-            offset_pgd = Kernel.mm().get_offset_pgd((mm, vmas))
+            offset_pgd = kmm.get_offset_pgd((mm, tuple(vmas)))
         if offset_pgd is None:
             err("Could not find mm_struct->pgd")
             return
@@ -115612,7 +115869,7 @@ class KmemTaskCommand(GenericCommand, BufferingOutput):
         elif dump_type == "x" and data:
             self.out.append(hexdump(data, show_symbol=False, base=target, unit=dump_unit))
         elif dump_type == "i" and data:
-            self.out.append(XphysAddrCommand.print_fmt_i(args.location, data, dump_count))
+            self.out.append(XphysAddrCommand.print_fmt_i(location, data, dump_count))
         # the size for `i` is an upper bound
         if not data or (dump_type == "x" and len(data) < dump_size):
             self.err_add_out("Memory read error at {:#x} (not mapped in the page table of {:s})".format(
