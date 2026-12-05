@@ -126479,8 +126479,10 @@ class ExecAsm:
                     ExecAsm.queued_signals.pop(stopped, None)
         return
 
-    def __init__(self, target_codes, regs=None, step=None, use_bp=False, debug=False):
+    def __init__(self, target_codes, regs=None, step=None, use_bp=False, debug=False, code_addr=None):
         self.regs = regs
+        # run the code there instead of at $pc (e.g., in kseg0 of MIPS), still restoring a breakpoint stop at $pc
+        self.code_addr = code_addr
         self.step = step or 1
         # Step execution often fails due to an interrupt on ARM64
         self.use_bp = use_bp
@@ -126520,7 +126522,11 @@ class ExecAsm:
         # code
         # only to restore it, since the code from pc after the execution may cross the end of the mapping
         if backup:
-            d["code"] = read_memory(d["pc"], len(self.code))
+            if self.code_addr is None:
+                d["code_addr"] = d["pc"]
+            else:
+                d["code_addr"] = self.code_addr
+            d["code"] = read_memory(d["code_addr"], len(self.code))
 
         # reg
         d["reg"] = {}
@@ -126545,8 +126551,8 @@ class ExecAsm:
         try:
             # not written if modify_code has failed (e.g., the code of Pin started apart from gdb under ptrace_scope=1),
             # where writing it again fails as well and hides the error
-            if read_memory(d["pc"], len(d["code"]), safe=True) != d["code"]:
-                write_memory(d["pc"], d["code"])
+            if read_memory(d["code_addr"], len(d["code"]), safe=True) != d["code"]:
+                write_memory(d["code_addr"], d["code"])
         finally:
             # reg
             regs = d["reg"]
@@ -126712,11 +126718,11 @@ class ExecAsm:
                 output.enter_context(ContextManager.suspend_stop_handler())
                 with EventHooking.temporary("stop", self.stops.append):
                     self.modify_regs()
-                    self.modify_code(d["pc"])
+                    self.modify_code(d["code_addr"])
                     if is_pin():
                         # Pin keeps running the translation of the code that gdb overwrote (e.g., the one injected before),
                         # but discards the ones containing an inserted breakpoint. Each injected instruction may start one.
-                        addr = d["pc"] + len(current_arch.infloop_insn)
+                        addr = d["code_addr"] + len(current_arch.infloop_insn)
                         for size in self.insn_sizes:
                             gdb.execute("maintenance packet Z0,{:x},1".format(addr), to_string=True, from_tty=False)
                             gdb.execute("maintenance packet z0,{:x},1".format(addr), to_string=True, from_tty=False)
@@ -126846,16 +126852,18 @@ class ExecAsm:
 
             # gdb aborts every execution if it cannot insert a breakpoint (e.g., at an unmapped address).
             # gdb 9 then waits for the stop forever after the command, since gdb.execute re-enables stdin only since gdb 10.
-            uninsertable_bps = []
+            # One in the injected code or at its end stops the execution there, which is taken as incomplete.
+            skipped_bps = []
+            code_end = d["code_addr"] + len(self.code)
             for bp in gdb.breakpoints() or []:
-                if not bp.enabled or bp.type != gdb.BP_BREAKPOINT:
+                if not bp.enabled or bp.type not in (gdb.BP_BREAKPOINT, gdb.BP_HARDWARE_BREAKPOINT):
                     continue
                 for addr in GefUtil.get_breakpoint_addresses(bp, enabled_only=True):
-                    if not is_valid_addr(addr):
-                        uninsertable_bps.append(bp)
+                    if not is_valid_addr(addr) or d["code_addr"] < addr <= code_end:
+                        skipped_bps.append(bp)
                         break
 
-            with ContextManager.disabled_breakpoints(uninsertable_bps):
+            with ContextManager.disabled_breakpoints(skipped_bps):
                 # do not deliver the pending stop signal or let other threads pass it while executing,
                 # and set the registers in C, since `=` of another language may not assign (e.g., Pascal and Ada).
                 # After writing a register, gdb looks for the frame selected before by unwinding the whole stack.
@@ -217807,7 +217815,7 @@ class PageTableMips(PageTable):
         return 0xffff_ffff_8000_0000 & ((1 << (current_arch.ptrsize * 8)) - 1)
 
     def read_cp0(self, insn):
-        ret = ExecAsm([insn.to_bytes(4, "little")]).exec_code(check_complete=True)
+        ret = ExecAsm([insn.to_bytes(4, "little")], code_addr=self.kseg0_base() + 0x100).exec_code(check_complete=True)
         if ret is None:
             return None
         return ret["reg"][current_arch.all_registers[(insn >> 16) & 0x1f]]
@@ -218001,7 +218009,7 @@ class PageTableMips(PageTable):
         """Must be called in virtual memory mode, unlike pagewalk()."""
         self.pgd = self.swapper_pgd = self.vmalloc_path = None
         self.kseg0_cca = None
-        # $pc and $sr are restored to the innermost frame, so do not read them from an outer frame selected by `up`
+        # $sr is restored to the innermost frame, so do not read it from an outer frame selected by `up`
         gdb.newest_frame().select()
         pc = current_arch.pc
         sr = get_register("$sr")
@@ -218013,16 +218021,14 @@ class PageTableMips(PageTable):
         # gdb cannot access kseg0 in user mode, and cannot write to $pc if its page is not in the TLB at the moment.
         # So work at the unused cache error vector with Status.EXL, which means kernel mode, no interrupts, and EPC left as is.
         # Setting only Status.CU0 hangs qemu-system at (d)mfc0.
-        gdb.execute("set $pc = {:#x}".format(self.kseg0_base() + 0x100), to_string=True)
         try:
             # A CPU halted by `wait` needs an enabled interrupt to wake up.
             if is_after_wait:
-                ExecAsm([current_arch.nop_insn]).exec_code()
+                ExecAsm([current_arch.nop_insn], code_addr=self.kseg0_base() + 0x100).exec_code()
             gdb.execute("set $sr = {:#x}".format(sr | 0b10), to_string=True)
             return self.parse_refill_handler_in_kernel_mode()
         finally:
             gdb.newest_frame().select()
-            gdb.execute("set $pc = {:#x}".format(pc), to_string=True)
             gdb.execute("set $sr = {:#x}".format(sr), to_string=True)
 
     def parse_refill_handler_in_kernel_mode(self):
@@ -218623,12 +218629,12 @@ class PageTablePpc(PageTable):
             self.warn_add_out("$pc is not found in the page tables (unsupported layout?)")
         return
 
-    def run_move_from(self, insns):
+    def run_move_from(self, insns, regs=None):
         """Run the instructions like `mfspr r0, X`, each with its own target register, and return the values."""
         codes = []
         for i, insn in enumerate(insns):
             codes.append((insn | ((i + 3) << 21)).to_bytes(4, "little"))
-        ret = ExecAsm(codes, step=len(codes)).exec_code(check_complete=True)
+        ret = ExecAsm(codes, regs=regs, step=len(codes)).exec_code(check_complete=True)
         if ret is None:
             return None
         return [ret["reg"]["$r{:d}".format(i + 3)] for i in range(len(insns))]
@@ -218641,33 +218647,27 @@ class PageTablePpc(PageTable):
         self.bat_registers = {}
         if get_register("$ibat0u") is None:
             return
-        msr = get_register("$msr")
-        is_user = (msr >> 14) & 1
-        if is_user:
-            gdb.execute("set $msr = {:#x}".format(msr & ~(1 << 14)), to_string=True)
-        try:
-            self.segment_registers = self.run_move_from([0x7c00_04a6 | (i << 16) for i in range(16)]) # mfsr
-            # IBATn at 528, DBATn at 536, and IBATn at 560, DBATn at 568 if n >= 4
-            for kind, low, high in (("i", 528, 560), ("d", 536, 568)):
-                sprs = {}
-                for i in range(8):
-                    if get_register("${:s}bat{:d}u".format(kind, i)) is None:
-                        break
-                    if i < 4:
-                        sprs[i] = low + i * 2
-                    else:
-                        sprs[i] = high + (i - 4) * 2
-                insns = []
-                for spr in sprs.values():
-                    for n in (spr, spr + 1):
-                        insns.append(0x7c00_02a6 | ((n & 0x1f) << 16) | ((n >> 5) << 11)) # mfspr
-                values = self.run_move_from(insns)
-                if values is not None:
-                    for position, i in enumerate(sprs):
-                        self.bat_registers[(kind, i)] = values[position * 2:position * 2 + 2]
-        finally:
-            if is_user:
-                gdb.execute("set $msr = {:#x}".format(msr), to_string=True)
+        # cleared by ExecAsm, which restores a breakpoint stop by continuing in the original mode
+        regs = {"$msr": get_register("$msr") & ~(1 << 14)}
+        self.segment_registers = self.run_move_from([0x7c00_04a6 | (i << 16) for i in range(16)], regs) # mfsr
+        # IBATn at 528, DBATn at 536, and IBATn at 560, DBATn at 568 if n >= 4
+        for kind, low, high in (("i", 528, 560), ("d", 536, 568)):
+            sprs = {}
+            for i in range(8):
+                if get_register("${:s}bat{:d}u".format(kind, i)) is None:
+                    break
+                if i < 4:
+                    sprs[i] = low + i * 2
+                else:
+                    sprs[i] = high + (i - 4) * 2
+            insns = []
+            for spr in sprs.values():
+                for n in (spr, spr + 1):
+                    insns.append(0x7c00_02a6 | ((n & 0x1f) << 16) | ((n >> 5) << 11)) # mfspr
+            values = self.run_move_from(insns, regs)
+            if values is not None:
+                for position, i in enumerate(sprs):
+                    self.bat_registers[(kind, i)] = values[position * 2:position * 2 + 2]
         return
 
     def format_flags_book3s32(self, user_perm, kern_perm, extra):
