@@ -6346,9 +6346,9 @@ before it is a call. Among them, the most consistent chain is selected by scorin
   - the call target is unknown (indirect call, PLT, thunk) (weak).
   - the direct call target differs, i.e., some frames may be missing (penalty).
   - a saved frame pointer links to the frame (bonus; x86, ARM, RISC-V, LoongArch, m68k, Nios II, ARC).
-  - the frame is inside the callee frame according to its frame pointer (penalty),
-    or is not at the end of the callee frame according to its size (stronger penalty;
-    x86, m68k, MIPS, Alpha, OR1K, MicroBlaze, Nios II, ARC, and Xtensa by the register windows).
+  - the frame is inside the callee frame (or an older one) according to its frame pointer (penalty),
+    or is not at the end of the callee frame (or inside an older one) according to its size (stronger penalty;
+    x86, m68k, MIPS, Alpha, OR1K, MicroBlaze, Nios II, ARC, RISC-V, PPC, SH4, and Xtensa by the register windows).
   - the same function appears again across an unconfirmed link (penalty; stale sub-chain).
 The frame of a signal handler leads to the context interrupted by the signal (except SPARC64).
 confidence=high:   the call target matches the callee, or a frame pointer links to it.
@@ -8438,7 +8438,7 @@ Simplified libpas structure:
 
 ## `mesh-heap-dump`
 
-Mesh (as of October 2026) heap free-list viewer.
+Mesh (as of November 2026) heap free-list viewer.
 
 ### Syntax
 
@@ -8488,9 +8488,10 @@ Simplified Mesh structure:
 * Allocation pops `_list[_off]` and the object is `_start[i] + bit * _objectSize`.
 * When `_list` is exhausted, the free bits of the attached miniheaps are moved to `_list`.
 * Supported versions are Mesh 07b83f6 (2020/03/11) - d2bed33 (2024/07/06) with 4KB pages,
-  and cb40600 (2025/12/01) - fa1542b (2026/10/21) with 4KB or 16KB pages. Mesh does not support 32-bit.
+  and cb40600 (2025/12/01) - 3957e05 (2026/11/23) with 4KB or 16KB pages. Mesh does not support 32-bit.
 * `_fullList` (-2024/07) is displayed only with `-v`.
 * Since 158afda (after cb40600), a detached miniheap 80% or more used is on no list, so it is not displayed.
+* Since 6e3a6ec (2026/11/23), `_clean` and `_dirty` are indexed by [zone][span_class] (zone for THP mode).
 ```
 
 ## `mimalloc-heap-dump`

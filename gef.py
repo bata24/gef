@@ -9883,6 +9883,31 @@ class X86(Architecture):
             return gs
         if is_rr(): # unsupported ptrace and ExecAsm when rr
             return None
+        if is_core_file():
+            # gdb does not read NT_386_TLS of a core file, which follows NT_PRSTATUS of each thread
+            # and has user_desc[] (entry_number, base_addr, limit, flags) of the TLS entries in the GDT
+            res = gdb.execute("maintenance info sections", to_string=True)
+            r = re.search(r"Core file:\s+`(.+)', file type", res)
+            if not r:
+                return None
+            data = Elf.get_elf(r.group(1)).read_phdr(Elf.Phdr.PT_NOTE)
+            _, lwpid, _ = gdb.selected_thread().ptid
+            index = get_register("$gs") >> 3 # the selector has the index of the GDT entry above bit 3
+            note_lwpid = None
+            pos = 0
+            while pos + 12 <= len(data):
+                namesz, descsz, note_type = struct.unpack_from("<III", data, pos)
+                desc_pos = pos + 12 + align(namesz, 4)
+                desc = data[desc_pos:desc_pos + descsz]
+                pos = desc_pos + align(descsz, 4)
+                if note_type == 1: # NT_PRSTATUS has pr_pid at +0x18
+                    note_lwpid = u32(desc[0x18:0x1c])
+                elif note_type == 0x200 and note_lwpid == lwpid: # NT_386_TLS
+                    for entry_number, base_addr, _, _ in struct.iter_unpack("<IIII", desc):
+                        if entry_number == index:
+                            return base_addr
+            # gcore of older gdb (e.g., 17.1) does not write NT_386_TLS
+            return None
         # fast path
         if not is_remote_debug() and not is_in_kernel() and not is_qiling():
             PTRACE_ARCH_PRCTL = 30
@@ -17794,7 +17819,8 @@ class ProcessMap:
                     l_addr = codebase
                 l_name = read_int_from_memory(current + current_arch.ptrsize * 1)
                 l_next = read_int_from_memory(current + current_arch.ptrsize * 3)
-                name = read_cstring_from_memory(l_name)
+                # PATH_MAX, not the length of the context
+                name = read_cstring_from_memory(l_name, max_length=0x1000)
                 if not name:
                     name = get_filepath_wrapper() or "[code]"
                 new_regions += parse_region_from_ehdr(l_addr, name)
@@ -17827,12 +17853,14 @@ class ProcessMap:
                 if "AT_BASE" in auxv:
                     new_regions += parse_region_from_ehdr(auxv["AT_BASE"], get_linker(codebase) or "[linker]")
 
-            # vdso
+            # vdso, which link_map of glibc also has as linux-vdso.so.1
+            vdso_regions = []
             if "AT_SYSINFO_EHDR" in auxv:
-                new_regions += parse_region_from_ehdr(auxv["AT_SYSINFO_EHDR"], "[vdso]")
+                vdso_regions = parse_region_from_ehdr(auxv["AT_SYSINFO_EHDR"], "[vdso]")
             elif "AT_SYSINFO" in auxv:
-                new_regions += parse_region_from_ehdr(auxv["AT_SYSINFO"], "[vdso]")
-            return new_regions
+                vdso_regions = parse_region_from_ehdr(auxv["AT_SYSINFO"], "[vdso]")
+            vdso_starts = [x.page_start for x in vdso_regions]
+            return [x for x in new_regions if x.page_start not in vdso_starts] + vdso_regions
 
         def parse_stack_register():
             # get permission
@@ -19708,7 +19736,11 @@ class Auxv:
         if force_heuristic:
             return slow_path()
 
-        return fast_path() or slow_path()
+        # a vector without AT_NULL is truncated (e.g., NT_AUXV of a core), so the stack is tried, which has the whole one
+        res = fast_path()
+        if res and res[-1][0] == 0:
+            return res
+        return slow_path() or res
 
 
 def get_pagesize():
@@ -19716,23 +19748,21 @@ def get_pagesize():
     auxval = Auxv.get_auxiliary_values()
     if not auxval or "AT_PAGESZ" not in auxval:
         return 0x1000
-    return auxval["AT_PAGESZ"]
+    # a broken value (e.g., 0 in NT_AUXV of a core) is not a page size, which some callers divide by
+    pagesize = auxval["AT_PAGESZ"]
+    if pagesize <= 0 or pagesize & (pagesize - 1):
+        return 0x1000
+    return pagesize
 
 
 def get_pagesize_mask_low():
     """Get the page size mask from auxiliary values."""
-    auxval = Auxv.get_auxiliary_values()
-    if not auxval or "AT_PAGESZ" not in auxval:
-        return 0xfff
-    return auxval["AT_PAGESZ"] - 1
+    return get_pagesize() - 1
 
 
 def get_pagesize_mask_high():
     """Get the page size mask from auxiliary values."""
-    auxval = Auxv.get_auxiliary_values()
-    if not auxval or "AT_PAGESZ" not in auxval:
-        return ~0xfff
-    return ~(auxval["AT_PAGESZ"] - 1)
+    return ~(get_pagesize() - 1)
 
 
 class EventHooking:
@@ -23298,8 +23328,16 @@ class SignalHandlersCommand(GenericCommand, BufferingOutput):
             # apart from the code that ExecSyscall writes at pc and restores (e.g., shellcode on the stack)
             if address < pc + code_size and pc < address + length:
                 address = (pc - length) & ~0xf
-            if read_memory(address, length, safe=True) is not None:
-                break
+            if read_memory(address, length, safe=True) is None:
+                continue
+            # rt_sigaction of the inferior writes there, while gdb also writes a read-only page (e.g., by ptrace)
+            first = ProcessMap.process_lookup_address(address)
+            if first is not None and not first.is_writable():
+                continue
+            last = ProcessMap.process_lookup_address(address + length - 1)
+            if last is not None and not last.is_writable():
+                continue
+            break
         else:
             raise gdb.GdbError("Could not reserve scratch space on the inferior stack")
 
@@ -23338,11 +23376,10 @@ class SignalHandlersCommand(GenericCommand, BufferingOutput):
                             error = "-{:d} {:s}: {:s}".format(errno, einfo[0], einfo[1])
                         else:
                             error = "-{:d}".format(errno)
-                        err("rt_sigaction({:d}) failed with {:s}".format(signal_number, error))
-                        return
+                        raise gdb.GdbError("rt_sigaction({:d}) failed with {:s}".format(signal_number, error))
                     elif action is None:
-                        err("rt_sigaction({:d}) did not write the result (blocked by seccomp?)".format(signal_number))
-                        return
+                        msg = "rt_sigaction({:d}) did not write the result (blocked by seccomp?)".format(signal_number)
+                        raise gdb.GdbError(msg)
                     actions.append((signal_number, action))
 
         rows = []
@@ -23465,11 +23502,13 @@ class AuxvCommand(GenericCommand):
             if k == "AT_NULL":
                 additional_message = " (End of vector)"
             elif k in ["AT_EXECFN", "AT_PLATFORM", "AT_BASE_PLATFORM"]:
-                s = read_cstring_from_memory(v, allow_non_ascii=True)
-                if s is None:
-                    s = "Cannot access memory"
-                s = Color.yellowify(repr(s))
-                additional_message = " -> {:s}".format(s)
+                data = read_cstring_from_memory(v, raw=True)
+                if data is None:
+                    s = repr("Cannot access memory")
+                else:
+                    # a raw byte 0xff is shown as \xff, which differs from the literal "\xff" shown as \\xff
+                    s = String.repr_os_path(data.decode("utf-8", "surrogateescape"))
+                additional_message = " -> {:s}".format(Color.yellowify(s))
             elif k in ["AT_RANDOM"]:
                 try:
                     if is_64bit():
@@ -23494,6 +23533,8 @@ class AuxvCommand(GenericCommand):
             else:
                 v = hex(v)
             gef_print("{:6s} {:22s} {:s}{:s}".format(num, k + ":", v, additional_message))
+        if entries[-1][0] != 0:
+            warn("The vector has no AT_NULL, so it may be partial")
         return
 
 
@@ -29687,7 +29728,9 @@ class SearchCfiGadgetsCommand(GenericCommand, BufferingOutput):
             output_file = "cfi_{:s}-{:s}.txt".format(os.path.basename(filepath), h.hexdigest()[-16:])
             output_path = os.path.join(GEF_TEMP_DIR, output_file)
 
-        if os.path.exists(output_path) and not args.rescan:
+        # GEF_TEMP_DIR has no sticky bit, so a file put by another user (e.g., root) is not reused
+        owned = os.path.isfile(output_path) and os.stat(output_path).st_uid == os.geteuid()
+        if owned and not args.rescan:
             # read previous output
             info("A previously used file found, will be reused")
             with open(output_path) as fdw:
@@ -29700,6 +29743,8 @@ class SearchCfiGadgetsCommand(GenericCommand, BufferingOutput):
                 return
             # save
             if output_path:
+                if os.path.exists(output_path):
+                    os.unlink(output_path)
                 with open(output_path, "w") as fdw:
                     fdw.write("\n".join(self.out).rstrip())
 
@@ -193120,22 +193165,23 @@ class CageCommand(GenericCommand, BufferingOutput):
     def get_page_metadata(self, page):
         """Read validated x64 page metadata; unknown layouts remain unclassified.
 
-        V8 12: chunk + 0x08 -> inline metadata; area start/end +0x20/+0x28,
+        V8 12: chunk + 0x08 -> inline metadata; size +0x10, area start/end +0x20/+0x28,
                heap +0x18, owner +0x48.
         V8 13/14: chunk + 0x08 contains a metadata table index (sandbox),
-                  metadata area start/end +0x48/+0x38, heap +0x40, owner +0x50.
+                  metadata size +0x30, area start/end +0x48/+0x38, heap +0x40, owner +0x50.
         V8 13 uses a global pointer table; V8 14 stores 16-byte entries in
         IsolateGroup. Locate the latter by checking its entries against pages,
         rather than assuming a fixed IsolateGroup field offset.
+        The size is that of the chunk, so a large page spans several 256 KiB pages.
         """
         raw = read_int_from_memory(page + 8, safe=True)
         if raw is None:
             return None
         if raw == page:
             metadata = page
-            start_offset, end_offset, heap_offset, owner_offset = 0x20, 0x28, 0x18, 0x48
+            size_offset, start_offset, end_offset, heap_offset, owner_offset = 0x10, 0x20, 0x28, 0x18, 0x48
         else:
-            start_offset, end_offset, heap_offset, owner_offset = 0x48, 0x38, 0x40, 0x50
+            size_offset, start_offset, end_offset, heap_offset, owner_offset = 0x30, 0x48, 0x38, 0x40, 0x50
             metadata = raw
             index = raw & 0xffff_ffff
             if index < 0x7fff and raw >> 32 in (0, 0xbeadbeef):
@@ -193164,9 +193210,13 @@ class CageCommand(GenericCommand, BufferingOutput):
                             region = ProcessMap.lookup(value).section
                             if not region or not region.is_readable() or value + 0x58 > region.page_end:
                                 continue
+                            size = read_int_from_memory(value + size_offset, safe=True)
                             start = read_int_from_memory(value + start_offset, safe=True)
                             end = read_int_from_memory(value + end_offset, safe=True)
-                            if start and end and page < start < end <= page + 0x40000:
+                            if not size or not start or not end:
+                                continue
+                            # the area of a large page also starts in its first 256 KiB page, unlike the garbage of other words
+                            if page < start < min(end, page + 0x40000) and end <= page + size:
                                 matches.append(group + offset)
                         if len(matches) != 1:
                             return None
@@ -193174,17 +193224,18 @@ class CageCommand(GenericCommand, BufferingOutput):
                     metadata = read_int_from_memory(table + index * 16, safe=True)
             if not metadata or metadata & 7:
                 return None
+        size = read_int_from_memory(metadata + size_offset, safe=True)
         start = read_int_from_memory(metadata + start_offset, safe=True)
         end = read_int_from_memory(metadata + end_offset, safe=True)
         heap = read_int_from_memory(metadata + heap_offset, safe=True)
         owner = read_int_from_memory(metadata + owner_offset, safe=True)
-        if not start or not end or not heap or not owner or owner & 7:
+        if not size or not start or not end or not heap or not owner or owner & 7:
             return None
-        if not page < start < end <= page + 0x40000:
+        if not page < start < end <= page + size:
             return None
         if read_int_from_memory(owner + 8, safe=True) != heap:
             return None
-        return {"start": start, "end": end, "owner": owner}
+        return {"start": start, "end": end, "owner": owner, "size": size}
 
     @Cache.cache_until_next(per_inferior=True)
     def get_owner_space(self, owner):
@@ -193204,11 +193255,21 @@ class CageCommand(GenericCommand, BufferingOutput):
             return "new_space"
         if identity == 2 and symbol == "vtable for v8::internal::OldSpace":
             return "old_space"
+        # The identities of the large object spaces vary (e.g., LO_SPACE is 7 on V8 12.4 and 8 on V8 13.0 and 14.2).
+        if symbol == "vtable for v8::internal::NewLargeObjectSpace":
+            return "new_lo_space"
+        # Release builds fold the identical vtables of OldLargeObjectSpace and its subclasses into one, which may be
+        # named after a subclass (e.g., TrustedLargeObjectSpace on d8 12.4), so compare the address.
+        # The trusted ones are outside of the cage with the sandbox, and the shared ones need a shared heap.
+        if vtable - 0x10 == self.get_sym_value("&'vtable for v8::internal::OldLargeObjectSpace'"):
+            return "lo_space"
         return None
 
     def get_detection_details(self, name):
         if name in ("new_space", "old_space"):
             return "validated page metadata and owner space (256 KiB pages)"
+        if name in ("new_lo_space", "lo_space"):
+            return "validated page metadata and owner space (a large page for each object)"
         root = "'v8::internal::g_current_isolate_'"
         data = root + ".isolate_data_."
         fields = {
@@ -193463,12 +193524,14 @@ class CageCommand(GenericCommand, BufferingOutput):
             elif self.is_cage(entry):
                 base = self.get_cage_base(args.force_heuristic)
                 if entry.permission.value == Permission.READ | Permission.WRITE and entry.page_start < base + 0x100000000:
-                    # OS mappings can contain pages from several V8 spaces.
-                    for page in reversed(range(entry.page_start & ~0x3ffff, entry.page_end, 0x40000)):
-                        start = max(page, entry.page_start)
-                        end = min(entry.page_end, page + 0x40000)
-                        if args.location is not None and not start <= args.location < end:
-                            continue
+                    # OS mappings can contain pages from several V8 spaces, and a large page spans several 256 KiB pages
+                    # whose header is only in the first one, so walk them forward.
+                    pages = []
+                    start = entry.page_start
+                    while start < entry.page_end:
+                        if args.location is not None and args.location < start:
+                            break
+                        end = min(entry.page_end, (start & ~0x3ffff) + 0x40000)
                         if start % 0x40000 == 0:
                             metadata = self.get_page_metadata(start)
                         else:
@@ -193477,6 +193540,14 @@ class CageCommand(GenericCommand, BufferingOutput):
                             space = self.get_owner_space(metadata["owner"])
                         else:
                             space = None
+                        # the next page starts at the next 256 KiB boundary
+                        if space in ("new_lo_space", "lo_space"):
+                            end = min(entry.page_end, (start + metadata["size"] + 0x3ffff) & ~0x3ffff)
+                        pages.append((start, end, space))
+                        start = end
+                    for start, end, space in reversed(pages):
+                        if args.location is not None and not start <= args.location < end:
+                            continue
                         section = Section(
                             page_start=start, page_end=end, permission=entry.permission,
                             offset=entry.offset + start - entry.page_start, path=entry.path, inode=entry.inode
@@ -193882,6 +193953,9 @@ class V8DumpSpaceCommand(GenericCommand, BufferingOutput):
         for section, path in regions:
             if self.args.target_space in ["all", "a"]:
                 if "_space]" not in path:
+                    continue
+                # large object spaces are not dumped
+                if "lo_space]" in path:
                     continue
             elif self.args.target_space in ["old_space", "o"]:
                 if "[v8:old_space]" not in path:
@@ -199013,7 +199087,7 @@ class JemallocBase:
         return None
 
     @staticmethod
-    def symbol_value(name):
+    def symbol_value(name, size=None):
         for prefix in JemallocBase.symbol_prefixes():
             try:
                 value = gdb.parse_and_eval(prefix + name)
@@ -199022,7 +199096,13 @@ class JemallocBase:
             if value.type.strip_typedefs().code == gdb.TYPE_CODE_STRUCT: # atomic_*_t
                 value = value["repr"]
             return int(value)
-        return None
+        # gdb cannot evaluate a symbol without the debug type (e.g., only in .symtab), so it is read by the size of the type
+        if size is None:
+            return None
+        address = JemallocBase.symbol_address(name)
+        if address is None:
+            return None
+        return slice_unpack(read_memory(address, size), size)[0]
 
     def free_regions(self, bitmap, nregs):
         # bitmap_t is unsigned long, so the bits are numbered within each word of the target endianness.
@@ -199052,15 +199132,22 @@ class JemallocBase:
         pagesize = get_pagesize()
         self.writable_maps = []
         self.writable_pages = {}
-        for m in ProcessMap.get_process_maps_exclude_special_regions():
-            if not m.is_writable() or m.path.startswith("[stack"):
-                continue
-            data = read_memory(m.page_start, m.size, safe=True)
+        if is_core_file():
+            # the maps of a core file are all read-only, so its writable load sections are used instead
+            ranges = ProcessMap.get_core_writable_ranges()
+        else:
+            ranges = []
+            for m in ProcessMap.get_process_maps_exclude_special_regions():
+                if not m.is_writable() or m.path.startswith("[stack"):
+                    continue
+                ranges.append((m.page_start, m.page_end))
+        for start, end in ranges:
+            data = read_memory(start, end - start, safe=True)
             if data is None:
                 continue
-            self.writable_maps.append((m.page_start, data))
+            self.writable_maps.append((start, data))
             for offset in range(0, len(data), pagesize):
-                self.writable_pages[m.page_start + offset] = data[offset:offset + pagesize]
+                self.writable_pages[start + offset] = data[offset:offset + pagesize]
         return self.writable_maps
 
     def read_writable_pages(self):
@@ -199143,7 +199230,11 @@ class JemallocBase:
         return bins + self.cache_bin_size * index
 
     def read_cache_bins(self, bins):
-        count = self.symbol_value("nhbins")
+        # nhbins is size_t until v4.0, and unsigned since v4.1
+        if self.version < (4, 1):
+            count = self.symbol_value("nhbins", self.ptrsize)
+        else:
+            count = self.symbol_value("nhbins", 4)
         if count is None:
             # Uninitialized bins have no stack. v3/v4 allocate only nhbins entries.
             count = self.nclasses
@@ -199289,7 +199380,7 @@ class JemallocV3(JemallocBase):
         # tcache_t: link, prof_accumbytes, arena, ev_cnt, next_gc_bin, tbins[]
         self.tcache_arena_offset = ptr * 2 + 8
         self.tbins_offset = align(ptr * 3 + 0x10, self.u64_align)
-        self.chunksize = self.symbol_value("chunksize") or 0x400000
+        self.chunksize = self.symbol_value("chunksize", ptr) or 0x400000
         # arena_chunk_t: arena, dirty link, [dirtied (~v3.1)], ndirty, [nruns_avail, nruns_adjac (v3.2~)], map[]
         self.map_offset = GefUtil.offsetof("struct arena_chunk_s", "map")
         if not self.map_offset:
@@ -199301,8 +199392,8 @@ class JemallocV3(JemallocBase):
 
         # arena_chunk_map_t is {rb/ql link, [prof_ctx if --enable-prof], bits}.
         elem_size = GefUtil.sizeof("struct arena_chunk_map_s")
-        map_bias = self.symbol_value("map_bias")
-        npages = self.symbol_value("chunk_npages")
+        map_bias = self.symbol_value("map_bias", ptr)
+        npages = self.symbol_value("chunk_npages", ptr)
         if elem_size and map_bias and npages:
             self.set_page(self.chunksize // npages)
             self.map_layout = (elem_size, elem_size - ptr, map_bias)
@@ -199496,8 +199587,8 @@ class JemallocV4(JemallocBase):
         for key, value in table.items():
             if self.off[key] is None:
                 self.off[key] = value
-        self.chunksize = self.symbol_value("chunksize") or 0x200000
-        npages = self.symbol_value("chunk_npages")
+        self.chunksize = self.symbol_value("chunksize", ptr) or 0x200000
+        npages = self.symbol_value("chunk_npages", ptr)
         if npages:
             self.set_page(self.chunksize // npages)
         else:
@@ -199522,9 +199613,9 @@ class JemallocV4(JemallocBase):
             # arena_run_t in arena_chunk_map_misc_t has the bitmap of RUN_MAXREGS (page / 8) bits
             self.off["misc"] = self.misc_4k + (self.run_bitmap_groups(page) - self.run_bitmap_groups(0x1000)) * ptr
         # the page map is map_bits[] and map_misc[]
-        map_bias = self.symbol_value("map_bias") or self.calc_map_bias(self.off["mapbits"], ptr + self.off["misc"])
+        map_bias = self.symbol_value("map_bias", ptr) or self.calc_map_bias(self.off["mapbits"], ptr + self.off["misc"])
         self.off["map_bias"] = map_bias
-        map_misc_offset = self.symbol_value("map_misc_offset")
+        map_misc_offset = self.symbol_value("map_misc_offset", ptr)
         self.off["map_misc_offset"] = map_misc_offset or self.off["mapbits"] + ptr * (self.chunk_npages - map_bias)
         return
 
@@ -199921,7 +200012,7 @@ class JemallocV5(JemallocBase):
         return
 
     def resolve_narenas(self, arenas_addr):
-        narenas = self.symbol_value("narenas_total")
+        narenas = self.symbol_value("narenas_total", 4) # unsigned or atomic_u_t
         if narenas is not None:
             return narenas
 
@@ -200315,7 +200406,8 @@ class JemallocV5(JemallocBase):
         span = 1 << (leaf_bits + shift)
         seen = set()
         pages = self.read_writable_pages()
-        large_pad = self.symbol_value("sz_large_pad")
+        # sz_large_pad is a variable since v5.3, and a constant before
+        large_pad = self.symbol_value("sz_large_pad", self.ptrsize)
         if large_pad is None and self.symbol_value("config_cache_oblivious") == 0:
             large_pad = 0
         found = []
@@ -200354,10 +200446,13 @@ class JemallocV5(JemallocBase):
         if large_pad is None:
             # sz_large_pad is a page with cache_oblivious, which places e_addr at a random cacheline in the first page.
             # It is 0 with --disable-cache-oblivious (e.g., Redis and Valkey) or cache_oblivious:false (v5.3.1~).
-            if all(base % self.page == 0 for _, _, base, _, _ in found):
-                large_pad = 0
-            else:
-                large_pad = self.page
+            # The size without the pad is not larger than that of szind (an upper bound if v5.3.1~ disable large size
+            # classes), so a larger extent also has the pad (e.g., the page-aligned stack of the tcache).
+            large_pad = 0
+            for _, _, base, run_size, szind in found:
+                if base % self.page or run_size > self.size_from_szind(szind):
+                    large_pad = self.page
+                    break
         for index, extent, base, run_size, szind in found:
             size = run_size - large_pad
             if size <= 0:
@@ -200485,7 +200580,7 @@ class JemallocV5(JemallocBase):
 
 @register_command
 class MeshHeapDumpCommand(GenericCommand, BufferingOutput):
-    """Mesh (as of October 2026) heap free-list viewer."""
+    """Mesh (as of November 2026) heap free-list viewer."""
 
     _cmdline_ = "mesh-heap-dump"
     _category_ = "05-d. Heap - Other"
@@ -200531,9 +200626,10 @@ class MeshHeapDumpCommand(GenericCommand, BufferingOutput):
         "* Allocation pops `_list[_off]` and the object is `_start[i] + bit * _objectSize`.",
         "* When `_list` is exhausted, the free bits of the attached miniheaps are moved to `_list`.",
         "* Supported versions are Mesh 07b83f6 (2020/03/11) - d2bed33 (2024/07/06) with 4KB pages,",
-        "  and cb40600 (2025/12/01) - fa1542b (2026/10/21) with 4KB or 16KB pages. Mesh does not support 32-bit.",
+        "  and cb40600 (2025/12/01) - 3957e05 (2026/11/23) with 4KB or 16KB pages. Mesh does not support 32-bit.",
         "* `_fullList` (-2024/07) is displayed only with `-v`.",
         "* Since 158afda (after cb40600), a detached miniheap 80% or more used is on no list, so it is not displayed.",
+        "* Since 6e3a6ec (2026/11/23), `_clean` and `_dirty` are indexed by [zone][span_class] (zone for THP mode).",
     ])
 
     # src/runtime.cc
@@ -200546,7 +200642,7 @@ class MeshHeapDumpCommand(GenericCommand, BufferingOutput):
     LIST_HEAD = 0xffff_ffff
     LAYOUTS = [
         # name, sizeof(ShuffleVector), kMaxMiniheapsPerShuffleVector, kMaxShuffleVectorLength, sizeof(sv::Entry)
-        ("2025/12-2026/10", 0x1380, 48, 1024, 4),
+        ("2025/12-", 0x1380, 48, 1024, 4),
         ("2020/03-2024/07", 0x400, 24, 256, 2),
     ]
     FREELIST_NAMES = ["Full", "Partial", "Empty", "Attached"]
@@ -200647,24 +200743,62 @@ class MeshHeapDumpCommand(GenericCommand, BufferingOutput):
             internal::vector<Span> _toReset; // Heap *allocator; Span *start; Span *finish; Span *end_of_storage;
             internal::vector<Span> _clean[256]; // offset 0x80
             internal::vector<Span> _dirty[256]; // offset 0x2080
-            size_t _dirtyPageCount;
+            size_t _dirtyPageCount; // offset 0x4080
             ...
             // GlobalHeap<PageSize>
             ...
-            atomic_size_t _miniheapCount CACHELINE_ALIGNED; // offset 0x4180
+            atomic_size_t _miniheapCount CACHELINE_ALIGNED; // offset 0x4180 (e.g., 0x41c0 since f879d55 (2026/11/22))
             std::array<std::pair<MiniHeapListEntryT, size_t>, 25> _emptyFreelist; // MiniHeapID prev, next; size_t count;
             std::array<std::pair<MiniHeapListEntryT, size_t>, 25> _partialFreelist;
             std::array<CachelinePaddedAtomicMiniHeapID, 25> _pendingPartialHead; // 0x40 bytes each
             // std::array<std::pair<MiniHeapListEntry, size_t>, 25> _fullList; (-2024/07, instead of _pendingPartialHead)
             ...
         };
+
+        // 6e3a6ec (2026/11/23) and later
+            internal::vector<Span> _clean[2][256]; // offset 0x80 (zone for THP mode, span class)
+            internal::vector<Span> _dirty[2][256]; // offset 0x4080
+            bool _thp;
+            double _thpProtect;
+            uint8_t *_regionZone;
+            uint16_t *_regionUsed;
+            uint8_t *_regionFlags;
+            size_t _dirtyPageCount; // offset 0x80a8
+            ...
+            atomic_size_t _miniheapCount CACHELINE_ALIGNED; // offset 0x8340
         """
         # GlobalHeap is the last member of the static Runtime, so the bytes after it may be unmapped
         if layout == "2020/03-2024/07":
-            data = read_memory(addr, 0x44a8 + 0x10 * self.NUM_BINS) # up to _fullList
+            lists_size = 0x328 + 0x10 * self.NUM_BINS # up to _fullList
+            data = read_memory(addr, 0x4180 + lists_size)
         else:
-            data = read_memory(addr, 0x44c0 + 0x40 * self.NUM_BINS) # up to _pendingPartialHead
+            lists_size = 0x340 + 0x40 * self.NUM_BINS # up to _pendingPartialHead
+            data = read_memory(addr, 0x4180 + lists_size)
+            # f879d55 (2026/11/22) and later have more members before _miniheapCount (e.g., at 0x8340 on 6e3a6ec)
+            data += GefUtil.read_memory_padded(addr + len(data), 0x9000)
         words = slice_unpack(data, 8)
+        # Find _miniheapCount from the values that hold in any state: size class 0 is never used (class_array_ maps
+        # size 0 to class 1), so its lists keep the initial {Head, Head}, and the live miniheaps are allocated from
+        # the slots 1 to _arenaOff - 1 of _mhAllocator
+        fmt = Endian.arrow_str() + "2IQ"
+        head = (self.LIST_HEAD, self.LIST_HEAD, 0)
+        for offset in range(0x4180, len(data) - lists_size + 1, 0x40):
+            if struct.unpack_from(fmt, data, offset + 8) != head:
+                continue
+            if struct.unpack_from(fmt, data, offset + 0x198) != head:
+                continue
+            if words[offset // 8] >= words[0x20 // 8]:
+                continue
+            break
+        else:
+            return None
+        # _clean and _dirty of 6e3a6ec and later end at 0x8080, which is after _miniheapCount of the others
+        if offset < 0x8080:
+            zones = 1
+            dirty_page_count_offset = 0x4080
+        else:
+            zones = 2
+            dirty_page_count_offset = 0x80a8
         dic = {}
         dic["addr"] = addr
         dic["layout"] = layout
@@ -200677,28 +200811,25 @@ class MeshHeapDumpCommand(GenericCommand, BufferingOutput):
             dic["mh_size"] = 0x40
         else:
             dic["mh_size"] = 0xa0
-        dic["clean"] = [words[(0x80 + 0x20 * i) // 8 + 1:(0x80 + 0x20 * i) // 8 + 3] for i in range(self.SPAN_CLASS_COUNT)]
-        dic["dirty"] = [words[(0x2080 + 0x20 * i) // 8 + 1:(0x2080 + 0x20 * i) // 8 + 3] for i in range(self.SPAN_CLASS_COUNT)]
-        dic["dirty_page_count"] = words[0x4080 // 8]
-        dic["miniheap_count"] = words[0x4180 // 8]
-        fmt = Endian.arrow_str() + "2IQ"
-        dic["empty"] = [struct.unpack_from(fmt, data, 0x4188 + 0x10 * cl) for cl in range(self.NUM_BINS)]
-        dic["partial"] = [struct.unpack_from(fmt, data, 0x4318 + 0x10 * cl) for cl in range(self.NUM_BINS)]
+        dic["zones"] = zones
+        dic["clean"] = []
+        dic["dirty"] = []
+        for i in range(self.SPAN_CLASS_COUNT * zones):
+            clean = (0x80 + 0x20 * i) // 8
+            dirty = (0x80 + 0x2000 * zones + 0x20 * i) // 8
+            dic["clean"].append(words[clean + 1:clean + 3])
+            dic["dirty"].append(words[dirty + 1:dirty + 3])
+        dic["dirty_page_count"] = words[dirty_page_count_offset // 8]
+        dic["miniheap_count"] = words[offset // 8]
+        dic["empty"] = [struct.unpack_from(fmt, data, offset + 8 + 0x10 * cl) for cl in range(self.NUM_BINS)]
+        dic["partial"] = [struct.unpack_from(fmt, data, offset + 0x198 + 0x10 * cl) for cl in range(self.NUM_BINS)]
         if layout == "2020/03-2024/07":
-            dic["full"] = [struct.unpack_from(fmt, data, 0x44a8 + 0x10 * cl) for cl in range(self.NUM_BINS)]
+            dic["full"] = [struct.unpack_from(fmt, data, offset + 0x328 + 0x10 * cl) for cl in range(self.NUM_BINS)]
             dic["pending"] = [0] * self.NUM_BINS
         else:
             dic["full"] = [(0, 0, 0)] * self.NUM_BINS
             fmt = Endian.arrow_str() + "I"
-            dic["pending"] = [struct.unpack_from(fmt, data, 0x44c0 + 0x40 * cl)[0] for cl in range(self.NUM_BINS)]
-        # Mesh f879d55 (2026/11/22) and later moved these members, so check the values that hold in any state:
-        # size class 0 is never used (class_array_ maps size 0 to class 1), so its lists keep the initial {Head, Head},
-        # and the live miniheaps are allocated from the slots 1 to _arenaOff - 1 of _mhAllocator
-        for lists in (dic["empty"], dic["partial"]):
-            if lists[0] != (self.LIST_HEAD, self.LIST_HEAD, 0):
-                return None
-        if dic["miniheap_count"] >= dic["mh_arena_off"]:
-            return None
+            dic["pending"] = [struct.unpack_from(fmt, data, offset + 0x340 + 0x40 * cl)[0] for cl in range(self.NUM_BINS)]
         gh = GefUtil.dict_to_namedtuple("GlobalHeap", dic)
         return gh
 
@@ -200951,7 +201082,11 @@ class MeshHeapDumpCommand(GenericCommand, BufferingOutput):
         for i, (start, finish) in enumerate(spans):
             if start == finish:
                 continue
-            self.out.append("{:s}[{:#x}]:".format(title, i))
+            if gh.zones == 1:
+                self.out.append("{:s}[{:#x}]:".format(title, i))
+            else:
+                zone, span_class = divmod(i, self.SPAN_CLASS_COUNT)
+                self.out.append("{:s}[{:#x}][{:#x}]:".format(title, zone, span_class))
             if finish < start or (finish - start) % 8 or finish - start > 0x10_0000:
                 self.dump_error("{:#x}-{:#x} (corrupted)".format(start, finish))
                 continue
@@ -203789,7 +203924,13 @@ class JemallocHeapDumpCommand(GenericCommand, BufferingOutput):
         # jemalloc may be linked into another module (e.g., libc.so of old Android, a Rust cdylib or a Python extension),
         # so the other modules, which have an executable mapping, are searched next. They may have a version string of
         # the same form (e.g., libSDL3), so the prefix of the messages of jemalloc is also required there.
-        modules = {m.path for m in maps if m.path.startswith("/") and m.is_executable()}
+        if is_core_file():
+            # the maps of a core file may have no permissions (NT_FILE), and the text of a shared library may not be
+            # dumped, so the files that gdb loads are the modules
+            objfiles = {os.path.realpath(x.filename) for x in gdb.objfiles() if x.filename}
+            modules = {m.path for m in maps if os.path.realpath(m.path) in objfiles}
+        else:
+            modules = {m.path for m in maps if m.path.startswith("/") and m.is_executable()}
         targets = [m for m in maps if m.path in paths]
         targets.extend(m for m in maps if m.path in modules and m.path not in paths)
 
@@ -203798,9 +203939,8 @@ class JemallocHeapDumpCommand(GenericCommand, BufferingOutput):
         for m in targets:
             if m.is_writable() or not m.is_readable():
                 continue
-            data = read_memory(m.page_start, m.size, safe=True)
-            if data is None:
-                continue
+            # a map of a core file may have unreadable pages (e.g., the end of a segment on gdb 9.2)
+            data = GefUtil.read_memory_padded(m.page_start, m.size)
             if m.path not in paths and b"<jemalloc>" not in data:
                 continue
             found = pattern.search(data)
@@ -248943,9 +249083,9 @@ class StackRecoverCommand(GenericCommand, BufferingOutput):
         "  - the call target is unknown (indirect call, PLT, thunk) (weak).",
         "  - the direct call target differs, i.e., some frames may be missing (penalty).",
         "  - a saved frame pointer links to the frame (bonus; x86, ARM, RISC-V, LoongArch, m68k, Nios II, ARC).",
-        "  - the frame is inside the callee frame according to its frame pointer (penalty),",
-        "    or is not at the end of the callee frame according to its size (stronger penalty;",
-        "    x86, m68k, MIPS, Alpha, OR1K, MicroBlaze, Nios II, ARC, and Xtensa by the register windows).",
+        "  - the frame is inside the callee frame (or an older one) according to its frame pointer (penalty),",
+        "    or is not at the end of the callee frame (or inside an older one) according to its size (stronger penalty;",
+        "    x86, m68k, MIPS, Alpha, OR1K, MicroBlaze, Nios II, ARC, RISC-V, PPC, SH4, and Xtensa by the register windows).",
         "  - the same function appears again across an unconfirmed link (penalty; stale sub-chain).",
         "The frame of a signal handler leads to the context interrupted by the signal (except SPARC64).",
         "confidence=high:   the call target matches the callee, or a frame pointer links to it.",
@@ -248971,6 +249111,9 @@ class StackRecoverCommand(GenericCommand, BufferingOutput):
     # the handler that saves the trampoline at its bottom (e.g., ra of Alpha below 0x800 bytes of locals), up to SIGSTKSZ
     # (8192 bytes on most arches), the size recommended for an alternate signal stack
     HANDLER_FRAME_SIZE = 0x2000
+    # The stack of the user without the maps (e.g., qemu-system) ends at the unmapped page, within _STK_LIM (8MB), the default
+    # limit of the stack (also of a thread of glibc), since the kernel may be readable in the user mode (e.g., x86 without PTI)
+    USER_STACK_SIZE = 0x800000
 
     X86_CALL_LENGTHS = [5, 6, 2, 3, 7, 4, 8, 9]
     # brasl, bras/bas/bal, basr/balr; the longer first, since the tail of `brasl` may be decoded as `bal`
@@ -249011,6 +249154,8 @@ class StackRecoverCommand(GenericCommand, BufferingOutput):
                         size = arrays[0] - ptrsize - start
                 else:
                     size = start - section.page_start
+            elif self.user_without_maps:
+                size = self.USER_STACK_SIZE
             else:
                 # kernel stack is aligned to THREAD_SIZE
                 thread_size = self.get_thread_size()
@@ -249218,20 +249363,35 @@ class StackRecoverCommand(GenericCommand, BufferingOutput):
             return target
         # The target of an indirect call is found if the register is loaded from the literal pool or GOT just before it.
         # Otherwise, a stale return address after such a call fits between the frames as well as the real one.
-        # `l32r` and `callx8` of Xtensa are not used, since the instructions before the call are guessed for the variable
-        # length (e.g., `l32r a8, func; or a10, a2, a2; callx8 a8` is not found), and a wrong target drops the real frame.
         if is_sh4() and insn.mnemonic in ["jsr", "bsrf"]:
             # e.g., `mov.l 0x445378 <btree_insert.isra+772>, r10 ! fffffb34; mov.l @(4, r15), r14; bsrf r10`
             reg = insn.operands[0].lstrip("@")
         elif is_mips() and insn.mnemonic == "jalr":
             # e.g., `lw t9, -32636(gp); jalr t9`
             reg = insn.operands[-1]
+        elif is_xtensa() and insn.mnemonic.startswith("callx"):
+            # e.g., `l32r a8, 0x4000e0 (0x400218 <stop_here>); addx2 a2, a2, a2; callx8 a8` (-mlongcalls)
+            reg = insn.operands[0]
         else:
             return None
-        try:
-            insns = list(Disasm.gef_disassemble(insn.address, 0, nb_prev=4))
-        except gdb.error:
-            return None
+        if is_xtensa():
+            # The instructions before the call are guessed wrong backward for the variable length (e.g., `l32r a8, func;
+            # or a10, a2, a2; callx8 a8` is not found), and a wrong target drops the real frame. So they are decoded from the
+            # start of the function
+            func = self.get_function(insn.address)
+            if not func or insn.address - func[1] > 0x10000:
+                return None
+            try:
+                insns = list(Disasm.gdb_disassemble(func[1], end_pc=insn.address))
+            except (gdb.error, ValueError, TypeError):
+                return None
+            if insns[-1].address != insn.address:
+                return None
+        else:
+            try:
+                insns = list(Disasm.gef_disassemble(insn.address, 0, nb_prev=4))
+            except gdb.error:
+                return None
         for prev in reversed(insns[:-1]):
             if current_arch.is_jump(prev) or current_arch.is_call(prev) or current_arch.is_ret(prev):
                 # it may be reached from another path
@@ -249249,6 +249409,9 @@ class StackRecoverCommand(GenericCommand, BufferingOutput):
             if is_sh4() and prev.mnemonic == "mov.l" and prev.operands[0].startswith("0x"):
                 # the PC-relative load from the literal pool
                 value = read_int32_from_memory(int(prev.operands[0].split()[0], 16), safe=True)
+            elif is_xtensa() and prev.mnemonic == "l32r":
+                # the PC-relative load from the literal pool
+                value = read_int32_from_memory(int(prev.operands[1].split()[0], 16), safe=True)
             elif is_mips() and prev.mnemonic in ["lw", "ld"]:
                 r = re.fullmatch(r"(-?\d+)\(gp\)", prev.operands[1])
                 gp = get_register("$gp")
@@ -249380,7 +249543,27 @@ class StackRecoverCommand(GenericCommand, BufferingOutput):
             # the low bit of Thumb, which is not executed yet at pc
             pc &= ~1
         func = self.get_function(pc)
-        if not func or pc - func[1] > 0x10000:
+        if not func:
+            # Without the symbol (e.g., stripped), the epilogue that restores sp from the frame pointer (e.g., `unlk %fp` of
+            # m68k, `leave` of x86 and `mov sp,fp` of Nios II) tells that the function has set it up before pc.
+            # The prologue that sets it up (also of the next function after a noreturn call) ends the search
+            try:
+                insns = list(Disasm.gdb_disassemble(pc, nb_insn=32))
+            except (gdb.error, ValueError, TypeError):
+                return False
+            sp_names = ["rsp", "esp", "sp", "%sp"]
+            for insn in insns:
+                if current_arch.is_ret(insn) or insn.mnemonic.startswith("link"):
+                    return False
+                ops = insn.operands[:2]
+                if len(ops) == 2 and ops[0] in self.fp_names and ops[1] in sp_names:
+                    return False
+                if insn.mnemonic in ["leave", "unlk"]:
+                    return True
+                if len(ops) == 2 and ops[0] in sp_names and ops[1] in self.fp_names:
+                    return True
+            return False
+        if pc - func[1] > 0x10000:
             return False
         try:
             current_insn = next(Disasm.gdb_disassemble(pc, nb_insn=1), None)
@@ -249531,10 +249714,12 @@ class StackRecoverCommand(GenericCommand, BufferingOutput):
             sp_name = "esp"
         elif is_m68k():
             sp_name = "%sp"
-        elif is_mips() or is_alpha() or is_nios2() or is_arc32() or is_arc64():
+        elif is_mips() or is_alpha() or is_nios2() or is_arc32() or is_arc64() or is_riscv():
             sp_name = "sp"
-        elif is_or1k() or is_microblaze():
+        elif is_or1k() or is_microblaze() or is_ppc():
             sp_name = "r1"
+        elif is_sh4():
+            sp_name = "r15"
         else:
             return None, None
         # the call of x86 and m68k pushes the return address, and the others save the link register
@@ -249549,6 +249734,17 @@ class StackRecoverCommand(GenericCommand, BufferingOutput):
         addr = start = ret_addr
         insns = []
         prev_insn = None
+        # {register: the offset from sp at the start}, where the frame pointer of -O0 (r31 of PPC and r14 of SH4) is sp after
+        # the prologue (gcc, clang), i.e., sp at a call unless it is moved (e.g., alloca), {register: the constant} of SH4
+        # and RISC-V, and {register: the offset of the slot loaded to it}, which PPC moves to the link register (`lwz r0,20(r1);
+        # mtlr r0`)
+        bases = {}
+        if is_ppc():
+            bases["r31"] = 0
+        elif is_sh4():
+            bases["r14"] = 0
+        consts = {}
+        loaded = {}
         # where to go after the instruction in the delay slot of the branch (-1 for the return)
         delayed = None
         noreturn = False
@@ -249649,8 +249845,85 @@ class StackRecoverCommand(GenericCommand, BufferingOutput):
                 elif insn.mnemonic.startswith("leave") or insn.operands[:1] == [sp_name]:
                     # e.g., the frame pointer
                     break
+            elif is_ppc():
+                # e.g., `lwz r0,12324(r1); addi r1,r1,12320; mtlr r0; blr` of -O2, `addi r11,r31,32; lwz r0,4(r11); mtlr r0;
+                # mr r1,r11; blr` of -O0, and `stwu r1,-16(r1)` of the function of a tail call
+                bases[sp_name] = size
+                ops = insn.operands
+                r = re.fullmatch(r"(\w+),(-?\d+)\((\w+)\)", text)
+                dest = None
+                if insn.mnemonic == "addi" and len(ops) == 3 and ops[1] in bases and re.fullmatch(r"-?\d+", ops[2]):
+                    dest = ops[0]
+                    bases[dest] = bases[ops[1]] + int(ops[2])
+                elif insn.mnemonic == "mr" and len(ops) == 2 and ops[1] in bases:
+                    dest = ops[0]
+                    bases[dest] = bases[ops[1]]
+                elif r and r.group(1) == sp_name and r.group(3) == sp_name and insn.mnemonic in ["stwu", "stdu"]:
+                    dest = sp_name
+                    bases[dest] = size + int(r.group(2))
+                elif r and r.group(1) != sp_name and r.group(3) in bases and insn.mnemonic in ["lwz", "ld"]:
+                    loaded[r.group(1)] = bases[r.group(3)] + int(r.group(2))
+                    bases.pop(r.group(1), None)
+                elif insn.mnemonic == "mtlr" and ra_offset is None:
+                    ra_offset = loaded.get(ops[0])
+                elif ops and not insn.mnemonic.startswith("st"):
+                    # the others that write to the first (e.g., the back chain by `lwz r1,0(r1)`)
+                    if ops[0] == sp_name:
+                        break
+                    bases.pop(ops[0], None)
+                if dest == sp_name:
+                    size = bases[sp_name]
+            elif is_sh4():
+                # e.g., `mov.w 0x4007c2 <deep+90>,r7 ! 3004; add r7,r15; lds.l @r15+,pr; mov.l @r15+,r9; rts; mov.l @r15+,r8`
+                # of -O2, and `add #4,r14; mov r14,r15; lds.l @r15+,pr; rts; mov.l @r15+,r14` of -O0, whose destination is
+                # the last
+                ops = [op.split("!")[0].strip() for op in insn.operands]
+                value = None
+                if ops[:1] and re.fullmatch(r"#-?\d+", ops[0]):
+                    value = int(ops[0][1:])
+                elif ops[:1] and ops[0] in consts:
+                    value = consts[ops[0]]
+                if ops[-1:] == ["@-r15"]:
+                    # e.g., `sts.l pr,@-r15` of the function of a tail call
+                    size -= 4
+                elif ops[:1] == ["@r15+"]:
+                    # e.g., `lds.l @r15+,pr` and `mov.l @r15+,r14`
+                    if ops[1:] == ["pr"] and ra_offset is None:
+                        ra_offset = size
+                    size += 4
+                    bases.pop(ops[-1], None)
+                    consts.pop(ops[-1], None)
+                elif len(ops) != 2:
+                    pass
+                elif insn.mnemonic == "add" and value is not None and ops[1] == sp_name:
+                    size += value
+                elif insn.mnemonic == "sub" and value is not None and ops[1] == sp_name:
+                    size -= value
+                elif insn.mnemonic == "add" and value is not None and ops[1] in bases:
+                    bases[ops[1]] += value
+                elif insn.mnemonic == "mov" and ops[0] == sp_name:
+                    bases[ops[1]] = size
+                elif insn.mnemonic == "mov" and ops[0] in bases and ops[1] == sp_name:
+                    size = bases[ops[0]]
+                elif insn.mnemonic in ["mov.w", "mov.l"] and ops[0].startswith("0x"):
+                    # the PC-relative load from the literal pool
+                    literal = int(ops[0].split()[0], 16)
+                    if insn.mnemonic == "mov.w":
+                        consts[ops[1]] = read_int16_from_memory(literal, safe=True, signed=True)
+                    else:
+                        consts[ops[1]] = read_int32_from_memory(literal, safe=True, signed=True)
+                    bases.pop(ops[1], None)
+                elif insn.mnemonic == "mov" and value is not None:
+                    consts[ops[1]] = value
+                    bases.pop(ops[1], None)
+                elif ops[1] == sp_name:
+                    # the others that write to sp
+                    break
+                else:
+                    bases.pop(ops[1], None)
+                    consts.pop(ops[1], None)
             else:
-                # MIPS, Alpha, OR1K, MicroBlaze and Nios II, e.g., `ld ra,216(sp)` and `lwi r15, r1, 0` of MicroBlaze
+                # MIPS, Alpha, OR1K, MicroBlaze, Nios II and RISC-V, e.g., `ld ra,216(sp)` and `lwi r15, r1, 0` of MicroBlaze
                 r = re.fullmatch(r"(\w+),(?:{0:s},(-?\d+)|(-?\d+)\({0:s}\))".format(sp_name), text)
                 dest = None
                 if r:
@@ -249666,6 +249939,9 @@ class StackRecoverCommand(GenericCommand, BufferingOutput):
                     # the first one, since the function of a tail call loads it again from its own frame
                     if ra_offset is None:
                         ra_offset = size + value
+                        if insn.mnemonic == "ld" and ptrsize == 4 and Endian.is_big_endian():
+                            # the 64-bit slot of n32 of MIPS has the address in the lower word, i.e., the latter one
+                            ra_offset += 4
                 elif "{:s} {:s}".format(insn.mnemonic, text) in ["move sp,s8", "move sp,fp", "addk r1,r19,r0"]:
                     # The frame pointer of MIPS, Alpha and MicroBlaze is sp after the prologue (gcc, clang),
                     # i.e., sp at a call unless it is moved (e.g., alloca)
@@ -249680,9 +249956,29 @@ class StackRecoverCommand(GenericCommand, BufferingOutput):
                         break
                     if insn.mnemonic.startswith("ld") and insn.operands[:1] == [sp_name]:
                         break
+                elif is_riscv() and insn.mnemonic == "add" and insn.operands[:2] == [sp_name, sp_name]:
+                    # e.g., `lui t0,0x3; add sp,sp,t0` of the frame beyond the immediate of `addi` (2KB)
+                    if len(insn.operands) != 3 or insn.operands[2] not in consts:
+                        break
+                    size += consts[insn.operands[2]]
                 elif insn.operands[:1] == [sp_name]:
                     # e.g., the frame pointer of Nios II, which is not sp after the prologue (`addi fp,sp,136`)
                     break
+                if is_riscv() and insn.operands:
+                    # the destination is the first (e.g., `addi t0,t0,-1040` after `lui`)
+                    ops = insn.operands
+                    const = None
+                    if insn.mnemonic in ["lui", "li"] and len(ops) == 2 and re.fullmatch(r"-?(0x[0-9a-f]+|\d+)", ops[1]):
+                        const = int(ops[1], 0)
+                        if insn.mnemonic == "lui":
+                            # the upper 20 bits, sign-extended
+                            const = (const << 12) - ((const & 0x80000) << 13)
+                    elif insn.mnemonic in ["addi", "addiw"] and len(ops) == 3 and ops[1] in consts:
+                        if re.fullmatch(r"-?\d+", ops[2]):
+                            const = consts[ops[1]] + int(ops[2])
+                    consts.pop(ops[0], None)
+                    if const is not None:
+                        consts[ops[0]] = const
             prev_insn = insn
             if delayed is not None:
                 # the instruction in the delay slot is done
@@ -249721,7 +250017,7 @@ class StackRecoverCommand(GenericCommand, BufferingOutput):
             # the path loops without the return (e.g., `br` back to the exit syscall)
             noreturn = True
         func = self.get_function(ret_addr)
-        if noreturn and func and (is_mips() or is_alpha() or is_or1k() or is_microblaze() or is_nios2()):
+        if noreturn and func and (is_mips() or is_alpha() or is_or1k() or is_microblaze() or is_nios2() or is_riscv()):
             # The function may be noreturn (e.g., __libc_start_call_main and __libc_start_main of glibc), which has no
             # epilogue. Then the prologue until the first call tells the frame (e.g., `addiu sp,sp,-160; sw ra,156(sp)`),
             # since sp at a call is the one after the prologue (unless alloca)
@@ -249747,6 +250043,8 @@ class StackRecoverCommand(GenericCommand, BufferingOutput):
                     size += value
                 elif r.group(1) in ra_names and insn.mnemonic in ["sw", "sd", "stq", "stw", "l.sw", "swi"]:
                     ra_offset = size + value
+                    if insn.mnemonic == "sd" and ptrsize == 4 and Endian.is_big_endian():
+                        ra_offset += 4
             if ra_offset is not None and size < 0:
                 ret = (ra_offset - size, -size)
         self.frame_size_cache[ret_addr] = ret
@@ -249787,14 +250085,18 @@ class StackRecoverCommand(GenericCommand, BufferingOutput):
         caller_sps = {}
         for k, frame in enumerate(frames):
             if is_x86_64() or is_x86_32() or is_m68k():
-                if frame["slot"] is None or frame["call"] is None:
+                if frame["slot"] is None:
                     continue
-                sp = frame["slot"] + current_arch.ptrsize
+                if frame["call"] is None:
+                    # interrupted by a signal, whose sp is in the signal frame
+                    sp = frame["sp"]
+                else:
+                    sp = frame["slot"] + current_arch.ptrsize
             elif k == 0:
                 sp = current_arch.sp
             elif frame["call"] is None:
-                # interrupted by a signal
-                continue
+                # interrupted by a signal, whose sp is in the signal frame as the one at the current pc
+                sp = frame["sp"]
             else:
                 sp = caller_sps.get(frame["slot"])
                 if sp is None:
@@ -249806,19 +250108,30 @@ class StackRecoverCommand(GenericCommand, BufferingOutput):
                 continue
             if ra_offset is not None:
                 caller_sps[sp + ra_offset] = sp + size
-            if k != 0:
+            if k != 0 and frame["call"] is not None:
                 continue
-            # the link register has the return address until the current function calls another
-            caller_sps[None] = sp + size
+            # the link register has the return address until the current function calls another, and the one of the
+            # interrupted function is saved in the signal frame
+            if k == 0:
+                lr_slot = None
+            elif frame["lr_slot"] is None:
+                continue
+            else:
+                lr_slot = frame["lr_slot"]
+            caller_sps[lr_slot] = sp + size
             if ra_offset is not None:
                 continue
-            # The current function does not save it to the stack (e.g., a leaf function), so the caller is from the link
-            # register (frame_end is its name), unless it is a stale one from a call of the current function
+            # The function does not save it to the stack (e.g., a leaf function), so the caller is from the link register
+            # (frame_end is its name or slot), unless it is a stale one from a call of the function
             for lr_frame in frames[1:]:
-                if lr_frame["slot"] is not None or lr_frame["call"] is None:
+                if lr_frame["slot"] != lr_slot or lr_frame["call"] is None:
                     continue
-                if not self.is_same_function(lr_frame["pc"], frame["pc"]):
+                if self.is_same_function(lr_frame["pc"], frame["pc"]):
+                    continue
+                if k == 0:
                     frame["frame_end"] = lr_frame["reg"]
+                else:
+                    frame["frame_end"] = lr_slot
         if self.fp_register is None or not current_arch.stack_grow_down:
             return
         ptrsize = current_arch.ptrsize
@@ -249826,34 +250139,12 @@ class StackRecoverCommand(GenericCommand, BufferingOutput):
         for k, frame in enumerate(frames):
             if frame["slot"] is not None:
                 records[frame["slot"] - ptrsize + self.fp_offset] = k
-        sp_names = ["rsp", "esp", "sp", "%sp"]
         for i, frame in enumerate(frames):
             k = records.get(frame["fp_link"])
             if k is None or k <= i:
                 continue
             frames[k]["fp_linked"] = True
             frame["fp_verified"] = frame["slot"] is None or self.is_fp_established(frame["func_pc"])
-            if frame["fp_verified"] or self.get_function(frame["func_pc"]):
-                continue
-            # Without the symbol (e.g., stripped), the epilogue that restores sp from the frame pointer (e.g., `unlk %fp` of
-            # m68k, `leave` of x86 and `mov sp,fp` of Nios II) tells that the function has set it up before the call.
-            # The prologue of the next function after a noreturn call ends the search
-            try:
-                insns = list(Disasm.gdb_disassemble(frame["pc"], nb_insn=32))
-            except (gdb.error, ValueError, TypeError):
-                insns = []
-            for insn in insns:
-                if current_arch.is_ret(insn) or insn.mnemonic.startswith("link"):
-                    break
-                ops = insn.operands[:2]
-                if len(ops) == 2 and ops[0] in self.fp_names and ops[1] in sp_names:
-                    break
-                if insn.mnemonic in ["leave", "unlk"]:
-                    frame["fp_verified"] = True
-                    break
-                if len(ops) == 2 and ops[0] in sp_names and ops[1] in self.fp_names:
-                    frame["fp_verified"] = True
-                    break
         return
 
     def is_fp_skipped(self, callee, caller):
@@ -249877,6 +250168,10 @@ class StackRecoverCommand(GenericCommand, BufferingOutput):
         match = self.match_callee(caller["target"], callee["func_pc"])
         if match != "exact" and self.is_same_function(callee["func_pc"], caller["func_pc"]):
             # a stale return address left by a call that the callee function made earlier
+            match = "mismatch"
+        elif match == "unknown" and callee["func_pc"] == caller["func_pc"]:
+            # The same call site is in the same function also without the symbol (e.g., stripped), such as the copy of
+            # the return address that main of i386 pushes for its frame record after realigning the stack
             match = "mismatch"
         score = {
             "exact": self.SCORE_EXACT,
@@ -249972,6 +250267,10 @@ class StackRecoverCommand(GenericCommand, BufferingOutput):
                 # Linux writes the sigreturn trampoline into the signal frame on the stack (e.g., retcode of m68k, OR1K and
                 # Xtensa) unless SA_RESTORER or the vdso gives one, so only the trampoline is checked
                 call_insn = None
+            elif self.user_without_maps and is_valid_addr(pc):
+                # The MSB of the vdso may differ from the one of the code (e.g., PPC32 above 0x80000000), so only the sigreturn
+                # trampoline is checked
+                call_insn = None
             elif self.in_kernel or not ProcessMap.uses_explored_regions() or ProcessMap.process_lookup_address(pc) is None:
                 return None
             else:
@@ -250012,6 +250311,8 @@ class StackRecoverCommand(GenericCommand, BufferingOutput):
                             "target": None,
                             # the handler pushes the frame pointer of the interrupted function
                             "fp_link": slot_values.get(slot - ptrsize),
+                            "sp": interrupted_sp,
+                            "lr_slot": None,
                         })
                         # the frame may have stale values (e.g., in the xsave area), so skip it
                         return interrupted_sp
@@ -250335,9 +250636,10 @@ class StackRecoverCommand(GenericCommand, BufferingOutput):
                                     continue
                                 # Far above it (SIGFRAME_MAXSZ of arm64 is 256KB), sp is on another stack, which is mapped,
                                 # i.e., the frame is on the alternate one without uc_stack (e.g., sigcontext and QEMU-user
-                                # of ARC that saves 0 without SA_SIGINFO)
+                                # of ARC that saves 0 without SA_SIGINFO). Without the maps (e.g., qemu-system), it is readable
                                 if interrupted_sp - entry > 0x80000 and section is None:
-                                    continue
+                                    if not self.user_without_maps or not is_valid_addr(interrupted_sp):
+                                        continue
                             elif interrupted_sp >= entry:
                                 continue
                         if sigframe_size is not None and uc_offset is None:
@@ -250359,6 +250661,8 @@ class StackRecoverCommand(GenericCommand, BufferingOutput):
                         "call": None,
                         "target": None,
                         "fp_link": fp,
+                        "sp": interrupted_sp,
+                        "lr_slot": lr_slot,
                     })
                     # the return address of the interrupted function, which is only in the link register if it is a leaf
                     if lr:
@@ -250553,6 +250857,7 @@ class StackRecoverCommand(GenericCommand, BufferingOutput):
     def select_chain(self, frames):
         # frames[0] is the current pc; the others are ordered from the newest.
         # best[j] = the highest score of the chain that ends with frames[j].
+        ptrsize = current_arch.ptrsize
         best = [(0, None, None)]
         for j in range(1, len(frames)):
             best_j = None
@@ -250560,6 +250865,36 @@ class StackRecoverCommand(GenericCommand, BufferingOutput):
                 score, match = self.edge(frames[i], frames[j])
                 if self.is_duplicated(frames, best, i, j, match):
                     score += self.SCORE_DUPLICATED
+                # The frame pointer or the frame size of an older frame in the chain, whose caller is not reached yet, also
+                # tells that the frame is inside its frame, as is_fp_skipped does for the edge from it. Otherwise, a stale
+                # sub-chain in the uninitialized locals of a large frame wins over its caller by the links in between
+                reached = frames[i]["slot"]
+                k = best[i][1]
+                if i != 0 and frames[i]["call"] is None:
+                    # the older ones are of the signal handler (e.g., on the alternate signal stack)
+                    k = None
+                for _ in range(8):
+                    if k is None or frames[j]["slot"] is None:
+                        break
+                    older = frames[k]
+                    bound = None
+                    if older["fp_verified"] and older["slot"] is not None:
+                        # The frame pointer in the register (e.g., the current pc) may be the one of an older frame, or not be
+                        # used as such (e.g., s0 of RISC-V -O2), and then the frames in between are inside it
+                        bound = older["fp_link"] - self.fp_offset + ptrsize
+                        penalty = self.SCORE_FP_SKIP
+                    elif isinstance(older["frame_end"], int):
+                        bound = older["frame_end"]
+                        penalty = self.SCORE_SIZE_SKIP
+                    if bound is not None and frames[j]["slot"] < bound:
+                        if reached is None or reached < bound:
+                            score += penalty
+                            break
+                    if k != 0 and older["call"] is None:
+                        break
+                    if older["slot"] is not None and (reached is None or reached < older["slot"]):
+                        reached = older["slot"]
+                    k = best[k][1]
                 total = best[i][0] + score
                 if best_j is None or total > best_j[0]:
                     best_j = (total, i, match)
@@ -250651,6 +250986,19 @@ class StackRecoverCommand(GenericCommand, BufferingOutput):
         else:
             self.kernel_text = None
         self.exec_sections = [s for s in ProcessMap.get_process_maps() if s.is_executable()]
+        # qemu-system and VMware give no maps of the process. The user mode is told by is_in_kernel on these arches, and by
+        # the supervisor bit of SR on m68k (S) and SH4 (MD). The others (e.g., Xtensa) may be in the kernel
+        self.user_without_maps = False
+        if not self.in_kernel and (is_qemu_system() or is_vmware()):
+            if is_x86() or is_riscv() or is_mips() or is_ppc() or is_s390x() or is_loongarch64() or is_sparc32():
+                self.user_without_maps = True
+            elif (is_arm32() or is_arm64()) and not is_arm32_cortex_m() and not is_in_secure():
+                # is_in_kernel tells nothing on Cortex-M and the secure world
+                self.user_without_maps = True
+            elif is_m68k() or is_sh4():
+                sr = get_register("$sr")
+                bit = 13 if is_m68k() else 30
+                self.user_without_maps = sr is not None and (sr >> bit) & 1 == 0
         self.fp_register, self.fp_names, self.fp_offset = self.get_fp_register()
         self.code_cache = {}
         self.call_cache = {}
