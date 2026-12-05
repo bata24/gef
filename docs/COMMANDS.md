@@ -81,7 +81,8 @@ options:
 ```text
 Use "on" or "off" alone; they cannot be combined with pane names.
 `context XXX YYY` invokes the `context-XXX` command and then the `context-YYY` command, in that order.
-There are various configuration options that modify the behavior of context. You can list them with gef config context.
+There are various configuration options that modify the behavior of context.
+You can list them with `gef config context`.
 ```
 
 ## `context-args`
@@ -1303,20 +1304,21 @@ Assemble inline code using Keystone.
 ### Syntax
 
 ```text
-usage: asm [-h] [-a ARCH] [-m MODE] [-e] [-s] [-l LOCATION] [-H] (-i FILE | INSTRUCTION ...)
+usage: asm [-h] [-a ARCH] [-m MODE] [-e] [-s | -H] [-l LOCATION] [-b ADDRESS] (-i FILE | INSTRUCTION ...)
 
 positional arguments:
-  INSTRUCTION        the code to assemble.
+  INSTRUCTION         the code to assemble.
 
 options:
-  -h, --help         show this help message and exit
-  -a ARCH            specify the architecture. (default: current_arch.arch, or X86)
-  -m MODE            specify the mode. (default: current_arch.mode, or 64)
-  -e                 use big-endian.
-  -s                 output like shellcode style.
-  -l LOCATION        write to memory address.
-  -H, --hex          show in hex style.
-  -i, --infile FILE  read assembly from a file.
+  -h, --help          show this help message and exit
+  -a ARCH             specify the architecture. (default: current_arch.arch, or X86)
+  -m MODE             specify the mode. (default: current_arch.mode, or 64)
+  -e                  use big-endian.
+  -s                  output like shellcode style.
+  -H, --hex           show in hex style.
+  -l LOCATION         write to memory address.
+  -b, --base ADDRESS  the address of the first instruction. (default: LOCATION of -l, or 0)
+  -i, --infile FILE   read assembly from a file.
 ```
 
 ### Examples
@@ -1342,7 +1344,22 @@ asm -a SPARC -m 32 -e "add %g1, %g2, %g3"
 asm -a SPARC -m 32PLUS -e "add %g1, %g2, %g3"
 asm -a SPARC -m 64 -e "add %g1, %g2, %g3"
 asm -a S390X -m 64 -e "a %r0, 4095(%r15,%r1)"
+asm -b 0x401000 "call 0x401234"
 asm -i code.asm
+```
+
+### Notes
+
+```text
+Available architectures and modes:
+ - ARM        ARM / THUMB
+ - ARM64      ARM
+ - MIPS       32 / 64
+ - PPC        32 / 64
+ - SPARC      32 / 32PLUS / 64
+ - X86        16 / 32 / 64
+ - S390X      64
+Other modes of keystone can be added with `+` (e.g., `-m ARM+V8`).
 ```
 
 ## `asm-list`
@@ -1447,17 +1464,18 @@ Disassemble inline code using Capstone.
 ### Syntax
 
 ```text
-usage: dasm [-h] [-a ARCH] [-m MODE] [-e] (-i FILE | HEX_CODE ...)
+usage: dasm [-h] [-a ARCH] [-m MODE] [-e] [-b ADDRESS] (-i FILE | HEX_CODE ...)
 
 positional arguments:
-  HEX_CODE           the hex code to disassemble.
+  HEX_CODE            the hex code to disassemble.
 
 options:
-  -h, --help         show this help message and exit
-  -a ARCH            specify the architecture. (default: current_arch.arch, or X86)
-  -m MODE            specify the mode. (default: current_arch.mode, or 64)
-  -e                 use big-endian.
-  -i, --infile FILE  read hex code from a file.
+  -h, --help          show this help message and exit
+  -a ARCH             specify the architecture. (default: current_arch.arch, or X86)
+  -m MODE             specify the mode. (default: current_arch.mode, or 64)
+  -e                  use big-endian.
+  -b, --base ADDRESS  the address of the first instruction. (default: 0x0)
+  -i, --infile FILE   read hex code from a file.
 ```
 
 ### Examples
@@ -1492,7 +1510,28 @@ dasm -a ALPHA -m 64    "0b00bd27" # capstone v6.x~
 dasm -a ALPHA -m 64 -e "27bd000b" # capstone v6.x~
 dasm -a HPPA -m 32 -e "0fc01299" # capstone v6.x~
 dasm -a HPPA -m 64 -e "0fc01299" # capstone v6.x~
+dasm -b 0x401000 "e82f020000"
+dasm "\x48\x8b\x00" # the output of asm
 dasm -i code.hex
+```
+
+### Notes
+
+```text
+Available architectures and modes:
+ - ARM        ARM / THUMB
+ - ARM64      ARM
+ - MIPS       32 / 64
+ - PPC        32 / 64
+ - SPARC      32 / 32PLUS / 64
+ - X86        16 / 32 / 64
+ - RISCV      32 / 64
+ - S390X      64
+ - M68K       32
+ - LOONGARCH  32 / 64
+ - ALPHA      64
+ - HPPA       32 / 64
+Other modes of capstone can be added with `+` (e.g., `-m ARM+V8`).
 ```
 
 ## `ii`
@@ -2523,12 +2562,12 @@ ropper --search "pop r?x"  # filter by pop registers
 
 ## `rp`
 
-Invoke rp++ (v2) command to search rop gadgets (x64/x86 only).
+Invoke rp++ (v2) command to search rop gadgets.
 
 ### Syntax
 
 ```text
-usage: rp [-h] (--bin | --libc | --file FILE | --kernel) [-f FILTER] [-r ROP_N] [-a] [--rescan] [-n] [--no-print]
+usage: rp [-h] (--bin | --libc | --file FILE | --kernel) [-f FILTER] [-r ROP_N] [-a] [--thumb] [--rescan] [-n] [--no-print]
 
 options:
   -h, --help            show this help message and exit
@@ -2539,6 +2578,7 @@ options:
   -f, --filter FILTER   REGEXP filter.
   -r, --rop ROP_N       the max length of rop gadget. (default: 3)
   -a, --allow-branches  enable --allow-branches.
+  --thumb               enable --thumb (ARM only).
   --rescan              do not use cache.
   -n, --no-pager        do not use the pager.
   --no-print            run rp, create a temporary file, but don't display it.
@@ -2550,7 +2590,8 @@ options:
 rp --bin -f "pop r[abcd]x"
 rp --libc -f "(xchg|mov) [re]sp, \\w+" -f "ret"
 rp --bin -a                                      # show more gadgets
-rp --kernel                                      # only under qemu-system
+rp --libc --thumb                                # Thumb gadgets of ARM
+rp --kernel                                      # only under qemu-system or vmware
 ```
 
 ## `seccomp`
@@ -2668,16 +2709,16 @@ Display a smart list of processes.
 ### Syntax
 
 ```text
-usage: ps [-h] [-a ATTACH] [-n] [-v] [REGEX_PATTERN]
+usage: ps [-h] [-a PID] [-n] [-v] [REGEX_PATTERN]
 
 positional arguments:
-  REGEX_PATTERN        filter by regex.
+  REGEX_PATTERN     filter the COMMAND column by regex.
 
 options:
-  -h, --help           show this help message and exit
-  -a, --attach ATTACH  attach it.
-  -n, --no-pager       do not use the pager.
-  -v, --verbose        include kernel thread, socat, grep, gdb, sshd, bash, systemd, etc.
+  -h, --help        show this help message and exit
+  -a, --attach PID  attach to PID. REGEX_PATTERN is ignored.
+  -n, --no-pager    do not use the pager.
+  -v, --verbose     include kernel thread, socat, grep, gdb, sshd, bash, systemd, etc.
 ```
 
 ### Examples

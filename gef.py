@@ -3709,6 +3709,27 @@ class Elf:
             sec["AArch64 MTE heap"] = bool(self.get_dynamic_value(0x7000_000b))
             sec["AArch64 MTE stack"] = bool(self.get_dynamic_value(0x7000_000c))
             sec["AArch64 MTE globals"] = self.get_dynamic_value(0x7000_000d) is not None
+            # lld also emits NT_ANDROID_TYPE_MEMTAG by --android-memtag-note, which a static binary has instead of .dynamic
+            if sec["AArch64 MTE mode"] is None and not sec["AArch64 MTE heap"] and not sec["AArch64 MTE stack"]:
+                data = self.read_shdr(".note.android.memtag") or self.read_phdr(Elf.Phdr.PT_NOTE) or b""
+                pos = 0
+                while pos + 12 <= len(data):
+                    namesz, descsz, note_type = struct.unpack_from("<III", data, pos)
+                    name = data[pos + 12:pos + 12 + namesz]
+                    desc_pos = pos + 12 + align(namesz, 4)
+                    desc = data[desc_pos:desc_pos + descsz]
+                    pos = desc_pos + align(descsz, 4)
+                    if note_type != 4 or name.rstrip(b"\0") != b"Android" or len(desc) < 4: # NT_ANDROID_TYPE_MEMTAG
+                        continue
+                    memtag = struct.unpack("<I", desc[:4])[0]
+                    # NT_MEMTAG_LEVEL_ASYNC is 1 and NT_MEMTAG_LEVEL_SYNC is 2, unlike DT_AARCH64_MEMTAG_MODE
+                    if (memtag & 0b11) == 1:
+                        sec["AArch64 MTE mode"] = 1
+                    elif (memtag & 0b11) == 2:
+                        sec["AArch64 MTE mode"] = 0
+                    sec["AArch64 MTE heap"] = bool(memtag & 0b0100) # NT_MEMTAG_HEAP
+                    sec["AArch64 MTE stack"] = bool(memtag & 0b1000) # NT_MEMTAG_STACK
+                    break
 
         # RPATH
         sec["RPATH"] = self.get_rpath()
@@ -18903,15 +18924,14 @@ class UnicornKeystoneCapstone:
             endian = Endian.is_big_endian()
         if arch is None:
             arch = current_arch.arch
+        # the modes added by the user (e.g., `dasm -a ARM -m ARM+V8`, `dasm -a RISCV -m 64+RISCV_A`)
+        mode, *extra_modes = mode.split("+")
         # hacky patch for applying to capstone's mode
         if arch == "ARM64":
             if sys.modules["capstone"].cs_version()[0] == 6:
                 arch = "AARCH64"
         elif arch == "ARM":
-            if "+" in mode:
-                # the modes added by the user (e.g., `dasm -a ARM -m ARM+V8`)
-                mode = tuple(mode.split("+"))
-            elif mode == "THUMB" and is_arm32_cortex_m():
+            if mode == "THUMB" and is_arm32_cortex_m():
                 # the special registers of mrs/msr (e.g., primask) are decoded only for M-profile
                 mode = ("THUMB", "MCLASS")
             elif get_arch().startswith(("armv8", "armv9")):
@@ -18970,6 +18990,11 @@ class UnicornKeystoneCapstone:
             mode = "HPPA_20"
         elif (arch, mode) == ("HPPA", "32"): # capstone v6.x~
             mode = "HPPA_11"
+        if extra_modes:
+            if isinstance(mode, tuple):
+                mode += tuple(extra_modes)
+            else:
+                mode = (mode, *extra_modes)
         return UnicornKeystoneCapstone.get_generic_arch(
             sys.modules["capstone"], "CS", arch, mode, endian, to_string,
         )
@@ -18983,14 +19008,13 @@ class UnicornKeystoneCapstone:
             endian = Endian.is_big_endian()
         if arch is None:
             arch = current_arch.arch
+        # the modes added by the user (e.g., `asm -a ARM -m ARM+V8`)
+        mode, *extra_modes = mode.split("+")
         # hacky patch for applying to capstone's mode
         if arch == "ARM64":
             mode = None
         elif arch == "ARM":
-            if "+" in mode:
-                # the modes added by the user (e.g., `asm -a ARM -m ARM+V8`)
-                mode = tuple(mode.split("+"))
-            elif get_arch().startswith(("armv8", "armv9")):
+            if get_arch().startswith(("armv8", "armv9")):
                 # gdb names the arch from the ELF attributes. It is needed for sdiv, ldaex, `dmb ishld`, etc.
                 # It is not used for older arches, since swp is not assembled with it.
                 mode = (mode, "V8")
@@ -19014,6 +19038,11 @@ class UnicornKeystoneCapstone:
             mode = "MIPS64"
         elif arch == "S390X":
             arch, mode = "SYSTEMZ", None
+        if extra_modes:
+            if isinstance(mode, tuple):
+                mode += tuple(extra_modes)
+            else:
+                mode = (mode, *extra_modes)
         return UnicornKeystoneCapstone.get_generic_arch(
             sys.modules["keystone"], "KS", arch, mode, endian, to_string,
         )
@@ -41959,7 +41988,6 @@ class RopperCommand(GenericCommand):
         return
 
     # Need not @Decorator.parse_args because argparse can't stop interpreting options for ropper.
-    @Decorator.exclude_specific_gdb_mode(mode=("qemu-system", "kgdb", "vmware"))
     @ModuleLoader.load_ropper
     def do_invoke(self, argv):
         if "-h" in argv or "--help" in argv:
@@ -41988,11 +42016,15 @@ class RopperCommand(GenericCommand):
         remote_copy = None
         try:
             if need_file:
+                # the debuggee is not a file, but `--file FILE` is allowed
+                if is_qemu_system() or is_kgdb() or is_vmware():
+                    warn("This command is not supported in this gdb mode without --file")
+                    return
                 filepath = Path.get_filepath()
                 if filepath is None and is_remote_debug():
                     remote_path = Path.get_remote_filepath()
                     if remote_path:
-                        fd, remote_copy = GefUtil.mkstemp(prefix="ropper-", suffix="-" + os.path.basename(remote_path))
+                        fd, remote_copy = GefUtil.mkstemp(prefix="ropper", suffix="-" + os.path.basename(remote_path))
                         os.close(fd)
                         try:
                             gdb.execute("remote get {:s} {:s}".format(
@@ -42025,7 +42057,7 @@ class RopperCommand(GenericCommand):
 
 @register_command
 class RpCommand(GenericCommand, BufferingOutput):
-    """Invoke rp++ (v2) command to search rop gadgets (x64/x86 only)."""
+    """Invoke rp++ (v2) command to search rop gadgets."""
 
     _cmdline_ = "rp"
     _category_ = "01-i. Debugging Support - Other"
@@ -42040,6 +42072,7 @@ class RpCommand(GenericCommand, BufferingOutput):
     parser.add_argument("-r", "--rop", dest="rop_N", type=int, default=3,
                         help="the max length of rop gadget. (default: %(default)s)")
     parser.add_argument("-a", "--allow-branches", action="store_true", help="enable --allow-branches.")
+    parser.add_argument("--thumb", action="store_true", help="enable --thumb (ARM only).")
     parser.add_argument("--rescan", action="store_true", help="do not use cache.")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     parser.add_argument("--no-print", action="store_true",
@@ -42050,19 +42083,22 @@ class RpCommand(GenericCommand, BufferingOutput):
         '{0:s} --bin -f "pop r[abcd]x"',
         '{0:s} --libc -f "(xchg|mov) [re]sp, \\\\w+" -f "ret"',
         "{0:s} --bin -a                                      # show more gadgets",
-        "{0:s} --kernel                                      # only under qemu-system",
+        "{0:s} --libc --thumb                                # Thumb gadgets of ARM",
+        "{0:s} --kernel                                      # only under qemu-system or vmware",
     ]).format(_cmdline_)
 
     def __init__(self):
         super().__init__(complete=gdb.COMPLETE_FILENAME)
         return
 
-    def exec_rp(self, rp, ropN, allow_branches, rescan, data, path):
+    def exec_rp(self, rp, ropN, allow_branches, thumb, rescan, data, path):
         """Run rp++ to search for ROP gadgets in data (the content of path), saving output to a file and returning its path."""
         if allow_branches:
             astr = "ab"
         else:
             astr = ""
+        if thumb:
+            astr += "th"
         h = hashlib.sha256(data).hexdigest()[-16:]
         output_file = "rp{:d}{:s}_{:s}-{:s}.txt".format(ropN, astr, os.path.basename(path), h)
         output_path = os.path.join(GEF_TEMP_DIR, output_file)
@@ -42077,6 +42113,8 @@ class RpCommand(GenericCommand, BufferingOutput):
             aops = "--allow-branches "
         else:
             aops = ""
+        if thumb:
+            aops += "--thumb "
         # path may be in the remote, so rp-lin reads the local copy of data.
         # rp-lin may fail or be interrupted, so its output is moved to output_path only when it succeeds.
         with ContextManager.temporary_file(data, prefix="rp", suffix="-" + os.path.basename(path)) as input_path:
@@ -42096,7 +42134,8 @@ class RpCommand(GenericCommand, BufferingOutput):
         if not os.path.exists(rp_output_path):
             err("Could not find {!r}".format(rp_output_path))
             return
-        lines = open(rp_output_path, "r").read()
+        with open(rp_output_path, "r") as fd:
+            lines = fd.read()
 
         for line in lines.splitlines():
             line = Color.remove_color(line)
@@ -42124,8 +42163,13 @@ class RpCommand(GenericCommand, BufferingOutput):
         return
 
     @Decorator.parse_args
-    @Decorator.exclude_specific_gdb_mode(mode=("kgdb", "vmware"))
     def do_invoke(self, args):
+        # --file reads only the local file, but --bin and --libc need the process
+        if is_kgdb() or is_vmware():
+            if args.bin or args.libc:
+                warn("This command is not supported in this gdb mode without --file")
+                return
+
         file_path = args.file
         remote_path = None
         if args.bin:
@@ -42141,18 +42185,26 @@ class RpCommand(GenericCommand, BufferingOutput):
             if not os.path.isfile(file_path):
                 err("Could not find {}".format(file_path))
                 return
-            elf = Elf.get_elf(file_path)
-            if elf is None or not elf.is_valid():
-                err("Invalid ELF")
-                return
-            if elf.e_machine not in (Elf.EM_386, Elf.EM_X86_64):
-                warn("This command is not supported on this architecture")
+            with open(file_path, "rb") as fd:
+                magic = fd.read(4)
+            # rp-lin also reads PE (e.g., of Wine) and Mach-O, and checks their machine by itself
+            if magic == b"\x7fELF":
+                elf = Elf.get_elf(file_path)
+                if elf is None or not elf.is_valid():
+                    err("Invalid ELF")
+                    return
+                if elf.e_machine not in (Elf.EM_386, Elf.EM_X86_64, Elf.EM_ARM, Elf.EM_AARCH64):
+                    warn("This command is not supported on this architecture")
+                    return
+            elif magic[:2] != b"MZ" and magic not in (b"\xce\xfa\xed\xfe", b"\xcf\xfa\xed\xfe"):
+                # rp-lin exits with 0 even if it fails to parse, so the error message would be cached
+                err("Unsupported file format")
                 return
         else:
             if not is_alive():
                 warn("No debugging session active")
                 return
-            if not (is_x86_32() or is_x86_64()):
+            if not (is_x86_32() or is_x86_64() or is_arm32() or is_arm64()):
                 warn("This command is not supported on this architecture")
                 return
 
@@ -42161,14 +42213,6 @@ class RpCommand(GenericCommand, BufferingOutput):
         except FileNotFoundError as e:
             err("{}".format(e))
             return
-
-        if args.kernel:
-            try:
-                nm = GefUtil.which(Config.get("gef.nm_command"))
-                grep = GefUtil.which("grep")
-            except FileNotFoundError as e:
-                err("{}".format(e))
-                return
 
         base_address = 0
         text_range = None
@@ -42196,8 +42240,9 @@ class RpCommand(GenericCommand, BufferingOutput):
         elif args.file:
             path = args.file
         elif args.kernel:
-            if not is_qemu_system():
-                err("--kernel is supported under qemu-system only")
+            # the same modes as vmlinux-to-elf-apply
+            if not (is_qemu_system() or is_vmware()):
+                err("--kernel is supported under qemu-system and vmware only")
                 return
 
             info("Wait for memory scan")
@@ -42217,32 +42262,25 @@ class RpCommand(GenericCommand, BufferingOutput):
             klayout = Kernel.layout()
             delta = shdr.sh_addr - klayout.text_base
 
-            cmd = "{:s} {:s} | {:s} ' _stext$'".format(
-                shlex.quote(nm), shlex.quote(symboled_vmlinux_file), shlex.quote(grep),
-            )
-            out = GefUtil.gef_execute_external(cmd, as_list=True, shell=True)
             # vmlinux-to-elf may misread kallsyms and leave _stext undefined (`U _stext`, e.g., 4.14 without
-            # CONFIG_KALLSYMS_ALL), so use the kallsyms that gef resolved then
-            if len(out) == 1 and len(out[0].split()) == 3:
-                base_address = int(out[0].split()[0], 16)
-            else:
-                base_address = Ksym.get_addr("_stext")
-                if base_address is not None:
-                    base_address += delta
+            # CONFIG_KALLSYMS_ALL), so use the kallsyms that gef resolved
+            base_address = Ksym.get_addr("_stext")
             if base_address is None:
                 err("Failed to resolve _stext")
                 return
+            base_address += delta
             text_range = (klayout.text_base + delta, klayout.text_end + delta)
 
         if data is None:
             try:
-                data = open(path, "rb").read()
+                with open(path, "rb") as fd:
+                    data = fd.read()
             except OSError as e:
                 err("{}".format(e))
                 return
 
         # invoke rp++
-        rp_output_path = self.exec_rp(rp, args.rop_N, args.allow_branches, args.rescan, data, path)
+        rp_output_path = self.exec_rp(rp, args.rop_N, args.allow_branches, args.thumb, args.rescan, data, path)
         if rp_output_path is None:
             return
 
@@ -42269,14 +42307,27 @@ class AssembleCommand(GenericCommand):
     parser.add_argument("-a", dest="arch", help="specify the architecture. (default: current_arch.arch, or X86)")
     parser.add_argument("-m", dest="mode", help="specify the mode. (default: current_arch.mode, or 64)")
     parser.add_argument("-e", dest="big_endian", action="store_true", help="use big-endian.")
-    parser.add_argument("-s", dest="as_shellcode", action="store_true", help="output like shellcode style.")
+    group1 = parser.add_mutually_exclusive_group()
+    group1.add_argument("-s", dest="as_shellcode", action="store_true", help="output like shellcode style.")
+    group1.add_argument("-H", "--hex", action="store_true", help="show in hex style.")
     parser.add_argument("-l", dest="overwrite_location", metavar="LOCATION",
                         type=AddressUtil.parse_address, help="write to memory address.")
-    parser.add_argument("-H", "--hex", action="store_true", help="show in hex style.")
-    group = parser.add_mutually_exclusive_group(required=True)
-    group.add_argument("-i", "--infile", metavar="FILE", help="read assembly from a file.")
-    group.add_argument("instruction", metavar="INSTRUCTION", nargs="*", default=[], help="the code to assemble.")
+    parser.add_argument("-b", "--base", metavar="ADDRESS", type=AddressUtil.parse_address,
+                        help="the address of the first instruction. (default: LOCATION of -l, or 0)")
+    group2 = parser.add_mutually_exclusive_group(required=True)
+    group2.add_argument("-i", "--infile", metavar="FILE", help="read assembly from a file.")
+    group2.add_argument("instruction", metavar="INSTRUCTION", nargs="*", default=[], help="the code to assemble.")
     _syntax_ = parser.format_help()
+
+    valid_arch_modes = {
+        "ARM" : ["ARM", "THUMB"],
+        "ARM64" : ["ARM"],
+        "MIPS" : ["32", "64"],
+        "PPC" : ["32", "64"],
+        "SPARC" : ["32", "32PLUS", "64"],
+        "X86" : ["16", "32", "64"],
+        "S390X" : ["64"],
+    }
 
     _example_ = "\n".join([
         '{0:s} -a X86 -m 64 "mov rax, qword ptr [rax] ; inc rax ;"',
@@ -42299,21 +42350,28 @@ class AssembleCommand(GenericCommand):
         '{0:s} -a SPARC -m 32PLUS -e "add %g1, %g2, %g3"',
         '{0:s} -a SPARC -m 64 -e "add %g1, %g2, %g3"',
         '{0:s} -a S390X -m 64 -e "a %r0, 4095(%r15,%r1)"',
+        '{0:s} -b 0x401000 "call 0x401234"',
         '{0:s} -i code.asm',
     ]).format(_cmdline_)
+
+    _note_ = "\n".join([
+        "Available architectures and modes:",
+        *[" - {:10s} {}".format(arch, " / ".join(modes)) for arch, modes in valid_arch_modes.items()],
+        "Other modes of keystone can be added with `+` (e.g., `-m ARM+V8`).",
+    ])
 
     @Decorator.parse_args
     @ModuleLoader.load_keystone
     def do_invoke(self, args):
         # the omitted one of -a and -m comes from current_arch (it is set by `file` even if not alive), or X86:64
         if args.arch is not None:
-            arch_s = args.arch
+            arch_s = args.arch.upper()
         elif current_arch is not None:
             arch_s = current_arch.arch
         else:
             arch_s = "X86"
         if args.mode is not None:
-            mode_s = args.mode
+            mode_s = args.mode.upper()
         elif current_arch is not None and current_arch.arch == arch_s:
             mode_s = current_arch.mode
         elif arch_s == "X86":
@@ -42321,6 +42379,13 @@ class AssembleCommand(GenericCommand):
         else:
             # keystone gives no error so check here
             err("A mode (-m) must be provided")
+            return
+        # keystone ignores the mode of some architectures (e.g., ARM64), so check them here
+        if arch_s not in self.valid_arch_modes:
+            err("Unsupported architecture: {:s}".format(arch_s))
+            return
+        if args.mode is not None and mode_s.split("+")[0] not in self.valid_arch_modes[arch_s]:
+            err("Unsupported mode: {:s}".format(mode_s))
             return
         if args.arch is None and current_arch is not None:
             big_endian = args.big_endian or Endian.is_big_endian()
@@ -42334,10 +42399,8 @@ class AssembleCommand(GenericCommand):
         try:
             arch, mode = UnicornKeystoneCapstone.get_keystone_arch(arch=arch_s, mode=mode_s, endian=big_endian)
         except AttributeError:
-            if args.arch is None:
-                err("Unsupported architecture: {:s}:{:s}".format(arch_s, mode_s))
-            else:
-                self.usage()
+            # e.g., an unknown mode added by `+`
+            err("Unsupported architecture: {:s}:{:s}".format(arch_s, mode_s))
             return
         arch_mode_s = ":".join([arch_s, mode_s])
         if big_endian:
@@ -42355,27 +42418,30 @@ class AssembleCommand(GenericCommand):
                 return
         else:
             insns = " ".join(args.instruction).strip()
-        if args.overwrite_location is not None:
-            location = args.overwrite_location
+        # dasm starts at 0 also by default, so that the output of one is the input of the other
+        if args.base is not None:
+            base = args.base
+        elif args.overwrite_location is not None:
+            base = args.overwrite_location
         else:
-            location = 0x1000
-        info("Assembling for {:s} ({:s} endian)".format(arch_mode_s, endian_s))
-        raw = UnicornKeystoneCapstone.keystone_assemble(insns, arch, mode, addr=location, raw=True)
+            base = 0
+        info("Assembling for {:s} ({:s} endian) at {:#x}".format(arch_mode_s, endian_s, base))
+        raw = UnicornKeystoneCapstone.keystone_assemble(insns, arch, mode, addr=base, raw=True)
         if not raw:
             gef_print("(Invalid)")
             return
 
         if args.overwrite_location is not None:
-            gdb.execute("patch hex {:#x} {:s}".format(location, raw.hex()))
+            gdb.execute("patch hex {:#x} {:s}".format(args.overwrite_location, raw.hex()))
             return
 
-        if args.hex and not args.as_shellcode:
+        if args.hex:
             res = raw.hex()
         else:
             res = "".join("\\x{:02x}".format(byte) for byte in raw)
         if args.as_shellcode:
-            gef_print('sc = ""')
-            res = 'sc += "{:s}"'.format(res)
+            gef_print('sc = b""')
+            res = 'sc += b"{:s}"'.format(res)
         # the comment must be one line, so join the lines of -i
         lines = [line.strip() for line in insns.splitlines() if line.strip()]
         gef_print("{:60s} # {:s}".format(res, "; ".join(lines)))
@@ -42393,10 +42459,14 @@ class DisassembleCommand(GenericCommand):
     parser.add_argument("-a", dest="arch", help="specify the architecture. (default: current_arch.arch, or X86)")
     parser.add_argument("-m", dest="mode", help="specify the mode. (default: current_arch.mode, or 64)")
     parser.add_argument("-e", dest="big_endian", action="store_true", help="use big-endian.")
+    parser.add_argument("-b", "--base", metavar="ADDRESS", type=AddressUtil.parse_address, default=0,
+                        help="the address of the first instruction. (default: %(default)#x)")
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument("-i", "--infile", metavar="FILE", help="read hex code from a file.")
     group.add_argument("hex_code", metavar="HEX_CODE", nargs="*", default=[], help="the hex code to disassemble.")
     _syntax_ = parser.format_help()
+
+    valid_arch_modes = CapstoneDisassembleCommand.valid_arch_modes
 
     _example_ = "\n".join([
         '{0:s} -a X86 -m 64 "488b00 48ffc0"',
@@ -42428,27 +42498,42 @@ class DisassembleCommand(GenericCommand):
         '{0:s} -a ALPHA -m 64 -e "27bd000b" # capstone v6.x~',
         '{0:s} -a HPPA -m 32 -e "0fc01299" # capstone v6.x~',
         '{0:s} -a HPPA -m 64 -e "0fc01299" # capstone v6.x~',
+        '{0:s} -b 0x401000 "e82f020000"',
+        '{0:s} "\\x48\\x8b\\x00" # the output of asm',
         '{0:s} -i code.hex',
     ]).format(_cmdline_)
+
+    _note_ = "\n".join([
+        "Available architectures and modes:",
+        *[" - {:10s} {}".format(arch, " / ".join(modes)) for arch, modes in valid_arch_modes.items()],
+        "Other modes of capstone can be added with `+` (e.g., `-m ARM+V8`).",
+    ])
 
     @Decorator.parse_args
     @ModuleLoader.load_capstone
     def do_invoke(self, args):
         # the omitted one of -a and -m comes from current_arch (it is set by `file` even if not alive), or X86:64
         if args.arch is not None:
-            arch_s = args.arch
+            arch_s = args.arch.upper()
         elif current_arch is not None:
             arch_s = current_arch.arch
         else:
             arch_s = "X86"
         if args.mode is not None:
-            mode_s = args.mode
+            mode_s = args.mode.upper()
         elif current_arch is not None and current_arch.arch == arch_s:
             mode_s = current_arch.mode
         elif arch_s == "X86":
             mode_s = "64"
         else:
             err("A mode (-m) must be provided")
+            return
+        # capstone ignores the mode of some architectures (e.g., S390X), so check them here
+        if arch_s not in self.valid_arch_modes:
+            err("Unsupported architecture: {:s}".format(arch_s))
+            return
+        if args.mode is not None and mode_s.split("+")[0] not in self.valid_arch_modes[arch_s]:
+            err("Unsupported mode: {:s}".format(mode_s))
             return
         if args.arch is None and current_arch is not None:
             big_endian = args.big_endian or Endian.is_big_endian()
@@ -42462,10 +42547,8 @@ class DisassembleCommand(GenericCommand):
         try:
             arch, mode = UnicornKeystoneCapstone.get_capstone_arch(arch=arch_s, mode=mode_s, endian=big_endian)
         except AttributeError:
-            if args.arch is None:
-                err("Unsupported architecture: {:s}:{:s}".format(arch_s, mode_s))
-            else:
-                self.usage()
+            # e.g., LOONGARCH of capstone v5.x, or an unknown mode added by `+`
+            err("Unsupported architecture: {:s}:{:s}".format(arch_s, mode_s))
             return
         arch_mode_s = ":".join([arch_s, mode_s])
         if big_endian:
@@ -42483,32 +42566,33 @@ class DisassembleCommand(GenericCommand):
                 return
         else:
             insns = " ".join(args.hex_code)
-        insns = "".join(insns.split())
+        # also accept the output of asm (e.g., `\x48\x8b\x00`) and `0x90, 0x90`
+        insns = re.sub(r"\\x|0x|,", "", "".join(insns.split()), flags=re.IGNORECASE)
         try:
             insns = binascii.unhexlify(insns)
         except ValueError: # binascii.Error, or a non-ASCII character
             err("Invalid format")
             return
 
-        info("Disassembling {:d} bytes for {:s} ({:s} endian)".format(
-            len(insns), arch_mode_s, endian_s,
+        info("Disassembling {:d} bytes for {:s} ({:s} endian) at {:#x}".format(
+            len(insns), arch_mode_s, endian_s, args.base,
         ))
 
         capstone = sys.modules["capstone"]
         try:
             cs = capstone.Cs(arch, mode)
-        except capstone.CsError:
-            err("CsError")
+        except capstone.CsError as e:
+            err("CsError: {!s}".format(e))
             return
         cs.detail = True
 
         consumed = 0
-        for insn in cs.disasm(insns, 0x0):
+        for insn in cs.disasm(insns, args.base):
             b = binascii.hexlify(insn.bytes).decode("utf-8")
             gef_print("{:>#6x}:\t{:<10s}\t{:s}\t{:s}".format(insn.address, b, insn.mnemonic, insn.op_str))
-            consumed = insn.address + insn.size
+            consumed = insn.address + insn.size - args.base
         if consumed < len(insns):
-            warn("Undecoded bytes at {:#x}: {:s}".format(consumed, insns[consumed:].hex()))
+            warn("Undecoded bytes at {:#x}: {:s}".format(args.base + consumed, insns[consumed:].hex()))
         return
 
 
@@ -42875,8 +42959,8 @@ class ProcessSearchCommand(GenericCommand, BufferingOutput):
     _category_ = "02-a. Process Information - General"
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
-    parser.add_argument("pattern", metavar="REGEX_PATTERN", nargs="?", help="filter by regex.")
-    parser.add_argument("-a", "--attach", type=int, help="attach it.")
+    parser.add_argument("pattern", metavar="REGEX_PATTERN", nargs="?", help="filter the COMMAND column by regex.")
+    parser.add_argument("-a", "--attach", metavar="PID", type=int, help="attach to PID. REGEX_PATTERN is ignored.")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     parser.add_argument("-v", "--verbose", action="store_true",
                         help="include kernel thread, socat, grep, gdb, sshd, bash, systemd, etc.")
@@ -42951,7 +43035,8 @@ class ProcessSearchCommand(GenericCommand, BufferingOutput):
             err("{}".format(e))
             return
 
-        self.out = []
+        legend = ["PID", "USER".ljust(8), "%CPU", "%MEM", "TTY", "COMMAND"]
+        self.out = [GefUtil.make_legend("\t".join(legend))]
         for process in processes:
             command = process["command"]
             process["user"] = process["user"].ljust(8)
@@ -43016,6 +43101,9 @@ class ProcessSearchCommand(GenericCommand, BufferingOutput):
             line = [process.get(i, "") for i in ("pid", "user", "cpu", "mem", "tty", "command")]
             self.out.append("\t".join(line))
 
+        if len(self.out) == 1:
+            info("Not found")
+            return
         self.print_output()
         return
 
@@ -43877,7 +43965,7 @@ class ChecksecCommand(GenericCommand):
             gef_print("{:<40s}: {:s}".format("PAC", msg))
         return
 
-    def check_MTE(self, sec, runtime=True):
+    def check_MTE(self, runtime=True):
         # gdb mode check
         if not runtime or not is_arm64():
             return
@@ -43945,7 +44033,7 @@ class ChecksecCommand(GenericCommand):
         else:
             modes = {0: "sync", 1: "async"}
             if mte_mode is None:
-                mode = modes.get(mte_mode, "unspecified")
+                mode = "unspecified"
             else:
                 mode = modes.get(mte_mode, "{:#x}".format(mte_mode))
             if mte_regions:
@@ -44066,9 +44154,6 @@ class ChecksecCommand(GenericCommand):
             return
 
         sec = elf.checksec()
-        if sec is False:
-            err("checksec is failed")
-            return
 
         gef_print(titlify("Basic information"))
 
@@ -44158,7 +44243,7 @@ class ChecksecCommand(GenericCommand):
         # ARM64 PAC/MTE
         self.check_AARCH64_ELF(sec)
         self.check_PAC(sec, runtime=runtime)
-        self.check_MTE(sec, runtime=runtime)
+        self.check_MTE(runtime=runtime)
         self.check_GCS(sec, runtime=runtime)
 
         # RPATH
@@ -46715,7 +46800,17 @@ class ExploitableCommand(GenericCommand):
     def current_signal_name(self):
         """Return the stop signal name (e.g. 'SIGSEGV')"""
         stop = GefUtil.get_stop_reason()
-        if stop is None or not stop["selected_thread"]:
+        if stop is None:
+            return None
+        if not stop["selected_thread"]:
+            if stop["signal"]:
+                thread = EventHandler.last_stop_thread
+                if thread is not None and thread.is_valid():
+                    warn("Thread {:d} stopped by {:s}, so select it by `thread {:d}`".format(
+                        thread.num, stop["signal"], thread.num,
+                    ))
+                else:
+                    warn("Another thread stopped by {:s}, so select it".format(stop["signal"]))
             return None
         return stop["signal"]
 
@@ -46747,7 +46842,8 @@ class ExploitableCommand(GenericCommand):
         """A fault very close to 0 usually means a NULL-pointer deref (rarely exploitable)."""
         if addr is None:
             return False
-        return addr < 0x1000
+        # vm.mmap_min_addr is 65536 by default (e.g., Debian and Ubuntu), so an unprivileged process cannot map below it
+        return addr < 0x10000
 
     def insn_has_memory_operand(self, insn):
         """True if the $pc instruction has a memory operand (e.g., `mov rax, QWORD PTR [rax]`)."""
@@ -46854,6 +46950,31 @@ class ExploitableCommand(GenericCommand):
             return "unknown", "General protection fault (e.g., a privileged instruction)."
 
         if signame == "SIGABRT":
+            # the frames under abort() tell which check failed, if libc and libstdc++ have the symbols of them
+            try:
+                frame = gdb.newest_frame()
+                depth = 0
+                while frame:
+                    # abort() is called within a few frames, so this is only a limit
+                    if depth >= 0x20:
+                        break
+                    name = frame.name() or ""
+                    if name in ("__stack_chk_fail", "__fortify_fail", "__chk_fail"):
+                        self.details.append("=> SIGABRT by {:s}: a stack canary or fortify check failed.".format(name))
+                        return "exploitable", "Buffer overflow detected by libc (stack canary or fortify check)."
+                    if name == "malloc_printerr":
+                        self.details.append("=> SIGABRT by malloc_printerr: a heap consistency check failed.")
+                        return "exploitable", "Heap corruption detected by libc."
+                    if name.startswith(("__assert_fail", "__assert_perror_fail")):
+                        self.details.append("=> SIGABRT by {:s}: an assertion failed.".format(name))
+                        return "probably_not", "Failed assertion."
+                    if name.startswith(("std::terminate", "__cxxabiv1::__terminate")):
+                        self.details.append("=> SIGABRT by {:s}: an uncaught C++ exception, or noexcept.".format(name))
+                        return "probably_not", "C++ std::terminate (e.g., an uncaught exception)."
+                    frame = frame.older()
+                    depth += 1
+            except gdb.error:
+                pass
             self.details.append("=> SIGABRT: libc aborted (stack canary / heap check / assert).")
             return "probably", "Process aborted by libc (corruption check or failed assertion)."
 
@@ -46993,7 +47114,7 @@ class DwarfExceptionHandler:
             elif isinstance(self.raw_data, int):
                 raw_data_s = "{:02x}".format(self.raw_data)
             elif isinstance(self.raw_data, bytes):
-                raw_data_s = " ".join(["{:02x}".format(x) for x in self.raw_data])
+                raw_data_s = " ".join(["{:02x}".format(x) for x in self.raw_data[:8]])
             else:
                 raise TypeError("unsupported raw_data type: {!s}".format(type(self.raw_data)))
 
@@ -47021,6 +47142,13 @@ class DwarfExceptionHandler:
                 msg = "{:s} {:<23s} {:<50s}{:s}".format(
                     pos_s, raw_data_s, self.name, extra_s,
                 )
+
+            # wrap the long raw bytes (e.g., padding) by 8 bytes like hexdump
+            if isinstance(self.raw_data, bytes):
+                for i in range(8, len(self.raw_data), 8):
+                    pos_s = "[{:#08x}|+{:#06x}]".format(self.sec.offset + self.pos + i, self.pos + i)
+                    raw_data_s = " ".join(["{:02x}".format(x) for x in self.raw_data[i:i + 8]])
+                    msg += "\n{:s} {:s}".format(pos_s, raw_data_s)
             return msg
 
         def add_sec(self, sec):
@@ -47317,16 +47445,23 @@ class DwarfExceptionHandler:
             entries.append(self.ErrorEntry("Parse Error", exc_value))
         return entries
 
-    def parse_eh_frame(self, eh_frame):
+    def parse_eh_frame(self, eh_frame, offsets=None):
         data = eh_frame.data
-        sec_off = self.section_offset(".eh_frame")
+        sec_off = self.section_offset(eh_frame.name)
+        # .debug_frame (e.g., unwind-info -v) marks a CIE by all ones, and points it by the offset in the section
+        is_debug_frame = eh_frame.name == ".debug_frame"
 
         cies = []
         entries = []
         pos = 0
 
         try:
-            while data[pos:]:
+            while data[pos:] or offsets:
+                # parse only the records at the offsets in order (e.g., the selected CIE and FDE for unwind-info -v)
+                if offsets is not None:
+                    if not offsets:
+                        break
+                    pos = offsets.pop(0)
                 offset = pos
                 tmp_entries = []
 
@@ -47359,14 +47494,23 @@ class DwarfExceptionHandler:
                     new_pos, cie_id = self.read_4ubyte(data, pos)
                 else:
                     new_pos, cie_id = self.read_8ubyte(data, pos)
-                if cie_id == 0:
+                if is_debug_frame:
+                    is_cie = cie_id == (1 << (length * 8)) - 1
+                    cie_offset = cie_id
+                else:
+                    is_cie = cie_id == 0
+                    cie_offset = start - cie_id
+                if is_cie:
                     tmp_entries.append(self.DataEntry(
                         pos, data[pos:new_pos], "cie_id", cie_id, "type: CIE",
                     ))
                 else:
-                    extra_s = "type: FDE, Associated_CIE: {:#x}(={:#x}-{:#x})".format(
-                        start - cie_id, start, cie_id,
-                    )
+                    if is_debug_frame:
+                        extra_s = "type: FDE, Associated_CIE: {:#x}".format(cie_offset)
+                    else:
+                        extra_s = "type: FDE, Associated_CIE: {:#x}(={:#x}-{:#x})".format(
+                            start - cie_id, start, cie_id,
+                        )
                     tmp_entries.append(
                         self.DataEntry(pos, data[pos:new_pos], "cie_pointer", cie_id, extra_s,
                     ))
@@ -47378,7 +47522,7 @@ class DwarfExceptionHandler:
                 initial_location = 0
                 vma_base = 0
 
-                if cie_id == 0:  # CIE parsing
+                if is_cie:  # CIE parsing
                     entries.append(self.SeparatorEntry(offset, "CIE"))
                     entries += tmp_entries
                     tmp_entries = []
@@ -47512,7 +47656,7 @@ class DwarfExceptionHandler:
                     cies.append(cie)
 
                 else: # FDE parsing
-                    cie = [x for x in cies if start - cie_id == x.cie_offset][0]
+                    cie = [x for x in cies if cie_offset == x.cie_offset][0]
                     version = cie.version
 
                     entries.append(self.SeparatorEntry(offset, "FDE"))
@@ -47986,23 +48130,26 @@ class DwarfExceptionHandler:
             entries.append(self.ErrorEntry("Parse Error", exc_value))
         return entries
 
-    def read_frame_records(self):
-        """Return structured CIE/FDE records from .eh_frame.
+    def read_frame_records(self, section, offsets=None):
+        """Return structured CIE/FDE records from .eh_frame or .debug_frame.
         The regular parser above deliberately produces display entries.  Unwind row
         evaluation needs the same fields plus the original CFA bytecode boundaries,
         so keep that representation separate from the dump output.
         """
-        section = self.read_section(".eh_frame", quiet=True)
-        if section is None:
-            return None, {}, []
-
         data = section.data
-        sec_off = self.section_offset(".eh_frame")
+        sec_off = self.section_offset(section.name)
+        # .debug_frame marks a CIE by all ones, and points it by the offset in the section
+        is_debug_frame = section.name == ".debug_frame"
         cies = {}
         fdes = []
         pos = 0
 
-        while pos < len(data):
+        while pos < len(data) or offsets:
+            # read only the records at the offsets in order (e.g., the CIE and the FDE found by .eh_frame_hdr)
+            if offsets is not None:
+                if not offsets:
+                    break
+                pos = offsets.pop(0)
             record_offset = pos
             pos, unit_length = self.read_4ubyte(data, pos)
             id_size = 4
@@ -48015,10 +48162,14 @@ class DwarfExceptionHandler:
             id_pos = pos
             record_end = pos + unit_length
             if record_end > len(data):
-                raise ValueError("truncated .eh_frame record at {:#x}".format(record_offset))
+                raise ValueError("truncated {:s} record at {:#x}".format(section.name, record_offset))
             pos, cie_id = self.read_nbyte(data, pos, id_size)
+            if is_debug_frame:
+                is_cie = cie_id == (1 << (id_size * 8)) - 1
+            else:
+                is_cie = cie_id == 0
 
-            if cie_id == 0:
+            if is_cie:
                 pos, version = self.read_1ubyte(data, pos)
                 augmentation_start = pos
                 while pos < record_end and data[pos]:
@@ -48078,9 +48229,13 @@ class DwarfExceptionHandler:
                     "fde_encoding": fde_encoding,
                     "program_start": pos,
                     "program_end": record_end,
+                    "section": section.name,
                 }
             else:
-                cie_offset = id_pos - cie_id
+                if is_debug_frame:
+                    cie_offset = cie_id
+                else:
+                    cie_offset = id_pos - cie_id
                 if cie_offset not in cies:
                     raise ValueError("FDE at {:#x} references unknown CIE {:#x}".format(
                         record_offset, cie_offset,
@@ -48114,7 +48269,7 @@ class DwarfExceptionHandler:
                 })
             pos = record_end
 
-        return section, cies, fdes
+        return cies, fdes
 
     def run_cfa_program(self, data, start, end, cie, initial_pc, target_pc, state, initial_rules):
         """Apply one CFA program to `state`, stopping at the row for target_pc."""
@@ -48158,7 +48313,7 @@ class DwarfExceptionHandler:
                 pos, operand = self.read_encoded(encoding, data, pos)
                 func_off = initial_pc - self.load_base
                 loc_off = self.encoded_offset(
-                    encoding, operand, self.section_offset(".eh_frame") + operand_pos,
+                    encoding, operand, self.section_offset(cie["section"]) + operand_pos,
                     func_off=func_off,
                 )
                 if loc_off is None:
@@ -48275,8 +48430,8 @@ class DwarfExceptionHandler:
                     for reg in range(16, 32):
                         registers[reg] = ("offset", (reg - 16) * self.ptr_size)
             else:
-                raise ValueError("unsupported CFA opcode {:#x} at .eh_frame+{:#x}".format(
-                    opcode, opcode_pos,
+                raise ValueError("unsupported CFA opcode {:#x} at {:s}+{:#x}".format(
+                    opcode, cie["section"], opcode_pos,
                 ))
 
             if pos > end:
@@ -48285,14 +48440,64 @@ class DwarfExceptionHandler:
 
     def unwind_info(self, runtime_pc, load_bias=0):
         """Evaluate and return the unwind row covering runtime_pc."""
-        section, cies, fdes = self.read_frame_records()
-        if section is None:
-            return None
-
         linked_pc = runtime_pc - load_bias
-        matches = [fde for fde in fdes if fde["pc_begin"] <= linked_pc < fde["pc_end"]]
+
+        matches = []
+        section = self.read_section(".eh_frame", quiet=True)
+        if section:
+            # look up the FDE by the binary search table of .eh_frame_hdr like libgcc (unwind-dw2-fde-dip.c),
+            # or scan all the FDEs if the table is missing, unsupported or broken
+            offsets = None
+            hdr = self.read_section(".eh_frame_hdr", quiet=True)
+            if hdr:
+                hdr_off = self.section_offset(".eh_frame_hdr")
+                eh_frame_off = self.section_offset(".eh_frame")
+                try:
+                    version, eh_frame_ptr_enc, fde_count_enc, table_enc = hdr.data[:4]
+                    # libgcc also uses the table only in this encoding, where datarel is from .eh_frame_hdr
+                    if version != 1 or table_enc != (self.DW_EH_PE_datarel | self.DW_EH_PE_sdata4):
+                        raise ValueError("unsupported .eh_frame_hdr")
+                    pos, eh_frame_ptr = self.read_encoded(eh_frame_ptr_enc, hdr.data, 4)
+                    if self.encoded_offset(eh_frame_ptr_enc, eh_frame_ptr, hdr_off + 4, data_off=hdr_off) != eh_frame_off:
+                        raise ValueError("eh_frame_ptr does not point to .eh_frame")
+                    pos, fde_count = self.read_encoded(fde_count_enc, hdr.data, pos)
+                    if pos + fde_count * 8 > len(hdr.data):
+                        raise ValueError("truncated .eh_frame_hdr")
+
+                    # the table is sorted by initial_loc, so take the last entry not after the pc
+                    linked_off = linked_pc - self.load_base - hdr_off
+                    low = 0
+                    high = fde_count
+                    while low < high:
+                        mid = (low + high) // 2
+                        _, initial_loc = self.read_4sbyte(hdr.data, pos + mid * 8)
+                        if initial_loc <= linked_off:
+                            low = mid + 1
+                        else:
+                            high = mid
+                    offsets = []
+                    if low:
+                        _, fde_ptr = self.read_4sbyte(hdr.data, pos + low * 8 - 4)
+                        fde_offset = hdr_off + fde_ptr - eh_frame_off
+                        if fde_offset < 0:
+                            raise ValueError("FDE out of .eh_frame")
+                        # libgcc does not support the 64-bit format in .eh_frame, so the CIE pointer is 4 bytes
+                        _, cie_pointer = self.read_4ubyte(section.data, fde_offset + 4)
+                        offsets = [fde_offset + 4 - cie_pointer, fde_offset]
+                except (IndexError, ValueError):
+                    offsets = None
+            _, fdes = self.read_frame_records(section, offsets)
+            matches = [fde for fde in fdes if fde["pc_begin"] <= linked_pc < fde["pc_end"]]
+
+        # .debug_frame has the CFI of the code built without .eh_frame (e.g., -fno-asynchronous-unwind-tables -g)
         if not matches:
-            return None
+            section = self.read_section(".debug_frame", quiet=True)
+            if section is None:
+                return None
+            _, fdes = self.read_frame_records(section)
+            matches = [fde for fde in fdes if fde["pc_begin"] <= linked_pc < fde["pc_end"]]
+            if not matches:
+                return None
         fde = min(matches, key=lambda item: item["pc_end"] - item["pc_begin"])
         cie = fde["cie"]
 
@@ -48360,23 +48565,14 @@ class DwarfExceptionHandler:
             return "{:s}expression({:s})".format(prefix, expression)
         return kind
 
-    def format_frame_records(self, cie_offset, fde_offset):
+    def format_frame_records(self, section_name, cie_offset, fde_offset):
         """Format only the selected CIE/FDE using the regular dump decoder."""
-        section = self.read_section(".eh_frame", quiet=True)
+        section = self.read_section(section_name, quiet=True)
         if section is None:
             return []
 
-        selected = []
-        wanted = {cie_offset: "CIE", fde_offset: "FDE"}
-        keep = False
-        for entry in self.parse_eh_frame(section):
-            if entry.tag == "separator" and entry.name in ("CIE", "FDE", "Zero terminator"):
-                keep = entry.pos in wanted and wanted[entry.pos] == entry.name
-            if keep:
-                selected.append(entry)
-        if not selected:
-            return []
-        return self.format_entry(section, selected)
+        entries = self.parse_eh_frame(section, [cie_offset, fde_offset])
+        return self.format_entry(section, entries)
 
     DW_OP_addr                 = 0x03  # Constant address
     DW_OP_deref                = 0x06  #
@@ -49413,6 +49609,9 @@ class DwarfExceptionHandler:
         return GefUtil.dict_to_namedtuple("Section", dic)
 
     def dump(self, with_hexdump=False):
+        # e.g., arm-linux-gnueabihf-g++ makes only the terminator in .eh_frame
+        if self.elf.get_shdr(".ARM.exidx"):
+            warn("ARM EHABI (.ARM.exidx, .ARM.extab) is not supported")
         eh_frame = self.read_section(".eh_frame")
         if eh_frame is None:
             return None
@@ -49516,7 +49715,6 @@ class DwarfExceptionHandlerInfoCommand(GenericCommand, BufferingOutput):
     ])
 
     @Decorator.parse_args
-    @Decorator.exclude_specific_gdb_mode(mode=("qemu-system", "kgdb", "vmware", "wine"))
     def do_invoke(self, args):
         with ContextManager.local_elf(
             args.file, remote=args.remote, prefix=self._cmdline_
@@ -49527,6 +49725,10 @@ class DwarfExceptionHandlerInfoCommand(GenericCommand, BufferingOutput):
             elf = Elf.get_elf(local_filepath)
             if elf is None or not elf.is_valid():
                 err("Failed to parse ELF")
+                return
+            # the addresses in a relocatable object (e.g., `g++ -c`) are not relocated yet
+            if elf.e_type == Elf.ET_REL:
+                warn("The relocatable object (ET_REL) is not supported")
                 return
             self.out = DwarfExceptionHandler(elf, is_main=args.file is None).dump(with_hexdump=args.hexdump)
 
@@ -49556,9 +49758,10 @@ class UnwindInfoCommand(GenericCommand):
         "{0:s} 0x55555555529a",
     ]).format(_cmdline_)
 
-    def find_handler(self, pc):
+    def find_handler(self, pc, stack):
         section = ProcessMap.process_lookup_address(pc)
         if section is None:
+            err("{:#x} is not mapped".format(pc))
             return None, None
 
         mapped_path = section.path.replace(" (deleted)", "")
@@ -49587,18 +49790,30 @@ class UnwindInfoCommand(GenericCommand):
             proc_path = Path.append_proc_root(mapped_path)
             if proc_path:
                 candidates.append(proc_path)
+            # the main binary rebuilt while running is still read by /proc/PID/exe (map_files needs CAP_SYS_ADMIN)
+            pid = Pid.get_pid()
+            if section.path.endswith(" (deleted)") and pid:
+                candidates.append("/proc/{:d}/exe".format(pid))
         candidates.append(mapped_path)
+        # the local files may be missing or differ from the mapped one (e.g., on another host), so copy it at last
+        if remote and mapped_path.startswith("/"):
+            candidates.append(section)
         maps = [item for item in ProcessMap.get_process_maps() if item.path == section.path] or [section]
         mapped_base = min(item.page_start - item.offset for item in maps)
 
         elf = None
         seen = set()
         for filepath in candidates:
+            if filepath is section:
+                data, _ = GefUtil.read_mapped_file(section)
+                if not data:
+                    continue
+                filepath = stack.enter_context(ContextManager.temporary_file(data, prefix=self._cmdline_, suffix=".elf"))
             if not filepath or filepath in seen or not os.access(filepath, os.R_OK):
                 continue
             seen.add(filepath)
             candidate = Elf.get_elf(filepath)
-            if not candidate or not candidate.is_valid() or not candidate.get_shdr(".eh_frame"):
+            if not candidate or not candidate.is_valid():
                 continue
             # the local file may also differ from the mapped one (e.g., rebuilt while running, `(deleted)`)
             loads = [phdr for phdr in candidate.phdrs if phdr.p_type == Elf.Phdr.PT_LOAD]
@@ -49607,6 +49822,8 @@ class UnwindInfoCommand(GenericCommand):
             linked_base = min(phdr.p_vaddr - phdr.p_offset for phdr in loads)
             note = candidate.get_shdr(".note.gnu.build-id")
             check_section = note or candidate.get_shdr(".eh_frame")
+            if check_section is None:
+                continue
             try:
                 actual = read_memory(mapped_base + check_section.sh_addr - linked_base, check_section.sh_size)
             except gdb.error:
@@ -49625,6 +49842,17 @@ class UnwindInfoCommand(GenericCommand):
             if candidate and candidate.is_valid() and candidate.get_shdr(".eh_frame"):
                 elf = candidate
         if elf is None:
+            if mapped_path.startswith("/"):
+                err("Could not read the ELF file of {:s}".format(section.path))
+            else:
+                err("{:#x} is not in a file mapping".format(pc))
+            return None, None
+
+        # .debug_frame has the CFI of the code built without .eh_frame (e.g., -fno-asynchronous-unwind-tables -g)
+        if not elf.get_shdr(".eh_frame") and not elf.get_shdr(".debug_frame"):
+            err("Could not find .eh_frame or .debug_frame in {:s}".format(section.path))
+            if elf.get_shdr(".ARM.exidx"):
+                warn("ARM EHABI (.ARM.exidx, .ARM.extab) is not supported")
             return None, None
 
         load_segments = [
@@ -49632,6 +49860,7 @@ class UnwindInfoCommand(GenericCommand):
             if phdr.p_type == Elf.Phdr.PT_LOAD
         ]
         if not load_segments:
+            err("Could not find PT_LOAD in {:s}".format(section.path))
             return None, None
         linked_base = min(phdr.p_vaddr - phdr.p_offset for phdr in load_segments)
         load_bias = mapped_base - linked_base
@@ -49654,22 +49883,30 @@ class UnwindInfoCommand(GenericCommand):
         else:
             pc = args.location
             lookup_pc = pc
-        handler, load_bias = self.find_handler(lookup_pc)
-        if handler is None:
-            err("Could not read .eh_frame for the mapping containing {:#x}".format(pc))
-            return
 
-        try:
-            unwind = handler.unwind_info(lookup_pc, load_bias)
-        except (IndexError, KeyError, ValueError) as exception:
-            err("Failed to evaluate unwind information: {!s}".format(exception))
-            return
-        if unwind is None:
-            err("No FDE covers {:#x}".format(lookup_pc))
-            return
+        # the copy of the mapped file (see find_handler) is kept while the handler reads the sections
+        with contextlib.ExitStack() as stack:
+            handler, load_bias = self.find_handler(lookup_pc, stack)
+            if handler is None:
+                return
 
-        cie = unwind["cie"]
-        fde = unwind["fde"]
+            try:
+                unwind = handler.unwind_info(lookup_pc, load_bias)
+            except (IndexError, KeyError, ValueError) as exception:
+                err("Failed to evaluate unwind information: {!s}".format(exception))
+                return
+            if unwind is None:
+                err("No FDE covers {:#x}".format(lookup_pc))
+                if handler.elf.get_shdr(".ARM.exidx"):
+                    warn("ARM EHABI (.ARM.exidx, .ARM.extab) is not supported")
+                return
+
+            cie = unwind["cie"]
+            fde = unwind["fde"]
+            details = []
+            if args.verbose:
+                details = handler.format_frame_records(cie["section"], cie["offset"], fde["offset"])
+
         state = unwind["state"]
         registers = state["registers"]
         return_register = cie["return_register"]
@@ -49682,9 +49919,16 @@ class UnwindInfoCommand(GenericCommand):
             return_rule = handler.format_register_rule(registers[return_register])
         else:
             return_rule = "same_value (unspecified)"
+        # .debug_frame is not loaded, so show the offsets in it
+        if cie["section"] == ".debug_frame":
+            cie_s = ".debug_frame+{:#x}".format(cie["offset"])
+            fde_s = ".debug_frame+{:#x}".format(fde["offset"])
+        else:
+            cie_s = "{:#x}".format(cie["address"] + load_bias)
+            fde_s = "{:#x}".format(fde["address"] + load_bias)
         lines = [
-            ("CIE", "{:#x}".format(cie["address"] + load_bias)),
-            ("FDE", "{:#x} [{:#x}-{:#x})".format(fde["address"] + load_bias, fde_start, fde_end)),
+            ("CIE", cie_s),
+            ("FDE", "{:s} [{:#x}-{:#x})".format(fde_s, fde_start, fde_end)),
             ("PC", Symbol.format(pc, show_address=True)),
             ("CFA", handler.format_cfa_rule(state["cfa"])),
             ("RA", return_rule),
@@ -49702,11 +49946,9 @@ class UnwindInfoCommand(GenericCommand):
         width = max(len(label) for label, value in lines)
         for label, value in lines:
             gef_print("{0:<{1:d}s} : {2:s}".format(label, width, value))
-        if args.verbose:
-            details = handler.format_frame_records(cie["offset"], fde["offset"])
-            if details:
-                gef_print("")
-                gef_print("\n".join(details))
+        if details:
+            gef_print("")
+            gef_print("\n".join(details))
         return
 
 
@@ -49749,51 +49991,84 @@ class MainBreakCommand(GenericCommand):
     _syntax_ = parser.format_help()
 
     def get_libc_start_main(self):
-        try:
-            libc_start_main = AddressUtil.parse_address("__libc_start_main")
-        except gdb.error:
-            libc_start_main = None
-        if libc_start_main is not None:
+        # the startup functions of libc that take main as the first argument (glibc and musl, uClibc)
+        names = ("__libc_start_main", "__uClibc_main")
+        for name in names:
+            try:
+                libc_start_main = AddressUtil.parse_address(name)
+            except gdb.error:
+                continue
             # _start of PPC calls it by a stub, not by the lazy resolver of glink (`__libc_start_main@plt`),
             # so resolve it again at the entry point
             if is_ppc32() or is_ppc64():
                 symbol = Symbol.lookup_gdb(libc_start_main)
                 if symbol and symbol[0].endswith("@plt"):
-                    return 0
-            return libc_start_main
+                    return name, 0
+            return name, libc_start_main
 
-        ret = gdb.execute("got --no-pager --quiet __libc_start_main", to_string=True)
-        ret = ret.strip()
-        if not ret:
-            err("Failed to resolve __libc_start_main")
-            return None
-        elem = Color.remove_color(ret).splitlines()[0].split()
-        if elem[-1].endswith(">"):
-            value = int(elem[-2], 16)
-        else:
-            value = int(elem[-1], 16)
-        # the GOT entry that ld.so has not relocated yet (e.g., 0 or an offset of PPC at the initial stop) is not an
-        # address, so resolve it again at the entry point
-        if not is_valid_addr(value):
-            return 0
-        return value
+        for name in names:
+            ret = gdb.execute("got --no-pager --quiet {:s}".format(name), to_string=True)
+            ret = ret.strip()
+            if not ret:
+                continue
+            elem = Color.remove_color(ret).splitlines()[0].split()
+            if elem[-1].endswith(">"):
+                value = int(elem[-2], 16)
+            else:
+                value = int(elem[-1], 16)
+            # the GOT entry that ld.so has not relocated yet (e.g., 0 or an offset of PPC at the initial stop) is not an
+            # address, so resolve it again at the entry point
+            if not is_valid_addr(value):
+                return name, 0
+            return name, value
+
+        # the main ELF imports it, but the GOT may not have it (e.g., R_CKCORE_* of C-SKY), so resolve it again at the
+        # entry point, where ld.so has loaded libc
+        elf = Elf.get_elf()
+        if elf is not None and elf.is_valid():
+            dynstr = elf.read_shdr(".dynstr") or b""
+            for name in names:
+                if "\0{:s}\0".format(name).encode() in dynstr:
+                    return name, 0
+        return None, None
 
     def search_main(self):
-        libc_start_main = self.get_libc_start_main()
-        if libc_start_main is None:
-            return None
+        name, libc_start_main = self.get_libc_start_main()
+        if libc_start_main is None and is_x86():
+            # _start of a stripped static binary calls the startup function of glibc and uClibc just before hlt
+            # (after a call to get pc on i386), while musl calls _start_c, which jumps to it
+            auxv = Auxv.get_auxiliary_values() or {}
+            if auxv.get("AT_ENTRY") == current_arch.pc:
+                insn = get_insn()
+                last_call = None
+                for _ in range(32):
+                    if insn.mnemonic == "hlt":
+                        if last_call is not None:
+                            libc_start_main = ContextCodeCommand.get_branch_addr(last_call, use_regs=False)
+                        break
+                    if current_arch.is_jump(insn) or current_arch.is_ret(insn):
+                        break
+                    if current_arch.is_call(insn):
+                        last_call = insn
+                    insn = get_insn_next(insn.address)
 
         if libc_start_main == 0:
             elf = Elf.get_elf()
             if elf is None or not elf.is_valid():
                 return None
 
-            entry = elf.e_entry
-            if elf.is_pie():
-                codebase = ProcessMap.get_codebase()
-                if codebase is None:
+            # AT_ENTRY is e_entry relocated, which needs neither the maps (e.g., context.disable_vmmap) nor the first
+            # PT_LOAD of a PIE at 0
+            auxv = Auxv.get_auxiliary_values() or {}
+            if "AT_ENTRY" in auxv:
+                relocation = auxv["AT_ENTRY"] - elf.e_entry
+            elif elf.is_pie():
+                relocation = ProcessMap.get_codebase()
+                if relocation is None:
                     return None
-                entry += codebase
+            else:
+                relocation = 0
+            entry = elf.e_entry + relocation
             # e_entry of Thumb has bit0, which does not hit
             if is_arm32() or is_arm32_cortex_m():
                 entry &= ~1
@@ -49801,8 +50076,8 @@ class MainBreakCommand(GenericCommand):
             if is_ppc64():
                 if PPC64.is_elfv1():
                     entry = read_int_from_memory(entry)
-                    if elf.is_pie() and entry < codebase:
-                        entry += codebase
+                    if elf.is_pie() and entry < relocation:
+                        entry += relocation
             bp = EntryBreakBreakpoint("*{:#x}".format(entry))
             try:
                 with ContextManager.hidden_context():
@@ -49819,9 +50094,12 @@ class MainBreakCommand(GenericCommand):
                     gdb.execute("context")
                     warn("Stopped before the entry point")
                 return None
-            libc_start_main = self.get_libc_start_main()
+            name, libc_start_main = self.get_libc_start_main()
 
-        if libc_start_main is None or libc_start_main == 0:
+        if libc_start_main is None:
+            err("Failed to resolve __libc_start_main or __uClibc_main")
+            return None
+        if libc_start_main == 0:
             # something is wrong
             return None
 
@@ -49846,8 +50124,8 @@ class MainBreakCommand(GenericCommand):
         _, val = current_arch.get_ith_parameter(0)
         if is_ppc32() or is_ppc64():
             # PPC glibc passes (argc, argv, ev, auxvec, rtld_fini, stinfo, stack_on_entry), and main is stinfo->main
-            # (sysdeps/unix/sysv/linux/powerpc/libc-start.c). musl passes main first like the others.
-            if GefUtil.get_libc() != "musl":
+            # (sysdeps/unix/sysv/linux/powerpc/libc-start.c). musl and uClibc pass main first like the others.
+            if name == "__libc_start_main" and GefUtil.get_libc() != "musl":
                 val = read_int_from_memory(get_register("$r8") + current_arch.ptrsize)
         if is_x86_32():
             try:
@@ -49889,7 +50167,7 @@ class MainBreakCommand(GenericCommand):
 
         # continue does not stop at main after it started (e.g., a breakpoint in a function that main calls, or attach).
         # A frame called by the libc startup is main even without the symbol.
-        startup_functions = ("__libc_start_call_main", "__libc_start_main", "__libc_start_main_impl")
+        startup_functions = ("__libc_start_call_main", "__libc_start_main", "__libc_start_main_impl", "__uClibc_main")
         try:
             frame = gdb.newest_frame()
             while frame:
@@ -50034,13 +50312,15 @@ class EntryBreakCommand(GenericCommand):
         # get section
         fpath = Path.get_filepath()
         executable_section = ProcessMap.process_lookup_path(fpath, perm_mask=Permission.EXECUTE)
+        # AT_ENTRY is e_entry relocated, which needs neither the maps (e.g., context.disable_vmmap) nor the ELF file
+        entry_address = (Auxv.get_auxiliary_values() or {}).get("AT_ENTRY")
 
-        if executable_section is None:
-            # for context.disable_vmmap
+        if executable_section is None and entry_address in (None, current_arch.pc):
+            # for context.disable_vmmap without AT_ENTRY (e.g., context.disable_auxv), or at the entry point
             next_insn = get_insn_next(current_arch.pc)
             info("Breaking at: {:#x}".format(next_insn.address))
             EntryBreakBreakpoint("*{:#x}".format(next_insn.address))
-        elif executable_section.page_start <= current_arch.pc < executable_section.page_end:
+        elif executable_section is not None and executable_section.page_start <= current_arch.pc < executable_section.page_end:
             # already stopped around entry point.
             # However, it automatically resumes execution, so we need a breakpoint.
             next_insn = get_insn_next(current_arch.pc)
@@ -50048,22 +50328,27 @@ class EntryBreakCommand(GenericCommand):
             EntryBreakBreakpoint("*{:#x}".format(next_insn.address))
         else:
             # stopped in ld, so continue to entry-point.
-            base_address = ProcessMap.process_lookup_path(fpath).page_start
-            entry_address = base_address + Elf.get_elf(fpath).e_entry
+            if entry_address is None:
+                base_address = ProcessMap.process_lookup_path(fpath).page_start
+                entry_address = base_address + Elf.get_elf(fpath).e_entry
+            # e_entry of Thumb has bit0, which does not hit
+            if is_arm32():
+                entry_address &= ~1
             info("Breaking at entry-point: {:#x}".format(entry_address))
             EntryBreakBreakpoint("*{:#x}".format(entry_address))
 
         # automatically continue
         return
 
-    def run(self):
+    def run(self, ask):
+        pid = gdb.selected_inferior().pid
         # pass the arguments as is, since splitting and quoting them breaks `start < file` and `start *.c`
         try:
-            gdb.execute("run {:s}".format(self.command_args))
+            gdb.execute("run {:s}".format(self.command_args), from_tty=ask)
         except gdb.error as e:
             err(str(e))
-        # the breakpoint that is not hit stops the next run silently (e.g., the program exited before)
-        if not is_alive():
+        # the breakpoint that is not hit stops the next run silently (e.g., the program exited before, or `n` was answered)
+        if not is_alive() or gdb.selected_inferior().pid == pid:
             for bp in gdb.breakpoints():
                 if isinstance(bp, EntryBreakBreakpoint) and not bp.hit:
                     bp.delete()
@@ -50088,8 +50373,13 @@ class EntryBreakCommand(GenericCommand):
             return
 
         # `run` starts a new process also from a core file
+        ask = False
         if is_alive() and not is_core_file():
-            gdb.execute("kill", to_string=True)
+            # `run` asks before it kills the program like `start` of gdb, but `kill` with to_string does not ask
+            if self.from_tty and gdb.parameter("confirm"):
+                ask = True
+            else:
+                gdb.execute("kill", to_string=True)
 
         # use symbol if loaded
         entrypoints = Config.get("entry_break.entrypoint_symbols").split()
@@ -50115,7 +50405,7 @@ class EntryBreakCommand(GenericCommand):
             # symbol found; the breakpoint by the name is after the prologue, and a PIE is not relocated yet
             info("Breaking at {:s}".format(sym))
             EntryBreakBreakpoint(sym)
-            self.run()
+            self.run(ask)
             return
 
         # no symbols. use elf entry point
@@ -50124,7 +50414,7 @@ class EntryBreakCommand(GenericCommand):
             entry = elf.e_entry
             info("Breaking at entry-point: {:#x}".format(entry))
             EntryBreakBreakpoint("*{:#x}".format(entry))
-            self.run()
+            self.run(ask)
             return
 
         # PIE
@@ -50135,7 +50425,7 @@ class EntryBreakCommand(GenericCommand):
         # At least gdb 10.1 (Ubuntu 18.04) supports gdb.events.new_objfile.
         with ContextManager.hidden_context(), \
                 EventHooking.temporary("new_objfile", EntryBreakCommand.stop_callback, once=True):
-            self.run()
+            self.run(ask)
         return
 
 
@@ -50381,8 +50671,7 @@ class ContextCommand(GenericCommand):
     _aliases_ = ["ctx"]
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
-    commands = [
-        [],
+    panes = [
         "legend",
         "regs",
         "stack",
@@ -50394,10 +50683,10 @@ class ContextCommand(GenericCommand):
         "trace",
         "threads",
         "extra",
-        "on",
-        "off",
     ]
-    parser.add_argument("commands", nargs="*", choices=commands, default=[],
+    commands = panes + ["on", "off"]
+    # argparse of old Python (e.g., 3.8) checks the default [] against choices, so the names are checked in do_invoke
+    parser.add_argument("commands", nargs="*", default=[],
                         metavar="{legend,regs,stack,code,mem_access,args,source,mem_watch,trace,threads,extra}|{on,off}",
                         help="invoke each pane individually, or temporarily control the output.")
     parser.add_argument("-i", "--ignore-redirect", action="store_true", help="ignore redirect settings.")
@@ -50406,7 +50695,8 @@ class ContextCommand(GenericCommand):
     _note_ = "\n".join([
         'Use "on" or "off" alone; they cannot be combined with pane names.',
         "`context XXX YYY` invokes the `context-XXX` command and then the `context-YYY` command, in that order.",
-        "There are various configuration options that modify the behavior of context. You can list them with gef config context.",
+        "There are various configuration options that modify the behavior of context.",
+        "You can list them with `gef config context`.",
     ])
 
     context_hidden = False
@@ -50435,8 +50725,8 @@ class ContextCommand(GenericCommand):
         self.add_setting("enable", True, "Enable/disable printing the context when breaking")
         self.add_setting("nb_max_string_length", 0x40, "Number of bytes of strings to show")
         self.add_setting("clear_screen", True, "Clear the screen before printing the context")
-        default_legend = "legend regs stack code mem_access args source mem_watch threads trace extra"
-        self.add_setting("layout", default_legend, "Order of sections (add '-' to skip: trace -> -trace)")
+        default_layout = "legend regs stack code mem_access args source mem_watch threads trace extra"
+        self.add_setting("layout", default_layout, "Order of sections (add '-' to skip: trace -> -trace)")
         self.add_setting("smart_cpp_function_name", False, "Print cpp function name without args if demangled")
         self.add_setting("enable_auto_switch_for_i8086", True, "Enable auto architecture switching for i8086 <-> x86-32")
         self.add_setting("disable_vmmap", False, "Disable memory map generation to speed up (e.g., for firmware debugging)")
@@ -50450,8 +50740,19 @@ class ContextCommand(GenericCommand):
             prefix = words[-1]
         else:
             prefix = ""
-        if prefix in self.commands:
+        options = ["-i", "--ignore-redirect"]
+        # "-" breaks the word, so the rest of the option after `word` is returned
+        if prefix.startswith("-") and prefix not in options:
+            if word is None: # GDB asks only the word break characters
+                return []
+            return [x[len(prefix) - len(word):] for x in options if x.startswith(prefix)]
+        if prefix in self.commands + options:
             prefix = ""
+        # "on" and "off" are used alone, so nothing follows them, and they do not follow the pane names
+        if "on" in words or "off" in words:
+            return []
+        if set(words) & set(self.panes + options):
+            return GefUtil.complete_candidates(self.panes, prefix, word)
         return GefUtil.complete_candidates(self.commands, prefix, word)
 
     @staticmethod
@@ -50517,9 +50818,11 @@ class ContextCommand(GenericCommand):
 
         cs = QemuMonitor.get_x86_segments().get("CS")
         if cs:
+            # set_arch resets all caches (including kallsyms), so switch only when the mode differs
             if cs[2] & (1 << 22):
-                set_arch("x86")
-            else:
+                if is_x86_16():
+                    set_arch("x86")
+            elif is_x86_32():
                 set_arch("i8086")
         return
 
@@ -50529,6 +50832,11 @@ class ContextCommand(GenericCommand):
         seen = set()
         for section in current_layout:
             if section[0] == "-":
+                order_info.append(None)
+                continue
+            # gdb also runs an abbreviation or an alias (e.g., reg), but its redirect setting is not found
+            if section not in self.panes:
+                warn("Unknown pane in context.layout: {:s}".format(section))
                 order_info.append(None)
                 continue
 
@@ -50560,6 +50868,10 @@ class ContextCommand(GenericCommand):
 
     @Decorator.parse_args
     def do_invoke(self, args):
+        for command in args.commands:
+            if command not in self.commands:
+                raise gdb.GdbError("Invalid argument: {!r} (choose from {:s})".format(command, ", ".join(self.commands)))
+
         # check on/off
         if "off" in args.commands:
             if len(args.commands) > 1:
@@ -50613,17 +50925,30 @@ class ContextCommand(GenericCommand):
         ContextCommand.i386_auto_switch()
 
         # do each layout
+        failed_redirects = set()
         for section, pane_info in zip(current_layout, order_info):
             # If a process is terminated while the context command is executing,
             # the output will be distorted, so it is a good idea to check by every loop.
             if not is_alive():
                 break
 
-            # target layout is disabled
-            if section[0] == "-":
+            # target layout is disabled or unknown
+            if pane_info is None:
                 continue
 
             is_head, is_tail, redirect = pane_info
+
+            # each pane would fail to open the redirect (e.g., a closed tmux pane), so report it once in this stop
+            if redirect in failed_redirects:
+                continue
+            if is_head and redirect:
+                try:
+                    with open(redirect, "a"):
+                        pass
+                except OSError as e:
+                    ContextCommand.report_error(e, redirect)
+                    failed_redirects.add(redirect)
+                    continue
 
             try:
                 # clear screen
@@ -50635,21 +50960,8 @@ class ContextCommand(GenericCommand):
                 # last line
                 if is_tail:
                     ContextCommand.context_title("", redirect)
-            except OSError as e:
+            except (OSError, gdb.error) as e:
                 ContextCommand.report_error(e, redirect)
-            except gdb.error:
-                exc_type, exc_value, exc_traceback = sys.exc_info()
-                ContextCommand.report_error(exc_value, redirect)
-
-            # for time measurement
-            #from cProfile import Profile
-            #import pstats
-            #pr = Profile()
-            #pr.runcall(lambda: gdb.execute("context-{:s} {:s}".format(section, opts)))
-            #stats = pstats.Stats(pr)
-            #stats.sort_stats("tottime")
-            #stats.print_stats(10)
-
         return
 
 
@@ -50672,26 +50984,29 @@ class ContextLegendCommand(GenericCommand):
     @staticmethod
     @Cache.cache_until_next
     def get_context_legend():
-        if is_qemu_system() or is_kgdb() or is_vmware():
-            return None
-
         if Color.disable_color():
             return None
 
-        legend = "[ Legend: {:s} ]".format(
-            " | ".join([
-                Color.colorify("Modified register", Config.get("theme.registers_value_changed")),
-                Color.colorify("Code", Config.get("theme.address_code")),
+        legend = [
+            Color.colorify("Modified register", Config.get("theme.registers_value_changed")),
+            Color.colorify("Code", Config.get("theme.address_code")),
+        ]
+        # Heap and Stack are found by the path of the mapping ([heap] and [stack]), which the kernel memory map does not have
+        if is_qemu_system() or is_kgdb() or is_vmware():
+            pass
+        else:
+            legend += [
                 Color.colorify("Heap", Config.get("theme.address_heap")),
                 Color.colorify("Stack", Config.get("theme.address_stack")),
-                Color.colorify("Writable", Config.get("theme.address_writable")),
-                Color.colorify("ReadOnly", Config.get("theme.address_readonly")),
-                Color.colorify("None", Config.get("theme.address_valid_but_none")),
-                Color.colorify("RWX", Config.get("theme.address_rwx")),
-                Color.colorify("String", Config.get("theme.dereference_string")),
-            ]),
-        )
-        return legend
+            ]
+        legend += [
+            Color.colorify("Writable", Config.get("theme.address_writable")),
+            Color.colorify("ReadOnly", Config.get("theme.address_readonly")),
+            Color.colorify("None", Config.get("theme.address_valid_but_none")),
+            Color.colorify("RWX", Config.get("theme.address_rwx")),
+            Color.colorify("String", Config.get("theme.dereference_string")),
+        ]
+        return "[ Legend: {:s} ]".format(" | ".join(legend))
 
     def context_legend(self, redirect):
         legend = ContextLegendCommand.get_context_legend()
@@ -51106,21 +51421,15 @@ class ContextStackCommand(GenericCommand):
         return
 
     def context_stack_default(self, redirect):
-        try:
-            res = gdb.execute("info register $sp", to_string=True)
-        except gdb.error:
-            err("Failed to get value of $SP", redirect=redirect)
-            return
-
-        try:
-            sp = int(res.split()[1], 0)
-        except (IndexError, ValueError):
+        # get_register works without current_arch, since the width is taken from the type of gdb
+        sp = get_register("$sp")
+        if sp is None:
             err("Failed to get value of $SP", redirect=redirect)
             return
 
         data = read_memory(sp, 0x40, safe=True)
         if data is None:
-            err("Failed to read from $sp", redirect)
+            err("Cannot read memory from $SP (corrupted stack pointer?)", redirect=redirect)
             return
 
         unit = AddressUtil.get_memory_alignment()
