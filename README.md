@@ -1275,7 +1275,7 @@ For the supported architectures, see [docs/QEMU-USER-SUPPORTED-ARCH.md](docs/QEM
     - ![](images/hash.png)
 - `crc`: calculates various CRCs.
     - ![](images/crc.png)
-- `xor` applies XOR to memory or files.
+- `xor`: applies XOR to memory or files.
 - `base-n-decode`/`base-n-encode`: decodes/encodes various baseN.
     - ![](images/base-n-decode.png)
 - `morse-decode`/`morse-encode`: decodes/encodes morse code.

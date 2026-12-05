@@ -52090,6 +52090,7 @@ class ContextCodeCommand(GenericCommand):
         ContextCommand.context_title("code: {:s}".format(arch_name), redirect)
         if use_native_x_command:
             # current_arch.pc has the LSB for Thumb, and gdb does not show `=>` for it
+            # gdb prints the lines, so the comments of `comment add` are not shown
             ContextCommand.execute_command("x/16i $pc", redirect)
             return
 
@@ -52206,6 +52207,8 @@ class ContextCodeCommand(GenericCommand):
                             next_insn.colored_text(show_opcodes_size, highlight=False),
                             Color.colorify("Maybe delay-slot", "bold yellow"),
                         )
+                        if next_insn.address in self.context_comments:
+                            text += "\t\t" + Color.grayify("// " + "; ".join(self.context_comments[next_insn.address]))
                         gef_print(text, redirect=redirect)
                 except Exception:
                     pass
@@ -52239,6 +52242,8 @@ class ContextCodeCommand(GenericCommand):
                             text = "   -> {}".format(text)
                         else:
                             text = "      {}".format(text)
+                        if tinsn.address in self.context_comments:
+                            text += "\t\t" + Color.grayify("// " + "; ".join(self.context_comments[tinsn.address]))
                         gef_print(text, redirect=redirect)
                     gef_print("", redirect=redirect) # need blank line
                 except Exception:
@@ -54913,7 +54918,11 @@ class PatchCommand(GenericCommand):
                 history = PatchCommand.patch_history
             for i, hist in enumerate(history):
                 if hist[0].tag == self.tag and hist[0].context == self.context:
-                    hist.remove(self)
+                    # undo and revert take the patches of a group from the end, whose search is slow for a large group
+                    if hist[-1] is self:
+                        hist.pop()
+                    else:
+                        hist.remove(self)
                     if not hist:
                         history.pop(i)
                     break
@@ -56928,9 +56937,15 @@ class ExtraCommand(GenericCommand):
     subparsers.add_parser("clear")
     _syntax_ = parser.format_help()
 
+    _note_ = "\n".join([
+        "The commands are executed in the `extra` pane each time the context is displayed.",
+        "They are temporary only. Note that they will be deleted when GDB exits, and `gef save` does not save them.",
+    ])
+
     def __init__(self, *args, **kwargs):
         prefix = kwargs.get("prefix", True)
-        super().__init__(prefix=prefix)
+        complete = kwargs.get("complete", gdb.COMPLETE_NONE)
+        super().__init__(prefix=prefix, complete=complete)
         return
 
     @Decorator.parse_args
@@ -56951,8 +56966,13 @@ class ExtraAddCommand(ExtraCommand):
     parser.add_argument("arg", metavar="ARG", nargs="*", help="arguments of gdb command.")
     _syntax_ = parser.format_help()
 
+    _example_ = "\n".join([
+        "{0:s} telescope $sp 8",
+        '{0:s} "x/4gx $sp"   # a single argument is added without the quotes',
+    ]).format(_cmdline_)
+
     def __init__(self):
-        super().__init__(prefix=False)
+        super().__init__(prefix=False, complete=gdb.COMPLETE_COMMAND)
         return
 
     # Need not @Decorator.parse_args because argparse can't stop interpreting options for user specified command.
@@ -56968,6 +56988,9 @@ class ExtraAddCommand(ExtraCommand):
             self.usage()
             return
         ContextExtraCommand.context_extra_commands.append(command)
+        # the commands are executed only in the `extra` pane (e.g., not with `-extra`)
+        if "extra" not in Config.get("context.layout").split():
+            warn("The command is not executed until `extra` is added to context.layout")
         return
 
 
@@ -57103,9 +57126,14 @@ class CommentAddCommand(CommentCommand):
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("location", metavar="LOCATION",
                         help="the address for comment.")
-    parser.add_argument("comment", metavar="COMMENT",
+    parser.add_argument("comment", metavar="COMMENT", nargs="+",
                         help="the comment to display next to the instruction in the code pane.")
     _syntax_ = parser.format_help()
+
+    _example_ = "\n".join([
+        "{0:s} $pc check the return value",
+        "{0:s} main+0x10 -- --force is not set   # use `--` before a comment starting with `-`",
+    ]).format(_cmdline_)
 
     def __init__(self):
         super().__init__(prefix=False)
@@ -57141,7 +57169,7 @@ class CommentAddCommand(CommentCommand):
             if symbol and symbol[0].endswith("@plt"):
                 warn("The comment is attached to {:s}, since shared libraries are not loaded yet".format(symbol[0]))
         comms = ContextCodeCommand.context_comments.get(location, [])
-        ContextCodeCommand.context_comments[location] = comms + [args.comment]
+        ContextCodeCommand.context_comments[location] = comms + [" ".join(args.comment)]
         return
 
 
@@ -57570,8 +57598,12 @@ class XFilesCommand(GenericCommand, BufferingOutput):
 
         for xfile in ProcessMap.get_info_files():
             lines = []
-            lines.append(str(ProcessMap.lookup(xfile.zone_start)))
-            lines.append(str(ProcessMap.lookup(xfile.zone_end)))
+            start = str(ProcessMap.lookup(xfile.zone_start))
+            lines.append(start)
+            # zone_end is the next of the last byte, which may be in the next map (e.g., writable after RELRO),
+            # so use the color of the start
+            end = AddressUtil.format_address(xfile.zone_end)
+            lines.append(start.replace(AddressUtil.format_address(xfile.zone_start), end))
             lines.append("{:<21s}".format(xfile.name))
             lines.append(xfile.filename)
             line = " ".join(lines)
@@ -57653,23 +57685,31 @@ class XInfoCommand(GenericCommand):
 
         return
 
-    def xinfo_kernel_pagewalk(self, address):
-        command = "pagewalk --vrange {:#x} --no-pager --quiet".format(address)
+    def xinfo_kernel_pagewalk(self, address, command):
         maps = AddrMap.get_maps(command=command)
         entry = AddrMap.find_virtual(address, maps=maps)
         if entry is None:
             err("Not found")
-            return
+        else:
+            gef_print(str(entry))
+            offset = address - entry.vstart
+            gef_print("Offset (from virt mapped):  {:#x} + {:#x}".format(entry.vstart, offset))
+            if entry.pstart is not None:
+                gef_print("Offset (from phys mapped):  {:#x} + {:#x}".format(entry.pstart, offset))
 
-        gef_print(str(entry))
-        offset = address - entry.vstart
-        gef_print("Offset (from virt mapped):  {:#x} + {:#x}".format(entry.vstart, offset))
-        if entry.pstart is not None:
-            gef_print("Offset (from phys mapped):  {:#x} + {:#x}".format(entry.pstart, offset))
+        # "prefer" parses kallsyms as `kvmmap` does anyway, while "cached" misses the symbol of the first location
+        sym = Symbol.format(address, ksym="prefer")
+        if sym:
+            msg = "Symbol:                     {:s}".format(sym)
+            gef_print(msg)
         return
 
     def xinfo_kernel_kvmmap(self, address):
         ret = gdb.execute("kvmmap {:#x} --no-pager --quiet".format(address), to_string=True)
+        # kvmmap prints nothing for an address out of its regions (e.g., the aliased pages of x64)
+        if not ret.strip():
+            err("Not found")
+            return
         gef_print(ret.rstrip())
         return
 
@@ -57717,9 +57757,13 @@ class XInfoCommand(GenericCommand):
                     or is_loongarch64() or is_sparc32()
                 )
             if use_pagewalk:
+                # pagewalk walks the whole page tables also with --vrange, so walk them once for all locations.
+                # The walk of `kvmmap` is not shared, since it skips the aliased pages (e.g., the zero page) of x64
+                vranges = " ".join("--vrange {:#x}".format(location) for location in locations)
+                command = "pagewalk {:s} --no-pager --quiet".format(vranges)
                 for location in locations:
                     gef_print(titlify("xinfo (from pagewalk): {:#x}".format(location)))
-                    self.xinfo_kernel_pagewalk(location)
+                    self.xinfo_kernel_pagewalk(location, command)
                     gef_print(titlify("xinfo (from kvmmap): {:#x}".format(location)))
                     self.xinfo_kernel_kvmmap(location)
                     gef_print(titlify("xinfo (from slab-contains): {:#x}".format(location)))
@@ -57775,9 +57819,9 @@ class XorMemoryCommand(GenericCommand, BufferingOutput):
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("location", metavar="LOCATION", type=AddressUtil.parse_address,
-                        help="the address of data to xor.")
+                        help="the address of data to XOR.")
     parser.add_argument("size", metavar="SIZE", type=AddressUtil.parse_address,
-                        help="the size of data to xor.")
+                        help="the size of data to XOR.")
     parser.add_argument("key", metavar="KEY", type=bytes.fromhex,
                         help="the XOR key as hexadecimal bytes.")
     parser.add_argument("--patch", action="store_true",
@@ -57803,6 +57847,10 @@ class XorMemoryCommand(GenericCommand, BufferingOutput):
         if not args.key:
             err("Empty key")
             return
+        if args.patch:
+            if is_rr() or is_core_file():
+                warn("--patch is not supported in this gdb mode")
+                return
         start_addr = args.location
         end_addr = start_addr + args.size
         block = read_memory(start_addr, args.size, safe=True)
@@ -57812,16 +57860,17 @@ class XorMemoryCommand(GenericCommand, BufferingOutput):
 
         xored_block = xor(block, args.key[:len(block)])
         if args.patch:
-            # `patch` writes to the virtual memory without --phys, so write in the mode that the block was read in
-            phys = ""
-            if QemuMonitor.get_current_mmu_mode() == "phys":
-                phys = "--phys "
-            info("Patching {:#x}-{:#x} with XOR key {!r}".format(start_addr, end_addr, args.key))
-            gdb.execute("patch hex {:s}{:#x} {:s}".format(phys, start_addr, xored_block.hex()))
+            # PatchInfo writes to the virtual memory without phys, so write in the mode that the block was read in
+            phys = QemuMonitor.get_current_mmu_mode() == "phys"
+            info("Patching {:#x}-{:#x} with XOR key {:s}".format(start_addr, end_addr, args.key.hex()))
+            try:
+                PatchCommand.PatchInfo(start_addr, xored_block, phys=phys).patch()
+            except Exception as e:
+                err(e)
             return
 
         self.out = []
-        self.info_add_out("Displaying XOR of {:#x}-{:#x} with {!r}".format(start_addr, end_addr, args.key))
+        self.info_add_out("Displaying XOR of {:#x}-{:#x} with {:s}".format(start_addr, end_addr, args.key.hex()))
         self.out.append(titlify("Original block"))
         self.out.append(hexdump(block, base=start_addr))
         self.out.append(titlify("XOR-ed block"))
@@ -57842,12 +57891,17 @@ class XorFileCommand(GenericCommand, BufferingOutput):
     parser.add_argument("filename", metavar="FILE", help="the file to XOR.")
     parser.add_argument("key", metavar="KEY", type=bytes.fromhex,
                         help="the XOR key as hexadecimal bytes.")
+    parser.add_argument("start", metavar="START_POS", nargs="?", default=0, type=AddressUtil.parse_address,
+                        help="the start position to XOR. (default: %(default)s)")
+    parser.add_argument("size", metavar="SIZE", nargs="?", type=AddressUtil.parse_address,
+                        help="the size to XOR. (default: until EOF)")
     parser.add_argument("-o", "--output", metavar="OUTPUT", help="save the result to a new file.")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     _syntax_ = parser.format_help()
 
     _example_ = "\n".join([
         "{0:s} /tmp/data.bin 41414141",
+        "{0:s} /tmp/data.bin 41414141 0x100 0x40",
         "{0:s} /tmp/data.bin 41414141 -o /tmp/xored.bin",
     ]).format(_cmdline_)
 
@@ -57855,23 +57909,40 @@ class XorFileCommand(GenericCommand, BufferingOutput):
         super().__init__(complete=gdb.COMPLETE_FILENAME)
         return
 
+    def xor_blocks(self, filename, key, start_pos, size):
+        # a large file is processed in blocks, since the whole data and its result do not fit in memory
+        step = 0x400 * get_pagesize()
+        done = 0
+        with open(filename, "rb") as f:
+            f.seek(start_pos)
+            while size is None or done < size:
+                if size is None:
+                    chunk_size = step
+                else:
+                    chunk_size = min(step, size - done)
+                data = f.read(chunk_size)
+                if not data:
+                    break
+                # the key continues from the previous block
+                offset = done % len(key)
+                block_key = key[offset:] + key[:offset]
+                yield data, xor(data, block_key[:len(data)])
+                done += len(data)
+        return
+
     @Decorator.parse_args
     def do_invoke(self, args):
         if not args.key:
             err("Empty key")
             return
+        if args.start < 0 or (args.size is not None and args.size < 0):
+            err("Start position and size must be >= 0")
+            return
         # a missing or unreadable file is reported by open()
         if os.path.exists(args.filename) and not os.path.isfile(args.filename):
             err("Not a regular file: {!r}".format(args.filename))
             return
-        try:
-            with open(args.filename, "rb") as f:
-                block = f.read()
-        except OSError as e:
-            err(str(e))
-            return
 
-        xored_block = xor(block, args.key[:len(block)])
         if args.output is not None:
             # "x" does not replace an existing destination, and needs no hard link, which vfat and exfat lack
             try:
@@ -57879,23 +57950,38 @@ class XorFileCommand(GenericCommand, BufferingOutput):
             except OSError as e:
                 err(str(e))
                 return
+            saved_size = 0
             try:
                 with f:
-                    f.write(xored_block)
-            except OSError as e:
+                    for _, xored_data in self.xor_blocks(args.filename, args.key, args.start, args.size):
+                        f.write(xored_data)
+                        saved_size += len(xored_data)
+            except (OSError, ValueError, OverflowError) as e:
                 # do not leave an incomplete file
                 os.unlink(args.output)
                 err(str(e))
                 return
-            info("Saved {:d} bytes to {!r}".format(len(xored_block), args.output))
+            info("Saved {:d} bytes to {!r}".format(saved_size, args.output))
             return
 
+        blocks = []
+        xored_blocks = []
+        try:
+            for data, xored_data in self.xor_blocks(args.filename, args.key, args.start, args.size):
+                blocks.append(data)
+                xored_blocks.append(xored_data)
+        except (OSError, ValueError, OverflowError) as e:
+            err(str(e))
+            return
+        block = b"".join(blocks)
+        xored_block = b"".join(xored_blocks)
+
         self.out = []
-        self.info_add_out("Displaying XOR of {!r} ({:d} bytes) with {!r}".format(args.filename, len(block), args.key))
+        self.info_add_out("Displaying XOR of {!r} ({:d} bytes) with {:s}".format(args.filename, len(block), args.key.hex()))
         self.out.append(titlify("Original block"))
-        self.out.append(hexdump(block, show_symbol=False))
+        self.out.append(hexdump(block, show_symbol=False, base=args.start))
         self.out.append(titlify("XOR-ed block"))
-        self.out.append(hexdump(xored_block, show_symbol=False))
+        self.out.append(hexdump(xored_block, show_symbol=False, base=args.start))
         self.print_output(check_terminal_size=True)
         return
 
@@ -58193,7 +58279,8 @@ class SigreturnCommand(GenericCommand):
                              "architectures other than x86/arm/SPARC64. "
                              "(default: from current_arch.sp at the handler entry or at the sigreturn syscall)")
     parser.add_argument("-r", "--rt", action="store_true",
-                        help="interpret the frame as a realtime (SA_SIGINFO) frame on i386/ARM32.")
+                        help="interpret the frame as a realtime (SA_SIGINFO) frame on i386/ARM32/MIPS o32. "
+                             "(default: detect it at the sigreturn syscall, and at the handler entry on MIPS o32)")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     _syntax_ = parser.format_help()
 
@@ -58217,15 +58304,25 @@ class SigreturnCommand(GenericCommand):
         0x45585401: "EXTRA_MAGIC",
     }
 
+    # known magic values of the LoongArch sc_extcontext records
+    LOONGARCH_EXT_MAGIC = {
+        0x46505501: "FPU_CTX_MAGIC", 0x53580001: "LSX_CTX_MAGIC", 0x41535801: "LASX_CTX_MAGIC",
+        0x42540001: "LBT_CTX_MAGIC",
+    }
+
     @Decorator.parse_args
     @Decorator.only_if_gdb_running
     @Decorator.exclude_specific_gdb_mode(mode=("wine",))
     @Decorator.only_if_specific_arch(arch=(
-        "x86_32", "x86_64", "ARM32", "ARM64", "RISCV32", "RISCV64", "MIPS32", "MIPSN32", "MIPS64", "PPC64",
+        "x86_32", "x86_64", "ARM32", "ARM64", "RISCV32", "RISCV64", "MIPS32", "MIPSN32", "MIPS64", "PPC32", "PPC64",
         "S390X", "LOONGARCH64", "SPARC64", "SH4", "M68K", "ALPHA", "HPPA32",
     ))
     def do_invoke(self, args):
         explicit = args.location is not None
+        if is_x86_32() or is_arm32():
+            rt = args.rt
+        else:
+            rt = True
         if explicit:
             base = args.location
         else:
@@ -58233,24 +58330,42 @@ class SigreturnCommand(GenericCommand):
             # the trampoline may move sp before the sigreturn syscall
             insn = get_insn()
             at_syscall = insn is not None and current_arch.is_syscall(insn)
+            if at_syscall and not args.rt:
+                # the number tells the frame, e.g., 119 (sigreturn) or 173 (rt_sigreturn) on i386
+                _, nr = SyscallArgsCommand.get_nr()
+                syscalls = Syscall.get_syscall_table().name_table
+                if "rt_sigreturn" in syscalls and nr == syscalls["rt_sigreturn"].nr:
+                    rt = True
+                elif "sigreturn" in syscalls and nr == syscalls["sigreturn"].nr:
+                    if is_x86_32() or is_arm32() or is_mips32():
+                        rt = False
+                    else:
+                        # e.g., s390x, SH4, m68k, Alpha and PPC32 make it for a handler without SA_SIGINFO
+                        warn("The non-RT frame is not supported on this architecture")
+                        return
+            elif is_mips32() and not args.rt:
+                # the handler without SA_SIGINFO gets &sf_sc instead of &rs_uc (arch/mips/kernel/signal.c)
+                if get_register("$a2") == base + 24:
+                    rt = False
 
         if not (is_x86() or is_arm()):
             # LOCATION is the ucontext_t; the default sp points at the frame start,
             # whose ucontext begins after an architecture-specific header.
-            if not explicit:
+            # The non-RT frame of MIPS o32 starts at sp at the handler entry and at the sigreturn syscall alike.
+            if not explicit and rt:
                 base += self.frame_to_ucontext(at_syscall)
-            self.print_ucontext_frame(base, args)
+            self.print_ucontext_frame(base, args, rt)
             return
 
         if not explicit and at_syscall:
             # the handler has popped pretcode, and the trampoline of the non-RT frame of i386 has popped sig too
             # (arch/x86/kernel/signal_{32,64}.c)
-            if is_x86_32() and not args.rt:
+            if is_x86_32() and not rt:
                 base -= 8
             elif is_x86():
                 base -= current_arch.ptrsize
 
-        entries = self.frame_entries(args.rt)
+        entries = self.frame_entries(rt)
         if is_x86_64():
             entries = self.apply_x86_64_ss_label(base, entries)
 
@@ -58268,7 +58383,25 @@ class SigreturnCommand(GenericCommand):
         idx = 0
         readable = True
         for entry in entries:
-            if isinstance(entry, str):
+            if isinstance(entry, str) and entry.endswith(("ss_flags", "uc_sigmask")):
+                # named like ucontext, where uc_sigmask of i386 and ARM32 has 2 words
+                addr = base + idx * ptrsize
+                data = read_memory(addr, 8, safe=True)
+                if data is None:
+                    out.append("Cannot access memory at address {:#x}".format(addr))
+                    readable = False
+                    break
+                if entry.endswith("ss_flags"):
+                    value_s = UcontextCommand.format_ss_flags(u32(data[:4]))
+                    nwords = 1
+                else:
+                    value_s = UcontextCommand.format_sigmask(data, 0, True, 8, ptrsize)
+                    nwords = 8 // ptrsize
+                addr_colored = Color.colorify(AddressUtil.format_address(addr), base_address_color)
+                out.append("{:s}|{:+#07x}|{:+04d}: {:s}: {:s}".format(
+                    addr_colored, idx * ptrsize, idx, entry.ljust(width), value_s))
+                idx += nwords
+            elif isinstance(entry, str):
                 try:
                     out.append(DereferenceCommand.pprint_dereferenced(base, idx, entry.ljust(width)))
                 except gdb.MemoryError:
@@ -58485,6 +58618,10 @@ class SigreturnCommand(GenericCommand):
             if at_syscall:
                 return 0
             return 128
+        if is_ppc32():
+            # rt_sigframe is at r1 + __SIGNAL_FRAMESIZE + 16 and has siginfo before uc, at the handler entry and at
+            # the sigreturn syscall alike (sys_rt_sigreturn of arch/powerpc/kernel/signal_32.c)
+            return 64 + 16 + 128
         if is_sparc64():
             # not uc but the frame itself, which is at sp + STACK_BIAS
             return 0x7ff
@@ -58526,14 +58663,50 @@ class SigreturnCommand(GenericCommand):
             addr += (size + 15) & ~15
         return
 
-    def print_ucontext_frame(self, base, args):
+    @staticmethod
+    def append_loongarch_ext(out, addr):
+        # the records end with the zero magic (struct sctx_info of arch/loongarch/include/uapi/asm/sigcontext.h).
+        # They are beyond mcontext_t of glibc, so they are shown only if all magic values are known, like parse_extcontext
+        addr = (addr + 15) & ~15
+        records = [titlify("uc_mcontext.sc_extcontext @ {:#x}".format(addr))]
+        for _ in range(8):
+            header = read_memory(addr, 8, safe=True)
+            if header is None:
+                break
+            magic, size = u32(header[0:4]), u32(header[4:8])
+            if magic == 0 and size == 0:
+                records.append("{:#x}: (end)".format(addr))
+                if len(records) > 2:
+                    out.extend(records)
+                break
+            if magic not in SigreturnCommand.LOONGARCH_EXT_MAGIC or size < 0x10:
+                break
+            records.append("{:#x}: {:s} size={:#x}".format(addr, SigreturnCommand.LOONGARCH_EXT_MAGIC[magic], size))
+            addr += size
+        return
+
+    def print_ucontext_frame(self, base, args, rt):
         layout = UcontextCommand.get_layout()
         if is_sparc64():
             # rt_sigreturn reads struct rt_signal_frame, which has pt_regs instead of ucontext_t
             fields = [x for x in SropHintCommand.get_sparc64_fields() if x[3] != "padding"]
             prefix = "rt_signal_frame."
             title = "rt_signal_frame @ {:#x} ({:s})".format(base, layout["name"])
+        elif not rt:
+            # sigframe of MIPS o32 has sf_ass[4] and sf_pad[2] before sf_sc, which is the same as mcontext_t,
+            # and sf_mask after it (arch/mips/kernel/signal.c)
+            fields = [(24 + offset, size, "sf_sc." + name, kind) for name, offset, size, kind in layout["regs"]]
+            fields.append((616, 16, "sf_mask", "sigmask"))
+            prefix = "sigframe."
+            title = "sigframe @ {:#x} ({:s})".format(base, layout["name"])
         else:
+            if layout["mcontext_ptr"] is not None:
+                # uc_regs of PPC32 points to uc_mcontext, which Linux puts at +192 instead of +180 of glibc
+                mcontext = read_int_from_memory(base + layout["mcontext_ptr"], safe=True)
+                if mcontext is None or mcontext < base or mcontext >= base + 1184: # sizeof(struct ucontext)
+                    mcontext = (base + layout["mcontext"] + 15) & ~15
+                    warn("uc_regs does not point into the frame, assume that uc_mcontext is at {:#x}".format(mcontext))
+                layout["mcontext"] = mcontext - base
             fields = UcontextCommand.frame_fields(layout)
             prefix = "rt_sigframe."
             title = "rt_sigframe.uc @ {:#x} ({:s})".format(base, layout["name"])
@@ -58561,6 +58734,10 @@ class SigreturnCommand(GenericCommand):
             else:
                 value_s = UcontextCommand.format_value(value, size, kind)
             out.append("{:#x}|{:+#07x} {:{:d}s}: {:s}".format(base + offset, offset, label, width, value_s))
+
+        if is_loongarch64():
+            mcontext_end = base + layout["mcontext"] + max(offset + size for _, offset, size, _ in layout["regs"])
+            self.append_loongarch_ext(out, mcontext_end)
 
         gef_print("\n".join(out), less=not args.no_pager)
         return
@@ -58942,6 +59119,9 @@ class UcontextCommand(GenericCommand):
                 kind = "int"
             fields.append((off, size, "uc." + name, kind))
         fields.append((layout["sigmask"], layout["sigmask_size"], "uc.uc_sigmask", "sigmask"))
+        if layout["mcontext_ptr"] is not None:
+            # uc_regs of PPC32, which points to uc_mcontext
+            fields.append((layout["mcontext_ptr"], 4, "uc.uc_regs", "ptr"))
         mcontext = layout["mcontext"]
         for name, off, size, kind in layout["regs"]:
             fields.append((mcontext + off, size, "uc.uc_mcontext." + name, kind))
@@ -59014,6 +59194,34 @@ class UcontextCommand(GenericCommand):
         if is_arm64():
             # FP/SIMD, SVE, SME, etc. are the records in __reserved after pstate, which getcontext of glibc also writes
             SigreturnCommand.append_aarch64_ext(out, mcontext + len(data))
+        elif is_arm32() and not args.mcontext:
+            # uc_regspace has the records of Linux (struct aux_sigframe of arch/arm/include/asm/ucontext.h), where
+            # the iWMMXt one (or its dummy) of 0xa0 bytes comes before the VFP one, or d8-d15 and fpscr without
+            # a magic by getcontext of glibc
+            regspace = base + 232
+            data = read_memory(regspace, 0xa0 + 0x120, safe=True)
+            if data is not None:
+                vfp = 0
+                if u32(data[0:4]) in (0x12ef842a, 0xb0d9ed01) and u32(data[4:8]) == 0xa0: # IWMMXT_MAGIC, DUMMY_MAGIC
+                    vfp = 0xa0
+                magic, size = u32(data[vfp:vfp + 4]), u32(data[vfp + 4:vfp + 8])
+                fp_regs = []
+                if magic == 0x56465001 and size == 0x120: # VFP_MAGIC
+                    out.append(titlify("uc_regspace @ {:#x} (VFP_MAGIC size={:#x})".format(regspace + vfp, size)))
+                    fp_regs += [("d{:d}".format(i), vfp + 8 + i * 8, 8) for i in range(32)]
+                    # struct user_vfp has 4 bytes of padding after fpscr
+                    fp_regs += [("fpscr", vfp + 264, 4), ("fpexc", vfp + 272, 4)]
+                    fp_regs += [("fpinst", vfp + 276, 4), ("fpinst2", vfp + 280, 4)]
+                elif magic not in (0x56465001, 0x12ef842a, 0xb0d9ed01): # VFP_MAGIC, IWMMXT_MAGIC, DUMMY_MAGIC
+                    out.append(titlify("uc_regspace @ {:#x} (getcontext of glibc)".format(regspace)))
+                    fp_regs += [("d{:d}".format(i), (i - 8) * 8, 8) for i in range(8, 16)]
+                    fp_regs += [("fpscr", 64, 4)]
+                for name, offset, size in fp_regs:
+                    value_s = self.format_value(self.unpack(data, offset, size), size, "raw")
+                    out.append("{:+#07x} {:{:d}s}: {:s}".format(regspace + offset - base, name, width, value_s))
+        elif is_loongarch64():
+            # FPU, LSX, LASX and LBT are the records in sc_extcontext after flags, which only Linux writes
+            SigreturnCommand.append_loongarch_ext(out, mcontext + len(data))
 
         gef_print("\n".join(out), less=not args.no_pager)
         return
@@ -59488,7 +59696,7 @@ class SropHintCommand(GenericCommand):
     parser = argparse.ArgumentParser(prog=_cmdline_)
     architectures = [
         "x86", "x64", "arm", "aarch64", "riscv32", "riscv64", "mips", "mipsn32", "mips64",
-        "ppc64", "s390x", "loongarch64", "sparc64", "sh4", "m68k", "alpha", "hppa"
+        "ppc32", "ppc64", "s390x", "loongarch64", "sparc64", "sh4", "m68k", "alpha", "hppa"
     ]
     parser.add_argument("arch", nargs="?", default=None, choices=architectures,
                         metavar="{" + ",".join(a for a in architectures if a) + "}",
@@ -59501,12 +59709,12 @@ class SropHintCommand(GenericCommand):
     TRIGGERS = {
         "riscv32": (139, "a7", "ecall"), "riscv64": (139, "a7", "ecall"),
         "mips": (4193, "v0", "syscall"), "mipsn32": (6211, "v0", "syscall"), "mips64": (5211, "v0", "syscall"),
-        "ppc64": (172, "r0", "sc"), "s390x": (173, "r1", "svc 0"),
+        "ppc32": (172, "r0", "sc"), "ppc64": (172, "r0", "sc"), "s390x": (173, "r1", "svc 0"),
         "loongarch64": (139, "a7", "syscall 0"), "sparc64": (101, "g1", "t 0x6d"),
         "sh4": (173, "r3", "trapa #0x10"), "m68k": (173, "d0", "trap #0"),
         "alpha": (351, "v0", "callsys"), "hppa": (173, "r20", "ble 0x100(%sr2, %r0)"),
     }
-    BIG_ENDIAN = ("mips", "mipsn32", "mips64", "ppc64", "s390x", "sparc64", "m68k", "hppa")
+    BIG_ENDIAN = ("mips", "mipsn32", "mips64", "ppc32", "ppc64", "s390x", "sparc64", "m68k", "hppa")
     # architectures whose QEMU-user reads a frame different from Linux
     ABI_ARCHS = ("ppc64", "sh4", "m68k", "hppa")
 
@@ -59557,7 +59765,7 @@ class SropHintCommand(GenericCommand):
         uc_offset = {
             "riscv32": 128, "riscv64": 128, "loongarch64": 128,
             "mips": 152, "mipsn32": 152, "mips64": 152,
-            "sh4": sh4_offset, "alpha": 128, "ppc64": ppc64_offset, "s390x": 296,
+            "sh4": sh4_offset, "alpha": 128, "ppc32": 208, "ppc64": ppc64_offset, "s390x": 296,
             "m68k": m68k_offset, "hppa": 136, "sparc64": None,
         }[mode]
         if mode == "sparc64":
@@ -59565,6 +59773,9 @@ class SropHintCommand(GenericCommand):
             values = {"regs.o6": 0xdeadf001, "regs.tpc": 0xdeadbeec, "regs.tnpc": 0xdeadbef0, "stack.ss_flags": 2}
         else:
             layout = UcontextCommand.get_layout(mode)
+            if mode == "ppc32":
+                # Linux and QEMU-user put uc_mcontext at +192, which uc_regs points to (handle_rt_signal32)
+                layout["mcontext"] = 192
             fields = [(off + uc_offset, size, label, kind) for off, size, label, kind in UcontextCommand.frame_fields(layout)]
             if mode == "m68k":
                 prefix = [(i * 4, 4, name, None) for i, name in enumerate(("pretcode", "sig", "pinfo", "puc"))]
@@ -59589,6 +59800,9 @@ class SropHintCommand(GenericCommand):
                 end = uc_offset + layout["mcontext"] + 128 + 528
             else:
                 end = uc_offset + layout["mcontext"] + 256 + 528
+        elif mode == "ppc32":
+            # restore_user_regs reads mc_fregs, and vrsave at the end of mc_vregs (sizeof(struct ucontext))
+            end = uc_offset + 1184
         elif mode == "ppc64":
             end = uc_offset + 1696
         elif mode == "s390x":
@@ -59626,6 +59840,8 @@ class SropHintCommand(GenericCommand):
             else:
                 alignment = 16
             s += "# ucontext is at &exp + {:d}; align the frame to {:d} bytes\n".format(uc_offset, alignment)
+        if mode == "ppc32":
+            s += "# uc.uc_regs is &exp + {:d}, which points to uc.uc_mcontext\n".format(uc_offset + layout["mcontext"])
         if mode in self.ABI_ARCHS:
             if mode == "hppa":
                 abi_names = "Linux, Linux compat or QEMU-user"
@@ -59669,10 +59885,14 @@ class SropHintCommand(GenericCommand):
                 mode = "arm"
             elif is_arm64():
                 mode = "aarch64"
+            elif current_arch is None:
+                # no file to detect the architecture
+                mode = "x64" # default
             else:
                 mode = next((key for key, checker in UcontextCommand.ARCH_DETECT if checker()), None)
                 if mode not in self.TRIGGERS:
-                    mode = "x64" # default
+                    warn("The current architecture is not supported; specify ARCH")
+                    return
         else:
             mode = args.arch
 
@@ -59864,11 +60084,22 @@ class Ret2dlHintCommand(GenericCommand):
     _category_ = "07-d. Misc - Show Example"
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
+    parser.add_argument("arch", nargs="?", default=None, choices=["x86", "x64"],
+                        help="the target architecture. (default: the current architecture)")
     _syntax_ = parser.format_help()
 
     @Decorator.parse_args
-    @Decorator.only_if_specific_arch(arch=("x86_32", "x86_64"))
     def do_invoke(self, args):
+        if args.arch is not None:
+            mode = args.arch
+        elif is_x86_64():
+            mode = "x64"
+        elif is_x86_32():
+            mode = "x86"
+        else:
+            err("Specify the architecture (x86 or x64)")
+            return
+
         s = ""
         s += "  +-.got/.got.plt @ itself---------+\n"
         s += "  | GOT[0]: _DYNAMIC               |\n"
@@ -59923,7 +60154,7 @@ class Ret2dlHintCommand(GenericCommand):
         s += "    -> _dl_fixup@ld(link_map, reloc_arg)\n"
         s += "                                   |\n"
         s += "                                   |\n"
-        if is_32bit():
+        if mode == "x86":
             s = s.replace("QWORD", "DWORD")
             s += "  +-------reloc_arg as offset------+\n"
             s += "  |\n"
@@ -59964,6 +60195,10 @@ class Ret2dlHintCommand(GenericCommand):
             s += "                                                   +--------------------+\n"
             s += "                                                   | ...                |\n"
             s += "                                                   +--------------------+\n"
+        s += "\n"
+        s += "If DT_VERSYM exists, `vernum[dynsym_idx] & 0x7fff` (WORD of .gnu.version) must be 0 or 1;\n"
+        s += "otherwise _dl_fixup uses l_versions[ndx] of link_map as the symbol version.\n"
+        s += "Or overwrite l_info[DT_VERSYM] of link_map with 0.\n"
         s += "\n"
         s += "Use `dynamic` and `link-map` to display the structure.\n"
         gef_print(s.rstrip())

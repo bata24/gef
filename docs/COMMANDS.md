@@ -1603,7 +1603,7 @@ Add a comment to a specific address.
 ### Syntax
 
 ```text
-usage: comment add [-h] LOCATION COMMENT
+usage: comment add [-h] LOCATION COMMENT [COMMENT ...]
 
 positional arguments:
   LOCATION    the address for comment.
@@ -1611,6 +1611,13 @@ positional arguments:
 
 options:
   -h, --help  show this help message and exit
+```
+
+### Examples
+
+```gdb
+comment add $pc check the return value
+comment add main+0x10 -- --force is not set   # use `--` before a comment starting with `-`
 ```
 
 ### Notes
@@ -1704,6 +1711,13 @@ command:
   {add,remove,list,clear}
 ```
 
+### Notes
+
+```text
+The commands are executed in the `extra` pane each time the context is displayed.
+They are temporary only. Note that they will be deleted when GDB exits, and `gef save` does not save them.
+```
+
 ## `extra add`
 
 Add a user-specified command to execute each time the context is displayed.
@@ -1721,6 +1735,20 @@ options:
   -h, --help  show this help message and exit
 ```
 
+### Examples
+
+```gdb
+extra add telescope $sp 8
+extra add "x/4gx $sp"   # a single argument is added without the quotes
+```
+
+### Notes
+
+```text
+The commands are executed in the `extra` pane each time the context is displayed.
+They are temporary only. Note that they will be deleted when GDB exits, and `gef save` does not save them.
+```
+
 ## `extra clear`
 
 Clear all user-specified commands to execute each time the context is displayed.
@@ -1734,6 +1762,13 @@ options:
   -h, --help  show this help message and exit
 ```
 
+### Notes
+
+```text
+The commands are executed in the `extra` pane each time the context is displayed.
+They are temporary only. Note that they will be deleted when GDB exits, and `gef save` does not save them.
+```
+
 ## `extra list`
 
 List user-specified commands to execute each time the context is displayed.
@@ -1745,6 +1780,13 @@ usage: extra list [-h]
 
 options:
   -h, --help  show this help message and exit
+```
+
+### Notes
+
+```text
+The commands are executed in the `extra` pane each time the context is displayed.
+They are temporary only. Note that they will be deleted when GDB exits, and `gef save` does not save them.
 ```
 
 ## `extra remove`
@@ -1761,6 +1803,13 @@ positional arguments:
 
 options:
   -h, --help  show this help message and exit
+```
+
+### Notes
+
+```text
+The commands are executed in the `extra` pane each time the context is displayed.
+They are temporary only. Note that they will be deleted when GDB exits, and `gef save` does not save them.
 ```
 
 ## `highlight`
@@ -4444,7 +4493,7 @@ positional arguments:
 
 options:
   -h, --help      show this help message and exit
-  -r, --rt        interpret the frame as a realtime (SA_SIGINFO) frame on i386/ARM32.
+  -r, --rt        interpret the frame as a realtime (SA_SIGINFO) frame on i386/ARM32/MIPS o32. (default: detect it at the sigreturn syscall, and at the handler entry on MIPS o32)
   -n, --no-pager  do not use the pager.
 ```
 
@@ -6068,11 +6117,13 @@ Display or save the result of applying XOR to a file with a repeating key.
 ### Syntax
 
 ```text
-usage: xor file [-h] [-o OUTPUT] [-n] FILE KEY
+usage: xor file [-h] [-o OUTPUT] [-n] FILE KEY [START_POS] [SIZE]
 
 positional arguments:
   FILE                 the file to XOR.
   KEY                  the XOR key as hexadecimal bytes.
+  START_POS            the start position to XOR. (default: 0)
+  SIZE                 the size to XOR. (default: until EOF)
 
 options:
   -h, --help           show this help message and exit
@@ -6084,6 +6135,7 @@ options:
 
 ```gdb
 xor file /tmp/data.bin 41414141
+xor file /tmp/data.bin 41414141 0x100 0x40
 xor file /tmp/data.bin 41414141 -o /tmp/xored.bin
 ```
 
@@ -6097,8 +6149,8 @@ Display or patch a block of memory by applying XOR with a repeating key.
 usage: xor memory [-h] [--patch] [-n] LOCATION SIZE KEY
 
 positional arguments:
-  LOCATION        the address of data to xor.
-  SIZE            the size of data to xor.
+  LOCATION        the address of data to XOR.
+  SIZE            the size of data to XOR.
   KEY             the XOR key as hexadecimal bytes.
 
 options:
@@ -15951,7 +16003,10 @@ Hint for return-to-dl-resolve.
 ### Syntax
 
 ```text
-usage: ret2dl-hint [-h]
+usage: ret2dl-hint [-h] [{x86,x64}]
+
+positional arguments:
+  {x86,x64}   the target architecture. (default: the current architecture)
 
 options:
   -h, --help  show this help message and exit
@@ -15964,10 +16019,10 @@ Hint for sigreturn oriented programming.
 ### Syntax
 
 ```text
-usage: srop-hint [-h] [--abi {linux,linux-compat,qemu-user}] [{x86,x64,arm,aarch64,riscv32,riscv64,mips,mipsn32,mips64,ppc64,s390x,loongarch64,sparc64,sh4,m68k,alpha,hppa}]
+usage: srop-hint [-h] [--abi {linux,linux-compat,qemu-user}] [{x86,x64,arm,aarch64,riscv32,riscv64,mips,mipsn32,mips64,ppc32,ppc64,s390x,loongarch64,sparc64,sh4,m68k,alpha,hppa}]
 
 positional arguments:
-  {x86,x64,arm,aarch64,riscv32,riscv64,mips,mipsn32,mips64,ppc64,s390x,loongarch64,sparc64,sh4,m68k,alpha,hppa}
+  {x86,x64,arm,aarch64,riscv32,riscv64,mips,mipsn32,mips64,ppc32,ppc64,s390x,loongarch64,sparc64,sh4,m68k,alpha,hppa}
                         the target architecture.
 
 options:
