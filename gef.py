@@ -110717,12 +110717,10 @@ class KernelAddressHeuristicSelftestCommand(GenericCommand, BufferingOutput):
         "",
         "Verdicts:",
         "  OK      : heuristic equals direct.",
-        "            Candidate lists pass when they include the symbol-backed address; source labels are ignored.",
         "  MISS    : heuristic is None.",
         "  MISMATCH: heuristic differs from direct.",
         "  ERROR   : either run raised an exception. The messages are listed under `errors`.",
         "  n/a     : not compared, because direct is '-', False or None, or heuristic is False.",
-        "            The syscall table finders give up on KGDB, so their None is n/a there.",
         "MISS, MISMATCH and ERROR are failures. They are highlighted, and `--failures-only` shows only them.",
         "$ks_selftest_failures is -1 if the test cannot run or compares nothing, otherwise the number of failed results.",
     ])
@@ -113795,6 +113793,8 @@ class KernelBacktraceCommand(GenericCommand, BufferingOutput):
     ]).format(_cmdline_)
 
     _note_ = "\n".join([
+        "This command requires CONFIG_RANDSTRUCT=n unless vmlinux with debug information is loaded.",
+        "",
         "+-task_struct------+      +-kernel stack----+",
         "| stack            |----->| (thread_info)   |",
         "| ...              |      | ...             |",
@@ -113804,12 +113804,8 @@ class KernelBacktraceCommand(GenericCommand, BufferingOutput):
         "                          | saved pt_regs   |",
         "                          +-----------------+",
         "",
-        "ARM uses thread_info.cpu_context.sp, ARM64 thread.cpu_context.sp, MIPS thread.reg29, PPC and s390x",
-        "thread.ksp, LoongArch thread.reg03, and SPARC32 thread_info.ksp. The saved pc/ra is also shown on",
-        "ARM, RISC-V, MIPS, LoongArch and SPARC32. Running tasks are skipped because their saved",
-        "context is stale. Text addresses are candidates, including stale values and function pointers;",
-        "this is a stack scan, not a frame unwinder. User registers are available with `ktask -r`.",
-        "This command requires CONFIG_RANDSTRUCT=n unless vmlinux with debug information is loaded.",
+        "This is a stack scan, not a frame unwinder.",
+        "So text addresses are candidates, including stale values and function pointers.",
     ])
 
     @Decorator.switch_to_intel_syntax
@@ -114245,9 +114241,6 @@ class KernelCredCommand(GenericCommand, BufferingOutput):
         "                          +-------------------------+    | ngroups    |",
         "                                                         | gid[]      |",
         "                                                         +------------+",
-        "",
-        "`real_cred` is the objective credential, `cred` is the subjective one. They differ only",
-        "while the task acts on behalf of another (e.g., inside override_creds()).",
     ])
 
     @Cache.cache_this_session(cache_None=False, per_inferior=True, until_new_objfile=True)
@@ -115140,7 +115133,6 @@ class KernelKeyringCommand(GenericCommand, BufferingOutput):
         "                                | next_node            |---> assoc_array_ptr",
         "                                +----------------------+",
         "",
-        "A keyring leaf may itself be another keyring, so the command walks child keys recursively.",
         "The request-key authorisation key held by an upcall helper is shown as the `request` root.",
     ])
 
@@ -115388,10 +115380,6 @@ class KernelSchedCommand(GenericCommand, BufferingOutput):
 
     _note_ = "\n".join([
         "This command requires CONFIG_RANDSTRUCT=n unless vmlinux with debug information is loaded.",
-        "",
-        "The fields whose offset cannot be resolved are shown as `?` or omitted; see `--meta`.",
-        "The running cpu of each current task comes from `kcurrent`, which reads it from the cpu context",
-        "rather than from `task_struct`.",
     ])
 
     def initialize(self, threads):
@@ -115629,11 +115617,6 @@ class KmemTaskCommand(GenericCommand, BufferingOutput):
     ]).format(_cmdline_)
 
     _note_ = "\n".join([
-        "Reads the user-land memory of a task other than current through the page table of its mm->pgd.",
-        "The page table is walked by `pagewalk` with its root specified (--cr3, --ttbr0, --satp, --pgd, --asce or --pgdl).",
-        "Pages that are not present (not faulted in yet, or swapped out) cannot be read.",
-        "The pointer size (-t, the default unit) and the instruction set (/i) follow the kernel even for a 32-bit task.",
-        "Without debug information, mm->pgd is the field whose page table maps the task's own VMAs.",
         "This command requires CONFIG_RANDSTRUCT=n unless vmlinux with debug information is loaded.",
     ])
 
@@ -115891,21 +115874,6 @@ class KernelLoadCommand(GenericCommand):
     parser.add_argument("-f", "--force", action="store_true",
                         help="load the vmlinux even if it does not match the running kernel.")
     _syntax_ = parser.format_help()
-
-    _note_ = "\n".join([
-        "The KASLR offset is resolved in the following order and applied to all sections.",
-        "  1. The address of `linux_banner` in memory and in the vmlinux (this also checks that they match)",
-        "  2. The address of `_stext` in kallsyms and in the vmlinux",
-        "  3. The exception vector address and its symbol in the vmlinux",
-        "Sections linked below the image (e.g., x86_64 zero-based .data..percpu, ARM32 .vectors) are not relocated.",
-        "",
-        "Then the vmlinux is verified against the running kernel with:",
-        "  - the ELF class, machine and endianness",
-        "  - the GNU build ID in `.notes`, read from the relocated address in memory",
-        "  - the linux_banner",
-        "  - the addresses of sampled global functions in kallsyms",
-        "A clear mismatch is not loaded without `--force`.",
-    ])
 
     KALLSYMS_SAMPLES = 64
 
@@ -116219,6 +116187,7 @@ class KernelLoadCommand(GenericCommand):
             gdb.execute("remove-symbol-file {:s}".format(GefUtil.quote_gdb_argument(objfile.filename)), to_string=True)
 
         cmd = "add-symbol-file {:s} -o {:#x}".format(GefUtil.quote_gdb_argument(args.path), slide)
+        # the sections linked below the image (e.g., x86_64 zero-based .data..percpu, ARM32 .vectors) are not relocated
         for shdr in elf.shdrs:
             if shdr.sh_flags & Elf.Shdr.SHF_ALLOC and shdr.sh_addr < image_base:
                 cmd += " -s {:s} {:#x}".format(GefUtil.quote_gdb_argument(shdr.sh_name), shdr.sh_addr)
@@ -116283,13 +116252,8 @@ class KernelModuleCommand(GenericCommand, BufferingOutput):
         "                   | ...                            |      | typetab (v5.2~)|",
         "                   +--------------------------------+      +----------------+",
         "",
-        "Since v6.4, each type of mem[] (text, data, rodata, ro_after_init, init_*) is allocated separately,",
-        "so each allocated type is displayed on its own line. Before v6.4, the whole core is displayed as `core`,",
-        "but PPC32 (CONFIG_ARCH_WANTS_MODULES_DATA_IN_VMALLOC) displays the text as `core` and the data as `data`.",
-        "",
         "Notes for -a option:",
         "- You can check the added symbols with the `symbols` command.",
-        "- Symbols are applied per region of the module memory. Symbols outside them (e.g., per-cpu variables) are skipped.",
         "- Added symbols are in the format `module_name.symbol` to avoid collisions.",
         "  When used from the command line, they must be enclosed in single quotes.",
         "  e.g., `p 'virtio_net.__this_module'`",
@@ -116515,12 +116479,6 @@ class KernelModuleLoadCommand(GenericCommand):
     _note_ = "\n".join([
         "This command requires CONFIG_RANDSTRUCT=n, CONFIG_KALLSYMS=y and CONFIG_SYSFS=y (module->sect_attrs).",
         "It is useful if you have a kernel module with debuginfo at hand.",
-        "",
-        "The file is verified against the loaded module before loading:",
-        "- ELF type, machine, class and endianness",
-        "- The allocated section names",
-        "- The .note.gnu.build-id section in memory, or the symbol addresses of the module kallsyms if it is unavailable",
-        "A clear mismatch is rejected unless --force is specified.",
     ])
 
     def get_module_kallsyms(self, module):
@@ -117562,16 +117520,6 @@ class KernelBlockDevicesCommand(GenericCommand, BufferingOutput):
 
     _note_ = "\n".join([
         "This command requires CONFIG_RANDSTRUCT=n unless vmlinux with debug information is loaded.",
-        "",
-        "If the debug information has struct block_device, block devices are listed from the inodes of the bdev",
-        "pseudo filesystem. Otherwise, the bdev_cache dump, which does not include full slabs, is supplemented with",
-        "block devices referenced by mounted filesystems. If none are found since v5.11, devices_kset and",
-        "gendisk->part0 supply the samples. The others are found by the layout measured with them,",
-        "from the block devices in devices_kset (v5.11~) or from the inodes of the bdev pseudo filesystem (~v5.10).",
-        "",
-        "The name is built from bd_disk->disk_name and the partition number, in the same way as the kernel.",
-        "Before v5.11, bd_disk is set only while the block device is opened.",
-        "If it cannot be resolved, the name is guessed from the major/minor number and marked as `(guessed)`.",
     ])
 
     def __init__(self):
@@ -118911,12 +118859,6 @@ class KernelCharacterDevicesCommand(GenericCommand, BufferingOutput):
         "",
         "The character devices are managed at chrdevs[] and cdev_map.",
         "This command uses each of them to get the structure information.",
-        "",
-        "Each line is a registered range of minors, not a device node.",
-        "`name (guessed)` is guessed from the static major/minor table only when the range has a single minor.",
-        "`-v` also shows the cdevs registered in the middle of a range (e.g., each tty port).",
-        "`--nodes` lists the device nodes from devices_kset with their sysfs names and the cdev that serves each.",
-        "Block devices are excluded from them.",
     ])
 
     def print_meta(self):
@@ -120281,9 +120223,7 @@ class KernelSysctlCommand(GenericCommand, BufferingOutput):
 
     _note_ = "\n".join([
         "This command requires CONFIG_RANDSTRUCT=n unless vmlinux with debug information is loaded.",
-        "ParamValue is decoded as proc_handler (or the known handler it calls) reads it:",
-        "strings, integer vectors in hex (decimal with -d), bit ranges of a bitmap, or `raw:` bytes if unknown.",
-        "The unit is the one of the stored value (e.g., `jiffies`), not of /proc/sys. MaxLen of a bitmap is in bits.",
+        "The unit of ParamValue is the one of the stored value (e.g., `jiffies`), not of /proc/sys.",
         "",
         "Simplified sysctl_table structure:",
         "",
@@ -120573,26 +120513,14 @@ class KernelPathCommand(GenericCommand, BufferingOutput):
     _note_ = "\n".join([
         "This command requires CONFIG_RANDSTRUCT=n unless vmlinux with debug information is loaded.",
         "",
-        "- Without `--pid/--task`, paths are resolved to the mount-namespace root.",
-        "  With either option, resolution stops at `task->fs->root`.",
-        "- A bare dentry has no mount information. If multiple mounts match, all of them are shown.",
-        "  An inode is resolved as each of its dentries (i.e., its hard links), which are bare dentries.",
-        "- A pathname is looked up in the dentry cache from the root of pid 1 (or `--pid/--task`).",
-        "  No symbolic link is followed, and a name that is not cached (e.g., never looked up) is not found.",
-        "  The guest caches a name when it looks it up, so access it in the guest first (e.g., `ls -l PATHNAME`).",
-        "- The target mount namespace is searched first, then other namespaces reachable through scanned tasks.",
-        "- Only a bare dentry, an inode, a pathname and `--pid/--task` need the task list.",
-        "  The others are resolved from the object alone.",
+        "A pathname is looked up in the dentry cache, so access it in the guest first (e.g., `ls -l PATHNAME`).",
         "",
         "Status:",
         "- normal: the path reaches the root.",
         "- ambiguous: multiple mounts reach the bare dentry, and each line is the path through one of them.",
         "- outside-root: the target lies outside `task->fs->root` of `--pid/--task`, so the path reaches the global root.",
         "- disconnected: the walk stops at the root of a filesystem, which is not the root of the mount.",
-        "  It is a pseudo file, shown in its notation (e.g., `pipe:[N]`), or a file that escaped from a bind mount",
-        "  (e.g., renamed out of it), shown with the path inside the filesystem.",
         "- no-mount: no reachable mount holds the bare dentry, which is normal for pseudo-filesystems or unmounted mounts.",
-        "  The path is the one inside the filesystem, or the notation of a pseudo file.",
         "- unreadable: the walk stops at an unreadable dentry or mount, and `???/` precedes the partial path.",
         "- cyclic: the walk stops at a loop of dentries or mounts.",
         "",
@@ -120844,13 +120772,8 @@ class KernelVfsCommand(GenericCommand, BufferingOutput):
     _note_ = "\n".join([
         "This command requires CONFIG_RANDSTRUCT=n unless vmlinux with debug information is loaded.",
         "",
-        "ADDRESS is detected as struct file, path, mount, vfsmount, dentry, inode or super_block unless --type is specified.",
-        "A pathname is looked up in the dentry cache from the root of pid 1.",
-        "No symbolic link is followed, and a name that is not cached (e.g., never looked up) is not found.",
-        "The guest caches a name when it looks it up, so access it in the guest first (e.g., `ls -l PATHNAME`).",
+        "A pathname is looked up in the dentry cache, so access it in the guest first (e.g., `ls -l PATHNAME`).",
         "The path of a dentry is the one inside its filesystem (e.g., `/1/status` of procfs), which crosses no mount.",
-        "The mount source of a dentry, inode or super_block is the one of the first attached mount of the super_block.",
-        "The filesystem type and mount device are best-effort when debug information is unavailable.",
         "",
         "Simplified VFS object graph:",
         "",
@@ -121719,11 +121642,8 @@ class KernelMountCommand(GenericCommand, BufferingOutput):
     _note_ = "\n".join([
         "This command requires CONFIG_RANDSTRUCT=n unless vmlinux with debug information is loaded.",
         "",
-        "- Walks `mnt_mounts/mnt_child`, so all mounts in the namespace are shown, including bind mounts sharing a `super_block`.",
-        "  `kfilesystems` instead shows filesystem types and all their `super_block`s, mounted or not.",
-        "- Mount namespaces are inferred from mounts reachable through tasks, so namespaces with no task are invisible.",
-        "- Without `--pid/--task`, the whole namespace is shown with absolute paths.",
-        "  With either option, output is rooted at `task->fs->root`; unreachable mounts are marked `outside-root`.",
+        "Mount namespaces are inferred from mounts reachable through tasks, so namespaces with no task are invisible.",
+        "Use `kfilesystems` to see filesystem types and all their `super_block`s, mounted or not.",
         "",
         "Simplified mount tree structure:",
         "",
@@ -122222,27 +122142,20 @@ class KernelClockSourceCommand(GenericCommand, BufferingOutput):
         "| list_head        |--->| list        |--->...",
         "+------------------+    | ...         |",
         "                        +-------------+",
-        "",
-        "- The list is sorted by `rating` in descending order. `active` is the one `curr_clocksource` points to.",
-        "- `frequency` is derived from `mult` and `shift` (ns = (cycles * mult) >> shift), and `bits` from `mask`.",
-        "- `flags`: CONT (IS_CONTINUOUS), VERIFY (MUST_VERIFY), CALIB (CALIBRATED), WD (WATCHDOG),",
-        "  HRES (VALID_FOR_HRES), UNSTABLE, NONSTOP (SUSPEND_NONSTOP), RESELECT,",
-        "  VERIFY_PERCPU (~v7.0) or INLINE (CAN_INLINE_READ; v7.1~), COUPLED (HAS_COUPLED_CLOCK_EVENT), WDTEST, WDTEST_PERCPU.",
-        "- The module is shown for a clocksource registered by a loadable module.",
-        "- The member offsets come from the debug information (vmlinux or `ktypes-load`) when available.",
     ])
 
+    # CLOCK_SOURCE_*
     FLAGS = [
-        (0x1, "CONT"),
-        (0x2, "VERIFY"),
-        (0x4, "CALIB"),
-        (0x10, "WD"),
-        (0x20, "HRES"),
+        (0x1, "CONT"), # IS_CONTINUOUS
+        (0x2, "VERIFY"), # MUST_VERIFY
+        (0x4, "CALIB"), # CALIBRATED
+        (0x10, "WD"), # WATCHDOG
+        (0x20, "HRES"), # VALID_FOR_HRES
         (0x40, "UNSTABLE"),
-        (0x80, "NONSTOP"),
+        (0x80, "NONSTOP"), # SUSPEND_NONSTOP
         (0x100, "RESELECT"),
-        (0x200, "VERIFY_PERCPU"),
-        (0x400, "COUPLED"),
+        (0x200, "VERIFY_PERCPU"), # ~v7.0. It is CAN_INLINE_READ (shown as INLINE) since v7.1
+        (0x400, "COUPLED"), # HAS_COUPLED_CLOCK_EVENT
         (0x800, "WDTEST"),
         (0x1000, "WDTEST_PERCPU"),
     ]
@@ -122250,6 +122163,7 @@ class KernelClockSourceCommand(GenericCommand, BufferingOutput):
     def format_frequency(self, mult, shift):
         if not mult or shift > 64:
             return "-"
+        # ns = (cycles * mult) >> shift
         hz = (10 ** 9 << shift) / mult
         for unit, scale in (("GHz", 10 ** 9), ("MHz", 10 ** 6), ("kHz", 10 ** 3)):
             if hz >= scale:
@@ -123376,9 +123290,6 @@ class KernelTimerCommand(GenericCommand, BufferingOutput):
         "| ...                |",
         "+--------------------+",
         "",
-        "Before v4.8, each cpu has one `tvec_base` (pointed to by `tvec_bases` before v4.2) with 512 buckets",
-        "(tv1 to tv5; 128 if CONFIG_BASE_SMALL=y). They are `struct list_head` before v4.2, and `struct hlist_head` after.",
-        "",
         "Simplified hrtimer structure (per-cpu):",
         "",
         "+-hrtimer_bases------+",
@@ -123397,11 +123308,6 @@ class KernelTimerCommand(GenericCommand, BufferingOutput):
         "| clock_base[7]      |        | ...           |",
         "|   ...              |        +---------------+",
         "+--------------------+",
-        "",
-        "- Classic timers are sorted by `time_to_expire`, the signed difference from `jiffies` in unsigned long.",
-        "- hrtimers are sorted by `expires`, since they are listed in the order of the rbtree.",
-        "- The member offsets come from the debug information (vmlinux or `ktypes-load`) when available.",
-        "  They are verified by `timer_base.cpu` and `hrtimer_clock_base.cpu_base` and `index`.",
     ])
 
     clockid_dict = {
@@ -124341,16 +124247,9 @@ class KernelWorkqueueCommand(GenericCommand, BufferingOutput):
         "                    | wq           |",
         "                    +--------------+",
         "",
-        "- `running` means the work is held in `worker.current_work`.",
-        "- When `WORK_STRUCT_PWQ` is set, `queue` and `cpu` are decoded from `work_struct.data`; off-queue work uses it differently.",
-        "- For `delayed` work, `cpu` is the CPU whose timer wheel holds the timer.",
+        "For `delayed` work, `cpu` is the CPU whose timer wheel holds the timer.",
         "- `--object` scans `[object, object+size)` for initialized `work_struct`s, including unqueued `idle` work.",
-        "  `delayed_work` is recognized by its `delayed_work_timer_fn` timer when available.",
-        "  It does not need the workqueue list, though `queue` is then unknown.",
-        "- The running work is found from `worker_pool.busy_hash` (`global_cwq` before v3.9).",
         "  A running work that is queued again shows both states (e.g., `running+pending`).",
-        "- `delayed` needs the `ktimer` layout; other states are listed without it.",
-        "- The member offsets come from the debug information (vmlinux or `ktypes-load`) when available.",
     ])
 
     def print_records(self, records, object_address=None):
@@ -125693,11 +125592,7 @@ class KernelDiffCommand(GenericCommand, BufferingOutput):
     ]).format(_cmdline_)
 
     _note_ = "\n".join([
-        "Snapshots are usually kept in /tmp/gef/kdiff-UID until `kdiff clear` or `gef reset-cache --hard` removes them.",
         "Compare snapshots taken from the same kernel instance.",
-        "Without -t and -c, `save` takes task/module/sysctl/irq/syscall and, on x86, IDT/GDT.",
-        "Without -t and -c, `diff` compares the commands in the snapshot.",
-        "Use -c to include address-specific tables such as `kops file_operations ADDRESS`.",
     ])
 
     def get_commands(self, args, saved_snapshot=None):
@@ -126816,8 +126711,6 @@ class KernelDmesgCommand(GenericCommand, BufferingOutput):
         "Originally, this information is displayed when CONFIG_PRINTK_CALLER=y.",
         "However it is displayed whenever the record has it, because it is useful.",
         "",
-        "prb points to the active ringbuffer; it may point to storage other than printk_rb_static.",
-        "",
         "Simplified dmesg structure (5.10~):",
         "",
         "+-----+",
@@ -126899,7 +126792,6 @@ class KernelDmesgCommand(GenericCommand, BufferingOutput):
         "                      +----------------+         v",
         "The buffer is one circular byte array; there are no per-record headers.",
         "log_end is a byte counter; its position in the buffer is log_end % log_buf_len.",
-        "log_buf points to active storage, which may differ from the initial __log_buf.",
     ])
 
     @Decorator.parse_args
@@ -127553,11 +127445,6 @@ class KernelSyscallsCommand(GenericCommand, BufferingOutput):
         "{0:s}",
         "{0:s} --filter write",
     ]).format(_cmdline_)
-
-    _note_ = "\n".join([
-        "On x86, Linux v6.9 and later dispatch syscalls via switch statements.",
-        "This command shows a table for readability; remaining syscall tables are used for tracing, not dispatch.",
-    ])
 
     def dump_one_syscall_table(self, table):
         # check syscall_list
@@ -176994,12 +176881,11 @@ class SlubDumpCommand(GenericCommand, BufferingOutput, SlabDumpCommandMixin):
         "* `struct page` has been split into `struct page` and `struct slab` since kernel 5.17.",
         "  The structure name used for SLUB has been changed to `struct slab`.",
         "* If all chunks in certain page (or slab) are in use, they will not be displayed by this command.",
-        "  This is because they cannot be reached by parsing from `slab_caches`.",
-        "  So use `slab-contains` (if you know the address) or `kvmmap` (if you want to see all slabs even if it takes time).",
-        "* `slab_sheaf`/`barn` was introduced in 6.18. In 6.18 and 6.19, it is not used by default, "
-        "but used by setting it when calling `kmem_cache_create`.",
-        "  `slab_sheaf.objects[]` is a stack that grows downwards and caches freed addresses.",
-        "  The top of the stack is represented by `slab_sheaf.size`.",
+        "  This is because they cannot be reached by parsing from `slab_caches`. So use `slab-contains` (if",
+        "  you know the address) or `kvmmap` (if you want to see all slabs even if it takes time).",
+        "* `slab_sheaf`/`barn` was introduced in 6.18. In 6.18 and 6.19, it is not used by default, but used",
+        "  by setting it when calling `kmem_cache_create`. `slab_sheaf.objects[]` is a stack that grows",
+        "  downwards and caches freed addresses. The top of the stack is represented by `slab_sheaf.size`.",
         "* `kmem_cache_cpu` is removed from 7.0. active/partial slabs no longer exist.",
         "  In kernel >= 7.0, `slab_sheaf`/`barn` is used by most caches,",
         "  and this command dumps `cpu_sheaves` and node slabs by default.",
@@ -179622,7 +179508,6 @@ class SlabDumpCommand(GenericCommand, BufferingOutput, SlabDumpCommandMixin):
         "* `struct page` has been split into `struct page` and `struct slab` since kernel 5.17.",
         "  The structure name used for SLAB has been changed to `struct slab`.",
         "* Chunks in array_cache are marked as in-use, even though they are actually reusable.",
-        "  It includes the shared array_cache and the alien array_caches (for the other nodes) of each node.",
         "* SLAB was removed in kernel 6.8.",
     ])
 
@@ -181047,14 +180932,6 @@ class KobjCommand(GenericCommand):
     _example_ = "\n".join([
         "{0:s} 0xffff888012345678",
     ]).format(_cmdline_)
-
-    _note_ = "\n".join([
-        "Unified resolver combining kvmmap/virt2page/pageinfo/slab-contains/buddy-contains/vmalloc-dump.",
-        "The type candidate is inferred from the slab cache name, so `Confidence` is reported honestly:",
-        "mergeable caches (kmalloc-*) and unaligned addresses lower it. SLUB may merge dedicated caches,",
-        "so use -v to list the caches sharing the same physical kmem_cache via kmem-cache-alias.",
-        "A page is classified as `pageinfo` decodes it, and a page table page is told on v4.18 and later (PG_table).",
-    ])
 
     # Well-known caches whose name differs from the struct, or that are frequently targeted.
     # Dedicated caches whose name already matches the struct fall through to the generic guess.
@@ -183717,7 +183594,6 @@ class KernelPipeCommand(GenericCommand, BufferingOutput):
 
     _note_ = "\n".join([
         "This command requires CONFIG_RANDSTRUCT=n unless vmlinux with debug information is loaded.",
-        "A notification pipe (CONFIG_WATCH_QUEUE) can hold more entries than `max`.",
         "",
         "Simplified pipe structure:",
         "",
@@ -183891,7 +183767,8 @@ class KernelPageCacheCommand(GenericCommand, BufferingOutput):
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("-hh", "--help-simple", action="store_true", help="show help without ASCII diagram.")
-    parser.add_argument("inode", metavar="INODE", type=AddressUtil.parse_address, help="the address of struct inode.")
+    parser.add_argument("inode", metavar="INODE", nargs="?", type=AddressUtil.parse_address,
+                        help="the address of struct inode.")
     parser.add_argument("-o", "--output", metavar="FILE", help="save cached bytes to this file on the GDB host.")
     group = parser.add_mutually_exclusive_group()
     group.add_argument("-d", "--dump", action="store_true", help="also show the cached bytes as an xxd dump.")
@@ -183913,11 +183790,8 @@ class KernelPageCacheCommand(GenericCommand, BufferingOutput):
 
     _note_ = "\n".join([
         "This command requires CONFIG_RANDSTRUCT=n unless vmlinux with debug information is loaded.",
-        "Without debug information, automatic i_size resolution requires v3.10 or later; otherwise pass --size.",
-        "Only resident, uptodate pages are read. Shadow, swap and DAX entries are skipped.",
         "Uncached or unreadable ranges are reported and left as holes (read as zero) in the output file.",
         "A hole in the output does not prove that the original file contains zeros there.",
-        "The output keeps file offsets and is truncated to i_size. No guest code or disk reads are performed.",
         "",
         "Simplified page cache structure:",
         "",
@@ -183999,6 +183873,7 @@ class KernelPageCacheCommand(GenericCommand, BufferingOutput):
             self.huge_index = kfs.get_fstype_name(super_block) == "hugetlbfs"
 
         offset_size = GefUtil.offsetof("inode", "i_size")
+        # without the debug information, i_size is found from i_ino only since v3.10; --size is needed before it
         if offset_size is None and self.kversion >= "3.10":
             offset_ino = kpath.get_offset_i_ino(inode)
             if offset_ino is not None:
@@ -184277,6 +184152,11 @@ class KernelPageCacheCommand(GenericCommand, BufferingOutput):
     ))
     @Decorator.only_if_in_kernel_or_kpti_disabled
     def do_invoke(self, args):
+        # INODE is optional for -hh, but the layout is resolved from it (also for --meta)
+        if args.inode is None:
+            err("INODE is required")
+            return
+
         ret = self.initialize()
         if args.meta or not ret:
             for func, line in self.meta:
@@ -184353,11 +184233,6 @@ class KernelSocketCommand(GenericCommand, BufferingOutput):
         "                                       | ...                     |",
         "                                       | sk_destruct             |",
         "                                       +-------------------------+",
-        "",
-        "The skc_state value is protocol-dependent; TCP_* names are shown only when the",
-        "resolved protocol is TCP-like. The offsets are taken from the debug information if available,",
-        "otherwise recovered heuristically because struct sock varies with the kernel version and configuration.",
-        "The protocol is shown only when its `struct proto` is verified.",
         "",
         "Use `kskb ADDR` to inspect a single sk_buff in detail.",
     ])
@@ -184603,10 +184478,6 @@ class KernelSkbCommand(GenericCommand, BufferingOutput):
         "|<--------------- end ------------->|",
         "",
         "skb_shared_info (at head + end) holds nr_frags, frag_list, frags[] ...",
-        "On 64-bit, tail/end are u32 offsets from head; on 32-bit they are absolute pointers.",
-        "The offsets are taken from the debug information if available, otherwise probed from the memory.",
-        "frags[] is decoded only with the debug information.",
-        "truesize is an accounting value (e.g., 2 for a local TCP pure ACK), not the buffer size.",
     ])
 
     def dump_frags(self, shinfo, nr_frags):
@@ -185016,7 +184887,6 @@ class KernelIpcsCommand(GenericCommand, BufferingOutput):
 
     _note_ = "\n".join([
         "This command requires CONFIG_RANDSTRUCT=n.",
-        "Until v6.17, the IPC namespaces not used by any task (e.g., held only by a file descriptor) are not shown.",
         "",
         "Simplified ipc structure:",
         "",
@@ -186024,9 +185894,6 @@ class KernelIrqCommand(GenericCommand, BufferingOutput):
     _syntax_ = parser.format_help()
 
     _note_ = "\n".join([
-        "Each action of a shared IRQ is shown on its own line. `count` is the sum of the per-cpu counts (-v).",
-        "The affinity is shown only with the debug information (vmlinux or `ktypes-load`).",
-        "",
         "Simplified irq structure:",
         "",
         "+-irq_desc_tree(~6.5)-+   +--->+-radix/xa node---+   +--->+-irq_desc------+",
@@ -186515,10 +186382,7 @@ class KernelNetDeviceCommand(GenericCommand, BufferingOutput):
     _syntax_ = parser.format_help()
 
     _note_ = "\n".join([
-        "Fields whose layout cannot be verified are shown as '-'.",
-        "Without type information, the address column may be &net_device.name rather than net_device.",
         "Each network namespace has its own list (net->dev_base_head). The one of init_net is shown.",
-        "Use -v to show operations and queue details.",
         "",
         "Simplified net_device structure:",
         "",
@@ -187026,11 +186890,8 @@ class VmallocDumpCommand(GenericCommand, BufferingOutput):
         "+---------------------+    | ...        |",
         "                           +------------+",
         "",
-        "`unpurged` is an area freed lazily but not purged yet. It is still linked to vmap_area_list (~v5.3),",
-        "or linked to vmap_purge_list (v5.4~v5.10), purge_vmap_area_list (v5.11~v6.8) or vmap_nodes[i].lazy.head (v6.9~).",
-        "`pooled` is a purged area kept in vmap_nodes[i].pool[] for reuse (v6.9~).",
+        "`unpurged` is an area freed lazily but not purged yet, and `pooled` is a purged area kept for reuse.",
         "`free` is an unallocated range of the vmalloc space, not a history of vfree().",
-        "--hexdump-used and --telescope-used skip VM_IOREMAP areas, since reading device registers may have side effects.",
     ])
 
     def print_meta(self):
@@ -189333,13 +189194,7 @@ class KsymaddrRemoteCommand(GenericCommand, BufferingOutput):
 
     _note_ = "\n".join([
         "GEF caches offset information for parsing kallsyms to speed up this command.",
-        "Each cache is used based on kernel version strings, so kernels of the same version",
-        "share one cache even if the CONFIG is different. GEF checks the cached offsets",
-        "against the running kernel and parses again when they do not match.",
         "To drop a cache by hand, rescan with `ks -rv` or use `gef reset-cache --hard`.",
-        "`--system-map` and `--vmlinux-file` check the KASLR offset against the exception entry and linux_banner.",
-        "With only one anchor, it warns that the kernel build could not be verified.",
-        "Absolute symbols and symbols linked outside the kernel image are not relocated.",
     ])
 
     def print_kallsyms(self, kallsyms, keywords, types, smart):
@@ -227797,8 +227652,6 @@ class PageCommand(GenericCommand):
     _syntax_ = parser.format_help()
 
     _note_ = "\n".join([
-        "These conversions do not verify RAM presence or the memory hotplug state.",
-        "",
         "Simplified page structure:",
         "",
         "[x86_64 / CONFIG_SPARSEMEM_VMEMMAP]",
@@ -227811,7 +227664,6 @@ class PageCommand(GenericCommand):
         "                       +---------------+",
         "                       | pfn#N page    | --> ...",
         "                       +---------------+",
-        "",
         "",
         "[arm64 / CONFIG_SPARSEMEM_VMEMMAP]",
         "* This pattern uses `VMEMMAP_START`, but it needs `memstart_pfn` adjustment.",
@@ -227829,7 +227681,6 @@ class PageCommand(GenericCommand):
         "                       | pfn#memstart_pfn+N page | --> ...",
         "                       +-------------------------+",
         "",
-        "",
         "[x86_32 / CONFIG_FLATMEM]",
         "mem_map--------------->+-struct page[]-+",
         "                       | pfn#0 page    | --> physmem 0x0",
@@ -227840,7 +227691,6 @@ class PageCommand(GenericCommand):
         "                       +---------------+",
         "                       | pfn#N page    | --> ...",
         "                       +---------------+",
-        "",
         "",
         "[arm32 / CONFIG_FLATMEM]",
         "* `mem_map` starts at pfn#PHYS_PFN_OFFSET, not pfn#0.",
@@ -227853,7 +227703,6 @@ class PageCommand(GenericCommand):
         "                       +----------------------------+",
         "                       | pfn#PHYS_PFN_OFFSET+N page | --> ...",
         "                       +----------------------------+",
-        "",
         "",
         "[x86_32 / arm32 / arm64 / CONFIG_SPARSEMEM]",
         "* This pattern uses `mem_section[]`, i.e. multiple section-specific mem_maps.",
@@ -227926,7 +227775,6 @@ class PageToVirtCommand(PageCommand, BufferingOutput):
 
     _note_ = "\n".join([
         "One page may correspond to multiple virtual addresses.",
-        "In x86_64/AArch64 KGDB, known linear-map and kernel-image aliases are preferred. Use p2v -v for a full walk.",
     ])
 
     def __init__(self):
@@ -228760,8 +228608,8 @@ class HighMemDumpCommand(GenericCommand, BufferingOutput):
     _syntax_ = parser.format_help()
 
     _note_ = "\n".join([
-        "This command dumps page_address_htable, which exists only if CONFIG_HIGHMEM=y.",
-        "It has the mappings made by kmap(), but not the ones made by kmap_atomic(), kmap_local_page() and vmap().",
+        "This command requires CONFIG_HIGHMEM=y.",
+        "The mappings made by kmap_atomic(), kmap_local_page() and vmap() are not shown.",
     ])
 
     PA_HASH_ORDER = 7
@@ -231799,11 +231647,6 @@ class UsermodehelperTracerCommand(GenericCommand):
     parser = argparse.ArgumentParser(prog=_cmdline_)
     _syntax_ = parser.format_help()
 
-    _note_ = "\n".join([
-        "Linux 6.14 removed automatic binfmt module loading for unrecognized executable formats.",
-        "Executing a file containing four 0xff bytes no longer triggers a usermode helper via that path.",
-    ])
-
     @Decorator.parse_args
     @Decorator.only_if_gdb_running
     @Decorator.only_if_specific_gdb_mode(mode=("qemu-system", "vmware"))
@@ -231818,6 +231661,7 @@ class UsermodehelperTracerCommand(GenericCommand):
         if addr is None:
             err("Could not find call_usermodehelper_setup")
             return
+        # v6.14~ loads no binfmt module for an unknown format, so executing a file of four 0xff bytes no longer reaches here
         hooks = [addr]
         # call_usermodehelper() (v3.10~) often inlines call_usermodehelper_setup() (e.g., for poweroff_cmd and
         # release_agent), so hook it too unless it calls the out-of-line one. Its arguments are also (path, argv, ...).
@@ -235360,8 +235204,6 @@ class KuafWatchCommand(GenericCommand):
     _note_ = "\n".join([
         "Disable `-enable-kvm` option for qemu-system (#PF may occur).",
         "Append `tsc=unstable` option for kernel cmdline.",
-        "This is a higher-level view built on the same allocator breakpoints as kmalloc-tracer.",
-        "In --cache mode the slab cache of every alloc/free is resolved, which is slower than single-object mode.",
         "This command requires CONFIG_RANDSTRUCT=n.",
     ])
 
@@ -235825,10 +235667,6 @@ class KpageWatchCommand(GenericCommand):
     _note_ = "\n".join([
         "Disable `-enable-kvm` option for qemu-system (#PF may occur).",
         "Append `tsc=unstable` option for kernel cmdline.",
-        "ADDRESS, --page and --pfn can be mixed; each resolves to one watched PFN.",
-        "This records events touching the watched PFNs, so the page-allocator/SLUB/page-table boundary is visible.",
-        "Only events reached while continuing are recorded; the history before the command started is not.",
-        "On SLAB the slab-assign hook may be missing (its helpers are inlined); page alloc/free and slab-release are still shown.",
         "This command requires CONFIG_RANDSTRUCT=n.",
     ])
 
@@ -236067,6 +235905,7 @@ class KpageWatchCommand(GenericCommand):
                     gef_print(sym + ": ", end="")
                     breakpoints.append(KpageWatchFreeBreakpoint(func_addr, sym, index_of_page_arg, index_of_order_arg, self))
             slab_assign_syms, slab_free_syms = KernelAllocTracer.get_slab_page_syms(allocator, kversion)
+            # SLAB may have no slab-assign hook, since its helpers are inlined
             sym, func_addr = KernelAllocTracer.first_resolvable(slab_assign_syms)
             if func_addr:
                 gef_print(sym + ": ", end="")
@@ -236197,10 +236036,8 @@ class KernelTraceCommand(GenericCommand):
     ]).format(_cmdline_)
 
     _note_ = "\n".join([
-        "All definitions of each exact function name are included; duplicate addresses are skipped.",
         "Arguments are six guessed machine words; function prototypes and pt_regs syscall arguments are not decoded.",
         "Tracing continues until interrupted or stopped by another breakpoint; tracing breakpoints are then removed.",
-        "Tail calls and non-local exits may have no observed return.",
     ])
 
     @Decorator.parse_args
@@ -237609,7 +237446,6 @@ class KernelWalkRbtreeCommand(KernelWalkCommand):
     ]).format(_cmdline_)
 
     _note_ = "\n".join([
-        "The entries are dumped in pre-order, not sorted by key.",
         "struct rb_root_cached starts with a struct rb_root, so pass its address as is.",
     ])
 
@@ -237668,9 +237504,7 @@ class KernelWalkRadixTreeCommand(KernelWalkCommand):
     ]).format(_cmdline_)
 
     _note_ = "\n".join([
-        "The radix_tree_root is renamed to xarray at v4.20, so use `kwalk xarray` for v4.20 and later.",
-        "A tree holding only one item keeps it in rnode without the tag, which is indistinguishable",
-        "from any other pointer. Pass `--rnode-offset` explicitly for such a tree.",
+        "A tree holding only one item cannot be auto-detected; pass `--rnode-offset` for it.",
     ])
 
     def __init__(self):
@@ -237747,10 +237581,8 @@ class KernelWalkXArrayCommand(KernelWalkCommand):
     ]).format(_cmdline_)
 
     _note_ = "\n".join([
-        "The xarray is introduced at v4.20, so use `kwalk radix` for v4.19 and earlier.",
         "struct idr starts with a struct radix_tree_root (or xarray), so pass its address as is.",
-        "An empty tree or one holding a single entry stored directly in xa_head cannot be",
-        "auto-detected, because no internal node proves the offset; pass `--head-offset` for it.",
+        "A tree holding no entry or a single entry in xa_head cannot be auto-detected; pass `--head-offset` for it.",
     ])
 
     def __init__(self):
@@ -237821,9 +237653,7 @@ class KernelWalkMapleTreeCommand(KernelWalkCommand):
     ]).format(_cmdline_)
 
     _note_ = "\n".join([
-        "The maple_tree is introduced at v6.1 for mm_struct.mm_mt, and v6.5 for sparse_irqs.",
-        "A tree holding a single entry stored directly in ma_root cannot be auto-detected;",
-        "pass `--root-offset` for it. With the offset given, the single entry is shown correctly.",
+        "A tree holding a single entry in ma_root cannot be auto-detected; pass `--root-offset` for it.",
     ])
 
     def __init__(self):
@@ -237904,20 +237734,7 @@ class KernelPerCpuCommand(GenericCommand, BufferingOutput):
     ]).format(_cmdline_)
 
     _note_ = "\n".join([
-        "per_cpu(var, cpu) is based on the static per-cpu symbol representation and the",
-        "per-cpu offset selected for the detected kernel layout. Older x86-64 kernels use",
-        "a zero-based representation; x86-64 v6.15 and later use relative offsets as well.",
-        "",
-        "`__per_cpu_start` and the per-cpu variables are data symbols, so a",
-        "CONFIG_KALLSYMS_ALL=n kernel has none of them. `__per_cpu_start` is recovered from",
-        "the code of `__is_kernel_percpu_address`, which keeps the areas and the reverse",
-        "lookup working, but there the variables cannot be named nor looked up by name.",
-        "CONFIG_SMP=n has no `__per_cpu_offset` at all, and `&var` is the address as is.",
-        "Whether it is CONFIG_SMP=n or just unresolved is told by the \"SMP\" of the banner.",
-        "",
-        "The cpu-id upper bound comes from `nr_cpu_ids` or the possible cpu mask; it is",
-        "estimated from `__per_cpu_offset[]` if both are unknown. Each cpu is tagged with the masks,",
-        "which are recovered from `init_cpu_*()`/`set_cpu_online()` without the symbols.",
+        "Looking up a variable by name requires CONFIG_KALLSYMS_ALL=y.",
     ])
 
     def dump_meta(self, pc):
@@ -238199,13 +238016,7 @@ class KernelRefsCommand(GenericCommand, BufferingOutput):
     _note_ = "\n".join([
         "- Full-memory scans are too slow over a gdb stub, so the default search is limited to kernel static data,",
         "  where global object references commonly live.",
-        "- Hits are annotated with their likely context: the preceding kallsyms symbol, per-cpu variable and CPU,",
-        "  or slab cache and object boundary. Kallsyms ownership is only a heuristic.",
         "- Only pointer-size-aligned raw pointers are found; encoded, tagged, XORed, mangled, or unaligned pointers are missed.",
-        "- `-c` scans the slab pages reachable from the per-cpu and per-node lists and the sheaves.",
-        "  SLUB links no full slab without CONFIG_SLUB_DEBUG, and SLOB has no slab page owned by a cache.",
-        "- Overlapping virtual ranges are scanned once. Physical aliases are reported at each virtual address.",
-        "- The slab cache of a hit and `-o` are not resolved on SLOB.",
         "- Use `kobj ADDRESS` to identify the referenced object.",
     ])
 
@@ -240673,11 +240484,9 @@ class KernelLsmCommand(GenericCommand, BufferingOutput):
     ]).format(_cmdline_)
 
     _note_ = "\n".join([
-        "The layout of the LSM framework changed twice, and all three are supported:",
+        "`--task` requires CONFIG_RANDSTRUCT=n unless vmlinux with debug information is loaded.",
         "",
-        "  ~v4.1  : a single `struct security_operations` pointed to by `security_ops`",
-        "  v4.2~  : `security_hook_heads`, an array of the lists of `struct security_hook_list`",
-        "  v6.12~ : one static call slot per (hook point, LSM), `__SCK__lsm_static_call_*`",
+        "Simplified LSM structure:",
         "",
         "+-security_ops(~v4.1)-+",
         "| name[]              |",
@@ -240697,19 +240506,7 @@ class KernelLsmCommand(GenericCommand, BufferingOutput):
         "| func                                      |--> callback",
         "+-------------------------------------------+",
         "",
-        "Before v6.12, hook point names are recovered from each `security_*` dispatcher and",
-        "the head or member offset it references. A head that no dispatcher pointed at is",
-        "shown as `hook[NN]`. On v6.12 and later, names are read from generated static-call",
-        "symbols such as `__SCK__lsm_static_call_<hook>_<N>`.",
-        "",
-        "When CONFIG_KALLSYMS_ALL=n removes these data symbols, x86 and PPC32 decode the trampolines",
-        "`__SCT__lsm_static_call_<hook>_<N>` (text symbols), and the other architectures take",
-        "the keys each `security_*` dispatcher loads. The latter names a hook point after its",
-        "dispatcher and misses the ones no dispatcher calls (e.g., inode_free_security_rcu).",
-        "",
-        "`--task` follows the security blobs instead. Until v5.0 the active major LSM owns each",
-        "blob as a whole. From v5.1 the LSMs share one blob per object, and the offset of each",
-        "part is read from `<lsm>_blob_sizes`; without the symbol it is guessed from the samples.",
+        "Simplified security blob structure (`--task`):",
         "",
         "+-task_struct-+                    +-cred-----+     +-file-------+    +-inode------+",
         "| security    |--> blob (v5.1~)    | ...      |     | ...        |    | i_sb       |",
@@ -240720,9 +240517,6 @@ class KernelLsmCommand(GenericCommand, BufferingOutput):
         "   | part of LSM A     | <-- offset from <lsmA>_blob_sizes.lbs_*",
         "   | part of LSM B     | <-- offset from <lsmB>_blob_sizes.lbs_*",
         "   +-------------------+",
-        "",
-        "SELinux, Smack, AppArmor, TOMOYO and Landlock parts are decoded. This mode requires",
-        "CONFIG_RANDSTRUCT=n unless vmlinux with debug information is loaded.",
     ])
 
     @staticmethod
@@ -241211,7 +241005,7 @@ class KernelCfiHashCommand(GenericCommand, BufferingOutput):
                         help="the call target (function pointer) address or kallsyms name.")
     parser.add_argument("-hh", "--help-simple", action="store_true", help="show help without ASCII diagram.")
     parser.add_argument("-H", "--hash", type=lambda x: int(x, 16) & 0xffffffff, default=None,
-                        help="list the functions carrying this 32-bit type hash instead.")
+                        help="list the functions carrying this 32-bit type hash instead (seeded per boot with CONFIG_FINEIBT).")
     parser.add_argument("-l", "--limit", type=lambda x: int(x, 0), default=0x40,
                         help="stop after this many matching functions. 0 means unlimited. (default: %(default)s)")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
@@ -241225,13 +241019,9 @@ class KernelCfiHashCommand(GenericCommand, BufferingOutput):
     ]).format(_cmdline_)
 
     _note_ = "\n".join([
-        "kCFI (CONFIG_CFI_CLANG) places a 32-bit type hash just before every address-taken function.",
-        "An indirect call verifies the target's hash against the one expected for the pointer's type, so a",
-        "function sharing that hash may be substituted for the original even while CFI is enforced. This",
-        "shows the hash of a call target and every function that carries the same one.",
+        "This command requires CONFIG_CFI_CLANG=y.",
         "",
-        "The preamble is located between the `__cfi_<func>` prefix symbol and the function, which covers both",
-        "the plain kCFI form and the FineIBT form installed by boot-time patching when the CPU supports IBT:",
+        "Simplified preamble structure:",
         "",
         "  kCFI                        FineIBT",
         "  +-__cfi_func-------+        +-__cfi_func-------+",
@@ -241241,12 +241031,6 @@ class KernelCfiHashCommand(GenericCommand, BufferingOutput):
         "  | func: ...        |        +------------------+",
         "  +------------------+        | func: ...        |",
         "                              +------------------+",
-        "",
-        "- Without CALL_PADDING, the nops come first and the movl of kCFI is just before the function.",
-        "- CONFIG_FINEIBT re-hashes each type with a per-boot seed even in a kCFI boot, so the values stay",
-        "  consistent only within one boot. `-H` takes a hash computed from the type (the low 32 bits of",
-        "  xxHash64 of its mangled name) only without CONFIG_FINEIBT, or with `cfi=norand` or `cfi=off`.",
-        "- x86-64 only. On a kernel without CONFIG_CFI_CLANG there is no hash to read.",
     ])
 
     @Decorator.parse_args
@@ -241272,6 +241056,8 @@ class KernelCfiHashCommand(GenericCommand, BufferingOutput):
             return
 
         if args.hash is not None:
+            # CONFIG_FINEIBT re-hashes each type with a per-boot seed even in a kCFI boot. So the hash computed from the type
+            # (the low 32 bits of xxHash64 of its mangled name) matches only without it, or with `cfi=norand` or `cfi=off`.
             want = args.hash
         else:
             func = self.kcfi.resolve_location(args.location)
@@ -242126,12 +241912,6 @@ class KernelIoUringCommand(GenericCommand, BufferingOutput):
     ]).format(_cmdline_)
 
     _note_ = "\n".join([
-        "`iouring-dump` dumps userland io_uring mappings; this command follows kernel objects.",
-        "io_uring first appeared in Linux v5.1. Older kernels are detected without scanning.",
-        "DWARF is used when available. Without it, ring discovery uses open fd paths and validated ring metadata.",
-        "ADDRESS with `--type ctx` or `--type request` needs neither the task list nor the VFS layout.",
-        "Live request lists are transient and may be incomplete while another CPU is running.",
-        "",
         "Kernel object graph:",
         "",
         "task_struct",
@@ -242702,12 +242482,7 @@ class KernelUserfaultfdCommand(GenericCommand, BufferingOutput):
     ]).format(_cmdline_)
 
     _note_ = "\n".join([
-        "userfaultfd first appeared in Linux v4.3. Older kernels are detected without scanning.",
-        "DWARF is used when available. Without it, the layout is validated with the back pointers.",
-        "ADDRESS with `--type ctx` skips the fd scan.",
-        "The wait queues are transient and may be incomplete while another CPU is running.",
         "Only page faults are listed. The waiters of the other events (fork, remap, remove, unmap) on event_wqh are not.",
-        "A registered range with neither MISSING nor WP is shown as MINOR, so MINOR combined with them is not shown.",
         "",
         "Simplified userfaultfd structure:",
         "",
@@ -243548,12 +243323,7 @@ class KernelEpitemCommand(GenericCommand, BufferingOutput):
     ]).format(_cmdline_)
 
     _note_ = "\n".join([
-        "eventpoll is found from file->private_data of an epoll fd, and its epitems from rbr.",
-        "DWARF is used when available. Without it, the layout is validated with the back pointers.",
-        "ADDRESS with `--type eventpoll` or `--type epitem` skips the fd scan.",
         "`ready` means that the epitem is on the ready list (rdllist), which epoll_wait() reports from.",
-        "The watched eventfd and timerfd are read from wqh that eppoll_entry->whead points to,",
-        "and `kobj WHEAD` shows eventfd_ctx or timerfd_ctx containing it.",
         "`expires` is the absolute time on the clock of clockid, and it is kept after the timer stops.",
         "",
         "Simplified epoll structure:",
@@ -244251,11 +244021,6 @@ class KernelKvmCommand(GenericCommand, BufferingOutput):
     ]).format(_cmdline_)
 
     _note_ = "\n".join([
-        "The VMs and vcpus are found from file->private_data of the fds of KVM (anon_inode:kvm-vm and kvm-vcpu).",
-        "DWARF is used when available. Without it, the layout is validated with the back pointers.",
-        "The EPT (NPT) root translates the guest physical addresses to the physical addresses of this (L1) kernel.",
-        "It is `-` until the vcpu runs. `--walk` passes it to `pagewalk` (with `--ept` for EPT).",
-        "Only the address of the VMCS is shown, since the processor keeps its contents in its own format.",
         "`shadow` means the shadow paging (ept=0 or npt=0), whose root depends on the page table of the guest.",
         "A CPU running a vcpu shows the registers of the guest (L2) to gdb, so select another CPU (`thread N`) first.",
         "",
@@ -244283,19 +244048,6 @@ class KernelKvmCommand(GenericCommand, BufferingOutput):
         "                         | loaded_vmcs                     |--+ (vmcs02 for the nested guest)",
         "                         | ...                             |",
         "                         +---------------------------------+",
-        "",
-        "The root is validated with the back pointer from its kvm_mmu_page:",
-        "",
-        "EPT root (physical)",
-        "  |",
-        "  |  +-page----+     +-kvm_mmu_page-+",
-        "  +->| ...     |  +->| link         |",
-        "     | private |--+  | ...          |",
-        "     | ...     |     | role         | (level: 4 or 5)",
-        "     +---------+     | gfn          |",
-        "                     | spt          |--->the root table (virtual address)",
-        "                     | ...          |",
-        "                     +--------------+",
     ])
 
     def dump_vm(self, kvm, owners, vcpus):
@@ -244739,9 +244491,7 @@ class KernelProcfsCommand(GenericCommand, BufferingOutput):
     _note_ = "\n".join([
         "This command requires CONFIG_RANDSTRUCT=n unless vmlinux with debug information is loaded.",
         "The tree is read from proc_root instead of readdir, so an entry hidden by hooking readdir or lookup is listed.",
-        "/proc/<pid>, /proc/self (except v3.8), /proc/thread-self and the entries under /proc/sys are not proc_dir_entry.",
         "/proc/net is another tree for each network namespace (net->proc_net). The one of init_net is shown.",
-        "proc_ops is proc_fops before v5.6, and proc_dir_ops for a directory since v5.6. Use `kops` to see the handlers.",
         "",
         "Simplified proc_dir_entry structure:",
         "",
@@ -244758,9 +244508,6 @@ class KernelProcfsCommand(GenericCommand, BufferingOutput):
         "+---------------+        | name           |   |                        |",
         "                         | mode           |   +------------------------+",
         "                         +----------------+",
-        "",
-        "The parent of each entry points back to its directory.",
-        "Until v3.18, subdir points to the first child, and next links the siblings.",
         "",
         "+-init_net-+       +-proc_dir_entry-+",
         "| ...      |  +--->| ...            |",
@@ -246052,9 +245799,7 @@ class KernelCgroupCommand(GenericCommand, BufferingOutput):
 
     _note_ = "\n".join([
         "This command requires CONFIG_RANDSTRUCT=n unless vmlinux with debug information is loaded.",
-        "The hierarchies are found from init_task->cgroups (init_css_set), which is linked to the root of each hierarchy.",
         "Hierarchy 0 is the default hierarchy (cgroup v2) since v3.15, and the dummy hierarchy before it.",
-        "The settings of cpuset, cpu, memory, pids, devices and freezer are decoded. Only the processes are listed.",
         "",
         "Simplified cgroup structure:",
         "",
@@ -246075,11 +245820,6 @@ class KernelCgroupCommand(GenericCommand, BufferingOutput):
         "                                       |   ss                                |--->cgroup_subsys (name)",
         "                                       | (the settings of the controller)    |",
         "                                       +-------------------------------------+",
-        "",
-        "init_task->cgroups is init_css_set, which is linked to the root cgroup of every hierarchy.",
-        "Until v3.15, struct cgroup has sibling, children and parent itself, and the name is cgroup->kn (v3.15),",
-        "cgroup->name (v3.10~v3.14) or cgroup->dentry. Until v3.12, the link is cg_cgroup_link {cgrp_link_list, cgrp,",
-        "cg_link_list, cg}, and until v3.10, the controllers are linked to cgroupfs_root->subsys_list.",
     ])
 
     def dump_hierarchy(self, hierarchy):
@@ -247011,9 +246751,6 @@ class KernelBinderCommand(GenericCommand, BufferingOutput):
 
     _note_ = "\n".join([
         "This command requires CONFIG_RANDSTRUCT=n unless vmlinux with debug information is loaded.",
-        "binder_proc is found from file->private_data of a binder fd, and the others are linked from proc_node.",
-        "The transactions are the ones on the stack of each thread, and the pending ones in the todo of each proc and",
-        "thread and in the async_todo of each node, like /sys/kernel/debug/binder/state.",
         "The binder written in Rust (CONFIG_ANDROID_BINDER_IPC_RUST=y) is not supported.",
         "",
         "Simplified binder structure:",
@@ -247046,10 +246783,6 @@ class KernelBinderCommand(GenericCommand, BufferingOutput):
         "         | node             |--->binder_node   +-------------------+",
         "         | death            |",
         "         +------------------+",
-        "",
-        "threads, nodes and refs_by_desc are rb-trees, and each entry points back to binder_proc with proc.",
-        "waiting_threads (v4.14~) and context (v4.11~) are not in old kernels. Until v4.13, binder_node has no lock before",
-        "work, and the members of data are in binder_ref itself (debug_id first, desc, strong and weak after node).",
     ])
 
     LOOPER_FLAGS = {
@@ -247707,8 +247440,7 @@ class KernelLocksCommand(GenericCommand, BufferingOutput):
     ]).format(_cmdline_)
 
     _note_ = "\n".join([
-        "Lists task lock records and resolves mutex/rwsem owners and waiters automatically (CONFIG_LOCKDEP=y).",
-        "Unknown lock types keep their records; a reader-owned rwsem has no single owner.",
+        "This command requires CONFIG_LOCKDEP=y.",
         "State: held=holding the lock, waiting=waiting to acquire it, ?=unknown.",
         "",
         "Simplified lock structures:",
@@ -247723,8 +247455,6 @@ class KernelLocksCommand(GenericCommand, BufferingOutput):
         "                                    |   | read, trylock        |  |",
         "                                    |   +----------------------+  |",
         "                                    +-----------------------------+",
-        "",
-        "With PREEMPT_RT, the owner is in mutex.rtmutex or rw_semaphore.rwbase.rtmutex.",
     ])
 
     def add_wrapped(self, text):
@@ -248404,9 +248134,6 @@ class KernelPacketCommand(GenericCommand, BufferingOutput):
         "|   ...              |",
         "+--------------------+",
         "",
-        "pg_vec is the kmalloc()ed array of struct pgv, and the blocks are from __get_free_pages() or vzalloc().",
-        "TPACKET_V3 uses the blocks of rx_ring instead of the frames.",
-        "",
         "Simplified AF_NETLINK structure:",
         "",
         "+-netlink_sock----+",
@@ -248426,8 +248153,7 @@ class KernelPacketCommand(GenericCommand, BufferingOutput):
         "| ...             |",
         "+-----------------+",
         "",
-        "Only AF_PACKET and AF_NETLINK sockets are shown. Use `ksock` for the others such as TCP and UDP,",
-        "e.g., `ksock -d --fd 3` hexdumps the skbs queued in the socket of fd 3.",
+        "Only AF_PACKET and AF_NETLINK sockets are shown. Use `ksock` for the others such as TCP and UDP.",
     ])
 
     def dump_packet(self, entry):
@@ -248582,14 +248308,7 @@ class KernelNftablesCommand(GenericCommand, BufferingOutput):
     ]).format(_cmdline_)
 
     _note_ = "\n".join([
-        "Walks table -> chain -> rule -> expr and table -> set -> element / object / flowtable.",
-        "The mainline location of the table list changed over time:",
-        "",
-        "  v3.13~v4.15 : net.nft.af_info -> nft_af_info.tables (one list per family)",
-        "  v4.16~v5.12 : net.nft.tables (one list for every family)",
-        "  v5.13~      : net_generic(net, nf_tables_net_id) -> nftables_pernet.tables",
-        "",
-        "nftables first appeared in mainline v3.13. Older kernels have no nftables object graph.",
+        "Simplified nftables structure:",
         "",
         "+-nftables_pernet-+   +-nft_table---+   +-nft_chain--+   +-nft_rule_blob-+",
         "| tables          |-->| list        |   | blob_gen_0 |-->| size          |",
@@ -248603,25 +248322,6 @@ class KernelNftablesCommand(GenericCommand, BufferingOutput):
         "                                                          | data[]      |--> +-nft_expr-+",
         "                                                          +-------------+    | ops      |--> type->name",
         "                                                                             +----------+",
-        "",
-        "On v4.16 and later, chains / sets / objects / flowtables hang off nft_table as four",
-        "consecutive list_head fields; legacy tables have the lists available in that kernel release.",
-        "Table discovery first validates this list topology and child->table back-references, then",
-        "uses rule/expression decoding only for the actual chains instead of for every table candidate.",
-        "",
-        "Rule headers, blob fields, set extensions and backend layouts prefer kernel type information.",
-        "Stripped targets use versioned layout fallbacks; --meta reports the selected source and offsets.",
-        "Broken walks keep validated entries where possible and mark the output as partial.",
-        "nftables names may be up to 255 bytes; identifier-like names are preferred only as a heuristic",
-        "and are not a kernel validity rule. The datapath representation changed from linked nft_rule objects before",
-        "v5.17 to a contiguous nft_rule_blob in mainline v5.17 and later; the control-plane rule list",
-        "still exists on newer kernels, and both representations are understood where applicable.",
-        "",
-        "Filters are applied after the table list is discovered; only the selected chains and sets are",
-        "decoded. With -v, the table handle/flags/genmask/owner come from the validated nft_table layout",
-        "and the rule genmask/userdata from the rule header even on stripped kernels. The chain, base",
-        "chain hook, set, object and flowtable attributes and the expression private data are printed",
-        "only when type information (e.g., vmlinux and nf_tables.ko debug info) is loaded.",
     ])
 
     FAMILY_NAMES = {"inet": 1, "ip": 2, "ipv4": 2, "arp": 3, "netdev": 5, "bridge": 7, "ip6": 10, "ipv6": 10}
@@ -250129,10 +249829,7 @@ class KernelRcuCommand(GenericCommand, BufferingOutput):
     _syntax_ = parser.format_help()
 
     _note_ = "\n".join([
-        "Lists the callbacks of call_rcu(), call_srcu() and call_rcu_tasks*(), and the objects of kfree_rcu() and",
-        "kvfree_rcu(). They are freed after a grace period (GP) ends, which is later than the call.",
-        "",
-        "state:",
+        "state (GP: grace period):",
         "  done                : the GP has ended, and the callback is invoked soon.",
         "  wait                : waiting for the current GP.",
         "  next-ready          : waiting for the next GP.",
