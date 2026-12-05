@@ -2481,6 +2481,7 @@ class Section:
         self.permission = kwargs.get("permission")
         self.inode = kwargs.get("inode", None)
         self.path = kwargs.get("path", "")
+        self.shared = kwargs.get("shared", None) # None if unknown
         return
 
     def __repr__(self):
@@ -9174,7 +9175,8 @@ class ARM(Architecture):
             if not interworking:
                 return b"\x0e\xf0\xa0\xe1" # mov pc, lr
         insns = {
-            "nop": (b"\x01\x10\xa0\xe1", b"\x00\xbf"),
+            # mov r1, r1 / mov r8, r8 (the nop hint of Thumb is only for ARMv6T2 or later and ARMv6-M)
+            "nop": (b"\x01\x10\xa0\xe1", b"\xc0\x46"),
             "infloop": (b"\xfe\xff\xff\xea", b"\xfe\xe7"),
             "trap": (b"\x70\x00\x20\xe1", b"\x00\xbe"),
             "ret": (b"\x1e\xff\x2f\xe1", b"\x70\x47"),
@@ -10787,7 +10789,7 @@ class SPARC(Architecture):
 
     nop_insn = b"\x00\x00\x00\x01" # nop
     infloop_insn = b"\x00\x00\x80\x10" # b self
-    trap_insn = None
+    trap_insn = b"\x01\x20\xd0\x91" # ta 1 (breakpoint trap)
     ret_insn = b"\x08\xe0\xc7\x81" # ret
     syscall_insn = b"\x10\x20\xd0\x91" # trap 0x10
 
@@ -12525,7 +12527,7 @@ class HPPA(Architecture):
 
     nop_insn = b"\x40\x02\x00\x08" # nop
     infloop_insn = b"\xf7\x1f\x1f\xe8" # b,l,n self, r0
-    trap_insn = None
+    trap_insn = b"\x04\x00\x01\x00" # break 4, 8 (GDB_BREAK_INSN)
     ret_insn = b"\x02\xc0\x40\xe8" # bv.n r0(rp)
     syscall_insn = b"\x00\x82\x00\xe4" # be,l 100(sr2, r0), sr0, r31
 
@@ -13744,7 +13746,7 @@ class LOONGARCH64(Architecture):
 
     nop_insn = b"\x00\x00\x40\x03" # andi $zero, $zero, 0x0
     infloop_insn = b"\x00\x00\x00\x50" # b self
-    trap_insn = None
+    trap_insn = b"\x00\x00\x2a\x00" # break 0
     ret_insn = b"\x20\x00\x00\x4c" # jirl
     syscall_insn = b"\x00\x00\x2b\x00" # syscall
 
@@ -17612,10 +17614,11 @@ class ProcessMap:
                     break
 
             off = int(off, 16)
+            shared = perm[3:] == "s"
             perm = Permission.from_process_maps(perm)
             sect = Section(
                 page_start=addr_start, page_end=addr_end,
-                offset=off, permission=perm, inode=inode, path=pathname,
+                offset=off, permission=perm, inode=inode, path=pathname, shared=shared,
             )
             maps.append(sect)
         return maps
@@ -17719,7 +17722,7 @@ class ProcessMap:
             if not load_bases:
                 return []
 
-            pages = []
+            pages = {}
             for phdr in elf.phdrs:
                 # the pages are from PT_LOAD, and only PT_GNU_RELRO lowers their permission (e.g., PT_TLS covers .data)
                 if phdr.p_type not in (Elf.Phdr.PT_LOAD, Elf.Phdr.PT_GNU_RELRO):
@@ -17743,38 +17746,35 @@ class ProcessMap:
                 # add per pages
                 for page_addr in range(vaddr, vaddr_end, get_pagesize()):
                     # check already exist
-                    for i, page in enumerate(pages):
-                        if page["vaddr"] == page_addr:
-                            # found, so fix flags
-                            if page["flags"] & Elf.Phdr.PF_X: # already has PF_X
-                                flags |= Elf.Phdr.PF_X
-                            pages[i]["flags"] = flags # overwrite, because RELRO
-                            break
+                    if page_addr in pages:
+                        # found, so fix flags
+                        if pages[page_addr]["flags"] & Elf.Phdr.PF_X: # already has PF_X
+                            flags |= Elf.Phdr.PF_X
+                        pages[page_addr]["flags"] = flags # overwrite, because RELRO
                     else:
                         # not found, so add new page
-                        page = {
+                        pages[page_addr] = {
                             "vaddr": page_addr,
                             "memsize": get_pagesize(),
                             "flags": flags,
                             "offset": offset + (page_addr - vaddr),
                         }
-                        pages.append(page)
 
-            pages = sorted(pages, key=lambda x: x["vaddr"])
+            pages = sorted(pages.values(), key=lambda x: x["vaddr"])
 
             # merge contiguous
-            prev = pages[0]
+            merged_pages = [pages[0]]
             for page in pages[1:]:
+                prev = merged_pages[-1]
                 prev_vend = prev["vaddr"] + prev["memsize"]
                 if prev["flags"] == page["flags"] and prev_vend == page["vaddr"]:
                     prev["memsize"] += page["memsize"]
-                    pages.remove(page)
                 else:
-                    prev = page
+                    merged_pages.append(page)
 
             # page -> section
             sects = []
-            for page in pages:
+            for page in merged_pages:
                 perm = Permission.from_process_maps(ElfInfoCommand.pflags[page["flags"]].lower())
                 page_start = page["vaddr"]
                 page_end = page["vaddr"] + page["memsize"]
@@ -18015,9 +18015,11 @@ class ProcessMap:
                 continue
             if has_perms:
                 addr_start, addr_end, size, offset, perm, *path = line.split(None, 5)
+                shared = perm[3:] == "s"
                 perm = Permission.from_process_maps(perm)
             else:
                 addr_start, addr_end, size, offset, *path = line.split(None, 4)
+                shared = None
                 perm = Permission(value=Permission.READ)
             addr_start = int(addr_start, 16)
             addr_end = int(addr_end, 16)
@@ -18029,7 +18031,7 @@ class ProcessMap:
                 path = ""
             sect = Section(
                 page_start=addr_start, page_end=addr_end,
-                offset=offset, permission=perm, inode=None, path=path,
+                offset=offset, permission=perm, inode=None, path=path, shared=shared,
             )
             maps.append(sect)
         return maps
@@ -18071,6 +18073,7 @@ class ProcessMap:
         return section.page_start, section.page_end
 
     __gef_use_info_proc_mappings__ = None # override automatic capability detection
+    explored_inferiors = set() # the numbers of the inferiors whose maps are explored, recorded with the cached maps
 
     @staticmethod
     @Cache.cache_this_session(per_inferior=True, until_new_objfile=True)
@@ -18083,12 +18086,9 @@ class ProcessMap:
 
     @staticmethod
     def uses_explored_regions():
-        """Return whether the maps of qemu-user are explored, where a region may include the adjacent mappings."""
-        if not is_qemu_user():
-            return False
-        if ProcessMap.__gef_use_info_proc_mappings__ is None:
-            return not ProcessMap.supports_info_proc_mappings()
-        return ProcessMap.__gef_use_info_proc_mappings__ is False
+        """Return whether the maps are explored, where a region may include the adjacent mappings."""
+        ProcessMap.get_process_maps() # cached, so it records how the current maps are made only when it makes them
+        return gdb.selected_inferior().num in ProcessMap.explored_inferiors
 
     @staticmethod
     def get_process_maps_heuristic():
@@ -18108,7 +18108,8 @@ class ProcessMap:
             if res:
                 return res
 
-        # slow path
+        # slow path (e.g., qemu-user with old GDB, Pin without the PID, and the stub without vFile)
+        ProcessMap.explored_inferiors.add(gdb.selected_inferior().num)
         return ProcessMap.get_explored_regions() or [] # use cache
 
     @staticmethod
@@ -18117,6 +18118,9 @@ class ProcessMap:
         """Return the mapped memory sections."""
         if Config.get("context.disable_vmmap"):
             return []
+
+        if not outer:
+            ProcessMap.explored_inferiors.discard(gdb.selected_inferior().num)
 
         if is_qemu_user():
             if outer:
@@ -18146,16 +18150,17 @@ class ProcessMap:
             return []
 
         elif is_remote_debug():
+            # rr is also remote, and its maps come from vFile like `info proc mappings` of get_process_maps_heuristic
             remote_pid = Pid.get_pid(remote=True)
             if remote_pid:
                 r = ProcessMap.get_process_maps_linux(remote_pid, remote=True)
                 if r:
                     return r
                 # the maps of the thread group leader is empty after it exits
-                return ProcessMap.get_process_maps_linux(remote_pid, remote=True, tid=gdb.selected_thread().ptid[1])
-
-        elif is_rr():
-            return ProcessMap.get_process_maps_from_info_proc()
+                r = ProcessMap.get_process_maps_linux(remote_pid, remote=True, tid=gdb.selected_thread().ptid[1])
+                if r:
+                    return r
+            # a stub without vFile (e.g., Qiling with the fake PID 42000) falls back to the heuristic
 
         else: # normal pattern
             pid = Pid.get_pid()
@@ -53212,7 +53217,7 @@ class ContextThreadsCommand(GenericCommand):
             threads = sorted(threads, key=lambda t: t.num)
 
         if not threads:
-            err("No thread selected", redirect)
+            err("No threads", redirect)
             return
 
         with ContextManager.selected_thread() as selected_thread:
@@ -53229,36 +53234,48 @@ class ContextThreadsCommand(GenericCommand):
                 line = "[{:s}{:s}] ".format(marker, Color.colorify("Thread Id:{:d}, tid:{:s}".format(thread.num, tid), color))
 
                 # name
+                use_procfs = False
                 try:
                     thread_name = thread.name
                 except UnicodeDecodeError:
                     thread_name = None
-                    if not is_remote_debug():
-                        try:
-                            path = "/proc/{:d}/task/{:d}/comm".format(Pid.get_pid(), thread.ptid[1])
-                            thread_name = open(path, errors="backslashreplace").read().rstrip("\n")
-                        except OSError:
-                            pass
+                    use_procfs = not is_remote_debug()
+                # the gdbstub of qemu-user does not tell the names, but a local QEMU has them in procfs
+                if thread_name is None and is_qemu_user():
+                    use_procfs = True
+                if use_procfs and Pid.get_pid():
+                    try:
+                        path = "/proc/{:d}/task/{:d}/comm".format(Pid.get_pid(), thread.ptid[1])
+                        thread_name = open(path, errors="backslashreplace").read().rstrip("\n")
+                        # the thread keeps the name of QEMU itself unless the guest renames it
+                        exe = os.readlink("/proc/{:d}/exe".format(Pid.get_pid()))
+                        if is_qemu_user() and thread_name == os.path.basename(exe)[:15]:
+                            thread_name = None
+                    except OSError:
+                        pass
                 if thread_name:
                     line += 'Name: "{:s}", '.format(thread_name)
+                else:
+                    # QEMU and KGDB tell the vCPU state or the task only by qThreadExtraInfo (e.g., `CPU#0 [running]`)
+                    details = getattr(thread, "details", None) # GDB 13~
+                    if details:
+                        line += 'Details: "{:s}", '.format(details)
 
-                # status
+                # status (inferior.threads() does not return the exited threads)
                 if thread.is_running():
                     line += Color.colorify("running", "bold green")
-                elif thread.is_exited():
-                    line += Color.colorify("exited", "bold yellow")
                 elif thread.is_stopped():
                     line += Color.colorify("stopped", "bold red")
                     # the terminated thread cannot be selected again after switching to another
                     if selected_thread is None:
-                        lines.append([thread.num, line])
+                        lines.append(line)
                         continue
                     # switch test
                     try:
                         thread.switch()
                     except Exception:
                         line += " - Failed to switch to this thread"
-                        gef_print(line, redirect=redirect)
+                        lines.append(line)
                         continue
                     # get pc
                     try:
@@ -53270,6 +53287,23 @@ class ContextThreadsCommand(GenericCommand):
                         # gdb.newest_frame() may error for unknown reasons (often during kernel startup).
                         # if failed, print thread information without frame (but with $pc).
                         pc = get_register("$pc")
+                    # x86 KGDB gives 0 as the pc of a sleeping task, whose sp points to inactive_task_frame (v4.9~).
+                    # Its ret_addr (where the task resumes) follows bp, which KGDB gives as the bp of the task.
+                    # The frame has up to 8 slots (r15-r12, bx, bp, ret_addr, and flags on some versions).
+                    if pc == 0 and is_kgdb() and (is_x86_32() or is_x86_64()):
+                        if is_x86_64():
+                            bp = get_register("$rbp")
+                        else:
+                            bp = get_register("$ebp")
+                        try:
+                            data = read_memory(current_arch.sp, current_arch.ptrsize * 8)
+                        except gdb.MemoryError:
+                            data = b""
+                        frame_values = slice_unpack(data, current_arch.ptrsize)
+                        for i in range(len(frame_values) - 1):
+                            if frame_values[i] == bp and Symbol.lookup(frame_values[i + 1]):
+                                pc = frame_values[i + 1]
+                                break
                     if is_x86_16():
                         # the pc of the frame is IP without CS, and the linear address is wider than the 16-bit pointer
                         pc = current_arch.pc
@@ -53285,10 +53319,10 @@ class ContextThreadsCommand(GenericCommand):
                         reason = "STOPPED"
                     line += ", reason: {:s}".format(Color.colorify(reason, "bold magenta"))
 
-                lines.append([thread.num, line])
+                lines.append(line)
 
             # print
-            for _, line in sorted(lines):
+            for line in lines:
                 gef_print(line, redirect=redirect)
 
         return
@@ -53574,6 +53608,12 @@ class HexdumpCommand(GenericCommand, BufferingOutput):
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     _syntax_ = parser.format_help()
 
+    _example_ = "\n".join([
+        "{0:s} $sp",
+        "{0:s} qword $sp 0x40",
+        "{0:s} byte q          # a symbol named like a format (e.g., `q`) needs the format before it",
+    ]).format(_cmdline_)
+
     def __init__(self):
         super().__init__(complete="use_user_complete")
         return
@@ -53587,7 +53627,7 @@ class HexdumpCommand(GenericCommand, BufferingOutput):
         return gdb.COMPLETE_EXPRESSION
 
     @staticmethod
-    def merge_lines(lines_unmerged, nb_skip_merge=1):
+    def merge_lines(lines_unmerged, nb_skip_merge=1, keep_symbol=False):
         lines = []
         keep_asterisk = 0
 
@@ -53601,7 +53641,15 @@ class HexdumpCommand(GenericCommand, BufferingOutput):
                 lines.append(line)
                 continue
             # check if mergeable
-            if re.split("    +", lines[-1])[1] == re.split("    +", line)[1]:
+            prev_columns = re.split("    +", lines[-1])
+            columns = re.split("    +", line)
+            mergeable = prev_columns[1] == columns[1]
+            # do not hide the line where another symbol starts (e.g., zero-filled variables in .bss)
+            if mergeable and keep_symbol:
+                prev_symbol = re.sub(r"\+0x[0-9a-f]+>$", ">", prev_columns[0].partition(":")[2].strip())
+                symbol = re.sub(r"\+0x[0-9a-f]+>$", ">", columns[0].partition(":")[2].strip())
+                mergeable = prev_symbol == symbol
+            if mergeable:
                 keep_asterisk += 1
                 prev_line = line
                 continue
@@ -53636,9 +53684,6 @@ class HexdumpCommand(GenericCommand, BufferingOutput):
             if mem is None or len(mem) != size:
                 return None
             return mem
-
-        if read_len > 0x0100_0000: # Too large
-            return read_from, None
 
         mem = read(read_from, read_len)
         if mem is not None:
@@ -53701,13 +53746,10 @@ class HexdumpCommand(GenericCommand, BufferingOutput):
             err("Maximum read size is 16 MiB; split the range")
             return
 
-        from_idx = args.count * self.repeat_count
-        to_idx = args.count * (self.repeat_count + 1)
         if args.reverse:
-            from_idx *= -1
-            from_idx += args.count
-            to_idx *= -1
-            to_idx += args.count
+            offset = -args.count * self.repeat_count
+        else:
+            offset = args.count * self.repeat_count
 
         if is_x86_16():
             memalign_size = 2.5
@@ -53716,9 +53758,9 @@ class HexdumpCommand(GenericCommand, BufferingOutput):
 
         if args.phys:
             # do not truncate a physical address to the width of a virtual address (e.g., PAE and LPAE)
-            read_from = args.location + min(from_idx, to_idx)
+            read_from = args.location + offset
         else:
-            read_from = AddressUtil.normalize_address(args.location, memalign_size=memalign_size) + min(from_idx, to_idx)
+            read_from = AddressUtil.normalize_address(args.location, memalign_size=memalign_size) + offset
         read_from, mem = self.read_memory(read_from, args.count)
         if mem is None:
             err("Cannot access memory")
@@ -53732,7 +53774,7 @@ class HexdumpCommand(GenericCommand, BufferingOutput):
             lines.reverse()
 
         if not args.full:
-            lines = HexdumpCommand.merge_lines(lines)
+            lines = HexdumpCommand.merge_lines(lines, keep_symbol=args.symbol)
 
         self.out = lines
         if len(mem) < args.count:
@@ -53797,13 +53839,16 @@ class HexdumpFlexibleCommand(GenericCommand, BufferingOutput):
 
     _cmdline_ = "hexdump-flexible"
     _category_ = "03-b. Memory - View"
+    _repeat_ = True
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
-    parser.add_argument("format", metavar="FORMAT", help="dump format.")
+    parser.add_argument("format", metavar="FORMAT",
+                        help="dump format of a line: B/H/I/L/Q (unsigned), b/h/i/l/q (signed) and f/d (float) with counts, "
+                        "`-` to skip the next one, and the leading `<` or `>` for the endian.")
     parser.add_argument("location", metavar="LOCATION", type=AddressUtil.parse_address,
                         help="the memory address to dump.")
     parser.add_argument("count", metavar="COUNT", nargs="?", type=AddressUtil.parse_address, default=1,
-                        help="the count of displayed units. (default: %(default)s)")
+                        help="the count of displayed lines, each of which is FORMAT. (default: %(default)s)")
     parser.add_argument("--phys", action="store_true",
                         help="treat LOCATION as a physical address (qemu-system, vmware and kgdb only).")
     parser.add_argument("-t", "--tag", nargs=2, action="append", metavar=("IDX", "TAG"),
@@ -53858,16 +53903,20 @@ class HexdumpFlexibleCommand(GenericCommand, BufferingOutput):
                 tags_dic[idx] = tag
                 max_tag_width = max(max_tag_width, len(tag))
 
+        # Enter continues from the next line
+        start_index = self.args.count * self.repeat_count
+        end_index = start_index + self.args.count
+
         # the widths of the offset and the index are those of the last line
-        offset_width = max(6, len("{:+#x}".format(size * (self.args.count - 1))))
-        index_width = max(4, len("{:+d}".format(self.args.count - 1)))
+        offset_width = max(6, len("{:+#x}".format(size * (end_index - 1))))
+        index_width = max(4, len("{:+d}".format(end_index - 1)))
 
         if is_x86_16():
             memalign_size = 2.5
         else:
             memalign_size = None
 
-        for i in range(self.args.count):
+        for i in range(start_index, end_index):
             # read content
             address = self.args.location + size * i
             try:
@@ -53914,9 +53963,6 @@ class HexdumpFlexibleCommand(GenericCommand, BufferingOutput):
                     line += " {:+#0{:d}x}".format(v, 2 + struct.calcsize(fmt[0] + t) * 2 + 1)
                 elif t in "fd":
                     line += " {:20e}".format(v)
-                else:
-                    self.err_add_out("Unsupported format: {:s}".format(t))
-                    return
 
             self.out.append(line)
         return
@@ -53945,6 +53991,11 @@ class HexdumpFlexibleCommand(GenericCommand, BufferingOutput):
         if not any(not item.startswith("-") for item in each_type):
             err("Format error: no values to display")
             return
+        for item in each_type:
+            t = item.lstrip("-")
+            if t not in "BHILQbhilqfd":
+                err("Unsupported format: {:s}".format(t))
+                return
 
         self.out = []
         self.do_dump(fmt, size, each_type)
@@ -53962,12 +54013,17 @@ class LoadFileCommand(GenericCommand):
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("location", metavar="LOCATION", type=AddressUtil.parse_address,
                         help="the memory address to load into.")
-    parser.add_argument("file_path", metavar="FILE_PATH", help="the filepath to load.")
+    parser.add_argument("file_path", metavar="FILE_PATH", help="the filepath to load on the GDB host.")
     parser.add_argument("file_offset", metavar="FILE_OFFSET", nargs="?", type=AddressUtil.parse_address, default=0,
-                        help="the offset of the file to load.")
+                        help="the offset of the file to load. (default: %(default)s)")
     parser.add_argument("load_size", metavar="LOAD_SIZE", nargs="?", type=AddressUtil.parse_address,
-                        help="the size of the data to load.")
+                        help="the size of the data to load. (default: up to the end of the file)")
     _syntax_ = parser.format_help()
+
+    _example_ = "\n".join([
+        "{0:s} $sp /tmp/payload.bin",
+        "{0:s} 0x404000 /tmp/payload.bin 0x100 0x20  # load 0x20 bytes from the offset 0x100 of the file",
+    ]).format(_cmdline_)
 
     _note_ = "\n".join([
         "+-memory------+",
@@ -53990,6 +54046,7 @@ class LoadFileCommand(GenericCommand):
 
     @Decorator.parse_args
     @Decorator.only_if_gdb_running
+    @Decorator.exclude_specific_gdb_mode(mode=("rr", "core"))
     def do_invoke(self, args):
         data_size = self.get_load_size(args)
         if data_size is None:
@@ -53999,6 +54056,9 @@ class LoadFileCommand(GenericCommand):
 
     @staticmethod
     def get_load_size(args):
+        if args.location < 0:
+            err("Invalid LOCATION")
+            return None
         if not os.path.isfile(args.file_path):
             err("Could not find {:s}".format(args.file_path))
             return None
@@ -54059,12 +54119,19 @@ class LoadFileMmapCommand(GenericCommand):
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("location", metavar="LOCATION", type=AddressUtil.parse_address,
                         help="the memory address to load into.")
-    parser.add_argument("file_path", metavar="FILE_PATH", help="the filepath to load.")
+    parser.add_argument("file_path", metavar="FILE_PATH", help="the filepath to load on the GDB host.")
     parser.add_argument("file_offset", metavar="FILE_OFFSET", nargs="?", type=AddressUtil.parse_address, default=0,
-                        help="the offset of the file to load.")
+                        help="the offset of the file to load. (default: %(default)s)")
     parser.add_argument("load_size", metavar="LOAD_SIZE", nargs="?", type=AddressUtil.parse_address,
-                        help="the size of the data to load.")
+                        help="the size of the data to load. (default: up to the end of the file)")
+    parser.add_argument("-p", "--permission", default="rwx",
+                        help="the permission to allocate. `_` is interpreted as `-`. (default: %(default)s)")
     _syntax_ = parser.format_help()
+
+    _example_ = "\n".join([
+        "{0:s} 0x10000 /tmp/shellcode.bin",
+        "{0:s} -p r-x 0x10000 /tmp/shellcode.bin",
+    ]).format(_cmdline_)
 
     _note_ = "\n".join([
         "+-mmap_start--+",
@@ -54095,6 +54162,9 @@ class LoadFileMmapCommand(GenericCommand):
             return
         if data_size == 0:
             err("Unsupported zero size mapping")
+            return
+        if not re.fullmatch(r"[-_r][-_w][-_x]", args.permission):
+            err("Invalid permission")
             return
 
         # mmap needs AT_PAGESZ to map at LOCATION, and its message suggests omitting LOCATION, which this command cannot
@@ -54127,7 +54197,9 @@ class LoadFileMmapCommand(GenericCommand):
             return
 
         # mmap
-        res = gdb.execute("mmap {:#x} {:#x}".format(mmap_start, mmap_size), to_string=True)
+        # a leading `-` would be taken as an option of mmap
+        perm = args.permission.replace("-", "_")
+        res = gdb.execute("mmap {:#x} {:#x} {:s}".format(mmap_start, mmap_size, perm), to_string=True)
         if "[!]" in res:
             # show the reason (e.g., the existing mapping that overlaps)
             for line in res.splitlines():
@@ -54154,6 +54226,7 @@ class LoadFileMmapCommand(GenericCommand):
         if ret != mmap_start:
             err("Failed to mmap at {:#x} (returned {:#x})".format(mmap_start, ret))
             return
+        info("Mapped {:#x}-{:#x} ({:s})".format(mmap_start, mmap_end, args.permission.replace("_", "-")))
 
         LoadFileCommand.load_file(args, data_size)
         return
@@ -54337,7 +54410,9 @@ class PatchCommand(GenericCommand):
             return {x[0].tag for x in PatchCommand.patch_history + PatchCommand.redo_history}
 
         @staticmethod
-        def format_bytes(data):
+        def format_bytes(data, verbose=False):
+            if verbose:
+                return " ".join(["{:02x}".format(x) for x in data])
             s = " ".join(["{:02x}".format(x) for x in data[:0x10]])
             if len(data) > 0x10:
                 s += " ..."
@@ -54346,14 +54421,14 @@ class PatchCommand(GenericCommand):
         def format_addr(self):
             # a physical address has no symbol, and it may be above the target width (e.g., ARM32 LPAE)
             if self.phys:
-                return "{:#0{:d}x}".format(self.addr, current_arch.ptrsize * 2 + 2)
+                return "{:#0{:d}x} (phys)".format(self.addr, current_arch.ptrsize * 2 + 2)
             return Symbol.format(self.addr, show_address=True)
 
-        def a(self):
-            return self.format_bytes(self.after_data)
+        def a(self, verbose=False):
+            return self.format_bytes(self.after_data, verbose)
 
-        def b(self):
-            return self.format_bytes(self.before_data)
+        def b(self, verbose=False):
+            return self.format_bytes(self.before_data, verbose)
 
         def get_space(self):
             """Return the physical address that the virtual address is translated to now."""
@@ -54446,7 +54521,7 @@ class PatchCommand(GenericCommand):
                 current = self.read()
                 if redo:
                     if current != self.before_data:
-                        warn("Memory at {:#x} was changed after the undo".format(self.addr))
+                        warn("Memory at {:s} was changed after the undo".format(self.format_addr()))
                     data = self.after_data
                 else:
                     data = self.data
@@ -54503,7 +54578,7 @@ class PatchCommand(GenericCommand):
                     raise gdb.error("Could not select {:s} memory mode".format(target_mode))
                 current = self.read()
                 if current != self.after_data:
-                    warn("Memory at {:#x} was changed after the patch".format(self.addr))
+                    warn("Memory at {:s} was changed after the patch".format(self.format_addr()))
                 self.write(self.before_data)
                 self.remove_history()
                 if undo:
@@ -54542,7 +54617,7 @@ class PatchCommand(GenericCommand):
                     try:
                         patch_info.revert(silent)
                     except Exception as e:
-                        err(e)
+                        err("Revert failed at {:s}: {!s}".format(patch_info.format_addr(), e))
                         return
                 if tag == hist_tag:
                     break
@@ -54551,7 +54626,7 @@ class PatchCommand(GenericCommand):
     # for qword, dword, word, byte sub-commands
     @Decorator.parse_args
     @Decorator.only_if_gdb_running
-    @Decorator.exclude_specific_gdb_mode(mode=("rr",))
+    @Decorator.exclude_specific_gdb_mode(mode=("rr", "core"))
     def do_invoke(self, args):
         SUPPORTED_SIZES = {
             "qword": (8, "Q"),
@@ -54568,7 +54643,6 @@ class PatchCommand(GenericCommand):
                 err("Unsupported in this gdb mode.")
                 return
 
-        addr = args.location
         size, fcode = SUPPORTED_SIZES[self.format]
 
         d = Endian.arrow_str(reverse=args.endian_reverse)
@@ -54585,14 +54659,11 @@ class PatchCommand(GenericCommand):
             err(e)
             return
 
-        tag = PatchCommand.PatchInfo.get_unique_tag()
-        for vstr in values:
-            try:
-                self.PatchInfo(addr, vstr, size, phys=args.phys, tag=tag).patch()
-            except Exception as e:
-                err(e)
-                return
-            addr += size
+        # one patch reads all the values first, and restores the memory if a write fails
+        try:
+            self.PatchInfo(args.location, b"".join(values), phys=args.phys).patch()
+        except Exception as e:
+            err(e)
         return
 
 
@@ -54737,7 +54808,7 @@ class PatchStringCommand(PatchCommand):
 
     @Decorator.parse_args
     @Decorator.only_if_gdb_running
-    @Decorator.exclude_specific_gdb_mode(mode=("rr",))
+    @Decorator.exclude_specific_gdb_mode(mode=("rr", "core"))
     def do_invoke(self, args):
         if args.phys:
             if not (is_qemu_system() or is_vmware()):
@@ -54749,12 +54820,16 @@ class PatchStringCommand(PatchCommand):
                 err("LENGTH must not be negative")
                 return
             if args.length == 0:
+                info("Not patching since LENGTH == 0")
                 return
             if not args.vstr:
                 err("Cannot repeat empty input")
                 return
             vstr = (args.vstr * ((args.length + len(args.vstr) - 1) // len(args.vstr)))[:args.length]
         else:
+            if not args.vstr:
+                info("Not patching since the input is empty")
+                return
             vstr = args.vstr
 
         try:
@@ -54792,7 +54867,7 @@ class PatchHexCommand(PatchCommand):
 
     @Decorator.parse_args
     @Decorator.only_if_gdb_running
-    @Decorator.exclude_specific_gdb_mode(mode=("rr",))
+    @Decorator.exclude_specific_gdb_mode(mode=("rr", "core"))
     def do_invoke(self, args):
         if args.phys:
             if not (is_qemu_system() or is_vmware()):
@@ -54804,12 +54879,16 @@ class PatchHexCommand(PatchCommand):
                 err("LENGTH must not be negative")
                 return
             if args.length == 0:
+                info("Not patching since LENGTH == 0")
                 return
             if not args.hstr:
                 err("Cannot repeat empty input")
                 return
             hstr = (args.hstr * ((args.length + len(args.hstr) - 1) // len(args.hstr)))[:args.length]
         else:
+            if not args.hstr:
+                info("Not patching since the input is empty")
+                return
             hstr = args.hstr
 
         try:
@@ -54832,14 +54911,15 @@ class PatchPatternCommand(PatchCommand):
     parser.add_argument("-c", "--charset", help="the charset of the pattern. (default: abc..z)")
     parser.add_argument("-d", "--dry-run", action="store_true",
                         help="only generate patterns (do not patch memory).")
-    parser.add_argument("location", metavar="LOCATION", type=AddressUtil.parse_address,
-                        help="the memory address to patch.")
+    parser.add_argument("location", metavar="LOCATION", nargs="?", type=AddressUtil.parse_address,
+                        help="the memory address to patch. (not required with -d)")
     parser.add_argument("length", metavar="LENGTH", type=AddressUtil.parse_address,
                         help="the number of bytes to patch.")
     _syntax_ = parser.format_help()
 
     _example_ = "\n".join([
         "{0:s} $sp 128",
+        "{0:s} -d 128",
     ]).format(_cmdline_)
 
     def __init__(self):
@@ -54852,11 +54932,15 @@ class PatchPatternCommand(PatchCommand):
             if not is_alive():
                 warn("No debugging session active")
                 return
-            if is_rr():
+            if is_rr() or is_core_file():
                 warn("This command is not supported in this gdb mode")
                 return
-            if args.phys and not is_qemu_system():
-                err("Unsupported in this gdb mode.")
+            if args.phys:
+                if not (is_qemu_system() or is_vmware()):
+                    err("Unsupported in this gdb mode.")
+                    return
+            if args.location is None:
+                err("LOCATION is required without -d")
                 return
 
         try:
@@ -54866,6 +54950,9 @@ class PatchPatternCommand(PatchCommand):
             return
         if args.dry_run:
             info("Generated pattern: {}".format(pats))
+            return
+        if args.length == 0:
+            info("Not patching since LENGTH == 0")
             return
 
         try:
@@ -54973,8 +55060,12 @@ class PatchNopCommand(PatchCommand):
                     continue
 
             if nop_op_len > size:
-                err("Cannot patch instruction at {:#x} (nop_size is {:d}, insn_size is {:d})".format(
-                    addr, nop_op_len, size,
+                if mnemonic is None:
+                    size_name = "requested size"
+                else:
+                    size_name = "insn_size"
+                err("Cannot patch instruction at {:#x} (nop_size is {:d}, {:s} is {:d})".format(
+                    addr, nop_op_len, size_name, size,
                 ))
                 return
 
@@ -54989,7 +55080,7 @@ class PatchNopCommand(PatchCommand):
 
     @Decorator.parse_args
     @Decorator.only_if_gdb_running
-    @Decorator.exclude_specific_gdb_mode(mode=("rr",))
+    @Decorator.exclude_specific_gdb_mode(mode=("rr", "core"))
     @Decorator.require_arch_set
     def do_invoke(self, args):
         if current_arch.nop_insn is None:
@@ -55009,6 +55100,10 @@ class PatchNopCommand(PatchCommand):
             location = current_arch.pc
         else:
             location = args.location
+
+        if args.byte_length is not None and args.byte_length < 0:
+            err("Byte length must not be negative")
+            return
 
         try:
             self.get_patch_insn(location, "nop")
@@ -55074,7 +55169,7 @@ class PatchInfloopCommand(PatchCommand):
 
     @Decorator.parse_args
     @Decorator.only_if_gdb_running
-    @Decorator.exclude_specific_gdb_mode(mode=("rr",))
+    @Decorator.exclude_specific_gdb_mode(mode=("rr", "core"))
     @Decorator.require_arch_set
     def do_invoke(self, args):
         if current_arch.infloop_insn is None:
@@ -55130,20 +55225,14 @@ class PatchTrapCommand(PatchCommand):
         return
 
     def patch_trap(self, addr):
+        # a trap instruction is not a branch, so it has no delay slot
         addr, insn = self.get_patch_insn(addr, "trap")
-        if current_arch.has_delay_slot and not isinstance(current_arch, MIPS):
-            nop = current_arch.nop_insn
-            if Endian.is_big_endian():
-                insn += nop[::-1]
-            else:
-                insn += nop
-
         self.PatchInfo(addr, insn, phys=self.args.phys).patch()
         return
 
     @Decorator.parse_args
     @Decorator.only_if_gdb_running
-    @Decorator.exclude_specific_gdb_mode(mode=("rr",))
+    @Decorator.exclude_specific_gdb_mode(mode=("rr", "core"))
     @Decorator.require_arch_set
     def do_invoke(self, args):
         if current_arch.trap_insn is None:
@@ -55228,7 +55317,11 @@ class PatchRetCommand(PatchCommand):
                 second = int.from_bytes(data[4:], order)
                 if first == 0x81c3_e008 or first & 0xc1f8_0000 == 0x81e0_0000:
                     return_mode = "leaf"
-                elif (first, second) in ((0x81c7_e008, 0x81e8_0000), (0x81cf_e008, 0x0100_0000)):
+                elif first == 0x81c7_e008 and second & 0xc1f8_0000 == 0x81e8_0000:
+                    # ret, and restore with any operands (e.g., `restore %g0, %o0, %o0`)
+                    return_mode = "windowed"
+                elif first == 0x81cf_e008:
+                    # return %i7 + 8, whose delay slot is any instruction (e.g., `clr %o0`)
                     return_mode = "windowed"
                 else:
                     raise gdb.error("Cannot determine SPARC return form; specify --return-mode leaf or windowed")
@@ -55282,7 +55375,7 @@ class PatchRetCommand(PatchCommand):
 
     @Decorator.parse_args
     @Decorator.only_if_gdb_running
-    @Decorator.exclude_specific_gdb_mode(mode=("rr",))
+    @Decorator.exclude_specific_gdb_mode(mode=("rr", "core"))
     @Decorator.require_arch_set
     def do_invoke(self, args):
         if not (is_arm32() or is_arm32_cortex_m()) and current_arch.ret_insn is None:
@@ -55353,7 +55446,7 @@ class PatchSyscallCommand(PatchCommand):
 
     @Decorator.parse_args
     @Decorator.only_if_gdb_running
-    @Decorator.exclude_specific_gdb_mode(mode=("rr", "wine"))
+    @Decorator.exclude_specific_gdb_mode(mode=("rr", "wine", "core"))
     @Decorator.require_arch_set
     def do_invoke(self, args):
         if current_arch.syscall_insn is None:
@@ -55394,7 +55487,8 @@ class PatchHistoryCommand(PatchCommand, BufferingOutput):
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
-    parser.add_argument("-v", "--verbose", action="store_true", help="verbose output.")
+    parser.add_argument("-v", "--verbose", action="store_true",
+                        help="display all patches of each group and all bytes without truncation.")
     parser.add_argument("--redo", action="store_true", help="display patches available to redo.")
     _syntax_ = parser.format_help()
 
@@ -55419,9 +55513,11 @@ class PatchHistoryCommand(PatchCommand, BufferingOutput):
                 for j, patch_info in enumerate(hist):
                     if not self.args.verbose:
                         if j > 8:
-                            self.out.append("    ...")
+                            self.out.append("    ... ({:d} more)".format(len(hist) - j))
                             break
-                    self.out.append("    {:s}: {:s} -> {:s}".format(patch_info.format_addr(), patch_info.b(), patch_info.a()))
+                    self.out.append("    {:s}: {:s} -> {:s}".format(
+                        patch_info.format_addr(), patch_info.b(self.args.verbose), patch_info.a(self.args.verbose),
+                    ))
                 self.out.append("[{:s}]".format(Color.boldify("{:d}".format(i))))
             if args.redo:
                 self.out.append(titlify("FUTURE"))
@@ -55447,7 +55543,7 @@ class PatchRevertCommand(PatchCommand):
     parser = argparse.ArgumentParser(prog=_cmdline_)
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument("target_state", metavar="TARGET_STATE", nargs="?", type=int,
-                        help="the history state index number to revert.")
+                       help="the history state index number to revert.")
     group.add_argument("--all", action="store_true", help="revert all patches.")
     _syntax_ = parser.format_help()
 
@@ -55462,7 +55558,7 @@ class PatchRevertCommand(PatchCommand):
 
     @Decorator.parse_args
     @Decorator.only_if_gdb_running
-    @Decorator.exclude_specific_gdb_mode(mode=("rr",))
+    @Decorator.exclude_specific_gdb_mode(mode=("rr", "core"))
     def do_invoke(self, args):
         history = PatchCommand.get_history()
         if not history:
@@ -55470,22 +55566,26 @@ class PatchRevertCommand(PatchCommand):
             return
 
         if args.all:
-            revert_count = len(history) + 1
+            revert_count = len(history)
         else:
             if not (0 <= args.target_state < len(history) + 1):
-                err("Invalid target index")
-                gef_print(titlify("Patch history stack"))
+                err("Invalid target index: {:d} (0-{:d})".format(args.target_state, len(history)))
                 gdb.execute("patch history")
                 return
             revert_count = args.target_state
 
         for hist in history[:revert_count]:
-            for patch_info in reversed(hist[:]):
+            # the revert removes each patch from the group, so count them first
+            num_patches = len(hist)
+            for i, patch_info in enumerate(reversed(hist[:])):
                 try:
-                    patch_info.revert()
+                    # display up to 9 patches of a group like patch history (e.g., a large patch range-replace)
+                    patch_info.revert(silent=i > 8)
                 except Exception as e:
-                    err(e)
+                    err("Revert failed at {:s}: {!s}".format(patch_info.format_addr(), e))
                     return
+            if num_patches > 9:
+                ok("... ({:d} more)".format(num_patches - 9))
         return
 
 
@@ -55503,12 +55603,14 @@ class PatchUndoCommand(PatchCommand):
     group.add_argument("count", metavar="COUNT", nargs="?", type=int, default=1,
                        help="the number of patch groups to undo. (default: %(default)s)")
     group.add_argument("--all", action="store_true", help="undo all patch groups.")
+    parser.add_argument("--drop", action="store_true", help="discard the patch groups without undoing them.")
     _syntax_ = parser.format_help()
 
     _example_ = "\n".join([
         "{0:s}        # undo the last patch command.",
         "{0:s} 2      # undo the last two patch commands.",
         "{0:s} --all  # undo all patch commands.",
+        "{0:s} --drop # discard the last patch command that cannot be undone (e.g., unmapped memory).",
     ]).format(_cmdline_)
 
     _note_ = "\n".join([
@@ -55521,7 +55623,7 @@ class PatchUndoCommand(PatchCommand):
 
     @Decorator.parse_args
     @Decorator.only_if_gdb_running
-    @Decorator.exclude_specific_gdb_mode(mode=("rr",))
+    @Decorator.exclude_specific_gdb_mode(mode=("rr", "core"))
     def do_invoke(self, args):
         if args.count < 1:
             err("COUNT must be positive")
@@ -55540,20 +55642,37 @@ class PatchUndoCommand(PatchCommand):
         if count > len(history):
             err("COUNT exceeds the available patch groups")
             return
+        if args.drop:
+            for hist in history[:count]:
+                for patch_info in hist[:]:
+                    patch_info.remove_history(redo=self.redo)
+            info("Dropped {:d} patch group(s)".format(count))
+            return
         for hist in history[:count]:
+            # the undo and the redo move each patch to the other stack, so count them first
+            num_patches = len(hist)
             if self.redo:
                 selected_history = hist[:]
             else:
                 selected_history = reversed(hist[:])
-            for patch_info in selected_history:
+            for i, patch_info in enumerate(selected_history):
                 try:
+                    # display up to 9 patches of a group like patch history (e.g., a large patch range-replace)
                     if self.redo:
-                        patch_info.patch(redo=True)
+                        patch_info.patch(silent=i > 8, redo=True)
                     else:
-                        patch_info.revert(undo=True)
+                        patch_info.revert(silent=i > 8, undo=True)
                 except Exception as e:
-                    err(e)
+                    if self.redo:
+                        action = "Redo"
+                    else:
+                        action = "Undo"
+                    err("{:s} failed at {:s}: {!s}; use `{:s} --drop` to discard the group".format(
+                        action, patch_info.format_addr(), e, self._cmdline_,
+                    ))
                     return
+            if num_patches > 9:
+                ok("... ({:d} more)".format(num_patches - 9))
         return
 
 
@@ -55571,12 +55690,14 @@ class PatchRedoCommand(PatchUndoCommand):
     group.add_argument("count", metavar="COUNT", nargs="?", type=int, default=1,
                        help="the number of patch groups to redo. (default: %(default)s)")
     group.add_argument("--all", action="store_true", help="redo all undone patch groups.")
+    parser.add_argument("--drop", action="store_true", help="discard the undone patch groups without redoing them.")
     _syntax_ = parser.format_help()
 
     _example_ = "\n".join([
         "{0:s}        # redo the last undone patch command.",
         "{0:s} 2      # redo the next two undone patch commands.",
         "{0:s} --all  # redo all undone patch commands.",
+        "{0:s} --drop # discard the last undone patch command that cannot be redone.",
     ]).format(_cmdline_)
 
 
@@ -55598,11 +55719,16 @@ class PatchRangeReplaceCommand(PatchCommand):
                         help="the hex string to search for (source pattern).")
     parser.add_argument("hstr_to", metavar="HEX_STR_TO", type=lambda x: bytes.fromhex(x),
                         help="the replacement bytes; all writes must fit in the range and must not overlap.")
+    parser.add_argument("-v", "--verbose", action="store_true", help="display each replacement.")
     _syntax_ = parser.format_help()
 
     _example_ = "\n".join([
         '{0:s} 0x400000 0x401000 "ebfe" "9090"',
     ]).format(_cmdline_)
+
+    _note_ = "\n".join([
+        "HEX_STR_TO overwrites each occurrence from its start, so a shorter one leaves the rest of the occurrence.",
+    ])
 
     def __init__(self):
         super().__init__(prefix=False, complete=gdb.COMPLETE_LOCATION)
@@ -55684,13 +55810,30 @@ class PatchRangeReplaceCommand(PatchCommand):
             return
 
         tag = PatchCommand.PatchInfo.get_unique_tag()
+        # reverting the applied replacements clears the redo history, so restore it
+        redo_history = PatchCommand.redo_history[:]
         for position in positions:
-            self.PatchInfo(position, self.args.hstr_to, phys=self.args.phys, tag=tag).patch()
+            try:
+                self.PatchInfo(position, self.args.hstr_to, phys=self.args.phys, tag=tag).patch(silent=not self.args.verbose)
+            except Exception as e:
+                err("Replacement at {:#x} failed: {!s}".format(position, e))
+                if tag in PatchCommand.PatchInfo.get_tag_set():
+                    PatchCommand.PatchInfo.revert_to_tag(tag, silent=True)
+                if tag not in PatchCommand.PatchInfo.get_tag_set():
+                    PatchCommand.redo_history[:] = redo_history
+                    info("Original memory restored")
+                return
+        end = positions[-1] + len(self.args.hstr_to)
+        if self.args.phys:
+            extra = " (phys)"
+        else:
+            extra = ""
+        ok("Patch success: {:d} replacement(s) in {:#x}-{:#x}{:s}".format(len(positions), positions[0], end, extra))
         return
 
     @Decorator.parse_args
     @Decorator.only_if_gdb_running
-    @Decorator.exclude_specific_gdb_mode(mode=("rr",))
+    @Decorator.exclude_specific_gdb_mode(mode=("rr", "core"))
     def do_invoke(self, args):
         if args.phys:
             if not (is_qemu_system() or is_vmware()):
@@ -55723,15 +55866,16 @@ class DereferenceCommand(GenericCommand):
     parser.add_argument("-A", "--is-not-addr", action="store_true",
                         help="display only invalid addresses.")
     parser.add_argument("-P", "--perm", type=str,
-                        help="display only specified permission.")
+                        help="display only the values pointing to the specified permission (e.g., `r-x`, `?` matches both).")
     parser.add_argument("-z", "--is-zero", action="store_true",
                         help="display only zero values.")
     parser.add_argument("-Z", "--is-not-zero", action="store_true",
                         help="display only non-zero values.")
     parser.add_argument("-m", "--mask-hits", nargs="+", action="append", type=AddressUtil.parse_address,
-                        metavar=("MASK", "VALUE"), help="display only mask hits.")
+                        metavar=("MASK", "VALUE"),
+                        help="display only the values whose masked bits are nonzero, or equal to any VALUE. Repeat for OR.")
     parser.add_argument("-M", "--no-mask-hits", nargs="+", action="append", type=AddressUtil.parse_address,
-                        metavar=("MASK", "VALUE"), help="display only mask non-hits.")
+                        metavar=("MASK", "VALUE"), help="display only the values that -m with the same arguments drops.")
     parser.add_argument("-t", "--tag", nargs=2, action="append", metavar=("IDX", "TAG"),
                         help="display with tags.")
     parser.add_argument("-T", "--tag-offset", type=AddressUtil.parse_address, default=0,
@@ -55772,6 +55916,7 @@ class DereferenceCommand(GenericCommand):
         "{0:s} --reverse $sp 20        # display in reverse order",
         "{0:s} --depth 2 $sp 20        # display recursively if valid aligned address",
         "{0:s} --is-addr $sp 20        # display elements which are valid addresses",
+        "{0:s} $sp 20 -m 0xfff 0x1ae   # display elements whose lower 12 bits are 0x1ae (-m takes all values after it)",
         "{0:s} --slab-contains $sp 20  # with slab-contains result (available under qemu-system, vmware and kgdb)",
         "{0:s} --tag 0 next $sp 20     # with tags",
         "{0:s} -v $sp 20               # with variable tags",
@@ -56270,19 +56415,9 @@ class DereferenceCommand(GenericCommand):
             return
 
         # perm
-        if args.perm:
-            if len(args.perm) != 3:
-                err("Invalid permission length")
-                return
-            if args.perm[0] not in "rR-_?":
-                err("Invalid permission")
-                return
-            if args.perm[1] not in "wW-_?":
-                err("Invalid permission")
-                return
-            if args.perm[2] not in "xX-_?":
-                err("Invalid permission")
-                return
+        if args.perm is not None and not re.fullmatch(r"[rR_?-][wW_?-][xX_?-]", args.perm):
+            err("Invalid permission")
+            return
 
         # tags
         self.tags_dict = {}
@@ -56305,7 +56440,11 @@ class DereferenceCommand(GenericCommand):
 
         # start address
         if args.location is None:
-            start_address = current_arch.sp
+            if current_arch.stack_grow_down:
+                start_address = current_arch.sp
+            else:
+                # an upward stack (HPPA) has the next free slot at $sp, so show the values below it like context-stack
+                start_address = current_arch.sp - current_arch.ptrsize
         else:
             start_address = args.location
 
@@ -56317,6 +56456,8 @@ class DereferenceCommand(GenericCommand):
                 return
         else:
             nb_lines = args.nb_lines
+        if args.location is None and not current_arch.stack_grow_down:
+            nb_lines *= -1
         from_idx = nb_lines * self.repeat_count
         to_idx = nb_lines * (self.repeat_count + 1)
 
@@ -56843,9 +56984,14 @@ class VMMapCommand(GenericCommand, BufferingOutput):
         lines.append(Color.colorify(
             AddressUtil.format_address(entry.offset, memalign_size, long_fmt=True), line_color,
         ))
-        lines.append(Color.colorify(
-            str(entry.permission), line_color,
-        ))
+        # p or s of the maps (a space if unknown, e.g., the explored maps)
+        if entry.shared is None:
+            perm = str(entry.permission) + " "
+        elif entry.shared:
+            perm = str(entry.permission) + "s"
+        else:
+            perm = str(entry.permission) + "p"
+        lines.append(Color.colorify(perm, line_color))
         if entry.path:
             path = entry.path
             if any(ord(char) < 32 or ord(char) == 127 for char in path):
@@ -56923,6 +57069,12 @@ class VMMapCommand(GenericCommand, BufferingOutput):
         # get maps
         vmmap = ProcessMap.get_process_maps(args.outer)
         if not vmmap:
+            if Config.get("context.disable_vmmap"):
+                err("The maps are disabled by `context.disable_vmmap`")
+                return
+            if args.outer and not Pid.get_pid():
+                err("Could not find the PID of qemu-user")
+                return
             for line in gdb.execute("info files", to_string=True).splitlines():
                 if line.startswith("Symbols from"):
                     break
@@ -56949,7 +57101,7 @@ class VMMapCommand(GenericCommand, BufferingOutput):
         if args.gaps:
             entries = []
             last_end = None
-            for entry in sorted(vmmap, key=lambda section: section.page_start):
+            for entry in vmmap:
                 if last_end is not None and last_end < entry.page_start:
                     entries.append(Section(
                         page_start=last_end, page_end=entry.page_start,
@@ -56995,12 +57147,14 @@ class VMMapCommand(GenericCommand, BufferingOutput):
                 pass
 
         matches = {}
+        kept = set() # the indices that -w and -x keep
         for index, entry in enumerate(vmmap):
             if entry.path != "[gap]":
                 if args.writable and not entry.is_writable():
                     continue
                 if args.executable and not entry.is_executable():
                     continue
+            kept.add(index)
 
             if not args.filter:
                 matches[index] = False
@@ -57028,7 +57182,11 @@ class VMMapCommand(GenericCommand, BufferingOutput):
 
         displayed = set(matches)
         if before or after:
-            map_indices = [index for index, entry in enumerate(vmmap) if entry.path != "[gap]"]
+            # count only the maps that -w and -x keep
+            map_indices = []
+            for index in sorted(kept):
+                if vmmap[index].path != "[gap]":
+                    map_indices.append(index)
             map_positions = {index: position for position, index in enumerate(map_indices)}
             for index in matches:
                 if index in map_positions:
@@ -57037,18 +57195,21 @@ class VMMapCommand(GenericCommand, BufferingOutput):
                     end = map_indices[min(len(map_indices) - 1, position + after)]
                 else:
                     # a gap is between two maps, so count the maps from its both sides
+                    # (-w and -x may leave no map on a side)
                     position = sum(1 for map_index in map_indices if map_index < index)
                     start = index
                     end = index
-                    if before:
+                    if before and position > 0:
                         start = map_indices[max(0, position - before)]
-                    if after:
+                    if after and position < len(map_indices):
                         end = map_indices[min(len(map_indices) - 1, position + after - 1)]
-                displayed.update(range(start, end + 1))
+                displayed.update(kept.intersection(range(start, end + 1)))
 
         for index, entry in enumerate(vmmap):
             if index in displayed:
                 self.dump_entry(entry, print_offset=matches.get(index, False))
+        if not displayed:
+            self.warn_add_out("No maps matched")
 
         # warning message
         if not args.outer and ProcessMap.uses_explored_regions():
@@ -58030,7 +58191,8 @@ class SigreturnCommand(GenericCommand):
                 labels.append(entry)
         return labels
 
-    def append_aarch64_ext(self, out, addr):
+    @staticmethod
+    def append_aarch64_ext(out, addr):
         addr = (addr + 15) & ~15  # extension records are 16-byte aligned
         out.append(titlify("uc_mcontext.__reserved @ {:#x}".format(addr)))
         for _ in range(16):
@@ -58042,7 +58204,7 @@ class SigreturnCommand(GenericCommand):
             if magic == 0 and size == 0:
                 out.append("{:#x}: (end)".format(addr))
                 break
-            name = self.AARCH64_EXT_MAGIC.get(magic, "unknown magic {:#x}".format(magic))
+            name = SigreturnCommand.AARCH64_EXT_MAGIC.get(magic, "unknown magic {:#x}".format(magic))
             out.append("{:#x}: {:s} size={:#x}".format(addr, name, size))
             if magic == 0x45585401 or size < 0x10:
                 out.append("(further records are not followed; general registers above are complete)")
@@ -58220,6 +58382,8 @@ class UcontextCommand(GenericCommand):
             names += ["a{:d}".format(i) for i in range(8)] + ["s{:d}".format(i) for i in range(2, 12)]
             names += ["t3", "t4", "t5", "t6"]
             layout["regs"] = seq(names, 0, ptrsize)
+            # __fpregs follows, where Linux and getcontext of glibc save fcsr after the 64-bit f0-f31 (__riscv_d_ext_state)
+            layout["regs"] += seq(["fcsr"], ptrsize * 32 + 256, 4, "raw")
 
         elif arch in ("mips", "mipsn32", "mips64"):
             layout["generic_signo"] = False
@@ -58390,12 +58554,9 @@ class UcontextCommand(GenericCommand):
             layout["sigmask_size"] = 16
         else:
             layout["sigmask_size"] = 8
-        if arch in (
-            "x64", "aarch64", "riscv64", "mips64", "ppc64", "s390x", "loongarch64", "sparc64", "alpha", "arc64",
-        ):
-            layout["sigmask_word"] = 8
-        else:
-            layout["sigmask_word"] = 4
+        # sigset_t is an array of unsigned long, which is as wide as the first field (uc_flags, or uc_link of SPARC64)
+        _, _, word_size = layout["header"][0]
+        layout["sigmask_word"] = word_size
         return layout
 
     @staticmethod
@@ -58536,6 +58697,10 @@ class UcontextCommand(GenericCommand):
             value_s = self.format_value(value, size, kind)
             out.append("{:+#07x} {:{:d}s}: {:s}".format(mcontext + offset - base, name, width, value_s))
 
+        if is_arm64():
+            # FP/SIMD, SVE, SME, etc. are the records in __reserved after pstate, which getcontext of glibc also writes
+            SigreturnCommand.append_aarch64_ext(out, mcontext + len(data))
+
         gef_print("\n".join(out), less=not args.no_pager)
         return
 
@@ -58560,6 +58725,7 @@ class JmpbufCommand(GenericCommand):
 
     ARCH_DETECT = UcontextCommand.ARCH_DETECT + (
         ("or1k", is_or1k), ("microblaze", is_microblaze), ("arc64", is_arc64), ("arc32", is_arc32), ("csky", is_csky),
+        ("sparc32", is_sparc32), ("sparc32plus", is_sparc32plus), ("nios2", is_nios2),
     )
 
     @staticmethod
@@ -58622,10 +58788,10 @@ class JmpbufCommand(GenericCommand):
             else:
                 ptrsize = 4
             layout["regs"] = seq(["pc"] + ["s{:d}".format(i) for i in range(12)] + ["sp"], 0, ptrsize)
-            elf = Elf.get_elf()
-            if elf is None or not elf.is_valid() or elf.e_machine != Elf.EM_RISCV:
+            e_flags = JmpbufCommand.get_e_flags()
+            if e_flags is None:
                 raise ValueError("Could not determine the RISC-V floating-point ABI from ELF")
-            float_abi = elf.e_flags & 6
+            float_abi = e_flags & 6
             if float_abi not in (0, 4):
                 raise ValueError("Unsupported RISC-V glibc floating-point ABI")
             if float_abi == 4:
@@ -58800,6 +58966,22 @@ class JmpbufCommand(GenericCommand):
             layout["mask_was_saved"] = 136
             layout["saved_mask"] = 140
 
+        elif arch in ("sparc32", "sparc32plus"):
+            layout["name"] = "SPARC32"
+            layout["generic_signo"] = False
+            # %o7 is saved as pc, from which longjmp returns to pc + 8 (sysdeps/sparc/sparc32/setjmp.S)
+            layout["regs"] = seq(["sp", "fp", "pc"], 0, 4, "mangled")
+            layout["mask_was_saved"] = 12
+            layout["saved_mask"] = 16
+
+        elif arch == "nios2":
+            # glibc 2.40 is the last with Nios II (sysdeps/nios2/setjmp.S)
+            layout["name"] = "Nios II"
+            layout["regs"] = seq(["r{:d}".format(i) for i in range(16, 23)] + ["fp"], 0, 4)
+            layout["regs"] += seq(["ra", "sp"], 32, 4, "mangled")
+            layout["mask_was_saved"] = 40
+            layout["saved_mask"] = 44
+
         else:
             return None
         if arch in ("mips", "mipsn32", "mips64"):
@@ -58827,14 +59009,47 @@ class JmpbufCommand(GenericCommand):
 
     @Decorator.parse_args
     @Decorator.only_if_gdb_running
-    @Decorator.exclude_specific_gdb_mode(mode=("wine",))
+    @Decorator.exclude_specific_gdb_mode(mode=("qemu-system", "kgdb", "vmware", "wine"))
     @Decorator.only_if_specific_arch(arch=(
         "x86_32", "x86_64", "ARM32", "ARM64", "RISCV32", "RISCV64", "MIPS32", "MIPSN32", "MIPS64", "PPC32", "PPC64",
-        "S390X", "LOONGARCH64", "SPARC64", "SH4", "M68K", "ALPHA", "HPPA32", "OR1K", "MICROBLAZE", "ARC32", "ARC64",
-        "CSKY",
+        "S390X", "LOONGARCH64", "SPARC32", "SPARC32PLUS", "SPARC64", "SH4", "M68K", "ALPHA", "HPPA32", "OR1K",
+        "NIOS2", "MICROBLAZE", "ARC32", "ARC64", "CSKY",
     ))
     def do_invoke(self, args):
         libc = GefUtil.get_libc()
+        if libc is None:
+            # get_libc does not know uClibc-ng and bionic, which libc.assume_version should not treat as glibc
+            for objfile in gdb.objfiles():
+                name = os.path.basename(objfile.filename or "")
+                if re.fullmatch(r"libc\.so\.0|libuClibc-[\d.]+\.so", name):
+                    libc = "uClibc-ng"
+                elif name == "libc.so":
+                    libc = "bionic"
+            if Symbol.resolve_address("__uClibc_main") is not None:
+                libc = "uClibc-ng"
+        if libc is None:
+            codebase = ProcessMap.get_codebase()
+            elf = None
+            if codebase is not None:
+                elf = Elf.get_elf(codebase)
+            if elf is not None and elf.is_valid() and elf.is_static():
+                # crt1.o of glibc has NT_GNU_ABI_TAG (csu/abi-note.S), while those of musl, uClibc-ng and bionic
+                # do not, so the note tells the libc of a static binary without symbols
+                notes = []
+                for phdr in elf.phdrs:
+                    if phdr.p_type != Elf.Phdr.PT_NOTE:
+                        continue
+                    note_addr = phdr.p_vaddr
+                    if elf.is_pie():
+                        note_addr += codebase
+                    notes.append(read_memory(note_addr, phdr.p_filesz, safe=True))
+                # e.g., a core file keeps only the first page of the executable, unless gdb has its file
+                if None not in notes:
+                    # namesz, descsz, type and name of NT_GNU_ABI_TAG
+                    if p32(4) + p32(16) + p32(1) + b"GNU\0" in b"".join(notes):
+                        libc = "glibc"
+                    else:
+                        libc = "a static libc other than glibc"
         if libc is not None and libc != "glibc":
             err("jmpbuf only supports the glibc layout (detected {:s})".format(libc))
             return
@@ -58866,6 +59081,9 @@ class JmpbufCommand(GenericCommand):
             res = PtrDemangleCommand.get_cookie(force_heuristic=args.force_heuristic)
             if res is None:
                 warn("Failed to get the cookie of PTR_MANGLE, so mangled values are shown as is")
+                # e.g., the version of a static glibc on a remote target is unknown
+                if get_libc_version(silent=True) is None:
+                    warn("For glibc, specify its version with: `gef config libc.assume_version (2,39)`")
             else:
                 cookie, _ = res
                 info("Cookie is {:s}".format(Color.colorify_hex(cookie, "bold")))
@@ -58898,6 +59116,7 @@ class JmpbufCommand(GenericCommand):
                     shadow_stacks.append(region)
 
         entries = []
+        demangled = []
         for name, offset, size, kind in regs:
             if size not in (2, 4, 8):
                 entries.append((offset, name, "0x" + data[offset:offset + size].hex()))
@@ -58910,6 +59129,7 @@ class JmpbufCommand(GenericCommand):
                     value_s = "{:#0{:d}x} [mangled]".format(value, size * 2 + 2)
                 else:
                     value = current_arch.decode_cookie(value, cookie)
+                    demangled.append(ProcessMap.process_lookup_address(value))
                     value_s = "{:s} [demangled]".format(UcontextCommand.format_value(value, size, None))
             elif kind == "shadow":
                 if not any(start <= value < end for start, end in shadow_stacks):
@@ -58918,6 +59138,14 @@ class JmpbufCommand(GenericCommand):
             else:
                 value_s = UcontextCommand.format_value(value, size, kind)
             entries.append((offset, name, value_s))
+
+        # setjmp mangles the stack pointer and the return address, and on some architectures the frame pointer,
+        # which may hold any value. So with the right cookie, one of them is writable and another is executable.
+        if demangled:
+            writable = any(x is not None and x.is_writable() for x in demangled)
+            executable = any(x is not None and x.is_executable() for x in demangled)
+            if not writable or not executable:
+                warn("The demangled stack pointer or return address is invalid, so the cookie may be wrong")
 
         mask_was_saved = UcontextCommand.unpack(data, layout["mask_was_saved"], 4)
         entries.append((layout["mask_was_saved"], "__mask_was_saved", "{:#x}".format(mask_was_saved)))
@@ -59690,7 +59918,7 @@ class DynamicCommand(GenericCommand, BufferingOutput):
     group.add_argument("-d", dest="dynamic_address", type=AddressUtil.parse_address,
                        help="the dynamic address to parse.")
     parser.add_argument("--size", dest="dynamic_size", type=AddressUtil.parse_address,
-                        help="use specified size of dynamic region.")
+                        help="use specified size of dynamic region, and continue after DT_NULL.")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     _syntax_ = parser.format_help()
 
@@ -59701,6 +59929,8 @@ class DynamicCommand(GenericCommand, BufferingOutput):
         "{0:s} -d 0x555555575a98                       # dump specified address as dynamic",
         "{0:s} -d 0x555555575a98 --size 0x1c0          # dump specified address with specified size",
     ]).format(_cmdline_)
+
+    _note_ = "-f takes only the location of PT_DYNAMIC from the file, and dumps the memory where the file is loaded."
 
     DT_TABLE = {
         0: "DT_NULL",
@@ -59793,6 +60023,15 @@ class DynamicCommand(GenericCommand, BufferingOutput):
         0x7fffffff: "DT_FILTER",
         #0x7fffffff: "DT_HIPROC", # unspecified
     }
+
+    # d_ptr entries that ld.so does not relocate in place, or all of them before ld.so runs (e.g., MIPS and RISC-V)
+    DT_PTR_TAGS = (
+        3, 4, 5, 6, 7, 12, 13, 17, 21, 23, 25, 26, 32, 34, 36,
+        0x6ffffef5, 0x6ffffef6, 0x6ffffef7, 0x6ffffef8, 0x6ffffef9, 0x6ffffefd, 0x6ffffefe, 0x6ffffeff,
+        0x6ffffff0, 0x6ffffffc, 0x6ffffffe,
+    )
+    # the offsets into DT_STRTAB
+    DT_STR_TAGS = (1, 14, 15, 29, 0x6ffffefa, 0x6ffffefb, 0x6ffffefc, 0x7ffffffd, 0x7fffffff)
 
     ARCH_SPECIFIC_DT_TABLE = {
         "arm64": {
@@ -59974,7 +60213,7 @@ class DynamicCommand(GenericCommand, BufferingOutput):
             current += current_arch.ptrsize * 2
         return
 
-    def dump_dynamic(self, dynamic, remain_size, raw=None):
+    def dump_dynamic(self, dynamic, remain_size, raw):
         base_address_color = Config.get("theme.dereference_base_address")
 
         if dynamic is None:
@@ -59989,14 +60228,35 @@ class DynamicCommand(GenericCommand, BufferingOutput):
 
         DT_TABLE = DynamicCommand.get_DT_TABLE()
 
-        if raw is None:
-            raw = remain_size is not None
-        for addr, tag, val in self.iter_dynamic(dynamic, remain_size, raw):
-            val = ProcessMap.lookup(val)
+        # an unmapped d_ptr is relative to the load base, if the result is mapped
+        entries = list(self.iter_dynamic(dynamic, remain_size, raw))
+        pointers = {}
+        if dynamic.section:
+            load_base = ProcessMap.get_section_load_base_address(dynamic.section)
+            for _, tag, val in entries:
+                if tag not in self.DT_PTR_TAGS or val == 0:
+                    continue
+                if is_valid_addr(val):
+                    pointers[val] = val
+                elif is_valid_addr(load_base + val):
+                    pointers[val] = load_base + val
+        strtab = None
+        for _, tag, val in entries:
+            if tag == 5: # DT_STRTAB
+                strtab = pointers.get(val)
+                break
+
+        for addr, tag, val in entries:
             tag_description = DT_TABLE.get(tag, "Unknown")
+            if tag in self.DT_PTR_TAGS and pointers.get(val, val) != val:
+                tag_description += " ({!s})".format(ProcessMap.lookup(pointers[val]))
+            elif tag in self.DT_STR_TAGS and strtab is not None:
+                name = read_cstring_from_memory(strtab + val, safe=True)
+                if name is not None:
+                    tag_description += ' ("{:s}")'.format(name)
             colored_addr = Color.colorify("{:#0{:d}x}".format(addr, width), base_address_color)
             self.out.append("{:s}: {:#0{:d}x} {!s}  |  {:s}".format(
-                colored_addr, tag, width, val, tag_description,
+                colored_addr, tag, width, ProcessMap.lookup(val), tag_description,
             ))
 
         return
@@ -60062,12 +60322,12 @@ class DynamicCommand(GenericCommand, BufferingOutput):
             if not silent:
                 info("address: {:#x}".format(filename_or_addr))
 
-            try:
-                elf = Elf.get_elf(filename_or_addr)
-            except gdb.MemoryError:
+            # Elf.get_elf returns None also for an unreadable address
+            if not is_valid_addr(filename_or_addr):
                 if not silent:
                     err("Memory read error")
                 return None
+            elf = Elf.get_elf(filename_or_addr)
             if elf is None or not elf.is_valid():
                 if not silent:
                     err("Invalid ELF")

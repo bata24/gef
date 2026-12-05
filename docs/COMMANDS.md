@@ -282,13 +282,13 @@ options:
   -h, --help            show this help message and exit
   -a, --is-addr         display only valid addresses.
   -A, --is-not-addr     display only invalid addresses.
-  -P, --perm PERM       display only specified permission.
+  -P, --perm PERM       display only the values pointing to the specified permission (e.g., `r-x`, `?` matches both).
   -z, --is-zero         display only zero values.
   -Z, --is-not-zero     display only non-zero values.
   -m, --mask-hits MASK [VALUE ...]
-                        display only mask hits.
+                        display only the values whose masked bits are nonzero, or equal to any VALUE. Repeat for OR.
   -M, --no-mask-hits MASK [VALUE ...]
-                        display only mask non-hits.
+                        display only the values that -m with the same arguments drops.
   -t, --tag IDX TAG     display with tags.
   -T, --tag-offset TAG_OFFSET
                         the index offset for manual tags.
@@ -320,6 +320,7 @@ dereference $sp -20                 # display memory backwards
 dereference --reverse $sp 20        # display in reverse order
 dereference --depth 2 $sp 20        # display recursively if valid aligned address
 dereference --is-addr $sp 20        # display elements which are valid addresses
+dereference $sp 20 -m 0xfff 0x1ae   # display elements whose lower 12 bits are 0x1ae (-m takes all values after it)
 dereference --slab-contains $sp 20  # with slab-contains result (available under qemu-system, vmware and kgdb)
 dereference --tag 0 next $sp 20     # with tags
 dereference -v $sp 20               # with variable tags
@@ -3300,7 +3301,7 @@ options:
   -f FILENAME          the filename to parse.
   -e ELF_ADDRESS       the ELF address to parse.
   -d DYNAMIC_ADDRESS   the dynamic address to parse.
-  --size DYNAMIC_SIZE  use specified size of dynamic region.
+  --size DYNAMIC_SIZE  use specified size of dynamic region, and continue after DT_NULL.
   -n, --no-pager       do not use the pager.
 ```
 
@@ -3312,6 +3313,12 @@ dynamic -f /usr/lib/x86_64-linux-gnu/libc.so.6  # dump specified binary
 dynamic -e 0x555555554000                       # dump specified address as ELF
 dynamic -d 0x555555575a98                       # dump specified address as dynamic
 dynamic -d 0x555555575a98 --size 0x1c0          # dump specified address with specified size
+```
+
+### Notes
+
+```text
+-f takes only the location of PT_DYNAMIC from the file, and dumps the memory where the file is loaded.
 ```
 
 ## `fpchain`
@@ -4272,6 +4279,14 @@ options:
   -n, --no-pager        do not use the pager.
 ```
 
+### Examples
+
+```gdb
+hexdump $sp
+hexdump qword $sp 0x40
+hexdump byte q          # a symbol named like a format (e.g., `q`) needs the format before it
+```
+
 ## `hexdump-flexible`
 
 Display the hexdump with user-defined format.
@@ -4282,9 +4297,9 @@ Display the hexdump with user-defined format.
 usage: hexdump-flexible [-h] [--phys] [-t IDX TAG] [-n] FORMAT LOCATION [COUNT]
 
 positional arguments:
-  FORMAT             dump format.
+  FORMAT             dump format of a line: B/H/I/L/Q (unsigned), b/h/i/l/q (signed) and f/d (float) with counts, `-` to skip the next one, and the leading `<` or `>` for the endian.
   LOCATION           the memory address to dump.
-  COUNT              the count of displayed units. (default: 1)
+  COUNT              the count of displayed lines, each of which is FORMAT. (default: 1)
 
 options:
   -h, --help         show this help message and exit
@@ -4534,6 +4549,14 @@ options:
   -f, --full      display the same line without omitting.
   -s, --symbol    display the symbol.
   -n, --no-pager  do not use the pager.
+```
+
+### Examples
+
+```gdb
+hexdump $sp
+hexdump qword $sp 0x40
+hexdump byte q          # a symbol named like a format (e.g., `q`) needs the format before it
 ```
 
 # 03-c. Memory - Compare
@@ -4854,7 +4877,7 @@ usage: patch history [-h] [-n] [-v] [--redo]
 options:
   -h, --help      show this help message and exit
   -n, --no-pager  do not use the pager.
-  -v, --verbose   verbose output.
+  -v, --verbose   display all patches of each group and all bytes without truncation.
   --redo          display patches available to redo.
 ```
 
@@ -4917,10 +4940,10 @@ Write a pattern string to the specified memory address.
 ### Syntax
 
 ```text
-usage: patch pattern [-h] [--phys] [-c CHARSET] [-d] LOCATION LENGTH
+usage: patch pattern [-h] [--phys] [-c CHARSET] [-d] [LOCATION] LENGTH
 
 positional arguments:
-  LOCATION              the memory address to patch.
+  LOCATION              the memory address to patch. (not required with -d)
   LENGTH                the number of bytes to patch.
 
 options:
@@ -4935,6 +4958,7 @@ options:
 
 ```gdb
 patch pattern $sp 128
+patch pattern -d 128
 ```
 
 ## `patch qword`
@@ -4972,23 +4996,30 @@ Replace all occurrences of a specific byte sequence in the specified range with 
 ### Syntax
 
 ```text
-usage: patch range-replace [-h] [--phys] START_ADDR END_ADDR HEX_STR_FROM HEX_STR_TO
+usage: patch range-replace [-h] [--phys] [-v] START_ADDR END_ADDR HEX_STR_FROM HEX_STR_TO
 
 positional arguments:
-  START_ADDR    start address to search.
-  END_ADDR      exclusive end address for searching and writing.
-  HEX_STR_FROM  the hex string to search for (source pattern).
-  HEX_STR_TO    the replacement bytes; all writes must fit in the range and must not overlap.
+  START_ADDR     start address to search.
+  END_ADDR       exclusive end address for searching and writing.
+  HEX_STR_FROM   the hex string to search for (source pattern).
+  HEX_STR_TO     the replacement bytes; all writes must fit in the range and must not overlap.
 
 options:
-  -h, --help    show this help message and exit
-  --phys        treat START_ADDR and END_ADDR as physical addresses (qemu-system and vmware only).
+  -h, --help     show this help message and exit
+  --phys         treat START_ADDR and END_ADDR as physical addresses (qemu-system and vmware only).
+  -v, --verbose  display each replacement.
 ```
 
 ### Examples
 
 ```gdb
 patch range-replace 0x400000 0x401000 "ebfe" "9090"
+```
+
+### Notes
+
+```text
+HEX_STR_TO overwrites each occurrence from its start, so a shorter one leaves the rest of the occurrence.
 ```
 
 ## `patch redo`
@@ -4998,7 +5029,7 @@ Reapply the most recently undone patch groups.
 ### Syntax
 
 ```text
-usage: patch redo [-h] [--all | COUNT]
+usage: patch redo [-h] [--drop] [--all | COUNT]
 
 positional arguments:
   COUNT       the number of patch groups to redo. (default: 1)
@@ -5006,6 +5037,7 @@ positional arguments:
 options:
   -h, --help  show this help message and exit
   --all       redo all undone patch groups.
+  --drop      discard the undone patch groups without redoing them.
 ```
 
 ### Examples
@@ -5014,6 +5046,7 @@ options:
 patch redo        # redo the last undone patch command.
 patch redo 2      # redo the next two undone patch commands.
 patch redo --all  # redo all undone patch commands.
+patch redo --drop # discard the last undone patch command that cannot be redone.
 ```
 
 ### Notes
@@ -5156,7 +5189,7 @@ Undo the most recent patch groups.
 ### Syntax
 
 ```text
-usage: patch undo [-h] [--all | COUNT]
+usage: patch undo [-h] [--drop] [--all | COUNT]
 
 positional arguments:
   COUNT       the number of patch groups to undo. (default: 1)
@@ -5164,6 +5197,7 @@ positional arguments:
 options:
   -h, --help  show this help message and exit
   --all       undo all patch groups.
+  --drop      discard the patch groups without undoing them.
 ```
 
 ### Examples
@@ -5172,6 +5206,7 @@ options:
 patch undo        # undo the last patch command.
 patch undo 2      # undo the last two patch commands.
 patch undo --all  # undo all patch commands.
+patch undo --drop # discard the last patch command that cannot be undone (e.g., unmapped memory).
 ```
 
 ### Notes
@@ -6067,12 +6102,19 @@ usage: load-file [-h] LOCATION FILE_PATH [FILE_OFFSET] [LOAD_SIZE]
 
 positional arguments:
   LOCATION     the memory address to load into.
-  FILE_PATH    the filepath to load.
-  FILE_OFFSET  the offset of the file to load.
-  LOAD_SIZE    the size of the data to load.
+  FILE_PATH    the filepath to load on the GDB host.
+  FILE_OFFSET  the offset of the file to load. (default: 0)
+  LOAD_SIZE    the size of the data to load. (default: up to the end of the file)
 
 options:
   -h, --help   show this help message and exit
+```
+
+### Examples
+
+```gdb
+load-file $sp /tmp/payload.bin
+load-file 0x404000 /tmp/payload.bin 0x100 0x20  # load 0x20 bytes from the offset 0x100 of the file
 ```
 
 ### Notes
@@ -6103,16 +6145,25 @@ Load the file into memory that is allocated by `mmap`.
 ### Syntax
 
 ```text
-usage: load-file-mmap [-h] LOCATION FILE_PATH [FILE_OFFSET] [LOAD_SIZE]
+usage: load-file-mmap [-h] [-p PERMISSION] LOCATION FILE_PATH [FILE_OFFSET] [LOAD_SIZE]
 
 positional arguments:
-  LOCATION     the memory address to load into.
-  FILE_PATH    the filepath to load.
-  FILE_OFFSET  the offset of the file to load.
-  LOAD_SIZE    the size of the data to load.
+  LOCATION              the memory address to load into.
+  FILE_PATH             the filepath to load on the GDB host.
+  FILE_OFFSET           the offset of the file to load. (default: 0)
+  LOAD_SIZE             the size of the data to load. (default: up to the end of the file)
 
 options:
-  -h, --help   show this help message and exit
+  -h, --help            show this help message and exit
+  -p, --permission PERMISSION
+                        the permission to allocate. `_` is interpreted as `-`. (default: rwx)
+```
+
+### Examples
+
+```gdb
+load-file-mmap 0x10000 /tmp/shellcode.bin
+load-file-mmap -p r-x 0x10000 /tmp/shellcode.bin
 ```
 
 ### Notes
