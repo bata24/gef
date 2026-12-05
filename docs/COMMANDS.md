@@ -1352,16 +1352,15 @@ List general instructions by capstone (x64/x86 only).
 ### Syntax
 
 ```text
-usage: asm-list [-h] [-a ARCH] [-m MODE] [-e] [-b NBYTE] [-f INCLUDE] [-v EXCLUDE] [-n]
+usage: asm-list [-h] [-a ARCH] [-m {16,32,64}] [-b NBYTE] [-f INCLUDE] [-v EXCLUDE] [-n]
 
 options:
   -h, --help      show this help message and exit
   -a ARCH         specify the architecture. (default: current_arch.arch, or X86)
-  -m MODE         specify the mode. (default: current_arch.mode, or 64)
-  -e              use big-endian.
+  -m {16,32,64}   specify the mode. (default: current_arch.mode, or 64)
   -b NBYTE        filter by the instruction length in bytes.
-  -f INCLUDE      show only the lines with the specified string. (all of them must match)
-  -v EXCLUDE      hide the lines with the specified string.
+  -f INCLUDE      show only the lines with the specified string. (all of them must match, case-insensitive)
+  -v EXCLUDE      hide the lines with the specified string. (case-insensitive)
   -n, --no-pager  do not use the pager.
 ```
 
@@ -1401,7 +1400,7 @@ usage: capstone-disassemble [-h] [-l LENGTH] [LOCATION] [ARGS ...]
 
 positional arguments:
   LOCATION             the address to disassemble. (default: current_arch.pc)
-  ARGS                 arguments for capstone. see following example.
+  ARGS                 KEY=VALUE arguments (arch, mode, endian, nb_prev, code). see following example.
 
 options:
   -h, --help           show this help message and exit
@@ -1413,18 +1412,32 @@ options:
 ```gdb
 capstone-disassemble -l 50 $pc                             # dump from $pc up to 50 lines later
 capstone-disassemble -l 50 $pc arch=ARM mode=ARM endian=1  # specify arch, mode and endian (1:big endian)
+capstone-disassemble -l 10 $pc nb_prev=5                   # also dump 5 lines before $pc
+capstone-disassemble 0x1000 arch=X86 mode=64 code=4889c390 # disassemble the hex code as if it were at 0x1000
 ```
 
 ### Notes
 
 ```text
+ARGS:
+ - arch, mode: mode is required if arch is not the current one.
+ - endian:     0 is little endian, 1 is big endian.
+ - nb_prev:    the number of lines to dump before LOCATION.
+ - code:       the hex code to disassemble instead of the memory at LOCATION.
+
 Available architectures and modes:
- - ARM      ARM / THUMB
- - ARM64    ARM
- - MIPS     32 / 64
- - PPC      32 / 64
- - SPARC    32 / 32PLUS / 64
- - X86      16 / 32 / 64
+ - ARM        ARM / THUMB
+ - ARM64      ARM
+ - MIPS       32 / 64
+ - PPC        32 / 64
+ - SPARC      32 / 32PLUS / 64
+ - X86        16 / 32 / 64
+ - RISCV      32 / 64
+ - S390X      64
+ - M68K       32
+ - LOONGARCH  32 / 64
+ - ALPHA      64
+ - HPPA       32 / 64
 ```
 
 ## `dasm`
@@ -2218,7 +2231,7 @@ options:
   -s, --sym LOCATION SIZE
                         make memory symbolic.
   -t, --type TYPE       symbolic variable type. (A:A-Z, a:a-z, 0:0-9, s:0x20-0x7e, ?:0x00-0xff, z:0x00)
-  -S, --skip-execution  do not execute.
+  -S, --skip-execution  do not execute, just save the script.
   -H, --hook-stack-chk-fail-by-direct-return
                         hook `__stack_chk_fail@plt` by just `return`.
 ```
@@ -2291,9 +2304,9 @@ Only x86, x86-64, ARM32, and ARM64 are supported.
 A loop is cut only when the registers and written memory repeat; other loops run until --nb-insn.
 The left column is the address of each call or ret instruction.
 -a reads up to 6 arguments by the calling convention and the return register at each ret; both are guesses.
-A call tagged [not run: ...] or [failed: ...] is skipped by restoring the registers to those before the call,
-so its return value and memory writes are lost, and the path after it is a guess.
-Only mmap, munmap and brk are emulated among syscalls; a call that issues another syscall fails at it.
+A call tagged [not run: ...], [failed: ...] or [stopped: loop detected] is skipped by restoring the registers
+to those before the call, so its return value and memory writes are lost, and the path after it is a guess.
+Only mmap, munmap, mremap and brk are emulated among syscalls; a call that issues another syscall fails at it.
 unicorn does not support some instructions. (e.g., xsavec, xrstor, AVX-512, vldr, etc.)
 The AVX2 instructions used by the glibc string functions are emulated in gef.
 ```
@@ -2314,7 +2327,7 @@ options:
   -f, --from-location FROM_LOCATION
                         specifies the start address of the emulated run. (default: current_arch.pc)
   -g, --nb-gadget NB_GADGET
-                        the number of gadgets to execute. (default mode, NB_GADGET: 10)
+                        the number of instructions to execute. (default mode, NB_GADGET: 10)
   -t, --to-location TO_LOCATION
                         the end address of the emulated run.
   -n, --nb-insn NB_INSN
@@ -2324,7 +2337,7 @@ options:
   -S, --add-sse         initialize and display XMM registers (x64/x86 only).
   -A, --avoid-avx-neon-opt-func
                         patch GOT to replace (e.g., __XXX_avx2 with XXX), as Unicorn does not support them.
-  -E, --emulate-mmap    emulate mmap/munmap/brk on a best-effort basis (e.g., for main_arena expansion).
+  -E, --emulate-mmap    emulate mmap/munmap/mremap/brk on a best-effort basis (e.g., for main_arena expansion).
   -q, --quiet           quiet execution.
 ```
 
@@ -2343,7 +2356,7 @@ This command emulates entirely inside gef, without generating an external script
 Memory is mapped on demand from the inferior, so Linux kernel emulation is supported (like future-calls).
 Kernel emulation is only supported on x86, x86-64, ARM32, and ARM64.
 Big endian is not supported.
-unicorn does not support emulating syscall. (use -E for a best-effort mmap/munmap/brk emulation)
+unicorn does not support emulating syscall. (use -E for a best-effort mmap/munmap/mremap/brk emulation)
 unicorn does not support some instructions. (e.g., xsavec, xrstor, AVX-512, vldr, etc.)
 The AVX2 instructions used by the glibc string functions are emulated in gef.
 unicorn does not emulate ARM kernel-provided-user-helpers like $pc=0xffff0fe0, 0xffff0fc0, etc.
@@ -2364,7 +2377,7 @@ options:
   -f, --from-location FROM_LOCATION
                         specifies the start address of the emulated run. (default: current_arch.pc)
   -g, --nb-gadget NB_GADGET
-                        the number of gadgets to execute. (default mode, NB_GADGET: 10)
+                        the number of instructions to execute. (default mode, NB_GADGET: 10)
   -t, --to-location TO_LOCATION
                         the end address of the emulated run.
   -n, --nb-insn NB_INSN
@@ -2383,7 +2396,7 @@ options:
 ### Examples
 
 ```gdb
-unicorn-emulate-script -g 10               # from $pc to the point where 10 gadgets are executed
+unicorn-emulate-script -g 10               # from $pc to the point where 10 instructions are executed
 unicorn-emulate-script -n 5                # from $pc to 5 later instructions (assume it is no branch)
 unicorn-emulate-script -t 0x805678a4 -s    # from $pc to specified address with saving script
 ```
@@ -6736,7 +6749,7 @@ options:
   -a, --arena-addr ARENA_ADDR
                         the address or number to interpret as an arena. (default: main_arena)
   -i, --index-filter INDEX_FILTER
-                        filter by fastbins index.
+                        filter by fastbins index 0 to NFASTBINS - 1 (`i` means `fastbinsY[i]`).
   -v, --verbose         display empty bins.
   --all                 dump all arenas.
   -n, --no-pager        do not use the pager.
@@ -6758,7 +6771,7 @@ options:
   -a, --arena-addr ARENA_ADDR
                         the address or number to interpret as an arena. (default: main_arena)
   -i, --index-filter INDEX_FILTER
-                        filter by largebins index.
+                        filter by largebins index 63-125 (`i` means `bins[i*2 : (i+1)*2]`, glibc's bin_index - 1).
   -v, --verbose         display empty bins.
   --all                 dump all arenas.
   -n, --no-pager        do not use the pager.
@@ -6780,7 +6793,7 @@ options:
   -a, --arena-addr ARENA_ADDR
                         the address or number to interpret as an arena. (default: main_arena)
   -i, --index-filter INDEX_FILTER
-                        filter by smallbins index.
+                        filter by smallbins index 1-62 (`i` means `bins[i*2 : (i+1)*2]`, glibc's bin_index - 1).
   -v, --verbose         display empty bins.
   --all                 dump all arenas.
   -n, --no-pager        do not use the pager.
@@ -6862,7 +6875,7 @@ heap bins-simple -a 1 -v
 The meaning of the tcache expression:
   e.g.: 0x70 [5] (7/7): 0x55555557e480
     0x70: size; [5]: tcache index;
-    (7/7): tcache_perthread_struct.counts[i] / TCACHE_FILL_COUNT (2.42+: TCACHE_FILL_COUNT - num_slots[i])
+    (7/7): tcache_perthread_struct.counts[i] / mp_.tcache_count (2.42+: mp_.tcache_count - num_slots[i])
 ```
 
 ## `heap calc-protected-fd`
@@ -6872,10 +6885,10 @@ Calculate a valid value as protected `fd` pointer of single linked-list (glibc 2
 ### Syntax
 
 ```text
-usage: heap calc-protected-fd [-h] [-b] fd LOCATION
+usage: heap calc-protected-fd [-h] [-b] FD LOCATION
 
 positional arguments:
-  fd             the fd value.
+  FD             the pointer to protect (the next tcache entry, or the base of the next fastbin chunk).
   LOCATION       the address to interpret as a chunk.
 
 options:
@@ -6907,7 +6920,7 @@ positional arguments:
 options:
   -h, --help            show this help message and exit
   -a, --arena-addr ARENA_ADDR
-                        the address or number to interpret as an arena. (default: main_arena)
+                        the address or number to interpret as an arena. (default: the arena of LOCATION or main_arena)
   -b, --as-base         use LOCATION as chunk base address (chunk_base_address = chunk_address - ptrsize * 2).
 ```
 
@@ -6928,7 +6941,7 @@ positional arguments:
 options:
   -h, --help            show this help message and exit
   -a, --arena-addr ARENA_ADDR
-                        the address or number to interpret as an arena. (default: main_arena)
+                        the address or number to interpret as an arena. (default: the arena of LOCATION or main_arena)
   -b, --nb-byte NB_BYTE
                         temporarily override `heap_chunks.peek_nb_byte`.
   -o, --peek-offset PEEK_OFFSET
@@ -6971,19 +6984,27 @@ Visualize chunks on a heap as composition image.
 ### Syntax
 
 ```text
-usage: heap dump-image [-h] [-a ARENA_ADDR] [-c MAX_COUNT] [-t] [-s] [-S SCALE] [-n] [LOCATION]
+usage: heap dump-image [-h] [-a ARENA_ADDR] [-c MAX_COUNT] [-t] [-s] [-S SCALE] [LOCATION]
 
 positional arguments:
-  LOCATION           the address interpreted as the beginning of a contiguous chunk. (default: arena.heap_base)
+  LOCATION              the address interpreted as the beginning of a contiguous chunk. (default: arena.heap_base)
 
 options:
-  -h, --help         show this help message and exit
-  -a ARENA_ADDR      the address or number to interpret as an arena. (default: main_arena)
-  -c MAX_COUNT       maximum number of chunks to parse; use when the number of chunks is very large.
-  -t, --include-top  include top chunk.
-  -s, --save-as-png  save as png.
-  -S, --scale SCALE  magnification to enlarge or reduce the image.
-  -n, --no-pager     do not use the pager.
+  -h, --help            show this help message and exit
+  -a, --arena-addr ARENA_ADDR
+                        the address or number to interpret as an arena. (default: main_arena)
+  -c MAX_COUNT          maximum number of chunks to parse; use when the number of chunks is very large.
+  -t, --include-top     include top chunk.
+  -s, --save-as-png     save as png.
+  -S, --scale SCALE     magnification to enlarge or reduce the image.
+```
+
+### Examples
+
+```gdb
+heap dump-image
+heap dump-image -a 1 -t
+heap dump-image -s -S 2
 ```
 
 ### Notes
@@ -6992,7 +7013,7 @@ options:
 In-use chunks are displayed alternately in dark gray and light gray.
 Freed chunks are displayed alternately in muted red and muted yellow.
 In both cases, the color is determined by whether the chunk's position from the beginning
-is odd-numbered or even-numbered.
+is odd-numbered or even-numbered. The top chunk (-t) is displayed as a freed chunk.
 Corrupted chunks are displayed in red.
 
 The image is made with 16000px height (the limit of ImageMagick 6 on Ubuntu 22.04 and older),
@@ -7036,7 +7057,7 @@ positional arguments:
 
 options:
   -h, --help            show this help message and exit
-  --include-heap        heap is also included in the search target.
+  --include-heap        the heaps of the arenas are also included in the search target.
   --aligned             search only aligned chunks.
   --region-size-threshold REGION_SIZE_THRESHOLD
                         threshold for region size to skip search. (default: 0x2000000)
@@ -7047,6 +7068,7 @@ options:
 
 ```text
 It is not possible to find candidates that straddle the two regions.
+[Misaligned] and [Incorrect arena] mark the candidates that malloc rejects.
 ```
 
 ## `heap parse`
@@ -7109,6 +7131,21 @@ options:
   --all                 dump all arenas.
 ```
 
+### Examples
+
+```gdb
+heap snapshot
+heap snapshot -a 1
+heap snapshot --all
+```
+
+### Notes
+
+```text
+The snapshot is saved in /tmp/gef as heap-ss-arenaN-HHMMSS-*.raw and .json,
+where N is the number of the arena (as -a takes). It can be compared by `heap snapshot-compare`.
+```
+
 ## `heap snapshot-compare`
 
 Compare current heap with a previously saved heap-snapshot.
@@ -7119,7 +7156,7 @@ Compare current heap with a previously saved heap-snapshot.
 usage: heap snapshot-compare [-h] [-a ARENA_ADDR] [-e] [-f] [-n] [-q] [FILE_PATH] [FILE_PATH2]
 
 positional arguments:
-  FILE_PATH             the filepath to compare (default: last dumped file).
+  FILE_PATH             the filepath to compare (default: last dumped file of the arena).
   FILE_PATH2            the filepath to compare.
 
 options:
@@ -7135,6 +7172,8 @@ options:
 ### Examples
 
 ```gdb
+heap snapshot-compare                                        # compare the current memory and the last snapshot
+heap snapshot-compare -a 1                                   # the same for the arena 1
 heap snapshot-compare /path/to/snapshot1                     # compare the current memory and file1
 heap snapshot-compare /path/to/snapshot1 /path/to/snapshot2  # compare file1 and file2
 ```
@@ -7143,7 +7182,11 @@ heap snapshot-compare /path/to/snapshot1 /path/to/snapshot2  # compare file1 and
 
 ```text
 Please specify the file obtained by the `heap snapshot` command.
-Usually, it is saved in /tmp/gef/heap-snashot-arenaN-...
+Usually, it is saved in /tmp/gef/heap-ss-arenaN-...
+A file name without a directory is looked up there, so use ./NAME for the current directory.
+
+A line starting with `+` has a difference, and the different words are bold.
+The size of a chunk is magenta, the last line of a chunk is underlined, and in-use chunks are graphite.
 ```
 
 ## `heap tcache-index-helper`
@@ -7153,7 +7196,7 @@ Helper for calculating tcache index etc.
 ### Syntax
 
 ```text
-usage: heap tcache-index-helper [-h] [-a ARENA_ADDR] [-i INDEX] [-c COUNT_ADDR] [-e ENTRY_ADDR]
+usage: heap tcache-index-helper [-h] [-a ARENA_ADDR] [-i INDEX] [-c COUNT_ADDR] [-e ENTRY_ADDR] [-s SIZE]
 
 options:
   -h, --help            show this help message and exit
@@ -7161,9 +7204,10 @@ options:
                         the address or number to interpret as an arena. (default: main_arena)
   -i, --index INDEX     the index of tcache entry (0 ~ 63 (~glibc 2.41) or 75 (glibc 2.42~)).
   -c, --count-addr COUNT_ADDR
-                        the address of &tcache.counts[i].
+                        the address of &tcache.counts[i] or &tcache.num_slots[i].
   -e, --entry-addr ENTRY_ADDR
                         the address of &tcache.entries[i].
+  -s, --size SIZE       the chunk size of tcache entry.
 ```
 
 ## `heap timeline`
@@ -7173,15 +7217,24 @@ Record and inspect glibc heap states and emulated allocator calls.
 ### Syntax
 
 ```text
-usage: heap timeline [-h] [--skip N] [{start,stop,clear,status,mark}] [values ...]
+usage: heap timeline [-h] [--skip N] [--malloc-addr MALLOC_ADDR] [--free-addr FREE_ADDR] [--calloc-addr CALLOC_ADDR] [--realloc-addr REALLOC_ADDR] [{start,stop,clear,status,mark}] [LABEL ...]
 
 positional arguments:
   {start,stop,clear,status,mark}
-  values
+                        start recording, stop recording (the viewer is kept), clear the states and the viewer, show the status, or record the current state. (default: start)
+  LABEL                 the label of the state that mark records.
 
 options:
   -h, --help            show this help message and exit
   --skip N              skip the first N allocator returns after the baseline.
+  --malloc-addr MALLOC_ADDR
+                        the memory address of malloc() for start.
+  --free-addr FREE_ADDR
+                        the memory address of free() for start.
+  --calloc-addr CALLOC_ADDR
+                        the memory address of calloc() for start.
+  --realloc-addr REALLOC_ADDR
+                        the memory address of realloc() for start.
 ```
 
 ### Examples
@@ -7189,13 +7242,20 @@ options:
 ```gdb
 heap timeline
 heap timeline start --skip 100
+heap timeline start --malloc-addr 0x4123a0 --free-addr 0x412b70 --calloc-addr 0x413300 --realloc-addr 0x4136e0
+heap timeline mark before-overflow
 heap timeline status
+heap timeline stop
+heap timeline clear
 ```
 
 ### Notes
 
 ```text
 Start the web viewer when recording begins. Emulate from a selected state in the browser.
+malloc, free, calloc and realloc are recorded and can be emulated. memalign, aligned_alloc, posix_memalign,
+valloc and pvalloc are also recorded if their symbols are found.
+Without the symbols (e.g., a stripped static binary), specify the addresses as heap try-* does.
 ```
 
 ## `heap top`
@@ -7217,7 +7277,7 @@ options:
 
 ## `heap tracer`
 
-Trace malloc/free to check heap integrity for UAF / Double-Free.
+Trace malloc/free to check heap integrity for double free etc.
 
 - Alias: `heap-analysis-helper`
 
@@ -7237,6 +7297,17 @@ options:
 ### Notes
 
 ```text
+Traced functions: malloc, calloc, realloc, reallocarray, aligned_alloc, memalign, posix_memalign, valloc,
+pvalloc and free.
+
+It stops the process when it detects one of the following, and shows the reason in `context extra`
+(and in the log with -o).
+  - double free
+  - free of an address that is not tracked as in-use
+  - allocation of an address that is tracked as in-use
+The chunks allocated before the tracing starts are not tracked, so it also stops when they are freed.
+Use-after-free is not detected.
+
 Note that splits and consolidates (which are performed inside `malloc` and `free`) are not tracked.
 So this is not a strict trace.
 ```
@@ -7253,8 +7324,8 @@ Emulate with unicorn to check errors when allocating a zero-initialized chunk.
 usage: heap try-calloc [-h] [-a CALLER_ADDRESS] [-c COMMAND] [-B INITIAL_BRK] [-v] SIZE NMEMB
 
 positional arguments:
-  SIZE                  the size to be allocated.
-  NMEMB                 the number of blocks.
+  SIZE                  the size of each element (the total is SIZE * NMEMB).
+  NMEMB                 the number of elements.
 
 options:
   -h, --help            show this help message and exit
@@ -7284,7 +7355,7 @@ It may be detected as a failure even though it actually succeeded.
   - Any interrupt was raised
   - An instruction that unicorn does not support was executed
 They are emulated to the best extent possible, but the emulation may be incomplete.
-  - The address returned by mmap can differ from the actual one; this is an emulation limitation.
+  - The address returned by mmap or mremap can differ from the actual one; this is an emulation limitation.
 The failure message may not be detected because it is searched for heuristically.
 ```
 
@@ -7330,7 +7401,7 @@ It may be detected as a failure even though it actually succeeded.
   - Any interrupt was raised
   - An instruction that unicorn does not support was executed
 They are emulated to the best extent possible, but the emulation may be incomplete.
-  - The address returned by mmap can differ from the actual one; this is an emulation limitation.
+  - The address returned by mmap or mremap can differ from the actual one; this is an emulation limitation.
 The failure message may not be detected because it is searched for heuristically.
 ```
 
@@ -7376,7 +7447,7 @@ It may be detected as a failure even though it actually succeeded.
   - Any interrupt was raised
   - An instruction that unicorn does not support was executed
 They are emulated to the best extent possible, but the emulation may be incomplete.
-  - The address returned by mmap can differ from the actual one; this is an emulation limitation.
+  - The address returned by mmap or mremap can differ from the actual one; this is an emulation limitation.
 The failure message may not be detected because it is searched for heuristically.
 ```
 
@@ -7423,7 +7494,7 @@ It may be detected as a failure even though it actually succeeded.
   - Any interrupt was raised
   - An instruction that unicorn does not support was executed
 They are emulated to the best extent possible, but the emulation may be incomplete.
-  - The address returned by mmap can differ from the actual one; this is an emulation limitation.
+  - The address returned by mmap or mremap can differ from the actual one; this is an emulation limitation.
 The failure message may not be detected because it is searched for heuristically.
 ```
 
@@ -7443,13 +7514,29 @@ positional arguments:
 
 options:
   -h, --help            show this help message and exit
-  -a ARENA_ADDR         the address or number to interpret as an arena. (default: main_arena)
+  -a, --arena-addr ARENA_ADDR
+                        the address or number to interpret as an arena. (default: main_arena)
   -c MAX_COUNT          maximum number of chunks to parse; use when the number of chunks is very large.
   -f, --full            display the same line without omitting.
   -d, --dark-color      use the dark color if chunk is allocated.
   -s, --safe-linking-decode
                         decode safe-linking encoded pointer if tcache or fastbins.
   -n, --no-pager        do not use the pager.
+```
+
+### Examples
+
+```gdb
+heap visual-heap
+heap visual-heap -a 1
+heap visual-heap -c 10 0x555555559290
+```
+
+### Notes
+
+```text
+Each line shows the address, the offset from the chunk, the offset from arena.heap_base and the data.
+Only the first 3 lines of the top chunk are shown, and `...` follows if it continues.
 ```
 
 # 05-b. Heap - uClibc-ng
@@ -7571,7 +7658,7 @@ Visualize chunks on a heap as composition image for uClibc-ng.
 ### Syntax
 
 ```text
-usage: uclibc-ng-dump-image [-h] [--malloc_state MALLOC_STATE] [-c MAX_COUNT] [-t] [-p] [-S SCALE] [-s] [-n] [LOCATION]
+usage: uclibc-ng-dump-image [-h] [--malloc_state MALLOC_STATE] [-c MAX_COUNT] [-t] [-p] [-S SCALE] [-s] [LOCATION]
 
 positional arguments:
   LOCATION              the address interpreted as the beginning of a contiguous chunk. (default: heap base)
@@ -7586,7 +7673,14 @@ options:
   -S, --scale SCALE     magnification to enlarge or reduce the image.
   -s, --safe-linking-decode
                         decode Safe-Linking fastbin links during traversal and display (default: plain links).
-  -n, --no-pager        do not use the pager.
+```
+
+### Examples
+
+```gdb
+heap dump-image
+heap dump-image -a 1 -t
+heap dump-image -s -S 2
 ```
 
 ### Notes
@@ -7595,7 +7689,7 @@ options:
 In-use chunks are displayed alternately in dark gray and light gray.
 Freed chunks are displayed alternately in muted red and muted yellow.
 In both cases, the color is determined by whether the chunk's position from the beginning
-is odd-numbered or even-numbered.
+is odd-numbered or even-numbered. The top chunk (-t) is displayed as a freed chunk.
 Corrupted chunks are displayed in red.
 
 The image is made with 16000px height (the limit of ImageMagick 6 on Ubuntu 22.04 and older),
