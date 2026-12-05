@@ -986,7 +986,7 @@ For the supported architectures, see [docs/QEMU-USER-SUPPORTED-ARCH.md](docs/QEM
 - `onegadget`: invokes `one_gadget`.
     - ![](images/onegadget.png)
 - `rp`: invokes `rp++` with commonly used options.
-- `follow`: changes `follow-fork-mode` setting.
+- `follow`: changes `follow-fork-mode` and `detach-on-fork` settings.
     - ![](images/follow.png)
 
 </details>
@@ -1070,7 +1070,7 @@ For the supported architectures, see [docs/QEMU-USER-SUPPORTED-ARCH.md](docs/QEM
     - This area is mapped to userland, but cannot be accessed from gdb.
     - Therefore, it executes the assembly code and retrieves the contents.
     - ![](images/vvar.png)
-- `errno`: displays errno list or specified errno.
+- `errno`: displays errno list or specified errno (by number or name).
     - ![](images/errno.png)
 - `stack-frame`: displays the stack contents of the selected frame.
 

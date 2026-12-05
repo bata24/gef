@@ -8050,7 +8050,8 @@ class Disasm:
 
         # we try to find a good set of previous instructions by "guessing" disassembling backwards
         # the 15 comes from the longest instruction valid size
-        for i in range(15 * n, 0, -1):
+        # (it does not go below the address 0, e.g., the reset handler of Cortex-M next to the vector table)
+        for i in range(min(15 * n, addr), 0, -1):
             try:
                 insns = list(Disasm.gdb_disassemble(addr - i, end_pc=cur_insn_addr))
             except gdb.MemoryError:
@@ -8093,7 +8094,8 @@ class Disasm:
 
         # we try to find a good set of previous instructions by "guessing" disassembling backwards
         # the 15 comes from the longest instruction valid size
-        for i in range(15 * n, 0, -1):
+        # (it does not go below the address 0, e.g., the reset handler of Cortex-M next to the vector table)
+        for i in range(min(15 * n, addr), 0, -1):
             code = read_memory(addr - i, i, safe=True)
             if code is None:
                 continue
@@ -18430,7 +18432,8 @@ class ProcessMap:
         """Return the start of the first region whose file name matches the regex entirely.
         The directory is not matched (e.g., `glibc-2.39/chall` is not libc)."""
         for section in ProcessMap.get_process_maps():
-            if section.path and re.fullmatch(pattern, os.path.basename(section.path)):
+            # the file replaced after it is mapped (e.g., by `apt upgrade` before attaching) has ` (deleted)`
+            if section.path and re.fullmatch(pattern, os.path.basename(section.path.split(" (deleted)", 1)[0])):
                 return section.page_start
         return None
 
@@ -41236,6 +41239,12 @@ class GlibcHeapTimelineCommand(GenericCommand):
                 return
             if not self.exit_hook_installed:
                 EventHooking.gef_on_exit_hook(self.on_exit)
+                # Python runs the gc over all objects several times when gdb exits, and the states have millions of
+                # objects (e.g., 1.3GB for 2000 calls of ls), so quitting took seconds (tens of seconds under the memory
+                # pressure). The process ends anyway, so the gc skips them.
+                import atexit
+                import gc
+                atexit.register(gc.freeze)
                 GlibcHeapTimelineCommand.exit_hook_installed = True
             if not self.stop_hook_installed:
                 EventHooking.gef_on_stop_hook(self.on_stop)
@@ -56822,12 +56831,24 @@ class ASLRCommand(GenericCommand):
         return GefUtil.complete_candidates(self.modes, text, word)
 
     @Decorator.parse_args
-    @Decorator.only_if_gdb_target_local
     @Decorator.exclude_specific_gdb_mode(mode=("qemu-system", "kgdb", "vmware", "wine"))
     def do_invoke(self, args):
-        if is_attach() or is_remote_debug() or is_core_file():
+        # extended-remote (e.g., gdbserver --multi) passes the setting to the next run by QDisableRandomization
+        try:
+            is_extended_remote = gdb.selected_inferior().connection.type == "extended-remote"
+        except AttributeError:
+            # before gdb 11.x (no Inferior.connection), or no connection (None)
+            res = gdb.execute("maintenance print target-stack", to_string=True)
+            is_extended_remote = "extended-remote" in res
+
+        setting = gdb.execute("show disable-randomization", to_string=True)
+        if not is_extended_remote and (is_attach() or is_remote_debug() or is_core_file()):
+            # a core file and a remote without QDisableRandomization (e.g., gdbserver without --multi) cannot set it
+            if args.command is not None and "unsupported" in setting:
+                err("Disabling randomization is unsupported on this target")
+                return
             warn("ASLR setting is ignored because it is remote, attached process or core file")
-        elif "unsupported" in gdb.execute("show disable-randomization", to_string=True):
+        elif "unsupported" in setting:
             # gdb without the native target (e.g., a cross gdb) cannot set it, but keeps the value
             err("Disabling randomization is unsupported on this platform")
             return
@@ -56841,7 +56862,10 @@ class ASLRCommand(GenericCommand):
             gef_print(msg)
 
             # the setting takes effect from the next run, so show the state of the running process too
-            pid = Pid.get_pid()
+            # (the PID of a remote is in another host or is QEMU itself)
+            pid = None
+            if not is_remote_debug():
+                pid = Pid.get_pid()
             if pid is not None:
                 personality = int(open("/proc/{:d}/personality".format(pid)).read(), 16)
                 system_aslr = int(open("/proc/sys/kernel/randomize_va_space").read())
@@ -56873,6 +56897,8 @@ class FollowCommand(GenericCommand):
     modes = ["child", "parent"]
     parser.add_argument("command", nargs="?", default=None, choices=modes,
                         metavar="{child,parent}", help="set gdb follow settings.")
+    parser.add_argument("-d", "--detach-on-fork", choices=["on", "off"],
+                        help="set gdb detach-on-fork settings (off keeps the other process as a stopped inferior).")
     _syntax_ = parser.format_help()
 
     def __init__(self):
@@ -56885,12 +56911,17 @@ class FollowCommand(GenericCommand):
     @Decorator.parse_args
     @Decorator.exclude_specific_gdb_mode(mode=("qemu-system", "kgdb", "vmware"))
     def do_invoke(self, args):
-        if args.command is None:
+        if args.command is None and args.detach_on_fork is None:
             follow = gdb.parameter("follow-fork-mode")
             if follow == "child":
                 msg = "follow " + Color.redify("Child")
             else:
                 msg = "follow " + Color.redify("Parent")
+            # the behavior after fork depends on both settings
+            if gdb.parameter("detach-on-fork"):
+                msg += " (detach-on-fork: on)"
+            else:
+                msg += " (detach-on-fork: off)"
             gef_print(msg)
         elif args.command == "child":
             info("Follow child")
@@ -56898,6 +56929,13 @@ class FollowCommand(GenericCommand):
         elif args.command == "parent":
             info("Follow parent")
             gdb.execute("set follow-fork-mode parent")
+
+        if args.detach_on_fork == "on":
+            info("Detach the other process on fork")
+            gdb.execute("set detach-on-fork on")
+        elif args.detach_on_fork == "off":
+            info("Keep the other process on fork")
+            gdb.execute("set detach-on-fork off")
         return
 
 
@@ -56915,7 +56953,11 @@ class SmartCppFunctionNameCommand(GenericCommand):
     @Decorator.parse_args
     def do_invoke(self, args):
         setting = Config.get("context.smart_cpp_function_name")
-        gdb.execute("gef config context.smart_cpp_function_name {!s}".format(not setting), to_string=True)
+        Config.set("context.smart_cpp_function_name", not setting, reset_all=True)
+        if setting:
+            info("Disabled context.smart_cpp_function_name")
+        else:
+            info("Enabled context.smart_cpp_function_name")
         return
 
 
@@ -61360,7 +61402,7 @@ class DestructorDumpCommand(GenericCommand):
             current = next_node.value
         return
 
-    def get_exit_funcs_from_heuristic(self, cookie):
+    def get_exit_funcs_from_heuristic(self, cookie, codebase):
         # __exit_funcs and its first list `initial` (stdlib/cxa_atexit.c) are hidden, so .dynsym does not have them.
         # In a dynamic binary, __libc_start_main registers _dl_fini first by `__cxa_atexit (rtld_fini, NULL, NULL)`,
         # so `initial` is the list in .data/.bss of libc that has the following.
@@ -61369,23 +61411,39 @@ class DestructorDumpCommand(GenericCommand):
         # - fns[0].flavor: ef_cxa (4)
         # - fns[0].func: decoded into ld.so (_dl_fini, or its function descriptor in .opd of PPC64 ELFv1)
         # - fns[0].arg and fns[0].dso_handle: NULL
-        auxv = Auxv.get_auxiliary_values()
-        if not auxv or not auxv.get("AT_BASE"):
-            return None
-        rtld_base = auxv["AT_BASE"]
-        libc_base = ProcessMap.get_section_base_address_by_basename(r"libc\.so\.6(\.1)?|libc-2\.\d+\.so")
-        if libc_base is None:
-            return None
+        # In a static binary, it registers the fini of the binary itself (call_fini since 2.34, __libc_csu_fini before),
+        # so `initial` is in .data/.bss of the binary, and fns[0].func is decoded into the binary.
+        # But if at_quick_exit() is used, `initial_quick` has the same form, so it cannot be determined.
+        if self.elf.is_static():
+            if codebase is None:
+                return None
+            rtld_base = libc_base = codebase
+        else:
+            auxv = Auxv.get_auxiliary_values()
+            if not auxv or not auxv.get("AT_BASE"):
+                return None
+            rtld_base = auxv["AT_BASE"]
+            libc_base = ProcessMap.get_section_base_address_by_basename(r"libc\.so\.6(\.1)?|libc-2\.\d+\.so")
+            if libc_base is None:
+                return None
         rtld = Elf.get_elf(rtld_base)
         libc = Elf.get_elf(libc_base)
         if rtld is None or libc is None:
             return None
 
+        # ET_EXEC (e.g., a static non-PIE binary) has the absolute addresses, like get_relro_range
+        rtld_bias = rtld_base
+        if rtld.e_type != Elf.ET_DYN:
+            rtld_bias = 0
+        libc_bias = libc_base
+        if libc.e_type != Elf.ET_DYN:
+            libc_bias = 0
+
         rtld_ranges = []
         for phdr in rtld.phdrs:
             if phdr.p_type != Elf.Phdr.PT_LOAD:
                 continue
-            rtld_ranges.append((rtld_base + phdr.p_vaddr, rtld_base + phdr.p_vaddr + phdr.p_memsz))
+            rtld_ranges.append((rtld_bias + phdr.p_vaddr, rtld_bias + phdr.p_vaddr + phdr.p_memsz))
 
         ptrsize = current_arch.ptrsize
         segments = []
@@ -61395,11 +61453,11 @@ class DestructorDumpCommand(GenericCommand):
             if not phdr.p_flags & Elf.Phdr.PF_W:
                 continue
             # the segment may start unaligned (e.g., .tdata of MIPS n32)
-            start = align_to_ptrsize(libc_base + phdr.p_vaddr)
-            end = libc_base + phdr.p_vaddr + phdr.p_memsz
+            start = align_to_ptrsize(libc_bias + phdr.p_vaddr)
+            end = libc_bias + phdr.p_vaddr + phdr.p_memsz
             data = read_memory(start, (end - start) // ptrsize * ptrsize, safe=True)
             if data is not None:
-                segments.append((start, libc_base + phdr.p_vaddr + phdr.p_filesz, slice_unpack(data, ptrsize)))
+                segments.append((start, libc_bias + phdr.p_vaddr + phdr.p_filesz, slice_unpack(data, ptrsize)))
 
         initials = []
         for start, _, words in segments:
@@ -61449,10 +61507,10 @@ class DestructorDumpCommand(GenericCommand):
             return None
         return heads[0]
 
-    def dump_exit_funcs(self, name, cookie):
+    def dump_exit_funcs(self, name, cookie, codebase):
         head_p = Symbol.resolve_address(name)
         if head_p is None and name == "__exit_funcs":
-            head_p = self.get_exit_funcs_from_heuristic(cookie)
+            head_p = self.get_exit_funcs_from_heuristic(cookie, codebase)
         if head_p is None:
             # e.g., libc without the debug symbols, and a static binary that does not use at_quick_exit()
             info("Could not find symbol ({:s})".format(name))
@@ -61804,10 +61862,10 @@ class DestructorDumpCommand(GenericCommand):
                 self.dump_tls_dtors(args.tdl, cookie, codebase)
 
                 gef_print(titlify("__exit_funcs: registered by atexit(), on_exit()"))
-                self.dump_exit_funcs("__exit_funcs", cookie)
+                self.dump_exit_funcs("__exit_funcs", cookie, codebase)
 
                 gef_print(titlify("__quick_exit_funcs: registered by at_quick_exit()"))
-                self.dump_exit_funcs("__quick_exit_funcs", cookie)
+                self.dump_exit_funcs("__quick_exit_funcs", cookie, codebase)
 
                 self.dump_libc_atexit(codebase)
 
@@ -61830,6 +61888,11 @@ class FpChainCommand(GenericCommand):
     parser.add_argument("address", nargs="?", type=AddressUtil.parse_address,
                         help="the _IO_list_all address to parse.")
     _syntax_ = parser.format_help()
+
+    _example_ = "\n".join([
+        "{0:s}                 # dump the chain from _IO_list_all",
+        "{0:s} 0x7ffff7e13480  # dump the chain from the specified address as _IO_list_all",
+    ]).format(_cmdline_)
 
     def get_io_list_all(self):
         # the language of the frame (e.g., Rust) cannot evaluate it
@@ -61899,6 +61962,12 @@ class StandardIoCommand(GenericCommand, BufferingOutput):
                         help="the FILE address to parse (default: stdin, stdout, stderr).")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     _syntax_ = parser.format_help()
+
+    _example_ = "\n".join([
+        "{0:s}                                # dump stdin, stdout and stderr",
+        "{0:s} 0x5555555592a0                 # dump the FILE at the specified address (e.g., returned by fopen())",
+        "{0:s} 0x5555555592a0 0x555555559480  # dump the FILEs side by side",
+    ]).format(_cmdline_)
 
     def get_offset(self, member_name, member_defines):
         sizes, names = zip(*member_defines)
@@ -62074,6 +62143,38 @@ class StandardIoCommand(GenericCommand, BufferingOutput):
                     struct_io_jump_t_array.append(0)
                 else:
                     struct_io_jump_t_array.append(vtable)
+
+        # glibc 2.24 and later calls _IO_vtable_check, which aborts unless foreign vtables are accepted,
+        # if the vtable is not in the section of the vtables (IO_validate_vtable)
+        vtables_name = "__io_vtables"
+        vtables_start = Symbol.resolve_address("__io_vtables")
+        vtables_end = Symbol.resolve_address("__io_vtables[IO_VTABLES_NUM]") # needs DWARF
+        if vtables_start is None:
+            # before 2.37
+            vtables_name = "__libc_IO_vtables"
+            vtables_start = Symbol.resolve_address("__start___libc_IO_vtables")
+            vtables_end = Symbol.resolve_address("__stop___libc_IO_vtables")
+        if vtables_start is not None and vtables_end is not None:
+            self.info_add_out("The valid vtables are in {:s} ({:#x}-{:#x})".format(vtables_name, vtables_start, vtables_end))
+            for x, vtable in zip(struct_io_file_array, struct_io_jump_t_array):
+                if not is_valid_addr(x + vtable_offset):
+                    continue
+                if vtables_start <= vtable < vtables_end:
+                    continue
+                self.warn_add_out("The vtable of {:#x} is not in {:s}, so _IO_vtable_check is called".format(x, vtables_name))
+
+        # glibc compatible with 2.0 (_IO_JUMPS_OFFSET is 1, e.g., i386) reads the vtable at `&vtable + _vtable_offset`
+        # (_IO_JUMPS_FUNC), but the other glibc ignores _vtable_offset
+        member_offset = self.get_offset("_vtable_offset", struct_io_file_member)
+        for x in struct_io_file_array:
+            if not is_valid_addr(x + member_offset):
+                continue
+            delta = u2i(read_int8_from_memory(x + member_offset), 8)
+            if delta == 0:
+                continue
+            msg = "_vtable_offset of {:#x} is {:d}, so glibc compatible with 2.0 uses the vtable at {:#x}"
+            self.warn_add_out(msg.format(x, delta, x + vtable_offset + delta))
+
         struct_io_jump_t_member = [
             [current_arch.ptrsize, "__dummy"],
             [current_arch.ptrsize, "__dummy2"],
@@ -62174,7 +62275,7 @@ class StandardIoCommand(GenericCommand, BufferingOutput):
             struct_io_file_array = []
             for x in args.address:
                 if not is_valid_addr(x):
-                    err("Memory read error")
+                    err("Memory read error at {:#x}".format(x))
                     return
                 struct_io_file_array.append(x)
         else:
@@ -62254,14 +62355,17 @@ class GotCommand(GenericCommand, BufferingOutput):
         return
 
     def get_jmp_slots(self):
+        elf = Elf.get_elf(self.filename)
+
         try:
             readelf = GefUtil.which(Config.get("gef.readelf_command"))
             cmd = [readelf, "--relocs", "--wide", self.filename]
+            if not elf.shdrs:
+                # without the section headers (e.g., sstrip), the relocations are found by PT_DYNAMIC
+                cmd += ["--use-dynamic"]
             lines = GefUtil.gef_execute_external(cmd, as_list=True)
         except (FileNotFoundError, subprocess.CalledProcessError):
             return []
-
-        elf = Elf.get_elf(self.filename)
 
         # the sections where the GOT entries are
         got_ranges = []
@@ -62279,6 +62383,18 @@ class GotCommand(GenericCommand, BufferingOutput):
             if r:
                 section_name = r[0]
                 section = elf.get_shdr(section_name)
+                reloc_count = 0
+                continue
+            # the tables of --use-dynamic are named after the sections (e.g., 'PLT' is DT_JMPREL, which is .rela.plt)
+            r = re.findall("'(.+?)' relocation section at offset", line)
+            if r:
+                if r[0] == "PLT" and elf.get_dynamic_value(0x14) == 0x11: # DT_PLTREL, DT_REL
+                    section_name = ".rel.plt"
+                elif r[0] == "PLT":
+                    section_name = ".rela.plt"
+                else:
+                    section_name = ".{:s}.dyn".format(r[0].lower()) # .rel.dyn, .rela.dyn and .relr.dyn
+                section = None
                 reloc_count = 0
                 continue
 
@@ -62407,10 +62523,50 @@ class GotCommand(GenericCommand, BufferingOutput):
                 cmd += ["-j", ".text"]
             lines = GefUtil.gef_execute_external(cmd, as_list=True)
         except (FileNotFoundError, subprocess.CalledProcessError):
-            return {}
+            return {}, {}
 
         output = {}
+        output_by_got = {}
+        pltgot = elf.get_dynamic_value(0x3) or 0 # DT_PLTGOT
+        endbr_address = None
         for line in lines:
+            # the PLT entry of IBT begins with endbr (4 bytes) just before the indirect jump.
+            # binutils 2.34 prints a trailing space after endbr64.
+            if line.rstrip().endswith(("\tendbr64", "\tendbr32")):
+                endbr_address = int(line.split(":")[0], 16)
+                continue
+
+            # get the PLT entry by the GOT entry of its indirect jump, since some have no symbol (e.g., IRELATIVE of static):
+            # `jmp *disp(%rip)  # GOT <sym>` of x86_64, `jmp *GOT` and `jmp *disp(%ebx)` of i386 (ebx is DT_PLTGOT).
+            # Only the lines with jmp are matched, since PPC also disassembles the large .text.
+            r = []
+            if "jmp" in line:
+                r = re.findall(
+                    r"^\s*([0-9a-f]+):\s.*\sjmpq?\s+\*"
+                    r"(?:\S+\(%rip\)\s+# ([0-9a-f]+)|(0x[0-9a-f]+)\s*$|(-?0x[0-9a-f]+)\(%ebx\)\s*$)",
+                    line,
+                )
+            if r:
+                jmp_address, rip_got, abs_got, ebx_disp = r[0]
+                if rip_got:
+                    got_address = int(rip_got, 16)
+                elif abs_got:
+                    got_address = int(abs_got, 16)
+                else:
+                    got_address = pltgot + int(ebx_disp, 16)
+                plt_address = int(jmp_address, 16)
+                if endbr_address == plt_address - 4:
+                    plt_address = endbr_address
+
+                # fix address
+                if elf.is_pie():
+                    got_address += self.load_bias
+                    plt_address += self.load_bias
+
+                # save
+                output_by_got[got_address] = plt_address
+                continue
+
             # get function name
             r = re.findall(r"^([0-9a-f]+) <(.+)@plt>:", line)
             if not r:
@@ -62428,7 +62584,27 @@ class GotCommand(GenericCommand, BufferingOutput):
             # Since DT_REL (used at i386) has no r_addend, the information of identification does not exist.
             # So there are multiple "*ABS*" entries, keep them in a list.
             output.setdefault(func_name, []).append(address)
-        return output
+
+        # The PLT entries of Alpha branch to the PLT header without the GOT, but ld fills the GOT entries in the file
+        # with the addresses of the PLT entries for the lazy binding (bfd/elf64-alpha.c).
+        if elf.e_machine in (Elf.EM_ALPHA, Elf.EM_ALPHA_UNOFFICIAL):
+            got = elf.get_shdr(".got")
+            data = elf.read_shdr(".got")
+            plt_begin, plt_end = self.get_plt_range()
+            if got is not None and data:
+                for i in range(0, len(data) - 7, 8):
+                    got_address = got.sh_addr + i
+                    plt_address = int.from_bytes(data[i:i + 8], Endian.endian_str())
+
+                    # fix address
+                    if elf.is_pie():
+                        got_address += self.load_bias
+                        plt_address += self.load_bias
+
+                    # save
+                    if plt_begin <= plt_address < plt_end:
+                        output_by_got[got_address] = plt_address
+        return output, output_by_got
 
     def get_plt_addresses_arch_specific(self):
         try:
@@ -62436,13 +62612,14 @@ class GotCommand(GenericCommand, BufferingOutput):
             cmd = [readelf, "--arch-specific", "--wide", self.filename]
             lines = GefUtil.gef_execute_external(cmd, as_list=True)
         except (FileNotFoundError, subprocess.CalledProcessError):
-            return []
+            return {}
 
         elf = Elf.get_elf(self.filename)
         plt_begin, plt_end = self.get_plt_range()
 
         output = {}
         ncol = -1
+        initial_idx = -1
         is_global = False
         for line in lines:
             r = re.search(r"^\s+Address\s+.*\s+Initial\s+", line)
@@ -62497,6 +62674,34 @@ class GotCommand(GenericCommand, BufferingOutput):
             stubs = [int.from_bytes(data[i:i + 4], Endian.endian_str()) for i in range(0, len(data) - 3, 4)]
             plt_begin = min(stubs)
             plt_end = max(stubs) + 4
+        elif not elf.shdrs:
+            # Without the section headers (e.g., sstrip), use the GOT entries of DT_JMPREL in the file,
+            # which keep the addresses in PLT for the lazy binding as the unresolved entries do.
+            jmprel = elf.vaddr_to_offset(elf.get_dynamic_value(0x17) or 0) # DT_JMPREL
+            if jmprel is None:
+                return 0, 0
+            ptrsize = elf.get_bits() // 8
+            if elf.get_dynamic_value(0x14) == 0x7: # DT_PLTREL, DT_RELA
+                entsize = ptrsize * 3
+            else:
+                entsize = ptrsize * 2
+            stubs = []
+            with open(self.filename, "rb") as fd:
+                fd.seek(jmprel)
+                data = fd.read(elf.get_dynamic_value(0x2) or 0) # DT_PLTRELSZ
+                for i in range(0, len(data) - entsize + 1, entsize):
+                    # r_offset is the first member of both Elf_Rel and Elf_Rela
+                    offset = elf.vaddr_to_offset(int.from_bytes(data[i:i + ptrsize], Endian.endian_str()))
+                    if offset is None:
+                        continue
+                    fd.seek(offset)
+                    stub = int.from_bytes(fd.read(ptrsize), Endian.endian_str())
+                    if stub:
+                        stubs.append(stub)
+            if not stubs:
+                return 0, 0
+            plt_begin = min(stubs)
+            plt_end = max(stubs) + 1
         else:
             sections = [x for x in elf.shdrs if x.sh_name in [".plt", ".plt.got", ".plt.sec", ".MIPS.stubs"]]
             if len(sections) == 0:
@@ -62610,7 +62815,7 @@ class GotCommand(GenericCommand, BufferingOutput):
                     jmpslots.append(entry)
 
         # retrieve plt address using objdump
-        plts = self.get_plt_addresses()
+        plts, plts_by_got = self.get_plt_addresses()
         if plts == {}:
             # On some architectures, such as mips, the PLT detection fails.
             plts = self.get_plt_addresses_arch_specific()
@@ -62620,6 +62825,17 @@ class GotCommand(GenericCommand, BufferingOutput):
 
         # retrieve the end of plt from elf parsing
         plt_begin, plt_end = self.get_plt_range()
+
+        # c++filt at once, by stdin since the names may exceed the limit of the arguments (e.g., 5.8MB of libnode.so)
+        demangled = {}
+        if self.args.cppfilt:
+            mangled_names = sorted({x[1] for x in jmpslots if x[1].startswith("_Z")})
+            if mangled_names:
+                cppfilt_command = GefUtil.which(Config.get("gef.cppfilt_command"))
+                res = subprocess.check_output([cppfilt_command], input=String.str2bytes("\n".join(mangled_names)))
+                res = [String.bytes2str(x) for x in res.splitlines()]
+                if len(res) == len(mangled_names):
+                    demangled = dict(zip(mangled_names, res))
 
         # link each PLT entries and each GOT entries
         resolved_info = []
@@ -62635,6 +62851,9 @@ class GotCommand(GenericCommand, BufferingOutput):
                 if plt_address:
                     # It is actually popped from plts[name]. plt_address is reassigned by int value.
                     plt_address = plt_address.pop(0)
+            # the PLT entry without the symbol (e.g., IRELATIVE of static, and Alpha) is found by the GOT entry
+            if not plt_address:
+                plt_address = plts_by_got.get(got_address)
 
             # resolve plt section
             if plt_address:
@@ -62655,7 +62874,9 @@ class GotCommand(GenericCommand, BufferingOutput):
             # read the address of the function
             got_value = read_int_from_memory(got_address, safe=True)
             if got_value is None:
-                self.quiet_err("Cannot read GOT entry at {:#x}".format(got_address))
+                # buffered after the title, so that got-all shows it in the block of the file
+                if not self.args.quiet:
+                    self.err_add_out("Cannot read GOT entry at {:#x}".format(got_address))
                 continue
 
             # the GOT entry of SPARC is the PLT entry itself, so use the branch target of the instructions
@@ -62689,12 +62910,7 @@ class GotCommand(GenericCommand, BufferingOutput):
                 got_value_color = Config.get("got.function_resolved")
 
             # c++filt
-            if self.args.cppfilt:
-                if name.startswith("_Z"):
-                    cppfilt_command = GefUtil.which(Config.get("gef.cppfilt_command"))
-                    res = GefUtil.gef_execute_external([cppfilt_command, name], as_list=True)
-                    if len(res) == 1:
-                        name = res[0]
+            name = demangled.get(name, name)
 
             # aggregate
             dic = {
@@ -62815,12 +63031,12 @@ class GotCommand(GenericCommand, BufferingOutput):
             # save temporarily
             entries.append([info.got_address, info, line])
 
-        # sort by GOT address
-        entries = sorted(entries)
+        # sort by GOT address (the same GOT address may have the PLT addresses of None and int, which cannot be compared)
+        entries = sorted(entries, key=lambda x: x[0])
 
         # print
         prev_section = None
-        for _, info, line in sorted(entries):
+        for _, info, line in entries:
             # if we have a filter let's skip the entries that are not requested
             if self.args.filter:
                 if self.args.exact:
@@ -62868,7 +63084,7 @@ class GotCommand(GenericCommand, BufferingOutput):
 
             elf = Elf.get_elf(local_filepath)
             if elf is None or not elf.is_valid():
-                self.quiet_err("Invalid ELF")
+                self.quiet_err("Invalid ELF: {:s}".format(local_filepath))
                 return
 
             # title
@@ -63008,12 +63224,20 @@ class GotAllCommand(GenericCommand, BufferingOutput):
             if is_container_attach():
                 filepath = Path.append_proc_root(m.path)
             argv = ["-f", filepath, "-n"] + extra_args
-            command_args = " ".join('"' + arg.replace("\\", "\\\\").replace('"', '\\"') + '"' for arg in argv)
+            command_args = " ".join(GefUtil.quote_gdb_argument(arg) for arg in argv)
             ret = gdb.execute("got " + command_args, to_string=True)
-            self.out.extend(ret.splitlines())
-            self.out.append("")
             processed.add(m.path)
 
+            # got shows only the title and the legend if no entry matches FILTER (and no error occurs)
+            lines = ret.splitlines()
+            if args.filter and len(lines) == 2:
+                continue
+            self.out.extend(lines)
+            self.out.append("")
+
+        # every file is skipped, so tell it rather than print nothing
+        if args.filter and not self.out:
+            self.info_add_out("No entry matches FILTER")
         self.print_output(check_terminal_size=True)
         return
 
@@ -64290,7 +64514,8 @@ class SyscallSearchCommand(GenericCommand, BufferingOutput):
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("-a", dest="arch", help="specify the architecture. (default: current_arch.arch)")
-    parser.add_argument("-m", dest="mode", help="specify the mode. (default: the mode of the current process)")
+    parser.add_argument("-m", dest="mode",
+                        help="specify the mode, case-insensitive (see examples). (default: the mode of the current process)")
     parser.add_argument("search_pattern", metavar="SYSCALL_NAME|SYSCALL_NUM", nargs="?", default=".",
                         help="syscall name or number to search. Regex is available.")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
@@ -64329,7 +64554,33 @@ class SyscallSearchCommand(GenericCommand, BufferingOutput):
         '{0:s} -a ARC -m 32       "^writev?"  # arc32',
         '{0:s} -a ARC -m 64       "^writev?"  # arc64',
         '{0:s} -a CSKY            "^writev?"  # csky',
+        '{0:s} -a ARM64 -m S      "_log$"     # OP-TEE (secure world)',
+        '{0:s} -a X86 -m 16       "Write"     # DOS (int 21h)',
     ]).format(_cmdline_)
+
+    # the modes of each architecture for -m (the long names such as Native-32 and 32v2 are also accepted)
+    arch_modes = {
+        "X86": ["64", "32", "N32", "x32", "16"],
+        "ARM64": ["ARM", "S"],
+        "ARM": ["32", "N32", "S"],
+        "MIPS": ["32", "n32", "64"],
+        "PPC": ["32", "64"],
+        "SPARC": ["32", "32PLUS", "64"],
+        "RISCV": ["32", "64"],
+        "S390X": ["64"],
+        "SH4": ["SH4"],
+        "M68K": ["32"],
+        "ALPHA": ["ALPHA"],
+        "HPPA": ["32"],
+        "OR1K": ["OR1K"],
+        "NIOS2": ["NIOS2"],
+        "MICROBLAZE": ["MICROBLAZE"],
+        "XTENSA": ["XTENSA"],
+        "CRIS": ["CRIS"],
+        "LOONGARCH": ["64"],
+        "ARC": ["32", "64"],
+        "CSKY": ["CSKY"],
+    }
 
     def make_output(self, syscall_table, syscall_num, syscall_name_pattern, skip_x32):
         if syscall_table.arch == "X86" and syscall_table.mode == "64" and syscall_num is not None:
@@ -64378,69 +64629,86 @@ class SyscallSearchCommand(GenericCommand, BufferingOutput):
         target_mode = args.mode
         if target_arch is None and target_mode is not None and current_arch is not None:
             target_arch = current_arch.arch
-        if target_arch and target_mode is not None:
+        if target_arch:
             target_arch = target_arch.upper()
         # the current architecture without the mode is determined as no arguments (e.g., Emulated-32, x86_16, Secure-World)
         if target_arch and target_mode is None and current_arch is not None:
             if target_arch.upper() == current_arch.arch:
                 target_arch = None
-        # force fixing
-        if target_arch and target_mode is None:
+        # force fixing (the mode of -m takes precedence over that of the alias)
+        if target_arch:
+            default_mode = None
             arch_need_not_mode = ["SH4", "ALPHA", "OR1K", "NIOS2", "MICROBLAZE", "XTENSA", "CRIS", "CSKY"]
             if target_arch.upper() in arch_need_not_mode:
                 target_arch = target_arch.upper()
-                target_mode = target_arch.upper()
+                default_mode = target_arch.upper()
             if target_arch.upper() in ["S390X"]:
                 target_arch = "S390X"
-                target_mode = "64"
+                default_mode = "64"
             if target_arch.upper() in ["ARM64", "AARCH64"]:
                 target_arch = "ARM64"
-                target_mode = "ARM"
+                default_mode = "ARM"
             if target_arch.upper() in ["ARM", "ARM32"]:
                 target_arch = "ARM"
-                target_mode = "32"
+                default_mode = "32"
             if target_arch.upper() in ["X86_64", "X86-64", "X64"]:
                 target_arch = "X86"
-                target_mode = "64"
+                default_mode = "64"
             elif target_arch.upper() in ["X86_32", "X86-32", "X86"]:
                 target_arch = "X86"
-                target_mode = "32"
+                default_mode = "32"
             if target_arch.upper() in ["MIPS32"]:
                 target_arch = "MIPS"
-                target_mode = "32"
+                default_mode = "32"
             if target_arch.upper() in ["MIPS64"]:
                 target_arch = "MIPS"
-                target_mode = "64"
+                default_mode = "64"
             if target_arch.upper() in ["PPC32"]:
                 target_arch = "PPC"
-                target_mode = "32"
+                default_mode = "32"
             if target_arch.upper() in ["PPC64"]:
                 target_arch = "PPC"
-                target_mode = "64"
+                default_mode = "64"
             if target_arch.upper() in ["SPARC32"]:
                 target_arch = "SPARC"
-                target_mode = "32"
+                default_mode = "32"
             if target_arch.upper() in ["SPARC64"]:
                 target_arch = "SPARC"
-                target_mode = "64"
+                default_mode = "64"
             if target_arch.upper() in ["RISCV32"]:
                 target_arch = "RISCV"
-                target_mode = "32"
+                default_mode = "32"
             if target_arch.upper() in ["RISCV64"]:
                 target_arch = "RISCV"
-                target_mode = "64"
+                default_mode = "64"
             if target_arch.upper() in ["ARC32"]:
                 target_arch = "ARC"
-                target_mode = "32"
+                default_mode = "32"
             if target_arch.upper() in ["ARC64"]:
                 target_arch = "ARC"
-                target_mode = "64"
-            if target_arch.upper() in ["LOONGARCH"]:
+                default_mode = "64"
+            if target_arch.upper() in ["LOONGARCH", "LOONGARCH64"]:
                 target_arch = "LOONGARCH"
-                target_mode = "64"
+                default_mode = "64"
             if target_arch.upper() in ["M68K"]:
                 target_arch = "M68K"
-                target_mode = "32"
+                default_mode = "32"
+            if target_arch.upper() in ["HPPA", "HPPA32"]:
+                target_arch = "HPPA"
+                default_mode = "32"
+            if target_arch.upper() in ["SPARC32PLUS"]:
+                target_arch = "SPARC"
+                default_mode = "32PLUS"
+            if target_mode is None:
+                target_mode = default_mode
+
+        # -m is case-insensitive (e.g., X32 of X86, N32 of MIPS)
+        if target_arch in self.arch_modes and target_mode is not None:
+            for mode in self.arch_modes[target_arch]:
+                if mode.lower() == target_mode.lower():
+                    target_mode = mode
+                    break
+
 
         if target_arch == "X86" and target_mode == "x32":
             target_mode = "64"
@@ -64458,7 +64726,11 @@ class SyscallSearchCommand(GenericCommand, BufferingOutput):
 
         syscall_table = Syscall.get_syscall_table(target_arch, target_mode)
         if syscall_table is None:
-            err("Please specify the valid architecture.")
+            if target_arch in self.arch_modes:
+                modes = ", ".join(self.arch_modes[target_arch])
+                err("Please specify the valid mode of {:s} ({:s}).".format(target_arch, modes))
+            else:
+                err("Please specify the valid architecture.")
             self.usage()
             return
 
@@ -76139,14 +76411,20 @@ class LibcBaseCommand(GenericCommand):
         # the maps may be unavailable (e.g., context.disable_vmmap, or `remote get` fails)
         if libc is None:
             return
-        data, real_libc_path = GefUtil.read_mapped_file(libc)
-        if not data:
-            return
 
         if is_remote_debug():
             gef_print("path:\t{:s}{:s}".format(libc.path, " (remote)"))
         else:
             gef_print("path:\t{:s}{:s}".format(libc.path, ""))
+
+        data, real_libc_path = GefUtil.read_mapped_file(libc)
+        if not data:
+            # e.g., the file replaced after it is mapped (`apt upgrade` before attaching), or `remote get` fails
+            if libc.path.endswith(" (deleted)"):
+                warn("Could not read the file, since it was deleted after it was mapped")
+            else:
+                warn("Could not read the file")
+            return
         if real_libc_path != libc.path:
             gef_print("path:\t{:s} (real)".format(real_libc_path))
         gef_print("sha512:\t{:s}".format(hashlib.sha512(data).hexdigest()))
@@ -76164,11 +76442,15 @@ class LibcBaseCommand(GenericCommand):
         # get_libc_version falls back to the host glibc if the found libc has no glibc version (e.g., musl, uClibc).
         # The remote target has no fallback, and its libc may be just unreadable.
         if libc_base is not None and not is_remote_debug():
-            if get_libc_version(silent=True, use_system=False) is None:
-                gef_print("GEF recognized: None (not glibc)")
-                return
+            section = ProcessMap.process_lookup_address(libc_base)
+            # the file deleted after it is mapped (e.g., by `apt upgrade` before attaching) is just unreadable
+            if section is None or not section.path.endswith(" (deleted)"):
+                if get_libc_version(silent=True, use_system=False) is None:
+                    gef_print("GEF recognized: None (not glibc)")
+                    return
         try:
-            v = get_libc_version(verbose=True)
+            # the following info tells how to fix it, so the guidance of get_libc_version is not needed
+            v = get_libc_version(verbose=True, silent=True)
             gef_print("GEF recognized: {}".format(v))
         except Exception:
             gef_print("GEF recognized: None")
@@ -76239,14 +76521,20 @@ class LdBaseCommand(GenericCommand):
         # the maps may be unavailable (e.g., context.disable_vmmap, or `remote get` fails)
         if ld is None:
             return
-        data, real_ld_path = GefUtil.read_mapped_file(ld)
-        if not data:
-            return
 
         if is_remote_debug():
             gef_print("path:\t{:s}{:s}".format(ld.path, " (remote)"))
         else:
             gef_print("path:\t{:s}{:s}".format(ld.path, ""))
+
+        data, real_ld_path = GefUtil.read_mapped_file(ld)
+        if not data:
+            # e.g., the file replaced after it is mapped (`apt upgrade` before attaching), or `remote get` fails
+            if ld.path.endswith(" (deleted)"):
+                warn("Could not read the file, since it was deleted after it was mapped")
+            else:
+                warn("Could not read the file")
+            return
         if real_ld_path != ld.path:
             gef_print("path:\t{:s} (real)".format(real_ld_path))
         gef_print("sha512:\t{:s}".format(hashlib.sha512(data).hexdigest()))
@@ -77808,7 +78096,7 @@ class Avx512Command(GenericCommand):
 
 @register_command
 class FpuCommand(GenericCommand):
-    """Display fpu registers (x86/x64: x87 FPU, ARM/ARM64: VFP/NEON)."""
+    """Display fpu registers (x86: x87 FPU, ARM/ARM64: VFP/NEON, others: float registers of gdb)."""
 
     _cmdline_ = "fpu"
     _category_ = "04-a. Register - View"
@@ -77859,6 +78147,10 @@ class FpuCommand(GenericCommand):
             "Name", "Value", "64-bit hex",
             "Name", "128-bit hex",
         ]
+        # Cortex-M has q0-q7 only with MVE
+        if is_arm32_cortex_m() and FpuCommand.get_arm_value("$q0") is None:
+            fmt = fmt.rsplit(" | ", 1)[0]
+            legend = legend[:6]
         gef_print(GefUtil.make_legend(fmt.format(*legend)))
 
         for i in range(32):
@@ -77884,6 +78176,10 @@ class FpuCommand(GenericCommand):
                 continue
 
             reg3 = FpuCommand.get_arm_value(regname3)
+            # Cortex-M has only q0-q7 of MVE
+            if is_arm32_cortex_m() and reg3 is None:
+                gef_print("{:s} | {:s}".format(fmt1, fmt2))
+                continue
             if reg3 is None:
                 fmt3 = "{:s}: {:s}".format(red(regname3), "N/A")
             else:
@@ -77910,6 +78206,11 @@ class FpuCommand(GenericCommand):
         regs = ["mm{:d}".format(i) for i in range(8)]
         regs = regs[top_of_stack:] + regs[:top_of_stack] # need rotate. because mmx0 != st(0)
         st_physical = MmxCommand.is_st_physical(top_of_stack)
+        # the x86 gdbstub of QEMU returns 0 for FTAG, so it cannot tell empty registers
+        if is_qemu():
+            ftag = None
+        else:
+            ftag = get_register("$ftag")
 
         for i in range(8):
             regname = "$st{:d}".format(i)
@@ -77926,18 +78227,27 @@ class FpuCommand(GenericCommand):
                     continue
                 u80 = int(raw.group(1), 16)
                 value = result.split(None, 1)[1].split("(raw", 1)[0].strip()
-                if "invalid" in value:
+                # the tag of st(i) is the one of R(TOP+i), and 0b11 means empty
+                if ftag is not None and (ftag >> ((top_of_stack + i) % 8 * 2)) & 0b11 == 0b11:
+                    value, u64, u32 = "<empty>", "<empty>", "<empty>"
+                elif "invalid" in value:
                     u64, u32 = "<invalid>", "<invalid>"
                 else:
                     reg = float(gdb.parse_and_eval(src_regname))
+                    # -0 is also zero, so ignore the sign bit
+                    is_zero = u80 & ((1 << 79) - 1) == 0
                     if math.isinf(reg) and (u80 >> 64) & 0x7fff != 0x7fff:
                         u64, u32 = "<overflow>", "<overflow>"
+                    elif reg == 0 and not is_zero:
+                        u64, u32 = "<underflow>", "<underflow>"
                     else:
                         u64 = "{:#x}".format(GefUtil.d2u(reg))
                         # convert from the 80-bit value directly, since rounding to double first can differ
                         reg32 = float(gdb.parse_and_eval("(float){:s}".format(src_regname)))
                         if math.isinf(reg32):
                             u32 = "<overflow>"
+                        elif reg32 == 0 and not is_zero:
+                            u32 = "<underflow>"
                         else:
                             u32 = "{:#x}".format(GefUtil.f2u(reg32))
             except gdb.error:
@@ -77947,7 +78257,47 @@ class FpuCommand(GenericCommand):
                 red(regname), regs[i], value, "0x{:020x}".format(u80), u64, u32,
             ))
         info("XWORD: Raw 80-bit register value.")
-        info("QWORD/DWORD: Converted to float64/float32 with round-to-nearest; overflow is marked.")
+        info("QWORD/DWORD: Converted to float64/float32 with round-to-nearest; overflow and underflow to 0 are marked.")
+        return True
+
+    def print_fpu_generic(self):
+        # gdb.Architecture.registers is added in gdb 11
+        if GDB_VERSION < (11, 0):
+            err("This architecture requires gdb 11 or later")
+            return False
+
+        # the float group of gdb has the data registers and most of the control registers
+        frame = gdb.selected_frame()
+        regs = []
+        for desc in frame.architecture().registers("float"):
+            value = frame.read_register(desc.name)
+            size = value.type.sizeof
+            try:
+                if hasattr(value, "bytes"):
+                    data = value.bytes
+                else:
+                    # a float or a union cannot be converted to an integer, so read its bytes through an array.
+                    # an array of a pseudo register (e.g., fv0 of SH4) fails, since it is not in memory
+                    u8_array = value.cast(GefUtil.cached_lookup_type("unsigned char").array(size - 1))
+                    data = bytes(int(u8_array[i]) for i in range(size))
+                raw = "0x{:0{:d}x}".format(int.from_bytes(data, Endian.endian_str()), size * 2)
+            except gdb.error:
+                raw = "N/A" # e.g., <unavailable>
+            value_str = value.format_string(pretty_structs=False, pretty_arrays=False)
+            regs.append(["$" + desc.name, raw, value_str])
+        if not regs:
+            err("Not found float registers")
+            return False
+
+        gef_print(titlify("FPU Data Register"))
+        width_name = max(len(regname) for regname, _, _ in regs)
+        width_raw = max(len(raw) for _, raw, _ in regs)
+        fmt = "{:{:d}s} : {:{:d}s} {:s}"
+        gef_print(GefUtil.make_legend(fmt.format("Name", width_name, "Raw hex", width_raw, "Value")))
+
+        red = lambda x: Color.colorify("{:{:d}s}".format(x, width_name), "bold red") # need padding
+        for regname, raw, value in regs:
+            gef_print("{:s} : {:{:d}s} {:s}".format(red(regname), raw, width_raw, value))
         return True
 
     def print_fpu_arm_other(self):
@@ -77984,6 +78334,10 @@ class FpuCommand(GenericCommand):
             BitInfo("$fpscr", 32, bit_info).print(reg)
         else:
             warn("Failed to get the value")
+
+        # Cortex-M has neither FPSID nor FPEXC
+        if is_arm32_cortex_m():
+            return
 
         # fpsid
         gef_print(titlify("FPSID (Floating-Point System ID Register)"))
@@ -78054,11 +78408,15 @@ class FpuCommand(GenericCommand):
             [19, "FZ16", "Flush-to-zero mode Control", "When FEAT_FP16 is implemented"],
             [[16, 17, 18], "Len", "", "Unused"],
             [15, "IDE", "Input Denormal floating-point Exception trap enable"],
+            [13, "EBF", "Extended BFloat16 behaviors Control", "When FEAT_EBF16 is implemented"],
             [12, "IXE", "Inexact floating-point Exception trap enable"],
             [11, "UFE", "Underflow floating-point Exception trap enable"],
             [10, "OFE", "Overflow floating-point Exception trap enable"],
             [9, "DZE", "Divide by Zero floating-point Exception trap enable"],
             [8, "IOE", "Invalid Operation floating-point Exception trap enable"],
+            [2, "NEP", "Non-lowest elements of Advanced SIMD scalar output Control", "When FEAT_AFP is implemented"],
+            [1, "AH", "Alternate Handling of floating-point numbers", "When FEAT_AFP is implemented"],
+            [0, "FIZ", "Flush Inputs to Zero", "When FEAT_AFP is implemented"],
         ]
         reg = get_register("$fpcr")
         if reg is not None:
@@ -78209,26 +78567,121 @@ class FpuCommand(GenericCommand):
             warn("Failed to get the value")
         return
 
+    def print_fpu_riscv_other(self):
+        # fcsr
+        gef_print(titlify("FCSR (Floating-Point Control and Status Register)"))
+        bit_info = [
+            [[5, 6, 7], "FRM", "Rounding Mode", "000: RNE, 001: RTZ, 010: RDN, 011: RUP, 100: RMM"],
+            [4, "NV", "Invalid Operation accrued exception"],
+            [3, "DZ", "Divide by Zero accrued exception"],
+            [2, "OF", "Overflow accrued exception"],
+            [1, "UF", "Underflow accrued exception"],
+            [0, "NX", "Inexact accrued exception"],
+        ]
+        reg = get_register("$fcsr")
+        if reg is not None:
+            BitInfo("$fcsr", 32, bit_info).print(reg)
+        else:
+            warn("Failed to get the value")
+        return
+
+    def print_fpu_loongarch_other(self):
+        # fcsr (fcsr0)
+        gef_print(titlify("FCSR (Floating-Point Control and Status Register)"))
+        bit_info = [
+            [28, "Cause.V", "Invalid Operation exception cause"],
+            [27, "Cause.Z", "Divide by Zero exception cause"],
+            [26, "Cause.O", "Overflow exception cause"],
+            [25, "Cause.U", "Underflow exception cause"],
+            [24, "Cause.I", "Inexact exception cause"],
+            [20, "Flags.V", "Invalid Operation exception flag"],
+            [19, "Flags.Z", "Divide by Zero exception flag"],
+            [18, "Flags.O", "Overflow exception flag"],
+            [17, "Flags.U", "Underflow exception flag"],
+            [16, "Flags.I", "Inexact exception flag"],
+            [[8, 9], "RM", "Rounding Mode", "00: RNE, 01: RZ, 10: RP, 11: RM"],
+            [4, "Enables.V", "Invalid Operation exception enable"],
+            [3, "Enables.Z", "Divide by Zero exception enable"],
+            [2, "Enables.O", "Overflow exception enable"],
+            [1, "Enables.U", "Underflow exception enable"],
+            [0, "Enables.I", "Inexact exception enable"],
+        ]
+        reg = get_register("$fcsr")
+        if reg is not None:
+            BitInfo("$fcsr", 32, bit_info).print(reg)
+        else:
+            warn("Failed to get the value")
+        return
+
+    def print_fpu_mips_other(self):
+        # fcsr (fcr31) is named fsr by gdb
+        gef_print(titlify("FCSR (Floating-Point Control and Status Register)"))
+        bit_info = [
+            [[23, 25, 26, 27, 28, 29, 30, 31], "FCC", "Floating-Point Condition Codes", "bit7-1: FCC7-1, bit0: FCC0"],
+            [24, "FS", "Flush to Zero"],
+            [19, "ABS2008", "ABS.fmt and NEG.fmt are arithmetic (IEEE 754-2008)"],
+            [18, "NAN2008", "Quiet and signaling NaN encodings of IEEE 754-2008"],
+            [17, "Cause.E", "Unimplemented Operation exception cause"],
+            [16, "Cause.V", "Invalid Operation exception cause"],
+            [15, "Cause.Z", "Divide by Zero exception cause"],
+            [14, "Cause.O", "Overflow exception cause"],
+            [13, "Cause.U", "Underflow exception cause"],
+            [12, "Cause.I", "Inexact exception cause"],
+            [11, "Enables.V", "Invalid Operation exception enable"],
+            [10, "Enables.Z", "Divide by Zero exception enable"],
+            [9, "Enables.O", "Overflow exception enable"],
+            [8, "Enables.U", "Underflow exception enable"],
+            [7, "Enables.I", "Inexact exception enable"],
+            [6, "Flags.V", "Invalid Operation exception flag"],
+            [5, "Flags.Z", "Divide by Zero exception flag"],
+            [4, "Flags.O", "Overflow exception flag"],
+            [3, "Flags.U", "Underflow exception flag"],
+            [2, "Flags.I", "Inexact exception flag"],
+            [[0, 1], "RM", "Rounding Mode", "00: RN, 01: RZ, 10: RP, 11: RM"],
+        ]
+        reg = get_register("$fsr")
+        if reg is not None:
+            BitInfo("$fsr", 32, bit_info).print(reg)
+        else:
+            warn("Failed to get the value")
+        return
+
     @Decorator.parse_args
     @Decorator.only_if_gdb_running
     @Decorator.exclude_specific_gdb_mode(mode=("kgdb",))
-    @Decorator.only_if_specific_arch(arch=("x86_32", "x86_64", "ARM32", "ARM64"))
+    @Decorator.only_if_specific_arch(arch=(
+        "x86_32", "x86_64", "x86_16", "ARM32", "ARM32M", "ARM64", "MIPS32", "MIPS64", "MIPSN32", "PPC32", "PPC64",
+        "SPARC32", "SPARC32PLUS", "SPARC64", "RISCV32", "RISCV64", "S390X", "SH4", "M68K", "ALPHA", "HPPA32", "LOONGARCH64",
+    ))
     def do_invoke(self, args):
         if is_x86():
             # the control registers are also unavailable then (e.g., a core without NT_FPREGSET)
             if not self.print_fpu_x86():
                 return
         elif is_arm():
+            # Cortex-M without FPU (e.g., Cortex-M3) has no s0-s31
+            if is_arm32_cortex_m() and FpuCommand.get_arm_value("$s0") is None:
+                err("This CPU has no FPU")
+                return
             self.print_fpu_arm()
+        else:
+            if not self.print_fpu_generic():
+                return
 
         if args.verbose:
             if is_x86():
                 self.print_fpu_x86_other()
-            elif is_arm32():
+            elif is_arm32() or is_arm32_cortex_m():
                 self.print_fpu_arm_other()
             elif is_arm64():
                 self.print_fpu_arm64_other()
-        else:
+            elif is_riscv():
+                self.print_fpu_riscv_other()
+            elif is_loongarch64():
+                self.print_fpu_loongarch_other()
+            elif is_mips():
+                self.print_fpu_mips_other()
+        elif is_x86() or is_arm() or is_riscv() or is_loongarch64() or is_mips():
             info("for fpu other registers' flags description, use `-v`")
         return
 
@@ -78241,11 +78694,18 @@ class ErrnoCommand(GenericCommand, BufferingOutput):
     _category_ = "02-d. Process Information - Trivial Information"
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
-    parser.add_argument("errno", metavar="ERRNO", nargs="?", type=AddressUtil.parse_address,
-                        help="show specific errno definitions.")
+    parser.add_argument("errno", metavar="ERRNO|NAME", nargs="?",
+                        help="show specific errno definitions (e.g., 2, $rax, ENOENT).")
     parser.add_argument("-a", "--all", action="store_true", help="show all errno definitions.")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     _syntax_ = parser.format_help()
+
+    _example_ = "\n".join([
+        "{0:s}         # show errno of the current thread",
+        "{0:s} 2       # show the definition of the number",
+        "{0:s} ENOENT  # show the number of the name, which differs by the architecture",
+        "{0:s} -a      # show all definitions",
+    ]).format(_cmdline_)
 
     @staticmethod
     def get_errno_dict():
@@ -78488,7 +78948,7 @@ class ErrnoCommand(GenericCommand, BufferingOutput):
                 128 : ["ESTRPIPE",        "Streams pipe error"],
                 129 : ["ENOMEDIUM",       "No medium found"],
                 130 : ["EMEDIUMTYPE",     "Wrong medium type"],
-                131 : ["ECANCELED",       "Operation Canceled"],
+                131 : ["ECANCELED",       "Operation Cancelled"],
                 132 : ["ENOKEY",          "Required key not available"],
                 133 : ["EKEYEXPIRED",     "Key has expired"],
                 134 : ["EKEYREVOKED",     "Key has been revoked"],
@@ -78855,14 +79315,42 @@ class ErrnoCommand(GenericCommand, BufferingOutput):
 
     @Decorator.parse_args
     @Decorator.exclude_specific_gdb_mode(mode=("wine",))
-    @Decorator.require_arch_set
     def do_invoke(self, args):
         ERRNO_DICT = ErrnoCommand.get_errno_dict()
 
+        # the names defined as another name, unless the architecture has its own number for them
+        aliases = [
+            ["EWOULDBLOCK", "EAGAIN"], # include/uapi/asm-generic/errno.h
+            ["EDEADLOCK", "EDEADLK"], # include/uapi/asm-generic/errno.h
+            ["EFSBADCRC", "EBADMSG"], # include/uapi/asm-generic/errno.h
+            ["EFSCORRUPTED", "EUCLEAN"], # include/uapi/asm-generic/errno.h
+            ["ENOTSUP", "EOPNOTSUPP"], # glibc: sysdeps/unix/sysv/linux/bits/errno.h
+        ]
+        if is_hppa32():
+            aliases.append(["ECANCELED", "ECANCELLED"]) # arch/parisc/include/uapi/asm/errno.h
+            aliases.append(["EREFUSED", "ECONNREFUSED"]) # arch/parisc/include/uapi/asm/errno.h
+        names = {}
+        name_to_val = {}
+        for val, (sym, _) in ERRNO_DICT.items():
+            names[val] = sym
+            name_to_val[sym] = val
+        for alias, sym in aliases:
+            if alias in name_to_val or sym not in name_to_val:
+                continue
+            name_to_val[alias] = name_to_val[sym]
+            names[name_to_val[sym]] += "/" + alias
+
+        # the widths fit the largest values (e.g., 1133 of MIPS, 512-531 of the kernel, ERESTART_RESTARTBLOCK)
+        nr_width = len(str(max(ERRNO_DICT)))
+        hex_width = len(hex(max(ERRNO_DICT)))
+        name_width = max(len(x) for x in names.values()) + 1
+
         if args.all:
             self.out = []
-            for val, (sym, desc) in sorted(ERRNO_DICT.items()):
-                self.out.append('{:3d} (={:#4x}): {:<15s}: "{:s}"'.format(val, val, sym, desc))
+            for val, (_, desc) in sorted(ERRNO_DICT.items()):
+                self.out.append('{:{:d}d} (={:#{:d}x}): {:<{:d}s}: "{:s}"'.format(
+                    val, nr_width, val, hex_width, names[val], name_width, desc,
+                ))
             self.print_output(check_terminal_size=True)
             return
 
@@ -78882,23 +79370,40 @@ class ErrnoCommand(GenericCommand, BufferingOutput):
                     with ContextManager.gdb_parameter("scheduler-locking", "on", ignore_error=True):
                         val = AddressUtil.parse_address("*(int *){:s}()".format(func_name))
             except gdb.error as e:
-                err("Failed to get *{:s}(): {!s}".format(func_name, e))
-                return
+                # a core file and some targets cannot call a function (e.g., qemu-user of MicroBlaze),
+                # and a static binary that does not refer to errno has no __errno_location, so read the TLS variable
+                val = None
+                if GlibcHeap.can_eval_tls_variable():
+                    for var_name in ["errno", "__libc_errno"]:
+                        try:
+                            val = AddressUtil.parse_address("(int){:s}".format(var_name))
+                            break
+                        except gdb.error:
+                            pass
+                if val is None:
+                    err("Failed to get *{:s}(): {!s}".format(func_name, e))
+                    return
+        elif args.errno.upper() in name_to_val:
+            val = name_to_val[args.errno.upper()]
         else:
-            val = args.errno
+            try:
+                val = AddressUtil.parse_address(args.errno)
+            except (gdb.error, ValueError) as e:
+                raise gdb.GdbError("Invalid argument: {}".format(e)) from None
 
         if val > 0xffff:
-            if current_arch and current_arch.ptrsize == 4:
+            if current_arch is None:
+                val = u2i(val)
+            elif current_arch.ptrsize == 4:
                 val = u2i(val, 32)
-            elif current_arch and current_arch.ptrsize == 8:
+            elif current_arch.ptrsize == 8:
                 # an int in a 64-bit register (e.g., $rax after `finish`) is not sign-extended
                 if val < 1 << 32:
                     val = u2i(val, 32)
                 else:
                     val = u2i(val)
-            elif current_arch is None:
-                val = u2i(val)
             else:
+                # x86_16
                 err("Not supported this pointer size")
                 return
 
@@ -78906,10 +79411,12 @@ class ErrnoCommand(GenericCommand, BufferingOutput):
             val = -val
 
         if val in ERRNO_DICT:
-            sym, desc = ERRNO_DICT[val]
-            gef_print('{:3d} (={:#4x}): {:<15s}: "{:s}"'.format(val, val, sym, desc))
+            _, desc = ERRNO_DICT[val]
+            gef_print('{:{:d}d} (={:#{:d}x}): {:<{:d}s}: "{:s}"'.format(
+                val, nr_width, val, hex_width, names[val], name_width, desc,
+            ))
         else:
-            err("Could not find value in ERRNO_DICT")
+            err("Unknown errno: {:d}".format(val))
         return
 
 

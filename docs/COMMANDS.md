@@ -2248,7 +2248,7 @@ positional arguments:
 options:
   -h, --help            show this help message and exit
   -a ARCH               specify the architecture. (default: current_arch.arch)
-  -m MODE               specify the mode. (default: the mode of the current process)
+  -m MODE               specify the mode, case-insensitive (see examples). (default: the mode of the current process)
   -n, --no-pager        do not use the pager.
   -v, --verbose         display prototype of syscall.
 ```
@@ -2287,6 +2287,8 @@ syscall-search -a LOONGARCH -m 64 "^writev?"  # loongarch64
 syscall-search -a ARC -m 32       "^writev?"  # arc32
 syscall-search -a ARC -m 64       "^writev?"  # arc64
 syscall-search -a CSKY            "^writev?"  # csky
+syscall-search -a ARM64 -m S      "_log$"     # OP-TEE (secure world)
+syscall-search -a X86 -m 16       "Write"     # DOS (int 21h)
 ```
 
 ## `xtap`
@@ -2565,13 +2567,15 @@ View / modify the follow-fork-mode setting of GDB.
 ### Syntax
 
 ```text
-usage: follow [-h] [{child,parent}]
+usage: follow [-h] [-d {on,off}] [{child,parent}]
 
 positional arguments:
-  {child,parent}  set gdb follow settings.
+  {child,parent}        set gdb follow settings.
 
 options:
-  -h, --help      show this help message and exit
+  -h, --help            show this help message and exit
+  -d, --detach-on-fork {on,off}
+                        set gdb detach-on-fork settings (off keeps the other process as a stopped inferior).
 ```
 
 ## `format-string-helper`
@@ -3112,15 +3116,24 @@ Convert errno (or argument) to its string representation.
 ### Syntax
 
 ```text
-usage: errno [-h] [-a] [-n] [ERRNO]
+usage: errno [-h] [-a] [-n] [ERRNO|NAME]
 
 positional arguments:
-  ERRNO           show specific errno definitions.
+  ERRNO|NAME      show specific errno definitions (e.g., 2, $rax, ENOENT).
 
 options:
   -h, --help      show this help message and exit
   -a, --all       show all errno definitions.
   -n, --no-pager  do not use the pager.
+```
+
+### Examples
+
+```gdb
+errno         # show errno of the current thread
+errno 2       # show the definition of the number
+errno ENOENT  # show the number of the name, which differs by the architecture
+errno -a      # show all definitions
 ```
 
 ## `filename`
@@ -3411,6 +3424,13 @@ options:
   -h, --help  show this help message and exit
 ```
 
+### Examples
+
+```gdb
+fpchain                 # dump the chain from _IO_list_all
+fpchain 0x7ffff7e13480  # dump the chain from the specified address as _IO_list_all
+```
+
 ## `got`
 
 Display current status of the got/plt inside the process.
@@ -3545,6 +3565,14 @@ positional arguments:
 options:
   -h, --help      show this help message and exit
   -n, --no-pager  do not use the pager.
+```
+
+### Examples
+
+```gdb
+stdio-dump                                # dump stdin, stdout and stderr
+stdio-dump 0x5555555592a0                 # dump the FILE at the specified address (e.g., returned by fopen())
+stdio-dump 0x5555555592a0 0x555555559480  # dump the FILEs side by side
 ```
 
 ## `unwind-info`
@@ -6640,7 +6668,7 @@ Disable `-enable-kvm` option for qemu-system.
 
 ## `fpu`
 
-Display fpu registers (x86/x64: x87 FPU, ARM/ARM64: VFP/NEON).
+Display fpu registers (x86: x87 FPU, ARM/ARM64: VFP/NEON, others: float registers of gdb).
 
 ### Syntax
 
