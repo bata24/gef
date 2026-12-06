@@ -2094,9 +2094,11 @@ class AddressUtil:
         """Return VA_BITS of ARM64, above which the PAC is."""
         # VA_BITS may be less than 48 (e.g., 39 of Android GKI)
         if is_in_kernel():
-            consts = KernelAddressHeuristicFinder.consts()
-            if consts and consts.CONFIG_ARM64_VA_BITS:
-                return consts.CONFIG_ARM64_VA_BITS
+            # vabits_actual is 64 - T1SZ. Do not use consts(), since Kernel.version() starts the kallsyms scan,
+            # and the stack pane of the context calls this at every stop
+            tcr = get_register("$TCR_EL1")
+            if tcr is not None:
+                return 64 - ((tcr >> 16) & 0b111111)
         else:
             # the mask of the user PAC (NT_ARM_PAC_MASK), which QEMU-user also has
             cmask = get_register("$pauth_cmask")
@@ -77411,13 +77413,13 @@ class KernelMagicCommand(GenericCommand):
             "PAGE_OFFSET (physmem direct map)", None, maps, KernelAddressHeuristicFinder.get_PAGE_OFFSET,
         )
         self.resolve_and_print_kernel(
-            "PAGE_OFFSET_END (exclusive)", None, maps, KernelAddressHeuristicFinder.get_PAGE_OFFSET_END, value_only=True,
+            "PAGE_OFFSET_END", None, maps, KernelAddressHeuristicFinder.get_PAGE_OFFSET_END, value_only=True,
         )
         self.resolve_and_print_kernel(
             "VMALLOC_START", None, maps, KernelAddressHeuristicFinder.get_VMALLOC_START,
         )
         self.resolve_and_print_kernel(
-            "VMALLOC_END (exclusive)", None, maps, KernelAddressHeuristicFinder.get_VMALLOC_END, value_only=True,
+            "VMALLOC_END", None, maps, KernelAddressHeuristicFinder.get_VMALLOC_END, value_only=True,
         )
         # the array of struct page is at VMEMMAP_START only with SPARSEMEM_VMEMMAP,
         # i.e., neither FLATMEM (e.g., RV32) nor SPARSEMEM without VMEMMAP (e.g., arm64 of SPARSEMEM_VMEMMAP=n)
@@ -77433,7 +77435,7 @@ class KernelMagicCommand(GenericCommand):
                 "VMEMMAP_START (struct page[])", None, maps, KernelAddressHeuristicFinder.get_VMEMMAP_START,
             )
             self.resolve_and_print_kernel(
-                "VMEMMAP_END (exclusive)", None, maps, KernelAddressHeuristicFinder.get_VMEMMAP_END, value_only=True,
+                "VMEMMAP_END", None, maps, KernelAddressHeuristicFinder.get_VMEMMAP_END, value_only=True,
             )
         elif is_arm64():
             self.resolve_and_print_kernel(
