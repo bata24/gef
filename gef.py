@@ -7921,10 +7921,14 @@ class ModuleLoader:
         def wrapper(*args, **kwargs):
             try:
                 __import__("binwalk")
-                return f(*args, **kwargs)
             except ImportError as err:
-                msg = "Missing `binwalk` package for Python, try installing with `apt install binwalk`"
-                raise ImportWarning(msg) from err
+                # binwalk v3 is written in Rust and has only the command
+                try:
+                    GefUtil.which("binwalk")
+                except FileNotFoundError:
+                    msg = "Missing `binwalk`, try installing with `apt install binwalk` or `pacman -S binwalk`"
+                    raise ImportWarning(msg) from err
+            return f(*args, **kwargs)
 
         wrapper.gef_decorators = [("ModuleLoader.load_binwalk", ())] + getattr(f, "gef_decorators", [])
         return wrapper
@@ -240269,7 +240273,7 @@ class AddSymbolTemporaryCommand(GenericCommand):
     parser.add_argument("function_start", metavar="START_ADDR", type=AddressUtil.parse_address,
                         help="start address to add a symbol.")
     parser.add_argument("function_end", metavar="END_ADDR", type=AddressUtil.parse_address, nargs="?",
-                        help="end address to add a symbol.")
+                        help="end address (exclusive) to add a symbol. (default: the end of the page of START_ADDR)")
     parser.add_argument("-q", "--quiet", action="store_true", help="enable quiet mode.")
     _syntax_ = parser.format_help()
 
@@ -240300,9 +240304,12 @@ class AddSymbolTemporaryCommand(GenericCommand):
 
         # make ELF with symbols
         text_base = args.function_start & get_pagesize_mask_high()
+        if args.function_end is None:
+            # the symbol covers only the section, so `<name+offset>` is shown up to the end of the page
+            args.function_end = text_base + get_pagesize()
         symbols = [(args.function_start, "T", args.function_name)]
         self.quiet_info("1 entry will be added")
-        sym_elf = GefUtil.create_symbol_elf(text_base, args.function_end or args.function_start + 1, symbols)
+        sym_elf = GefUtil.create_symbol_elf(text_base, args.function_end, symbols)
         self.quiet_info("1 entry was processed")
 
         # gdb looks up the objfiles in order, so the old one of the same name would win
@@ -253237,6 +253244,8 @@ class PeekPageFrameCommand(GenericCommand, BufferingOutput):
     ]).format(_cmdline_)
 
     ENTRY_SIZE = 8
+    # each page is a line, and the entries are read at once
+    MAX_PAGES = 0x10_0000
 
     _note_ = "\n".join([
         "Reads the local host's /proc/PID/pagemap; qemu-user is not supported.",
@@ -253247,13 +253256,18 @@ class PeekPageFrameCommand(GenericCommand, BufferingOutput):
 
     def initialize(self):
         self.page_size = os.sysconf("SC_PAGE_SIZE")
-        match = re.match(r"(\d+)\.(\d+)", os.uname().release)
+        host = os.uname()
+        match = re.match(r"(\d+)\.(\d+)", host.release)
         if match:
             self.host_version = tuple(map(int, match.groups()))
         else:
             self.host_version = None
+        # pagemap is of the host, where only the arches selecting HAVE_ARCH_SOFT_DIRTY or HAVE_ARCH_USERFAULTFD_WP (v7.2)
+        # set the bits. PPC64 has soft-dirty only on Book3S, and RISC-V needs Svrsw60t59b.
+        self.has_soft_dirty = host.machine in ("x86_64", "ppc64", "ppc64le", "s390x", "riscv64")
+        self.has_uffd_wp = host.machine in ("x86_64", "aarch64", "riscv64")
         self.pfn_zero_warned = False
-        return True
+        return
 
     def get_bit(self, x, bit):
         return (x >> bit) & 1
@@ -253261,49 +253275,55 @@ class PeekPageFrameCommand(GenericCommand, BufferingOutput):
     def get_pfn(self, x):
         return x & 0x7f_ffff_ffff_ffff
 
-    def append_pfn_zero_warn(self):
+    def append_pfn_zero_warn(self, data):
         # Show the warning message only once
         if self.pfn_zero_warned:
             return
-        warn_messages = [
-            Color.yellowify("Pages are present or swapped but the PFN or swap entry field is zeroed out"),
-            Color.yellowify("Since kernel 4.0 only users with the CAP_SYS_ADMIN capability can get PFNs"),
-            Color.yellowify("In kernel versions 4.2+ the PFN field is zeroed if the user does not have CAP_SYS_ADMIN"),
-            Color.yellowify("Newer kernels (and their stable branches) zero the swap entry field in the same way"),
-            Color.yellowify("Consider running gdb as root/sudo or adding the CAP_SYS_ADMIN capability to gdb via setcap\n"),
-        ]
-        self.out = warn_messages + self.out
+        zeroed = False
+        if data["pfn"] == 0 and data["present"] and self.host_version is not None and self.host_version >= (4, 2):
+            zeroed = True
+        if data["swapped"] and data["swap_type"] is None and not data["guard_region"]:
+            zeroed = True
+        if not zeroed:
+            return
+        self.warn_add_out("Pages are present or swapped but the PFN or swap entry field is zeroed out")
+        self.warn_add_out("Since kernel 4.0 only users with the CAP_SYS_ADMIN capability can get PFNs")
+        self.warn_add_out("In kernel versions 4.2+ the PFN field is zeroed if the user does not have CAP_SYS_ADMIN")
+        self.warn_add_out("Newer kernels (and their stable branches) zero the swap entry field in the same way")
+        self.warn_add_out("Consider running gdb as root/sudo or adding the CAP_SYS_ADMIN capability to gdb via setcap")
         self.pfn_zero_warned = True
         return
 
-    def read_pagemap_with_virt_address(self, address, pid):
+    def read_pagemap_with_virt_address(self, address, pid, count=1):
         page_size = self.page_size
         file_offset = (address // page_size) * self.ENTRY_SIZE
         path = "/proc/{:d}/pagemap".format(pid)
-        if address < 0 or file_offset > (1 << 63) - self.ENTRY_SIZE:
-            err("Address is outside the pagemap file offset range")
+        if address < 0 or file_offset > (1 << 63) - self.ENTRY_SIZE * count:
+            self.err_add_out("Address is outside the pagemap file offset range")
             return None
 
         try:
             with open(path, "rb") as file:
-                file.seek(file_offset)
-                return file.read(self.ENTRY_SIZE)
+                try:
+                    file.seek(file_offset)
+                    return file.read(self.ENTRY_SIZE * count)
+                except OSError as e:
+                    self.err_add_out("Reading {:s} failed! {!s}".format(path, e))
+                    return None
         except FileNotFoundError:
-            err("Opening {:s} failed! Could not find file".format(path))
+            self.err_add_out("Opening {:s} failed! Could not find file".format(path))
         except OSError as e:
-            if e.errno == 1: # 1 = EPERM
-                err("No permission to open the pagemap file")
-                err("Only users with the CAP_SYS_ADMIN capability can get PFNs")
-                err("In kernel versions 4.0 and 4.1 unprivileged opens fail with -EPERM")
+            if e.errno == errno.EPERM:
+                self.err_add_out("No permission to open the pagemap file")
+                self.err_add_out("Only users with the CAP_SYS_ADMIN capability can get PFNs")
+                self.err_add_out("In kernel versions 4.0 and 4.1 unprivileged opens fail with -EPERM")
             else:
-                err("Opening {:s} failed!".format(path))
+                self.err_add_out("Opening {:s} failed!".format(path))
         return None
 
-    def get_pagemap_entry(self, address, pid):
-        entry_bytes = self.read_pagemap_with_virt_address(address, pid)
-
-        if entry_bytes is None or len(entry_bytes) < 8:
-            err("Reading pagemap entry for address {:#x} wasn't successful".format(address))
+    def get_pagemap_entry(self, address, entry_bytes):
+        if len(entry_bytes) < self.ENTRY_SIZE:
+            self.err_add_out("Reading pagemap entry for address {:#x} wasn't successful".format(address))
             return None
 
         entry = struct.unpack("Q", entry_bytes)[0]
@@ -253323,9 +253343,10 @@ class PeekPageFrameCommand(GenericCommand, BufferingOutput):
                 elif status in (0, 1) and entry:
                     soft_dirty = status
             else:
-                soft_dirty = self.get_bit(entry, 55)
+                if self.has_soft_dirty or self.get_bit(entry, 55):
+                    soft_dirty = self.get_bit(entry, 55)
                 exclusive = self.get_bit(entry, 56)
-                if version >= (5, 14) or self.get_bit(entry, 57):
+                if (version >= (5, 14) and self.has_uffd_wp) or self.get_bit(entry, 57):
                     uffd_wp = self.get_bit(entry, 57)
                 if version >= (6, 15) or self.get_bit(entry, 58):
                     guard_region = self.get_bit(entry, 58)
@@ -253363,7 +253384,10 @@ class PeekPageFrameCommand(GenericCommand, BufferingOutput):
         return data
 
     def handle_address(self, address, pid):
-        data = self.get_pagemap_entry(address, pid)
+        entry_bytes = self.read_pagemap_with_virt_address(address, pid)
+        if entry_bytes is None:
+            return
+        data = self.get_pagemap_entry(address, entry_bytes)
         if data is None:
             return
 
@@ -253374,10 +253398,7 @@ class PeekPageFrameCommand(GenericCommand, BufferingOutput):
             return
 
         pfn = data["pfn"]
-        if pfn == 0 and present and self.host_version is not None and self.host_version >= (4, 2):
-            self.append_pfn_zero_warn()
-        if swapped and data["swap_type"] is None and not data["guard_region"]:
-            self.append_pfn_zero_warn()
+        self.append_pfn_zero_warn(data)
 
         green_yes = Color.greenify("yes")
         red_no = Color.redify("no")
@@ -253423,21 +253444,24 @@ class PeekPageFrameCommand(GenericCommand, BufferingOutput):
         # to_addr is exclusive, like the end of vmmap
         end_page = (to_addr + page_size - 1) // page_size
 
-        for page_num in range(start_page, end_page):
-            address = page_num * page_size
-            data = self.get_pagemap_entry(address, pid)
+        # read the entries at once, since opening the file for each page is slow
+        entries = self.read_pagemap_with_virt_address(start_page * page_size, pid, end_page - start_page)
+        if entries is None:
+            return
+        # the file ends at the end of the user space
+        read_end_page = start_page + len(entries) // self.ENTRY_SIZE
 
-            if data is None:
-                return
+        rows = []
+        for page_num in range(start_page, read_end_page):
+            address = page_num * page_size
+            pos = (page_num - start_page) * self.ENTRY_SIZE
+            data = self.get_pagemap_entry(address, entries[pos : pos + self.ENTRY_SIZE])
 
             if self.args.ignore_non_present and not data["present"]:
                 continue
 
             pfn = data["pfn"]
-            if pfn == 0 and data["present"] and self.host_version is not None and self.host_version >= (4, 2):
-                self.append_pfn_zero_warn()
-            if data["swapped"] and data["swap_type"] is None and not data["guard_region"]:
-                self.append_pfn_zero_warn()
+            self.append_pfn_zero_warn(data)
 
             flag_parts = []
             for key, flag in (
@@ -253464,12 +253488,28 @@ class PeekPageFrameCommand(GenericCommand, BufferingOutput):
                 shift_str = ""
             else:
                 shift_str = " page-shift={:d}".format(data["page_shift"])
-            self.out.append("{:#018x} {:>8} {:s}{:s}".format(data["address"], pfn_str, flags_str, shift_str))
+            rows.append((data["address"], pfn_str, flags_str, shift_str))
+
+        if rows:
+            addr_width = AddressUtil.get_memory_alignment() * 2 + 2
+            # a PFN of 64GB or more and a swap entry are longer than 8
+            pfn_width = max([8] + [len(pfn_str) for _, pfn_str, _, _ in rows])
+            fmt = "{:{:d}s} {:>{:d}s} {:s}"
+            legend = ["Address", addr_width, "PFN", pfn_width, "PSFDEUG"]
+            self.out.append(GefUtil.make_legend(fmt.format(*legend)))
+            for address, pfn_str, flags_str, shift_str in rows:
+                line = "{:#0{:d}x} {:>{:d}s} {:s}{:s}".format(address, addr_width, pfn_str, pfn_width, flags_str, shift_str)
+                self.out.append(line)
+        elif self.args.ignore_non_present and entries:
+            self.out.append("All pages are non-present and ignored")
+
+        if read_end_page < end_page:
+            self.err_add_out("Reading pagemap entry for address {:#x} wasn't successful".format(read_end_page * page_size))
         return
 
     @Decorator.parse_args
     @Decorator.only_if_gdb_running
-    @Decorator.exclude_specific_gdb_mode(mode=("qemu-system", "qemu-user", "kgdb", "vmware", "wine", "pin"))
+    @Decorator.exclude_specific_gdb_mode(mode=("qemu-system", "qemu-user", "kgdb", "vmware", "wine", "pin", "core"))
     @Decorator.only_if_gdb_target_local
     def do_invoke(self, args):
         pid = Pid.get_pid()
@@ -253487,6 +253527,9 @@ class PeekPageFrameCommand(GenericCommand, BufferingOutput):
         elif args.from_addr is not None and args.to_addr is not None:
             if args.from_addr < 0 or args.to_addr <= args.from_addr:
                 err("Address range must be non-negative and ordered")
+                return
+            if args.to_addr - args.from_addr > self.MAX_PAGES * self.page_size:
+                err("Maximum range is {:#x} pages; split the range".format(self.MAX_PAGES))
                 return
             self.handle_address_range(args.from_addr, args.to_addr, pid)
         else:
@@ -253627,13 +253670,8 @@ class PeekPageFlagsCommand(GenericCommand, BufferingOutput):
         return self.read_file(path, pfn)
 
     @Decorator.parse_args
-    @Decorator.only_if_gdb_running
     @Decorator.exclude_specific_gdb_mode(mode=("qemu-system", "kgdb", "vmware", "wine"))
     def do_invoke(self, args):
-        if args.pfn is None:
-            err("You must provide a PFN")
-            return
-
         host = os.uname()
         info("Reading PFN {:#x} on local host {:s} (Linux {:s})".format(args.pfn, host.nodename, host.release))
         if is_remote_debug():
@@ -253660,6 +253698,9 @@ class PeekPageFlagsCommand(GenericCommand, BufferingOutput):
         self.out.append("Flags:")
         for flag in set_flags:
             self.out.append("  {:s}".format(flag))
+        # since Linux 6.16, a hole of the memory map is also 0 instead of NOPAGE (kpage_read)
+        if not set_flags:
+            self.out.append("  (none)")
 
         self.print_output(check_terminal_size=True)
         return
@@ -253711,7 +253752,6 @@ class StackFrameCommand(GenericCommand):
             # sp is the offset in the stack segment
             stack_hi = current_arch.real2phys("$ss", stack_hi & 0xffff)
             stack_lo = current_arch.real2phys("$ss", stack_lo & 0xffff)
-        results = []
 
         if current_arch.stack_grow_down:
             addr_lo = stack_lo
@@ -253738,31 +253778,24 @@ class StackFrameCommand(GenericCommand):
         elif is_hppa32():
             addr_lo -= 24
 
+        # dereference shows the lines with the arguments and the local variables, and the saved return address is tagged
+        tags = []
         for offset, address in enumerate(range(addr_lo, addr_hi, ptrsize)):
-            try:
-                pprint_str = DereferenceCommand.pprint_dereferenced(addr_lo, offset)
-            except gdb.MemoryError:
-                msg = "Cannot access memory at address {:#x}".format(address)
-                results.append("{} {}".format(Color.colorify("[!]", "bold red"), msg))
-                break
             value = AddressUtil.dereference(address)
             if value is not None and DereferenceCommand.normalize_retaddr(int(value)) == saved_ip:
-                pprint_str += " ($savedip)"
-            results.append(pprint_str)
+                tags.append("-t {:d} $savedip".format(offset))
+        cmd = "dereference --no-pager -v {:s} {:#x} {:d}".format(" ".join(tags), addr_lo, (addr_hi - addr_lo) // ptrsize)
+        if not current_arch.stack_grow_down:
+            cmd += " -r"
+        results = gdb.execute(cmd, to_string=True).rstrip().splitlines()
 
         if not current_arch.stack_grow_down:
-            results.reverse()
-            gef_print(titlify("Stack top (higher address)"))
+            results.insert(0, titlify("Stack top (higher address)"))
+            results.append(titlify("Stack bottom (lower address)"))
         else:
-            gef_print(titlify("Stack top (lower address)"))
-
-        for res in results:
-            gef_print(res)
-
-        if not current_arch.stack_grow_down:
-            gef_print(titlify("Stack bottom (lower address)"))
-        else:
-            gef_print(titlify("Stack bottom (higher address)"))
+            results.insert(0, titlify("Stack top (lower address)"))
+            results.append(titlify("Stack bottom (higher address)"))
+        gef_print("\n".join(results), less=True)
         return
 
 
@@ -255821,6 +255854,10 @@ class XRefTelescopeCommand(SearchPatternCommand, BufferingOutput):
     parser.add_argument("pattern", metavar="PATTERN", help="search pattern.")
     parser.add_argument("depth", metavar="DEPTH", nargs="?", type=int, default=1,
                         help="max recursive depth. (default: %(default)s)")
+    parser.add_argument("-l", "--limit", type=AddressUtil.parse_address,
+                        help="the limit of the matches in all depths.")
+    parser.add_argument("-s", "--max-region-size", type=AddressUtil.parse_address, default=0x1000_0000,
+                        help="maximum search region size. (default: %(default)#x; 0: infinity)")
     parser.add_argument("-v", "--verbose", action="store_true",
                         help="show the progress of the search in each section.")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
@@ -255852,6 +255889,9 @@ class XRefTelescopeCommand(SearchPatternCommand, BufferingOutput):
         if depth <= 0:
             self.print_history(history)
             return
+        # the chain cut by -l is not shown
+        if self.check_limit():
+            return
 
         if String.is_hex(pattern):
             if Endian.get_endian() == Elf.BIG_ENDIAN:
@@ -255860,14 +255900,14 @@ class XRefTelescopeCommand(SearchPatternCommand, BufferingOutput):
                 pattern = "".join(["\\x" + pattern[i:i + 2] for i in range(len(pattern) - 2, 0, -2)])
 
         locs = []
-        for section in ProcessMap.get_process_maps_exclude_special_regions(allow_vdso=True):
-            if not section.permission & Permission.READ:
-                continue
+        for section in self.sections:
             locs += self.search_pattern_by_address(pattern, section.page_start, section.page_end)
+            if self.check_limit():
+                break
 
-        # DEPTH is the max, so a chain whose references end earlier is also shown
+        # DEPTH is the max, so a chain whose references end earlier is also shown, but not the one cut by -l
         if not locs:
-            if len(history) > 1:
+            if len(history) > 1 and not self.check_limit():
                 self.print_history(history)
             return
 
@@ -255875,6 +255915,10 @@ class XRefTelescopeCommand(SearchPatternCommand, BufferingOutput):
         self.args.aligned = current_arch.ptrsize
         pack = {4: p32, 8: p64}[current_arch.ptrsize]
         for loc, _ustr in locs:
+            # a pointer to itself (e.g., `self` of the TCB of glibc) would repeat the same address
+            if loc in history:
+                self.print_history(["{:#x} [loop detected]".format(loc)] + history)
+                continue
             ref_pattern = "".join("\\x{:02x}".format(x) for x in pack(loc))
             self.xref_telescope(ref_pattern, depth - 1, [loc] + history)
         return
@@ -255894,13 +255938,18 @@ class XRefTelescopeCommand(SearchPatternCommand, BufferingOutput):
         if args.depth <= 0:
             err("DEPTH must be positive")
             return
+        if args.limit is not None and args.limit <= 0:
+            err("Invalid limit value")
+            return
+        if args.max_region_size and args.max_region_size < 0x1000:
+            err("Invalid max-region-size")
+            return
 
         self.found_count = 0
 
         # Since it inherits SearchPatternCommand, set the values to be used there.
         args.aligned = False
         args.interval = False
-        args.limit = None
         args.phys = False
         args.hex_regex = False
         # each depth searches the same sections again, so an unreadable one is skipped without the warning
@@ -255910,9 +255959,24 @@ class XRefTelescopeCommand(SearchPatternCommand, BufferingOutput):
         self.out.append("Recursively searching for '{:s}' in memory (depth: {:d})".format(
             Color.yellowify(args.pattern), args.depth,
         ))
+
+        # each depth searches the same sections, so the skipped ones are told once
+        self.sections = []
+        for section in ProcessMap.get_process_maps_exclude_special_regions(allow_vdso=True):
+            if not section.permission & Permission.READ:
+                continue
+            if args.max_region_size and section.size > args.max_region_size:
+                self.info_add_out("{:#x}-{:#x} is skipped due to size ({:#x}) > MAX_REGION_SIZE ({:#x})".format(
+                    section.page_start, section.page_end, section.size, args.max_region_size,
+                ))
+                continue
+            self.sections.append(section)
+
         self.xref_telescope(args.pattern, args.depth, [args.pattern])
         if self.found_count == 0:
             self.info_add_out("Not found")
+        elif self.check_limit():
+            self.info_add_out("Limit reached, no more matches shown")
 
         self.print_output(check_terminal_size=True)
         return
@@ -255957,13 +256021,15 @@ class BytearrayCommand(GenericCommand):
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("-b", dest="badchars", default=[], action="append",
-                        help="characters to exclude in hex, where `-` or `..` makes a range. may be specified multiple times.")
+                        help="characters to exclude in hex (`\\x` and `0x` are allowed), where `-` or `..` makes a range. "
+                        "may be specified multiple times.")
     parser.add_argument("-d", dest="dump", action="store_true",
                         help="dump to bytearray-*.{{txt,bin}} in {:s}.".format(GEF_TEMP_DIR))
     _syntax_ = parser.format_help()
 
     _example_ = "\n".join([
         "{0:s} -b 414243 -b 51-53 -b 61..63",
+        "{0:s} -b 0x00,0x0a,0x0d",
     ]).format(_cmdline_)
 
     def expand_hex(self, x):
@@ -256001,7 +256067,9 @@ class BytearrayCommand(GenericCommand):
     def do_invoke(self, args):
         excluded = set()
         for b in args.badchars:
-            b = b.lower().replace("-", "..")
+            # e.g., `\x00\x0a` of mona.py and this output (`x00x0a` after gdb drops `\`), and `0x00, 0x0a`
+            b = re.sub(r"(?:\\x|0x|x)?([0-9a-f]{2})", r"\1", b.lower())
+            b = re.sub(r"[\s,'\"]", "", b).replace("-", "..")
 
             if not re.fullmatch(r"[0-9a-f]+(?:\.\.[0-9a-f]+)*", b):
                 err("{:s} is not valid hex (expected hex bytes or ranges)".format(b))
@@ -256083,16 +256151,25 @@ class LsixCommand(GenericCommand):
         return
 
     def show_image(self, path):
-        try:
-            convert_command = GefUtil.which("convert") # imagemagick
-        except FileNotFoundError as e:
-            err("{}".format(e))
-            return
+        # the sixel escape sequences are garbage in a file or a pipe
+        if os.isatty(1):
+            try:
+                convert_command = GefUtil.which("convert") # imagemagick
+            except FileNotFoundError as e:
+                err("{}".format(e))
+                return
 
-        ret = GefUtil.os_system("{:s} {:s} sixel:-".format(shlex.quote(convert_command), shlex.quote(path)))
-        if ret != 0:
-            err("Failed to convert")
-            return
+            # only a larger image is shrunk to the terminal, whose character is about 6x12 pixels like vdump
+            term_height, term_width = GefUtil.get_terminal_size()
+            geometry = "{:d}x{:d}>".format(int(term_width * 0.95 * 6), int(term_height * 0.95 * 12))
+            ret = GefUtil.os_system("{:s} {:s} -resize {:s} sixel:-".format(
+                shlex.quote(convert_command), shlex.quote(path), shlex.quote(geometry),
+            ))
+            if ret != 0:
+                err("Failed to convert")
+                return
+        else:
+            warn("The output is not a terminal, so the image is not shown")
         if self.args.decode_barcode:
             self.decode_barcode(path)
         return
@@ -256300,11 +256377,18 @@ class FrequencyAnalysisCommand(GenericCommand, BufferingOutput):
     _category_ = "03-g. Memory - Investigation"
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
+
+    def parse_byte(x):
+        value = int(x, 16)
+        if not 0 <= value <= 0xff:
+            raise ValueError("out of range: {:s}".format(x))
+        return value
+
     parser.add_argument("location", metavar="LOCATION", type=AddressUtil.parse_address,
                         help="start address to analyze.")
     parser.add_argument("size", metavar="SIZE", nargs="?", type=AddressUtil.parse_address,
                         help="the size to analyze; if omitted, calculated from the end of the area.")
-    parser.add_argument("-e", "--exclude", action="append", default=[], type=lambda x: int(x, 16),
+    parser.add_argument("-e", "--exclude", action="append", default=[], type=parse_byte,
                         help="exclude character in hex.")
     parser.add_argument("-a", "--ascii-gradation", action="store_true",
                         help="use ASCII characters for the heatmap.")
@@ -256335,12 +256419,13 @@ class FrequencyAnalysisCommand(GenericCommand, BufferingOutput):
             GRAD = u" _▂▃▄▅▆▇█"
 
         def scale_to_grad(value, vmax):
-            if vmax <= 0:
+            # GRAD[0] is only for the bytes that never appear
+            if value <= 0:
                 return GRAD[0]
             idx = int((value * (len(GRAD) - 1)) / vmax)
-            return GRAD[idx]
+            return GRAD[max(idx, 1)]
 
-        legend = "Legend: [few] {!r} [many]".format(GRAD)
+        legend = "Legend: [none] {!r} [few] {!r} [many]".format(GRAD[0], GRAD[1:])
         self.out.append(legend)
 
         col_labels = "   " + " ".join(f"{x:X}" for x in range(16))
@@ -256404,6 +256489,10 @@ class FrequencyAnalysisCommand(GenericCommand, BufferingOutput):
                 return
         else:
             size = args.size
+
+        if size <= 0:
+            err("SIZE must be positive")
+            return
 
         data = read_memory(args.location, size, safe=True)
         if data is None:
@@ -256599,8 +256688,11 @@ class FiletypeMemoryCommand(GenericCommand):
     parser.add_argument("address", metavar="ADDRESS", type=AddressUtil.parse_address,
                         help="target address.")
     parser.add_argument("end_address", metavar="END_ADDRESS", nargs="?", type=AddressUtil.parse_address,
-                        help="target end address. (default: the end of section of ADDRESS)")
+                        help="target end address. (default: the end of section of ADDRESS, up to 16 MB)")
     _syntax_ = parser.format_help()
+
+    # `file` reads the first and last 7 MB (the bytes parameter of file 5.46), and magika the first and last 4 KB
+    MAX_READ_SIZE = 16 * 1024 * 1024
 
     def filetype_memory(self, start_address, end_address, size):
         data = read_memory(start_address, size, safe=True)
@@ -256627,7 +256719,6 @@ class FiletypeMemoryCommand(GenericCommand):
 
     @Decorator.parse_args
     @Decorator.only_if_gdb_running
-    @Decorator.exclude_specific_gdb_mode(mode=("qemu-system", "kgdb", "vmware"))
     def do_invoke(self, args):
         if not is_valid_addr(args.address):
             err("Memory read error")
@@ -256637,13 +256728,16 @@ class FiletypeMemoryCommand(GenericCommand):
             start_address = args.address
             if args.end_address is not None:
                 size = args.end_address - args.address
+                if size <= 0:
+                    err("END_ADDRESS must be greater than ADDRESS")
+                    return
             else:
                 section = ProcessMap.lookup(args.address).section
-                # the section is None without vmmap (e.g., a core file without mappings)
+                # the section is None without vmmap (e.g., qemu-system, KGDB and a core file without mappings)
                 if section is None:
                     err("The size could not be calculated")
                     return
-                size = section.page_end - args.address
+                size = min(section.page_end - args.address, self.MAX_READ_SIZE)
             end_address = start_address + size
         except (AttributeError, ValueError):
             self.usage()
@@ -256666,12 +256760,17 @@ class BinwalkMemoryCommand(GenericCommand):
     parser.add_argument("-e", "--exclude", action="append", type=re.compile, default=[],
                         help="REGEXP exclude filter.")
     parser.add_argument("-m", "--maxsize", type=AddressUtil.parse_address, default=0x1000_0000,
-                        help="maximum size of a section to be dumped. (default: 256 MB)")
+                        help="maximum size of a section to be scanned. (default: 256 MB; 0: infinity)")
     parser.add_argument("-c", "--commit", action="store_true", help="actually perform binwalk.")
     _syntax_ = parser.format_help()
 
     def memory_binwalk(self):
-        import binwalk
+        try:
+            import binwalk
+            binwalk_command = None
+        except ImportError:
+            # binwalk v3 is written in Rust and has only the command
+            binwalk_command = GefUtil.which("binwalk")
 
         maps = ProcessMap.get_process_maps_exclude_special_regions(allow_vdso=True)
         if not maps:
@@ -256686,9 +256785,6 @@ class BinwalkMemoryCommand(GenericCommand):
             end = entry.page_end
             perm = str(entry.permission)
 
-            if entry.size > self.args.maxsize:
-                continue
-
             path = GefUtil.mapping_path_to_filename(entry.path)
 
             dumpfile_name = "binwalk-{:0{}x}-{:0{}x}_{:s}_{:s}.raw".format(
@@ -256698,18 +256794,54 @@ class BinwalkMemoryCommand(GenericCommand):
             if not GefUtil.matches_regex(dumpfile_name, self.args.filter, self.args.exclude):
                 continue
 
+            if self.args.maxsize and entry.size > self.args.maxsize:
+                warn("{!r} is skipped due to size ({:#x}) > MAXSIZE ({:#x})".format(
+                    dumpfile_name, entry.size, self.args.maxsize,
+                ))
+                continue
+
             if self.args.commit:
                 gef_print(titlify("{:#x}-{:#x} [{}] {:s}".format(
                     entry.page_start, entry.page_end, entry.permission, entry.path,
                 )))
                 data = read_memory(start, end - start, safe=True)
                 if data is None:
+                    warn("Memory read error; skipped")
                     continue
                 prefix = dumpfile_name[:-4]
                 while len(os.fsencode(prefix)) > name_limit:
                     prefix = prefix[:-1]
                 with ContextManager.temporary_file(data, prefix=prefix, suffix=".raw") as filepath:
-                    binwalk.scan(filepath, signature=True)
+                    if binwalk_command is None:
+                        binwalk.scan(filepath, signature=True, base=start)
+                    else:
+                        # v3 has no -O/--base of v2, so add the start to the offsets in the log
+                        with ContextManager.temporary_file(b"", prefix="binwalk-log", suffix=".json") as log_path:
+                            cmd = "{:s} -q -l {:s} {:s}".format(
+                                shlex.quote(binwalk_command), shlex.quote(log_path), shlex.quote(filepath),
+                            )
+                            # v3.1.0 sometimes exits before receiving the result from its worker thread, leaving the log empty
+                            for _ in range(3):
+                                # Ctrl+C is consumed by os.system, so it is judged by the execution result like vdump
+                                e = GefUtil.os_system(cmd)
+                                if os.WIFSIGNALED(e) or os.WEXITSTATUS(e) == 128 + signal.SIGINT:
+                                    return
+                                # e.g., the command of v2, whose -l is --length
+                                if os.WEXITSTATUS(e) != 0:
+                                    err("Failed to execute {:s}".format(cmd))
+                                    err("Without the module for Python, the command of binwalk v3 is needed")
+                                    return
+                                if os.path.getsize(log_path) > 0:
+                                    break
+                            with open(log_path, "r") as f:
+                                log_data = f.read()
+                        if not log_data:
+                            warn("No result from binwalk; skipped")
+                            continue
+                        for result in json.loads(log_data)[0]["Analysis"]["file_map"]:
+                            # the display of v3 also joins the words of a description that has newlines
+                            description = " ".join(result["description"].split())
+                            gef_print("{:#x}  {:s}".format(start + result["offset"], description))
             else:
                 gef_print(dumpfile_name)
 
@@ -256722,6 +256854,10 @@ class BinwalkMemoryCommand(GenericCommand):
     @Decorator.exclude_specific_gdb_mode(mode=("qemu-system", "kgdb", "vmware"))
     @ModuleLoader.load_binwalk
     def do_invoke(self, args):
+        if args.maxsize < 0:
+            err("Maximum size must not be negative")
+            return
+
         self.memory_binwalk()
         return
 
@@ -256751,10 +256887,12 @@ class BincompareCommand(GenericCommand, BufferingOutput):
 
     def compare(self, from1data, from2data, size):
         if len(from1data) < size or len(from2data) < size:
-            self.err_add_out("Insufficient data: requested {:#x} bytes, file has {:#x}, memory has {:#x}".format(
+            self.warn_add_out("Insufficient data: requested {:#x} bytes, file has {:#x}, memory has {:#x}".format(
                 size, len(from1data), len(from2data),
             ))
-            return
+            # compare the readable part from the start
+            size = min(len(from1data), len(from2data))
+            self.warn_add_out("Only the first {:#x} bytes are compared".format(size))
 
         # the width of the label of the last line
         width = len(hex(self.args.file_offset + size - 1))
@@ -256772,6 +256910,22 @@ class BincompareCommand(GenericCommand, BufferingOutput):
             self.info_add_out("No difference")
             return
         self.out.extend(lines)
+
+        # the bytes of the file that are broken in memory are the candidates of badchars
+        badchars = set()
+        diff_count = 0
+        first_pos = None
+        for pos, (byte1, byte2) in enumerate(zip(from1data[:size], from2data[:size])):
+            if byte1 == byte2:
+                continue
+            if first_pos is None:
+                first_pos = pos
+            badchars.add(byte1)
+            diff_count += 1
+        self.info_add_out("Different bytes: {:#x} (first at file offset {:#x}, memory {:#x})".format(
+            diff_count, self.args.file_offset + first_pos, self.args.address + first_pos,
+        ))
+        self.info_add_out("Badchar candidates: {:s}".format(" ".join("{:#04x}".format(x) for x in sorted(badchars))))
         return
 
     @Decorator.parse_args
@@ -256814,10 +256968,17 @@ class BincompareCommand(GenericCommand, BufferingOutput):
             return
 
         # memory_data
-        memory_data = read_memory(args.address, size, safe=True)
-        if memory_data is None:
+        # the readable part from the start is compared, e.g., the file crosses the end of the mapping
+        reader = functools.partial(read_memory, safe=True)
+        chunks = []
+        for _, data in GefUtil.iter_readable_chunks(args.address, args.address + size, size, reader):
+            if data is None:
+                break
+            chunks.append(data)
+        if not chunks:
             err("Cannot reach memory {:#x}".format(args.address))
             return
+        memory_data = b"".join(chunks)
 
         self.out = []
         self.compare(file_data, memory_data, size)
@@ -258023,6 +258184,13 @@ class GefAvailableCommandListCommand(GenericCommand, BufferingOutput):
             elif name in packages:
                 import_name, package = packages[name]
                 checker = functools.partial(self.check_load_package, import_name)
+                # ModuleLoader.load_binwalk also accepts the command of binwalk v3, which has no module for Python
+                if name == "ModuleLoader.load_binwalk":
+                    try:
+                        GefUtil.which("binwalk")
+                        checker = lambda: True
+                    except FileNotFoundError:
+                        pass
                 expected = True
                 reason = "Cannot import `{:s}`".format(import_name)
                 requirement = "install `{:s}` for GDB's Python".format(package)

@@ -2545,7 +2545,7 @@ usage: add-symbol-temporary [-h] [-q] FUNCTION_NAME START_ADDR [END_ADDR]
 positional arguments:
   FUNCTION_NAME  new symbol name to add.
   START_ADDR     start address to add a symbol.
-  END_ADDR       end address to add a symbol.
+  END_ADDR       end address (exclusive) to add a symbol. (default: the end of the page of START_ADDR)
 
 options:
   -h, --help     show this help message and exit
@@ -4342,16 +4342,19 @@ Recursively search for cross-references to a pattern in memory.
 ### Syntax
 
 ```text
-usage: xref-telescope [-h] [-v] [-n] PATTERN [DEPTH]
+usage: xref-telescope [-h] [-l LIMIT] [-s MAX_REGION_SIZE] [-v] [-n] PATTERN [DEPTH]
 
 positional arguments:
-  PATTERN         search pattern.
-  DEPTH           max recursive depth. (default: 1)
+  PATTERN               search pattern.
+  DEPTH                 max recursive depth. (default: 1)
 
 options:
-  -h, --help      show this help message and exit
-  -v, --verbose   show the progress of the search in each section.
-  -n, --no-pager  do not use the pager.
+  -h, --help            show this help message and exit
+  -l, --limit LIMIT     the limit of the matches in all depths.
+  -s, --max-region-size MAX_REGION_SIZE
+                        maximum search region size. (default: 0x10000000; 0: infinity)
+  -v, --verbose         show the progress of the search in each section.
+  -n, --no-pager        do not use the pager.
 ```
 
 ### Examples
@@ -6484,7 +6487,7 @@ options:
   -e, --exclude EXCLUDE
                         REGEXP exclude filter.
   -m, --maxsize MAXSIZE
-                        maximum size of a section to be dumped. (default: 256 MB)
+                        maximum size of a section to be scanned. (default: 256 MB; 0: infinity)
   -c, --commit          actually perform binwalk.
 ```
 
@@ -6499,7 +6502,7 @@ usage: filetype-memory [-h] ADDRESS [END_ADDRESS]
 
 positional arguments:
   ADDRESS      target address.
-  END_ADDRESS  target end address. (default: the end of section of ADDRESS)
+  END_ADDRESS  target end address. (default: the end of section of ADDRESS, up to 16 MB)
 
 options:
   -h, --help   show this help message and exit
@@ -16061,7 +16064,7 @@ usage: bytearray [-h] [-b BADCHARS] [-d]
 
 options:
   -h, --help   show this help message and exit
-  -b BADCHARS  characters to exclude in hex, where `-` or `..` makes a range. may be specified multiple times.
+  -b BADCHARS  characters to exclude in hex (`\x` and `0x` are allowed), where `-` or `..` makes a range. may be specified multiple times.
   -d           dump to bytearray-*.{txt,bin} in /tmp/gef.
 ```
 
@@ -16069,6 +16072,7 @@ options:
 
 ```gdb
 bytearray -b 414243 -b 51-53 -b 61..63
+bytearray -b 0x00,0x0a,0x0d
 ```
 
 ## `pattern`
