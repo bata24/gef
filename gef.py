@@ -15561,10 +15561,12 @@ class QemuMonitor:
         return {"selector": selector, "base": base, "limit": limit, "flags": flags, "base_truncated": truncated}
 
     @staticmethod
-    def infer_x86_ldt_base(registers, ldtr):
+    def infer_x86_system_segment_base(registers, segment):
+        """Return the 64-bit base of LDTR or TR from its descriptor in the current GDT, or None.
+        QEMU shows only the low 32 bits of the cached base when the current code is not 64-bit."""
         base, limit = QemuMonitor.parse_x86_descriptor_table_register(registers, "GDT")
-        offset = ldtr["selector"] & ~7
-        if base is None or ldtr["selector"] & 4 or offset == 0:
+        offset = segment["selector"] & ~7
+        if base is None or segment["selector"] & 4 or offset == 0:
             return None
         if limit > 0xffff or offset + 15 > limit:
             return None
@@ -15576,13 +15578,14 @@ class QemuMonitor:
             return None
         descriptor = int.from_bytes(data, "little")
         flags = (descriptor >> 32) & 0x00ffff00
-        if (flags >> 8) & 0x1f != 2 or not flags & (1 << 15) or descriptor >> 96:
+        # LDT, available TSS or busy TSS, whose descriptors are 16 bytes in long mode
+        if (flags >> 8) & 0x1f not in (2, 9, 11) or not flags & (1 << 15) or descriptor >> 96:
             return None
         limit = (descriptor & 0xffff) | ((descriptor >> 32) & 0xf0000)
         if flags & (1 << 23):
             limit = (limit << 12) | 0xfff
         base = ((descriptor >> 16) & 0xffffff) | ((descriptor >> 32) & 0xff000000)
-        if base != ldtr["base"] or limit != ldtr["limit"] or flags != ldtr["flags"]:
+        if base != segment["base"] or limit != segment["limit"] or flags != segment["flags"]:
             return None
         return base | (((descriptor >> 64) & 0xffffffff) << 32)
 
@@ -82668,9 +82671,10 @@ class KernelAddressHeuristicFinderUtil:
 
         def idr_marker_offset(x):
             """Return the offset of IDR_RT_MARKER that IDR_INIT() stores into xa_flags, or None.
-            The marker is ROOT_IS_IDR plus the free mark of the empty tree, so only the
-            low flag bits and one or two bits at __GFP_BITS_SHIFT (23 to 29 depending on
-            the version, CONFIG_LOCKDEP and CONFIG_CMA) are ever set, and xa_head follows it.
+            The marker is ROOT_IS_IDR plus the free mark of the empty tree, so it is
+            `4 | 1 << __GFP_BITS_SHIFT` since v4.20 and `3 << __GFP_BITS_SHIFT` before
+            (23 to 29 depending on the version, CONFIG_LOCKDEP and CONFIG_CMA), and xa_head follows it.
+            A lone bit is not enough: a u8 of 1, 2 or 4 followed by padding looks like it on big endian.
             This recognizes an idr that `is_idr()` cannot see because it is still empty.
             The offset of xa_flags depends on sizeof(spinlock_t), which grows a lot with
             CONFIG_DEBUG_SPINLOCK or CONFIG_PREEMPT_RT, so it is searched instead of assumed."""
@@ -82678,11 +82682,7 @@ class KernelAddressHeuristicFinderUtil:
                 if not is_valid_addr(x + offset):
                     return None
                 v = u32(read_memory(x + offset, 4))
-                marker = v & ~0xFF
-                if (
-                    (v & 0xFF) not in (0, 4)
-                    or not any(marker == bits << shift for bits in (1, 3) for shift in range(23, 30))
-                ):
+                if not any(v in (4 | 1 << shift, 3 << shift) for shift in range(23, 30)):
                     continue
                 head_addr = x + align_to_ptrsize(offset + 4)
                 if not is_valid_addr(head_addr):
@@ -82781,8 +82781,12 @@ class KernelAddressHeuristicFinderUtil:
                     KernelAddressHeuristicFinderUtil.arm32_ldr_pc_relative(res),
                 )
             elif is_riscv():
+                # A .part.0 copy may build a section anchor and reach the idr at an offset from it
+                # (`lui s1, 0xc0992; addi s1, s1, 1888`, then `addi a0, s1, 68` for link_idr of v5.15).
                 g = itertools.chain(
-                    KernelAddressHeuristicFinderUtil.riscv_auipc_use(res, include_lui=is_riscv32()),
+                    KernelAddressHeuristicFinderUtil.riscv_auipc_gen(
+                        res, True, True, 0, False, False, word_only=True, follow_addi=True, include_lui=is_riscv32(),
+                    ),
                     KernelAddressHeuristicFinderUtil.riscv_gp_relative(res),
                 )
             elif is_mips():
@@ -92160,6 +92164,27 @@ class KernelAddressHeuristicFinder:
             if not candidates:
                 # bpf_map_free_id() is inlined into its only caller in some builds
                 candidates = KernelAddressHeuristicFinderUtil.collect_idr_candidates("__bpf_map_put")
+            if candidates:
+                return KernelAddressHeuristicFinderUtil.select_idr(candidates)
+        return None
+
+    @staticmethod
+    @Decorator.switch_to_intel_syntax
+    def get_link_idr():
+        # plan 1 (directly)
+        if KernelAddressHeuristicFinder.USE_DIRECTLY:
+            x = Ksym.get_addr("link_idr")
+            if x:
+                return x
+
+        kversion = Kernel.version()
+
+        # plan 2 (available v5.8 or later)
+        if kversion and "5.8" <= kversion:
+            candidates = KernelAddressHeuristicFinderUtil.collect_idr_candidates("bpf_link_free_id")
+            if not candidates:
+                # bpf_link_free_id() is inlined into its only caller in some builds
+                candidates = KernelAddressHeuristicFinderUtil.collect_idr_candidates("bpf_link_free")
             if candidates:
                 return KernelAddressHeuristicFinderUtil.select_idr(candidates)
         return None
@@ -105510,6 +105535,25 @@ class KernelBpf:
         "RHASH",
     ]
 
+    defined_link_types = [
+        "UNSPEC",
+        "RAW_TRACEPOINT",
+        "TRACING",
+        "CGROUP",
+        "ITER",
+        "NETNS",
+        "XDP",
+        "PERF_EVENT",
+        "KPROBE_MULTI",
+        "STRUCT_OPS",
+        "NETFILTER",
+        "TCX",
+        "UPROBE_MULTI",
+        "NETKIT",
+        "SOCKMAP",
+        "TRACING_MULTI",
+    ]
+
     # ARRAY, PROG_ARRAY, PERF_EVENT_ARRAY, PERCPU_ARRAY, CGROUP_ARRAY, ARRAY_OF_MAPS (allocated by array_map_alloc)
     array_map_types = (2, 3, 4, 6, 8, 12)
 
@@ -105522,6 +105566,8 @@ class KernelBpf:
         self.meta = []
         self.prog_idr = None
         self.map_idr = None
+        self.link_idr = None
+        self.offset_link = None
         self.offset_head = None
         self.offset_map_type = None
         self.offset_union_array = None
@@ -105545,6 +105591,15 @@ class KernelBpf:
         self.meta.append(("info", "map_idr: {:#x}".format(map_idr)))
         self.prog_idr = prog_idr
         self.map_idr = map_idr
+
+        # link_idr is introduced from 5.8. The progs and the maps are shown without it.
+        self.link_idr = None
+        if "5.8" <= Kernel.version():
+            self.link_idr = KernelAddressHeuristicFinder.get_link_idr()
+            if self.link_idr:
+                self.meta.append(("info", "link_idr: {:#x}".format(self.link_idr)))
+            else:
+                self.meta.append(("warn", "Could not find link_idr"))
 
         # idr->idr_rt->xa_head; see KernelXArray for struct xarray and struct xa_node
         # ~v4.19: idr->idr_rt->rnode; see KernelRadixTree for struct radix_tree_root and struct radix_tree_node
@@ -105626,6 +105681,31 @@ class KernelBpf:
         for member, offset in offsets.items():
             if offset is not None:
                 self.meta.append(("info", "offsetof(bpf_prog, {:s}): {:#x}".format(member, offset)))
+
+        """
+        struct bpf_link {
+            atomic64_t refcnt;
+            u32 id;
+            enum bpf_link_type type;
+            const struct bpf_link_ops *ops;
+            struct bpf_prog *prog;
+            u32 flags;                        // v6.17~
+            enum bpf_attach_type attach_type; // v6.17~
+            ...
+        };
+        """
+        if self.link_idr:
+            ptrsize = current_arch.ptrsize
+            self.offset_link = {"type": 12, "ops": 16, "prog": 16 + ptrsize, "attach_type": None}
+            if "6.17" <= Kernel.version():
+                self.offset_link["attach_type"] = 16 + ptrsize * 2 + 4
+            for member in self.offset_link:
+                offset = GefUtil.offsetof("struct bpf_link", member)
+                if offset is not None:
+                    self.offset_link[member] = offset
+            for member, offset in self.offset_link.items():
+                if offset is not None:
+                    self.meta.append(("info", "offsetof(bpf_link, {:s}): {:#x}".format(member, offset)))
         return True
 
     @staticmethod
@@ -105709,6 +105789,26 @@ class KernelBpf:
         for prog in progs:
             prog["name"] = self.read_name(prog["aux"], self.offset_prog_name)
         return progs
+
+    def get_links(self):
+        """Return the links of link_idr, or None if it is not found (e.g., ~v5.7)."""
+        if not self.link_idr:
+            return None
+        links = []
+        for link_id, link in self.parse_idr(self.link_idr):
+            if self.offset_link["attach_type"] is not None:
+                attach_type = read_int32_from_memory(link + self.offset_link["attach_type"])
+            else:
+                attach_type = None # ~v6.16
+            links.append({
+                "address": link,
+                "id": link_id,
+                "type": read_int32_from_memory(link + self.offset_link["type"]),
+                "ops": read_int_from_memory(link + self.offset_link["ops"]),
+                "prog": read_int_from_memory(link + self.offset_link["prog"]),
+                "attach_type": attach_type,
+            })
+        return links
 
     def get_maps(self):
         entries = self.parse_idr(self.map_idr)
@@ -117188,7 +117288,7 @@ class KmemTaskCommand(GenericCommand, BufferingOutput):
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("pid", metavar="PID", type=int, help="the process or thread ID of the target task.")
-    parser.add_argument("format", metavar="/FMT", help="specified output format.")
+    parser.add_argument("format", metavar="/FMT", help="output format: /[COUNT][x|i][b|h|w|g] (same as xp).")
     parser.add_argument("location", metavar="ADDRESS", type=AddressUtil.parse_address,
                         help="the user-land virtual address of the target task to dump.")
     parser.add_argument("-t", "--telescope-like", action="store_true",
@@ -130732,7 +130832,7 @@ class GdtInfoCommand(GenericCommand, BufferingOutput):
 
         if truncated:
             if base_override is None:
-                inferred_base = QemuMonitor.infer_x86_ldt_base(res, ldtr)
+                inferred_base = QemuMonitor.infer_x86_system_segment_base(res, ldtr)
                 if inferred_base is None:
                     self.out.append(titlify("LDT Entry: base:unknown (low32:{:#x}) / limit:{:#x}".format(base, limit)))
                     self.err_add_out("GDT LDT descriptor unavailable or mismatched; use --ldt-base with its full address")
@@ -187655,8 +187755,10 @@ class KernelBpfCommand(GenericCommand, BufferingOutput):
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("-hh", "--help-simple", action="store_true", help="show help without ASCII diagram.")
-    parser.add_argument("-p", "--only-progs", action="store_true", help="print progs only.")
-    parser.add_argument("-m", "--only-maps", action="store_true", help="print maps only.")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("-p", "--only-progs", action="store_true", help="print progs only.")
+    group.add_argument("-m", "--only-maps", action="store_true", help="print maps only.")
+    group.add_argument("-l", "--only-links", action="store_true", help="print links only (v5.8~).")
     parser.add_argument("--meta", action="store_true", help="display offset information.")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     parser.add_argument("-v", "--verbose", action="store_true", help="enable verbose mode.")
@@ -187665,6 +187767,7 @@ class KernelBpfCommand(GenericCommand, BufferingOutput):
 
     _example_ = "\n".join([
         "{0:s} -q",
+        "{0:s} -l -q",
     ]).format(_cmdline_)
 
     _note_ = "\n".join([
@@ -187703,7 +187806,32 @@ class KernelBpfCommand(GenericCommand, BufferingOutput):
         "                                                         | ...                  |",
         "                                                         | value[max_entries-1] |",
         "                                                         +----------------------+",
+        "",
+        "+-link_idr----+   +--->+-xa_node----------+   +--------->+-bpf_link-------------+",
+        "| idr_rt      |   |    | shift            |   |          | refcnt               |",
+        "|   xa_lock   |   |    | ...              |   |          | id                   |",
+        "|   xa_flags  |   |    | count            |   |          | type                 |",
+        "|   xa_head   |---+    | ...              |   |          | ops                  |",
+        "| idr_base    |        | slots[0]         |---+          | prog                 |---> bpf_prog",
+        "| idr_next    |        | slots[1]         |--->xa_node   | flags (v6.17~)       |",
+        "+-------------+        | ...              |    or        | attach_type (v6.17~) |",
+        "                       | slots[15 or 63]  |    bpf_link  | ...                  |",
+        "                       | ...              |              +----------------------+",
+        "                       +------------------+",
     ])
+
+    def get_attach_type_str(self, prog_type, attach_type):
+        if attach_type is None:
+            return "-"
+        # STRUCT_OPS keeps the index of the member that the prog implements
+        if prog_type == 27:
+            return "member {:d}".format(attach_type)
+        # 0 is CGROUP_INET_INGRESS, but it is the default of the types that do not use it, except CGROUP_SKB
+        if attach_type == 0 and prog_type != 8:
+            return "-"
+        if attach_type < len(self.kbpf.defined_attach_types):
+            return self.kbpf.defined_attach_types[attach_type]
+        return "???"
 
     def dump_bpf_progs_func(self, prog):
         # the progs of prog_idr are eBPF, whose orig_prog (the classic BPF for ceccomp or seccomp-tools) is NULL
@@ -187756,12 +187884,7 @@ class KernelBpfCommand(GenericCommand, BufferingOutput):
                 t1 = self.kbpf.defined_prog_types[bpf_type]
             else:
                 t1 = "???"
-            if bpf_attach_type is None:
-                t2 = "-"
-            elif bpf_attach_type < len(self.kbpf.defined_attach_types):
-                t2 = self.kbpf.defined_attach_types[bpf_attach_type]
-            else:
-                t2 = "???"
+            t2 = self.get_attach_type_str(bpf_type, bpf_attach_type)
             tag = prog["tag"]
             aux = prog["aux"]
             bpf_func = prog["bpf_func"]
@@ -187807,6 +187930,31 @@ class KernelBpfCommand(GenericCommand, BufferingOutput):
                     self.out.append(res.rstrip())
         return
 
+    def dump_bpf_links(self, links, progs):
+        self.out.append(titlify("link_idr"))
+        fmt = "{:3s} {:6s} {:18s} {:15s} {:30s} {:7s} {:18s} {:s}"
+        legend = ["#", "id", "bpf_link", "bpf_link_type", "bpf_attach_type", "prog_id", "bpf_prog", "ops"]
+        self.out.append(GefUtil.make_legend(fmt.format(*legend)))
+
+        prog_map = {prog["address"]: prog for prog in progs}
+        fmt = "{:<3d} {:<6d} {:#018x} {:15s} {:30s} {:7s} {:#018x} {:s}"
+        for i, link in enumerate(links):
+            link_type = link["type"]
+            if link_type < len(self.kbpf.defined_link_types):
+                t1 = self.kbpf.defined_link_types[link_type]
+            else:
+                t1 = "???"
+            prog = prog_map.get(link["prog"])
+            if prog is None:
+                prog_id = "-"
+                t2 = self.get_attach_type_str(None, link["attach_type"])
+            else:
+                prog_id = str(prog["id"])
+                t2 = self.get_attach_type_str(prog["type"], link["attach_type"])
+            ops = Symbol.format(link["ops"], show_address=True, nocolor=True)
+            self.out.append(fmt.format(i, link["id"], link["address"], t1, t2, prog_id, link["prog"], ops).rstrip())
+        return
+
     @staticmethod
     def format_name(name):
         if name is not None:
@@ -187847,17 +187995,20 @@ class KernelBpfCommand(GenericCommand, BufferingOutput):
 
         # init
         ret = self.kbpf.initialize()
-        progs = maps = None
+        progs = maps = links = None
         if ret:
             try:
+                # the progs are also needed to show the progs of the links
                 if args.meta or not args.only_maps:
                     progs = self.kbpf.get_progs()
                 else:
                     progs = []
-                if args.meta or not args.only_progs:
+                if args.meta or not (args.only_progs or args.only_links):
                     maps = self.kbpf.get_maps()
                 else:
                     maps = []
+                if args.meta or not (args.only_progs or args.only_maps):
+                    links = self.kbpf.get_links()
             except gdb.MemoryError:
                 pass
         if args.meta or not ret:
@@ -187865,6 +188016,8 @@ class KernelBpfCommand(GenericCommand, BufferingOutput):
             if maps is not None:
                 meta.append(("info", "Num of progs: {:d}".format(len(progs))))
                 meta.append(("info", "Num of maps: {:d}".format(len(maps))))
+            if links is not None:
+                meta.append(("info", "Num of links: {:d}".format(len(links))))
             for func, line in Kernel.export_meta(self, meta):
                 func(line)
         if not ret:
@@ -187873,16 +188026,25 @@ class KernelBpfCommand(GenericCommand, BufferingOutput):
         if maps is None:
             self.quiet_err("Not found")
             return
+        if args.only_links and links is None:
+            # link_idr is introduced from 5.8
+            if kversion < "5.8":
+                self.quiet_err("Unsupported before v5.8")
+            else:
+                self.quiet_err("Could not find link_idr")
+            return
 
         if args.meta:
             return
 
         # dump
         self.out = []
-        if not args.only_maps:
+        if not (args.only_maps or args.only_links):
             self.dump_bpf_progs(progs)
-        if not args.only_progs:
+        if not (args.only_progs or args.only_links):
             self.dump_bpf_maps(maps)
+        if links is not None and not (args.only_progs or args.only_maps):
+            self.dump_bpf_links(links, progs)
 
         self.print_output(check_terminal_size=True)
         return
@@ -189961,13 +190123,16 @@ class VmallocDumpCommand(GenericCommand, BufferingOutput):
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("-hh", "--help-simple", action="store_true", help="show help without ASCII diagram.")
-    parser.add_argument("--only-used", action="store_true", help="display only used area.")
-    parser.add_argument("--only-freed", action="store_true", help="display only free area.")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--only-used", action="store_true",
+                       help="display only the areas of the vmap_area lists (in-use, unpurged and pooled).")
+    group.add_argument("--only-freed", action="store_true",
+                       help="display only the free ranges of free_vmap_area_list (v5.2~).")
     parser.add_argument("--meta", action="store_true", help="display offset information.")
     parser.add_argument("--hexdump-used", metavar="SIZE", type=lambda x: int(x, 16), default=0,
-                        help="hexdump `used chunks` if layout is resolved.")
+                        help="hexdump the first SIZE bytes of each in-use area except VM_IOREMAP.")
     parser.add_argument("--telescope-used", metavar="SIZE", type=lambda x: int(x, 16), default=0,
-                        help="telescope `used chunks` if layout is resolved.")
+                        help="telescope the first SIZE bytes of each in-use area except VM_IOREMAP.")
     parser.add_argument("-r", "--rescan", action="store_true", help="do not use cache.")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     parser.add_argument("-q", "--quiet", action="store_true", help="show result only.")
@@ -190247,46 +190412,68 @@ class KtypesLoadCommand(KtypesCommand):
     parser.add_argument("-r", "--rescan", action="store_true", help="do not use cache.")
     _syntax_ = parser.format_help()
 
+    _note_ = "\n".join([
+        KtypesCommand._note_,
+        "This command also requires a C compiler for the target, e.g., `aarch64-linux-gnu-gcc` of Debian",
+        "or `aarch64-linux-gcc` of buildroot. The host `gcc` is used for x86 only on an x86 host.",
+    ])
+
     def get_compiler(self):
-        try:
-            if is_x86_64():
-                return GefUtil.which("gcc"), []
-            if is_x86_32():
-                return GefUtil.which("gcc"), ["-m32"]
-            if is_arm64():
-                return GefUtil.which("aarch64-linux-gnu-gcc"), []
-            if is_arm32():
-                return GefUtil.which("arm-linux-gnueabihf-gcc"), []
-            if is_riscv64():
-                return GefUtil.which("riscv64-linux-gnu-gcc"), []
-            if is_riscv32():
-                try:
-                    return GefUtil.which("riscv32-linux-gnu-gcc"), []
-                except FileNotFoundError:
-                    return GefUtil.which("riscv64-linux-gnu-gcc"), ["-march=rv32imac", "-mabi=ilp32"]
-            if is_mips32() and Endian.is_big_endian():
-                return GefUtil.which("mips-linux-gnu-gcc"), []
-            if is_mips32():
-                return GefUtil.which("mipsel-linux-gnu-gcc"), []
-            if is_mips64() and Endian.is_big_endian():
-                return GefUtil.which("mips64-linux-gnuabi64-gcc"), []
-            if is_mips64():
-                return GefUtil.which("mips64el-linux-gnuabi64-gcc"), []
-            if is_ppc32():
-                return GefUtil.which("powerpc-linux-gnu-gcc"), []
-            if is_ppc64() and Endian.is_big_endian():
-                return GefUtil.which("powerpc64-linux-gnu-gcc"), []
-            if is_ppc64():
-                return GefUtil.which("powerpc64le-linux-gnu-gcc"), []
-            if is_s390x():
-                return GefUtil.which("s390x-linux-gnu-gcc"), []
-            if is_loongarch64():
-                return GefUtil.which("loongarch64-linux-gnu-gcc"), []
-            if is_sparc32():
-                # there is no cross compiler for 32-bit SPARC in Debian
-                return GefUtil.which("sparc64-linux-gnu-gcc"), ["-m32"]
-        except FileNotFoundError as e:
-            err("{}".format(e))
+        # The names of Debian first, then those of the other toolchains (e.g., buildroot).
+        # The host gcc builds the x86 objects only on an x86 host.
+        host_gcc = os.uname().machine in ("x86_64", "i686", "i386")
+        if is_x86_64():
+            candidates = [("x86_64-linux-gnu-gcc", []), ("x86_64-linux-gcc", [])]
+            if host_gcc:
+                candidates.append(("gcc", []))
+        elif is_x86_32():
+            candidates = [("i686-linux-gnu-gcc", []), ("x86_64-linux-gnu-gcc", ["-m32"]), ("i686-linux-gcc", [])]
+            if host_gcc:
+                candidates.append(("gcc", ["-m32"]))
+        elif is_arm64():
+            candidates = [("aarch64-linux-gnu-gcc", []), ("aarch64-linux-gcc", [])]
+        elif is_arm32():
+            candidates = [("arm-linux-gnueabihf-gcc", []), ("arm-linux-gnueabi-gcc", []), ("arm-linux-gcc", [])]
+        elif is_riscv64():
+            candidates = [("riscv64-linux-gnu-gcc", []), ("riscv64-linux-gcc", [])]
+        elif is_riscv32():
+            candidates = [
+                ("riscv32-linux-gnu-gcc", []), ("riscv64-linux-gnu-gcc", ["-march=rv32imac", "-mabi=ilp32"]),
+                ("riscv32-linux-gcc", []),
+            ]
+        elif is_mips32() and Endian.is_big_endian():
+            candidates = [("mips-linux-gnu-gcc", []), ("mips-linux-gcc", [])]
+        elif is_mips32():
+            candidates = [("mipsel-linux-gnu-gcc", []), ("mipsel-linux-gcc", [])]
+        elif is_mips64() and Endian.is_big_endian():
+            # the buildroot toolchain may default to n32
+            candidates = [("mips64-linux-gnuabi64-gcc", []), ("mips64-linux-gcc", ["-mabi=64"])]
+        elif is_mips64():
+            candidates = [("mips64el-linux-gnuabi64-gcc", []), ("mips64el-linux-gcc", ["-mabi=64"])]
+        elif is_ppc32():
+            candidates = [("powerpc-linux-gnu-gcc", []), ("powerpc-linux-gcc", [])]
+        elif is_ppc64() and Endian.is_big_endian():
+            candidates = [("powerpc64-linux-gnu-gcc", []), ("powerpc64-linux-gcc", [])]
+        elif is_ppc64():
+            candidates = [("powerpc64le-linux-gnu-gcc", []), ("powerpc64le-linux-gcc", [])]
+        elif is_s390x():
+            candidates = [("s390x-linux-gnu-gcc", []), ("s390x-linux-gcc", [])]
+        elif is_loongarch64():
+            candidates = [
+                ("loongarch64-linux-gnu-gcc", []), ("loongarch64-unknown-linux-gnu-gcc", []), ("loongarch64-linux-gcc", []),
+            ]
+        elif is_sparc32():
+            # there is no cross compiler for 32-bit SPARC in Debian
+            candidates = [("sparc64-linux-gnu-gcc", ["-m32"]), ("sparc-linux-gcc", [])]
+        else:
+            return None
+
+        for name, opt in candidates:
+            try:
+                return GefUtil.which(name), opt
+            except FileNotFoundError:
+                pass
+        err("Missing a C compiler for this architecture: {:s}".format(", ".join("`{:s}`".format(x) for x, _ in candidates)))
         return None
 
     def check_command(self):
@@ -190432,6 +190619,12 @@ class Ksym:
     def quiet_info(quiet, msg):
         if not quiet:
             info(msg)
+        return
+
+    @staticmethod
+    def quiet_warn(quiet, msg):
+        if not quiet:
+            warn(msg)
         return
 
     @staticmethod
@@ -190636,7 +190829,7 @@ class Ksym:
                             reason = "comment"
                         else:
                             reason = "invalid line"
-                        warn("Skipping {:s}:{:d}: {:s}".format(filename, number, reason))
+                        Ksym.quiet_warn(quiet, "Skipping {:s}:{:d}: {:s}".format(filename, number, reason))
             except (OSError, UnicodeError) as e:
                 err("Could not read System.map: {}".format(e))
                 return None
@@ -190712,7 +190905,7 @@ class Ksym:
             description = "KASLR offset: {:#x} (anchors: {:s})".format(slide, ", ".join(name for name, offset in anchors))
             Ksym.quiet_info(quiet, description)
             if len(anchors) < 2:
-                warn("{:s}; could not verify relative anchor offsets; the kernel build may differ".format(description))
+                Ksym.quiet_warn(quiet, "Could not verify relative anchor offsets; the kernel build may differ")
 
             rebased = []
             for addr, name, typ in kallsyms:
@@ -192189,8 +192382,9 @@ class Ksym:
             return Ksym.kallsyms, Ksym.kallsyms_map
 
         # pick the source; a file that was specified but does not exist is an error, not a fallback
+        loaded_vmlinux = None
         if not vmlinux_file and system_map is None:
-            vmlinux_file = Ksym.Vmlinux.loaded_path(ignore_loaded_vmlinux, quiet)
+            vmlinux_file = loaded_vmlinux = Ksym.Vmlinux.loaded_path(ignore_loaded_vmlinux, quiet)
         elif vmlinux_file and not os.path.exists(vmlinux_file):
             Ksym.quiet_err(quiet, "Could not find vmlinux file")
             return None
@@ -192201,7 +192395,12 @@ class Ksym:
         elif vmlinux_file:
             Ksym.quiet_info(quiet, "Parse from file: {!s}".format(vmlinux_file))
             kallsyms = Ksym.Vmlinux.parse(vmlinux_file, quiet)
-        else:
+            # The loaded vmlinux is used without being asked, so another build of it falls back to the memory.
+            # KGDB without KDB cannot, since its memory scan comes back here for the layout (see Memory.parse).
+            if not kallsyms and loaded_vmlinux and not (is_kgdb() and not is_kdb()):
+                warn("Could not use the loaded vmlinux, so scan the memory instead (-I skips it)")
+                vmlinux_file = None
+        if system_map is None and not vmlinux_file:
             kallsyms = Ksym.Memory.parse(rescan, verbose, quiet)
             if not kallsyms and not rescan:
                 Ksym.quiet_info(quiet, "Try to rescan (ignore cached config)")
@@ -192382,8 +192581,12 @@ class KsymaddrRemoteCommand(GenericCommand, BufferingOutput):
                     except ValueError:
                         gef_print("{:s} = {:s}".format(param_name, param_value))
                 return
+            # a rescan or a stale config removes it, and only a complete scan saves it again
+            err("Could not find cached config (the last memory scan did not save it)")
+            return
 
-        err("Could not find cached config (Run the `ksymaddr-remote` command at least once)")
+        # the config is only for the memory scan; -V, -M and the loaded vmlinux do not use it
+        err("Could not find cached config (it is saved when the `ksymaddr-remote` command scans the memory)")
         return
 
     @Decorator.parse_args
@@ -192398,8 +192601,12 @@ class KsymaddrRemoteCommand(GenericCommand, BufferingOutput):
             self.print_saved_config()
             return
 
-        if args.system_map is None:
-            self.quiet_info("Wait for memory scan")
+        # only the memory is scanned; a file says `Parse from file`, and the parsed result is returned as it is
+        Ksym.switch_inferior()
+        reparse = args.rescan or args.ignore_loaded_vmlinux or Ksym.kallsyms is None
+        if args.system_map is None and not args.vmlinux_file and reparse:
+            if Ksym.Vmlinux.loaded_path(args.ignore_loaded_vmlinux, True) is None:
+                self.quiet_info("Wait for memory scan")
 
         ret = Ksym.get_kallsyms(
             rescan=args.rescan, vmlinux_file=args.vmlinux_file, system_map=args.system_map,
@@ -215483,13 +215690,21 @@ class XphysAddrCommand(GenericCommand):
     _category_ = "06-d. Qemu-system/KGDB Cooperation - Virt/Phys/Page"
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
-    parser.add_argument("format", metavar="/FMT", help="specified output format.")
+    parser.add_argument("format", metavar="/FMT", help="output format: /[COUNT][x|i][b|h|w|g] (see the note).")
     parser.add_argument("location", metavar="ADDRESS", type=AddressUtil.parse_address, help="dump target address.")
     _syntax_ = parser.format_help()
 
     _example_ = "\n".join([
         "{0:s} /16xg 0x11223344",
+        "{0:s} /10i 0x11223344",
     ]).format(_cmdline_)
+
+    _note_ = "\n".join([
+        "/FMT is /[COUNT][x|i][b|h|w|g] (default: /1x and the pointer size).",
+        "  x: hexdump, i: disassemble",
+        "  b/h/w/g: the unit of x (1/2/4/8 bytes)",
+        "On ARM32, an odd ADDRESS is disassembled as Thumb.",
+    ])
 
     @staticmethod
     @ModuleLoader.load_capstone
@@ -215520,9 +215735,19 @@ class XphysAddrCommand(GenericCommand):
             kwargs["arch"] = "ARM64"
             kwargs["mode"] = "ARM"
         if is_x86() and is_qemu_system():
-            cr0 = get_register("$cr0", use_monitor=True)
-            if cr0 is not None and cr0 & 1 == 0:
+            # The gdbstub of qemu-system-x86_64 sends the x86-64 tdesc in any mode, so CS decides the code size.
+            segments = QemuMonitor.get_x86_segments()
+            cs = segments.get("CS")
+            if not segments.get("protected", True):
+                # real mode and vm86
                 kwargs["mode"] = "16"
+            elif cs is not None:
+                if cs[2] & (1 << 21): # L
+                    kwargs["mode"] = "64"
+                elif cs[2] & (1 << 22): # D
+                    kwargs["mode"] = "32"
+                else:
+                    kwargs["mode"] = "16"
 
         out = []
         try:
@@ -215538,7 +215763,8 @@ class XphysAddrCommand(GenericCommand):
 
     @staticmethod
     def parse_type_unit_count(fmt):
-        m = re.fullmatch(r"/(\d*)([xibhwg]*)", fmt)
+        # take any letter, so that an unsupported one is reported below
+        m = re.fullmatch(r"/(\d*)(\w*)", fmt)
         if not m:
             return None
 
@@ -215611,7 +215837,7 @@ class XphysAddrCommand(GenericCommand):
     @Decorator.only_if_gdb_running
     @Decorator.only_if_specific_gdb_mode(mode=("qemu-system", "vmware", "kgdb"))
     @Decorator.only_if_specific_arch(arch=(
-        "x86_32", "x86_64", "ARM32", "ARM64", "RISCV32", "RISCV64", "MIPS32", "MIPS64", "PPC32", "PPC64",
+        "x86_32", "x86_64", "x86_16", "ARM32", "ARM64", "RISCV32", "RISCV64", "MIPS32", "MIPS64", "PPC32", "PPC64",
         "S390X", "LOONGARCH64", "SPARC32",
     ))
     def do_invoke(self, args):
@@ -215665,7 +215891,7 @@ class XSecureMemAddrCommand(GenericCommand):
     group.add_argument("--phys", action="store_true", help="treat ADDRESS as a physical address.")
     group.add_argument("--off", action="store_true", help="treat ADDRESS as an offset of secure memory top.")
     group.add_argument("--virt", action="store_true", help="treat ADDRESS as a virtual address.")
-    parser.add_argument("format", metavar="/FMT", help="specified output format.")
+    parser.add_argument("format", metavar="/FMT", help="output format: /[COUNT][x|i][b|h|w|g] (same as xp).")
     parser.add_argument("location", metavar="ADDRESS", type=AddressUtil.parse_address, help="dump target address.")
     parser.add_argument("-v", "--verbose", action="store_true", help="verbose output.")
     _syntax_ = parser.format_help()
@@ -215678,45 +215904,43 @@ class XSecureMemAddrCommand(GenericCommand):
 
     @staticmethod
     def get_sm_offset(sm, args):
+        """Return (the offset in the secure memory, the physical address) of ADDRESS.
+        The offset is None if it is outside the secure memory, and the physical address is None if it is unknown."""
         if args.phys:
             if SecureMemory.contains(args.location):
-                return args.location - sm.sm_base
-            return None
+                return args.location - sm.sm_base, args.location
+            return None, args.location
 
         elif args.off:
             if 0 <= args.location < sm.sm_size:
-                return args.location
+                return args.location, sm.sm_base + args.location
 
             err("Offset {:#x} is outside the secure memory (0x0-{:#x})".format(args.location, sm.sm_size))
-            return None
+            return None, None
 
         elif args.virt:
             maps = AddrMap.get_maps(force_secure=True, verbose=args.verbose)
             target_phys = AddrMap.v2p(args.location, maps=maps)
             if target_phys is None:
                 err("Could not find physical address")
-                return None
+                return None, None
             if args.verbose:
                 info("v2p: {:#x} -> {:#x}".format(args.location, target_phys))
 
             if SecureMemory.contains(target_phys):
-                return target_phys - sm.sm_base
-            return None
+                return target_phys - sm.sm_base, target_phys
+            return None, target_phys
 
-        return None
+        return None, None
 
-    def redirect_to_xp(self, dump_count, dump_type, dump_unit):
-        if self.args.off:
+    def redirect_to_xp(self, phys_addr, dump_count, dump_type, dump_unit):
+        if phys_addr is None:
             return
 
         if self.args.phys:
-            phys_addr = self.args.location
             info("Redirect to xp command")
 
         elif self.args.virt:
-            phys_addr = AddrMap.v2p(self.args.location, force_secure=True)
-            if phys_addr is None:
-                return
             info("Redirect to xp command (virt:{:#x} -> phys:{:#x})".format(
                 self.args.location, phys_addr,
             ))
@@ -215746,9 +215970,9 @@ class XSecureMemAddrCommand(GenericCommand):
         if sm is None:
             err("Could not find secure memory maps")
             return
-        target_offset = XSecureMemAddrCommand.get_sm_offset(sm, args)
+        target_offset, phys_addr = XSecureMemAddrCommand.get_sm_offset(sm, args)
         if target_offset is None:
-            self.redirect_to_xp(dump_count, dump_type, dump_unit)
+            self.redirect_to_xp(phys_addr, dump_count, dump_type, dump_unit)
             return
 
         # fix for size and offset (when thumb2)
@@ -215824,18 +216048,14 @@ class WSecureMemAddrCommand(GenericCommand):
     def complete(self, text, word):
         return GefUtil.complete_candidates(self.modes, text, word)
 
-    def redirect_to_write_physmem(self, data):
-        if self.args.off:
+    def redirect_to_write_physmem(self, phys_addr, data):
+        if phys_addr is None:
             return
 
         if self.args.phys:
-            phys_addr = self.args.location
             info("Redirect to write_physmem")
 
         elif self.args.virt:
-            phys_addr = AddrMap.v2p(self.args.location, force_secure=True)
-            if phys_addr is None:
-                return
             info("Redirect to write_physmem (virt:{:#x} -> phys:{:#x})".format(
                 self.args.location, phys_addr,
             ))
@@ -215891,9 +216111,9 @@ class WSecureMemAddrCommand(GenericCommand):
         if sm is None:
             err("Could not find secure memory maps")
             return
-        target_offset = XSecureMemAddrCommand.get_sm_offset(sm, args)
+        target_offset, phys_addr = XSecureMemAddrCommand.get_sm_offset(sm, args)
         if target_offset is None:
-            self.redirect_to_write_physmem(data)
+            self.redirect_to_write_physmem(phys_addr, data)
             return
 
         # write
@@ -215967,17 +216187,18 @@ class BreakSecureMemAddrCommand(GenericCommand):
 class OpteeThreadEnterUserModeBreakpoint(gdb.Breakpoint):
     """Create a breakpoint to thread_enter_user_mode."""
 
-    def __init__(self, vaddr, ta_offset, verbose, ta_base=None, persistent=False):
+    def __init__(self, vaddr, ta_offset, verbose, ta_base=None, persistent=False, ta_head=None):
         super().__init__("*{:#x}".format(vaddr), type=gdb.BP_BREAKPOINT, internal=True)
         self.ta_offset = ta_offset
         self.verbose = verbose
         self.ta_base = ta_base
         self.persistent = persistent
+        self.ta_head = ta_head
         self.misses = 0
         return
 
     @staticmethod
-    def get_ta_loaded_address(verbose=False, ta_base=None):
+    def get_ta_loaded_address(verbose=False, ta_base=None, ta_head=None):
         Cache.reset_gef_caches()
         if is_arm32():
             command = "pagewalk -S --quiet --no-pager --disable-color"
@@ -215993,19 +216214,32 @@ class OpteeThreadEnterUserModeBreakpoint(gdb.Breakpoint):
         maps = sorted({(entry.vstart, entry.vend): entry for entry in maps}.values(), key=lambda entry: entry.vstart)
         if ta_base is not None:
             return next((entry for entry in maps if entry.vstart == ta_base), None)
+        if ta_head is not None:
+            # .ta_head in the R-X segment starts with the UUID of the TA, which ldelf, libraries and other TAs do not have
+            ta_head_offset, ta_uuid = ta_head
+            for entry in maps:
+                if ta_head_offset + len(ta_uuid) > entry.vsize:
+                    continue
+                if SecureMemory.read_phys(entry.pstart + ta_head_offset, len(ta_uuid)) == ta_uuid:
+                    return entry
+            return None
         if len(maps) == 2:
             return maps[1]
         return None
 
     def stop(self):
-        ta_address = self.get_ta_loaded_address(self.verbose, self.ta_base)
+        ta_address = self.get_ta_loaded_address(self.verbose, self.ta_base, self.ta_head)
         if ta_address is None:
+            # ldelf or another TA is entered, so wait for the TA of the UUID
+            if self.ta_head is not None:
+                return False
             self.misses += 1
             if self.misses < 2:
                 info("Waiting for TA mappings after ldelf")
                 return False
             err("Could not select TA; retry with --ta-base (see help optee-break-ta)")
             self.enabled = False
+            gdb.post_event(self.delete)
             return True
 
         self.misses = 0
@@ -216014,8 +216248,9 @@ class OpteeThreadEnterUserModeBreakpoint(gdb.Breakpoint):
 
         ta_vsize = ta_vend - ta_vstart
         if not 0 <= self.ta_offset < ta_vsize:
-            err("TA offset {:#x} is greater than the size of TA R-X area ({:#x})".format(self.ta_offset, ta_vsize))
+            err("TA offset {:#x} is outside the TA R-X area (size: {:#x})".format(self.ta_offset, ta_vsize))
             self.enabled = False
+            gdb.post_event(self.delete)
             return True
 
         gdb.execute("tbreak *{:#x}".format(ta_vstart + self.ta_offset))
@@ -216035,8 +216270,9 @@ class OpteeBreakTaAddrCommand(GenericCommand):
     parser = argparse.ArgumentParser(prog=_cmdline_)
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument("ta_offset", metavar="TA_OFFSET", nargs="?", type=AddressUtil.parse_address,
-                        help="The breakpoint target offset of OPTEE-TA.")
+                        help="the breakpoint target offset of OPTEE-TA.")
     group.add_argument("-f", "--ta-file", help="parse the TA file (or ELF file) and stop at the entry point.")
+    group.add_argument("-r", "--remove-breakpoint", action="store_true", help="remove the internal breakpoint.")
     parser.add_argument("--ta-base", type=AddressUtil.parse_address,
                         help="select the executable user mapping starting at this address.")
     parser.add_argument("--persistent", action="store_true", help="arm a new temporary breakpoint on every TA entry.")
@@ -216046,6 +216282,7 @@ class OpteeBreakTaAddrCommand(GenericCommand):
     _example_ = "\n".join([
         "{0:s} 0x2784",
         "{0:s} -f /path/to/deadbeef-dead-dead-dead-deaddeadbeef.ta",
+        "{0:s} -r   # remove the internal breakpoint (e.g., the one kept by --persistent)",
     ]).format(_cmdline_)
 
     _note_ = "\n".join([
@@ -216053,7 +216290,8 @@ class OpteeBreakTaAddrCommand(GenericCommand):
         "in the normal world, because at that moment the TA has not yet been loaded into the secure world.",
         "",
         "The TA is loaded only when the TEE OS routine thread_enter_user_mode stops for the second time.",
-        " - At the 1st stop, only ldelf (the user-space loader that actually loads the TA) is executed, so the TA is still absent.",
+        " - At the 1st stop, only ldelf (the user-space loader that actually loads the TA) is executed,",
+        "   so the TA is still absent.",
         " - At the 2nd stop, ldelf has finished and the TA is finally present in memory.",
         "",
         "Now, thread_enter_user_mode calls __thread_enter_user_mode.",
@@ -216061,10 +216299,13 @@ class OpteeBreakTaAddrCommand(GenericCommand):
         "Because of this, it is immune to compiler optimizations. By searching memory for the fixed byte sequence",
         "of this assembly routine, we can reliably locate its offset and set your breakpoint there.",
         "",
-        "By default, exactly two executable user mappings are required; the higher one is selected as the TA.",
+        "With -f of a TA, the executable user mapping that has the UUID of the TA (in .ta_head) is selected,",
+        "so the entries of ldelf and other TAs are skipped.",
+        "Otherwise, exactly two executable user mappings are required; the higher one is selected as the TA.",
         "Use --ta-base when ldelf is absent or shared libraries add mappings. Offsets are relative to this mapping.",
-        "After two unsuccessful selections, execution stops and the internal breakpoint is disabled.",
+        "After two unsuccessful selections, execution stops and the internal breakpoint is deleted.",
         "The internal breakpoint is deleted after arming the target once; --persistent keeps tracking TA entries.",
+        "It is neither shown by `info breakpoints` nor deleted by `delete`, so use -r to delete it.",
     ])
 
     def __init__(self):
@@ -216072,15 +216313,23 @@ class OpteeBreakTaAddrCommand(GenericCommand):
         return
 
     def get_secure_memory_map(self):
+        # The maps of ARM64 are recovered from the secure memory, but `pagewalk --optee` does not tell why it failed.
+        # So the privilege is checked first; reading one byte needs the same privilege as reading all of it.
+        if SecureMemory.get_area() is None:
+            err("Could not find secure memory maps")
+            return None
+        if SecureMemory.read(0x0, 1) is None:
+            err("Memory read error ({:s})".format(SecureMemory.PRIVILEGE_HINT))
+            return None
         entry = next((entry for entry in AddrMap.get_maps(scope="optee") if "TEE-OS .text" in entry.hint), None)
         if entry is None:
-            err("Could not find memory maps")
+            err("Could not find TEE-OS .text (see `pagewalk --optee`)")
         return entry
 
     def search_thread_enter_user_mode(self):
         entry = self.get_secure_memory_map()
         if entry is None:
-            return
+            return None
         virt_start, phys_start, size = entry.vstart, entry.pstart, entry.psize
 
         data = SecureMemory.read_phys(phys_start, size)
@@ -216140,42 +216389,59 @@ class OpteeBreakTaAddrCommand(GenericCommand):
             return None
 
         if is_arm32():
-            __thread_enter_user_mode = virt_start + len(x[0])
+            thread_enter_user_mode = virt_start + len(x[0])
 
         else:
             # `sub sp, sp, #imm` opens the function 9 instructions before the pattern, so it is searched in 16 of them.
             # A farther one belongs to another routine (e.g., OP-TEE 3.6 has no `stp x0, x1, [sp]` after the sub).
-            __thread_enter_user_mode = None
+            thread_enter_user_mode = None
             for pos in range(len(x[0]) - 4, max(len(x[0]) - 0x44, -1), -4):
                 if u32(x[0][pos:pos + 4]) & 0xff8003ff != 0xd10003ff: # sub sp, sp, #imm
                     continue
                 # OP-TEE ~3.6 loads the pointer to the return values before it
                 if pos >= 4 and u32(x[0][pos - 4:pos]) == 0xf94003e8: # ldr x8, [sp]
                     pos -= 4
-                __thread_enter_user_mode = virt_start + pos
+                thread_enter_user_mode = virt_start + pos
                 break
-            if __thread_enter_user_mode is None:
+            if thread_enter_user_mode is None:
                 err("Could not find __thread_enter_user_mode")
                 return None
 
-        return __thread_enter_user_mode
+        return thread_enter_user_mode
 
     @Decorator.parse_args
     @Decorator.only_if_gdb_running
     @Decorator.only_if_specific_gdb_mode(mode=("qemu-system",))
     @Decorator.only_if_specific_arch(arch=("ARM32", "ARM64"))
     def do_invoke(self, args):
+        import uuid
+
+        # the internal breakpoint is neither shown by `info breakpoints` nor deleted by `delete`.
+        # A disabled one has already been posted to be deleted by its stop(), so it is not deleted twice.
+        breakpoints = [
+            bp for bp in gdb.breakpoints() or []
+            if isinstance(bp, OpteeThreadEnterUserModeBreakpoint) and bp.enabled
+        ]
+        if args.remove_breakpoint:
+            for bp in breakpoints:
+                bp.delete()
+            ok("Removed {:d} internal breakpoint(s)".format(len(breakpoints)))
+            return
+
         thread_enter_user_mode_virt = self.search_thread_enter_user_mode()
         if thread_enter_user_mode_virt is None:
             return
 
+        ta_head = None
         if args.ta_offset is not None:
             ta_offset = args.ta_offset
         else:
-            if not os.path.exists(self.args.ta_file):
+            args.ta_file = os.path.expanduser(args.ta_file)
+            if not os.path.exists(args.ta_file):
                 err("Could not find TA")
                 return
-            contents = open(self.args.ta_file, "rb").read()
+            with open(args.ta_file, "rb") as f:
+                contents = f.read()
             if not contents.startswith((b"HSTO", b"\x7fELF")):
                 err("Invalid TA/ELF")
                 return
@@ -216186,17 +216452,18 @@ class OpteeBreakTaAddrCommand(GenericCommand):
                 return
 
             try:
-                elf = Elf(self.args.ta_file, elf_header_off)
+                elf = Elf(args.ta_file, elf_header_off)
             except Exception:
                 err("Invalid TA/ELF")
                 return
-            if elf is None:
-                err("Invalid ELF")
-                return
             ta_offset = elf.e_entry
 
-        if ta_offset is None:
-            return
+            # the TA is selected by the UUID at the start of .ta_head (an ELF of a library has no .ta_head)
+            shdr = elf.get_shdr(".ta_head")
+            if shdr is not None and shdr.sh_size >= 16:
+                ta_head = (shdr.sh_addr, elf.read_shdr(".ta_head")[:16])
+                info("UUID of TA: {!s}".format(uuid.UUID(bytes_le=ta_head[1])))
+
         if ta_offset < 0:
             err("TA offset must be non-negative")
             return
@@ -216204,8 +216471,13 @@ class OpteeBreakTaAddrCommand(GenericCommand):
         info("__thread_enter_user_mode @ OPTEE-OS: {:#x}".format(thread_enter_user_mode_virt))
         info("Breakpoint target offset of TA: {:#x}".format(ta_offset))
 
+        # set again, so that the previous one does not arm its target at the same entry
+        for bp in breakpoints:
+            bp.delete()
+        if breakpoints:
+            info("Replaced the previous internal breakpoint")
         OpteeThreadEnterUserModeBreakpoint(
-            thread_enter_user_mode_virt, ta_offset, args.verbose, args.ta_base, args.persistent,
+            thread_enter_user_mode_virt, ta_offset, args.verbose, args.ta_base, args.persistent, ta_head,
         )
         info("Internal breakpoint at {:#x}".format(thread_enter_user_mode_virt))
         return
@@ -216312,9 +216584,11 @@ class OpteeSmcServiceDumpCommand(GenericCommand, BufferingOutput):
             candidate_services.append(GefUtil.dict_to_namedtuple("Service", s))
 
         # filter false positive
+        # The descriptors are in the section rt_svc_descs, so they are collected from the one of BL31 itself,
+        # which is there regardless of the SPD (e.g., spmd for OP-TEE as an FF-A SP has no opteed_fast).
         valid_services = []
         for s in candidate_services:
-            if s.name_string == "opteed_fast":
+            if s.name_string == "std_svc":
                 valid_services.append(s)
                 valid_min_addr = s.address
                 valid_max_addr = s.address
@@ -216356,15 +216630,19 @@ class OpteeSmcServiceDumpCommand(GenericCommand, BufferingOutput):
         sm = SecureMemory.get_area(args.verbose)
         if sm is None:
             err("Could not find secure memory maps")
-            return None
+            return
 
         data = SecureMemory.read_all(args.verbose)
         if data is None:
             err("Memory read error ({:s})".format(SecureMemory.PRIVILEGE_HINT))
-            return None
+            return
+
+        services = self.find_service(sm, data)
+        if not services:
+            err("Could not find the runtime service descriptor of std_svc (is BL31 of TF-A in the secure memory?)")
+            return
 
         self.out = []
-        services = self.find_service(sm, data)
         self.dump_service(services)
         self.print_output(check_terminal_size=True)
         return
@@ -216507,6 +216785,7 @@ class OpteeTaDumpMemoryCommand(OpteeTaDumpCommand):
     _category_ = "06-j. Qemu-system/KGDB Cooperation - TrustZone"
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
+    parser.add_argument("-hh", "--help-simple", action="store_true", help="show help without ASCII diagram.")
     parser.add_argument("-o", "--for-old-version", action="store_true", help="for OP-TEE OS before v3.12.0.")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     _syntax_ = parser.format_help()
@@ -216522,11 +216801,73 @@ class OpteeTaDumpMemoryCommand(OpteeTaDumpCommand):
         "  stays linked. Even then, a panicked TA is removed unless it has `TA_FLAG_INSTANCE_KEEP_CRASHED`.",
         "- ref_count shows the number of sessions currently open for that TA (the live open-session reference counter),",
         "  not a cumulative load count.",
+        "- state shows `busy` (a session is running in the TA), `initializing` (the TA is being loaded by `ldelf`)",
+        "  and `panicked(CODE)` (the TA has panicked with CODE), or `-` for none of them.",
+        "",
+        "Simplified structure (v3.12.0~):",
+        "",
+        "+-tee_ctxes-+  +->+-tee_ta_ctx---------------------+  +->+-tee_ta_ctx----+",
+        "| tqh_first |--+  | uint32_t flags                 |  |  | ...           |",
+        "| tqh_last  |     | link.tqe_next                  |--+  | link.tqe_next |---> NULL",
+        "+-----------+     | link.tqe_prev                  |     | ...           |",
+        "                  | TEE_UUID ts_ctx.uuid           |     +---------------+",
+        "                  | ts_ops *ts_ctx.ops             |",
+        "                  | uint32_t panicked              |",
+        "                  | uint32_t panic_code            |",
+        "                  | uint32_t ref_count             |",
+        "                  | bool busy                      |",
+        "                  | bool is_initializing (v4.3.0~) |",
+        "                  | bool is_releasing (v4.0.0~)    |",
+        "                  | condvar busy_cv                |",
+        "                  +--------------------------------+",
+        "",
+        "Simplified structure (~v3.11.0, for -o):",
+        "",
+        "+-tee_ctxes-+  +->+-tee_ta_ctx------------------+  +->+-tee_ta_ctx----+",
+        "| tqh_first |--+  | TEE_UUID uuid               |  |  | ...           |",
+        "| tqh_last  |     | tee_ta_ops *ops             |  |  | link.tqe_next |---> NULL",
+        "+-----------+     | uint32_t flags              |  |  | ...           |",
+        "                  | link.tqe_next               |--+  +---------------+",
+        "                  | link.tqe_prev               |",
+        "                  | uint32_t panicked           |",
+        "                  | uint32_t panic_code         |",
+        "                  | uint32_t ref_count          |",
+        "                  | bool busy                   |",
+        "                  | bool initializing (v3.6.0~) |",
+        "                  | condvar busy_cv             |",
+        "                  +-----------------------------+",
     ])
 
     def __init__(self):
         super().__init__(prefix=False)
         return
+
+    def get_offsets(self):
+        """Return the offsets of the members of struct tee_ta_ctx (see the note)."""
+        if not self.args.for_old_version:
+            # flags (uint32_t) is padded to the pointer alignment of link
+            offsets = {"flags": 0, "link": current_arch.ptrsize, "uuid": current_arch.ptrsize * 3}
+            offsets["ops"] = offsets["uuid"] + 16
+            offsets["panicked"] = offsets["ops"] + current_arch.ptrsize
+        else:
+            offsets = {"uuid": 0, "ops": 16, "flags": 16 + current_arch.ptrsize, "link": 16 + current_arch.ptrsize * 2}
+            offsets["panicked"] = offsets["link"] + current_arch.ptrsize * 2
+        offsets["panic_code"] = offsets["panicked"] + 4
+        offsets["ref_count"] = offsets["panicked"] + 8
+        offsets["busy"] = offsets["panicked"] + 12
+        # initializing (v3.6.0~v3.12.0) or is_initializing (v4.3.0~) follows busy.
+        # v3.13.0~v4.2.0 have no such member, and is_releasing of v4.0.0~v4.2.0 there is set with the removal from the list.
+        offsets["initializing"] = offsets["panicked"] + 13
+        return offsets
+
+    def read_value(self, data, virt_start, addr, size=None):
+        """Return the integer at `addr` in `data` mapped at `virt_start`, or None if it is outside of `data`."""
+        if size is None:
+            size = current_arch.ptrsize
+        offset = addr - virt_start
+        if offset < 0 or offset + size > len(data):
+            return None
+        return GefUtil.get_unpack(size)(data[offset:offset + size])
 
     def find_list_head(self, data, virt_start, maps=None):
 
@@ -216541,25 +216882,22 @@ class OpteeTaDumpMemoryCommand(OpteeTaDumpCommand):
         def is_valid_rw_addr(addr):
             return virt_start <= addr < virt_start + len(data)
 
-        def read_int_from_memory(addr):
-            if addr % current_arch.ptrsize or not virt_start <= addr <= virt_start + len(data) - current_arch.ptrsize:
-                return None
-            index = (addr - virt_start) // current_arch.ptrsize
-            return data_list[index]
-
         def is_tailq_head(addr, head_next, head_prev, offset):
             current = head_next
             prev = addr
             seen = set()
             while current and current not in seen:
                 seen.add(current)
-                if current < virt_start or current + current_arch.ptrsize * 5 + 24 > virt_start + len(data):
+                # the element is aligned, and is in the data up to the last member to read
+                if current % current_arch.ptrsize:
                     return False
-                current_next = read_int_from_memory(current + offset)
+                if self.read_value(data, virt_start, current + offsets["initializing"], 1) is None:
+                    return False
+                current_next = self.read_value(data, virt_start, current + offset)
                 if current_next is None:
                     return False
 
-                current_prev = read_int_from_memory(current + offset + current_arch.ptrsize)
+                current_prev = self.read_value(data, virt_start, current + offset + current_arch.ptrsize)
                 if current_prev is None:
                     return False
                 if prev != current_prev:
@@ -216572,67 +216910,7 @@ class OpteeTaDumpMemoryCommand(OpteeTaDumpCommand):
                 current = current_next
             return False
 
-        """
-        struct tee_ta_ctx_head tee_ctxes = TAILQ_HEAD_INITIALIZER(tee_ctxes);
-
-        struct list { // TAILQ_ENTRY
-            struct list  *tqe_next;
-            struct list **tqe_prev;
-        }
-
-        [OP-TEE OS v3.12.0~]
-        struct tee_ta_ctx {
-            uint32_t flags; /* TA_FLAGS from TA header */
-            TAILQ_ENTRY(tee_ta_ctx) link;
-            struct ts_ctx {
-                struct TEE_UUID {
-                    uint32_t timeLow;
-                    uint16_t timeMid;
-                    uint16_t timeHiAndVersion;
-                    uint8_t clockSeqAndNode[8];
-                } uuid;
-                const struct ts_ops *ops;
-            } ts_ctx;
-            uint32_t panicked; /* True if TA has panicked, written from asm */
-            uint32_t panic_code; /* Code supplied for panic */
-            uint32_t ref_count; /* Reference counter for multi session TA */
-            bool busy; /* Context is busy and cannot be entered */
-            bool is_initializing; /* Context initialization is not completed */
-            bool is_releasing; /* Context is about to be released */
-            struct condvar {
-                unsigned int spin_lock;
-                struct mutex *m;
-            } busy_cv; /* CV used when context is busy */
-        };
-
-        [OP-TEE OS ~v3.11.0]
-        struct tee_ta_ctx {
-            struct TEE_UUID {
-                uint32_t timeLow;
-                uint16_t timeMid;
-                uint16_t timeHiAndVersion;
-                uint8_t clockSeqAndNode[8];
-            } uuid;
-            const struct tee_ta_ops *ops;
-            uint32_t flags; /* TA_FLAGS from TA header */
-            TAILQ_ENTRY(tee_ta_ctx) link;
-            uint32_t panicked; /* True if TA has panicked, written from asm */
-            uint32_t panic_code; /* Code supplied for panic */
-            uint32_t ref_count; /* Reference counter for multi session TA */
-            bool busy; /* Context is busy and cannot be entered */
-            bool initializing; /* Context is initializing */
-            struct condvar {
-                unsigned int spin_lock;
-                struct mutex *m;
-            } busy_cv; /* CV used when context is busy */
-        };
-        """
-
-        if not self.args.for_old_version:
-            offsetof_link = current_arch.ptrsize
-        else:
-            offsetof_link = 16 + current_arch.ptrsize * 2
-
+        offsets = self.get_offsets()
         candidate_head = []
         data_list = slice_unpack(data, current_arch.ptrsize)
         for i in range(len(data_list) - 1):
@@ -216640,69 +216918,22 @@ class OpteeTaDumpMemoryCommand(OpteeTaDumpCommand):
             addr = virt_start + current_arch.ptrsize * i
             next_value = data_list[i]
             prev_value = data_list[i + 1]
-            if not is_tailq_head(addr, next_value, prev_value, offsetof_link):
+            if not is_tailq_head(addr, next_value, prev_value, offsets["link"]):
                 continue
 
-            j = (next_value - virt_start) // current_arch.ptrsize
-            if is_64bit():
-                span = 6
-            else:
-                span = 8
-            if j < 0 or j + span >= len(data_list):
+            # check flags
+            if is_valid_rw_addr(self.read_value(data, virt_start, next_value + offsets["flags"])):
                 continue
 
-            if not self.args.for_old_version:
-                # check flags
-                if is_valid_rw_addr(data_list[j]):
-                    continue
+            # check uuid
+            uuid_addr = next_value + offsets["uuid"]
+            uuid_words = [self.read_value(data, virt_start, uuid_addr + j) for j in range(0, 16, current_arch.ptrsize)]
+            if any(is_valid_rw_addr(word) for word in uuid_words):
+                continue
 
-                # check uuid
-                if is_64bit():
-                    if is_valid_rw_addr(data_list[j + 3]) or \
-                       is_valid_rw_addr(data_list[j + 4]):
-                        continue
-                else:
-                    if is_valid_rw_addr(data_list[j + 3]) or \
-                       is_valid_rw_addr(data_list[j + 4]) or \
-                       is_valid_rw_addr(data_list[j + 5]) or \
-                       is_valid_rw_addr(data_list[j + 6]):
-                        continue
-
-                # check ops
-                if is_64bit():
-                    if not is_valid_ops(data_list[j + 5]):
-                        continue
-                else:
-                    if not is_valid_ops(data_list[j + 7]):
-                        continue
-            else:
-                # check uuid
-                if is_64bit():
-                    if is_valid_rw_addr(data_list[j + 0]) or \
-                       is_valid_rw_addr(data_list[j + 1]):
-                        continue
-                else:
-                    if is_valid_rw_addr(data_list[j + 0]) or \
-                       is_valid_rw_addr(data_list[j + 1]) or \
-                       is_valid_rw_addr(data_list[j + 2]) or \
-                       is_valid_rw_addr(data_list[j + 3]):
-                        continue
-
-                # check ops
-                if is_64bit():
-                    if not is_valid_ops(data_list[j + 2]):
-                        continue
-                else:
-                    if not is_valid_ops(data_list[j + 4]):
-                        continue
-
-                # check flags
-                if is_64bit():
-                    if is_valid_rw_addr(data_list[j + 3]):
-                        continue
-                else:
-                    if is_valid_rw_addr(data_list[j + 5]):
-                        continue
+            # check ops
+            if not is_valid_ops(self.read_value(data, virt_start, next_value + offsets["ops"])):
+                continue
 
             candidate_head.append(addr)
         return candidate_head
@@ -216736,64 +216967,55 @@ class OpteeTaDumpMemoryCommand(OpteeTaDumpCommand):
     def dump_service(self, data, virt_start, heads):
         import uuid
 
-        def is_valid_rw_addr(addr):
-            return virt_start <= addr < virt_start + len(data)
-
-        def read_int_from_memory(addr):
-            if not is_valid_rw_addr(addr):
-                return None
-            index = (addr - virt_start) // current_arch.ptrsize
-            return data_list[index]
-
-        if not self.args.for_old_version:
-            offsetof_flags = 0
-            offsetof_link = offsetof_flags + current_arch.ptrsize
-            offsetof_uuid = offsetof_link + current_arch.ptrsize * 2
-            offsetof_ops = offsetof_uuid + 16
-            offsetof_ref_count = offsetof_ops + current_arch.ptrsize + 4 * 2
-        else:
-            offsetof_uuid = 0
-            offsetof_ops = offsetof_uuid + 16
-            offsetof_flags = offsetof_ops + current_arch.ptrsize
-            offsetof_link = offsetof_flags + current_arch.ptrsize
-            offsetof_ref_count = offsetof_link + current_arch.ptrsize * 2 + 4 * 2
-
-        data_list = slice_unpack(data, current_arch.ptrsize)
+        offsets = self.get_offsets()
         for head in heads:
             self.out.append(titlify("&tee_ctxes: {:#x}".format(head)))
 
-            taa_ctx_list = []
-            current = read_int_from_memory(head)
+            ctx_list = []
+            current = self.read_value(data, virt_start, head)
             while current:
                 d = {}
                 # addr
                 d["addr"] = current
                 # uuid
-                d["raw_uuid"] = data[current + offsetof_uuid - virt_start:][:16]
+                d["raw_uuid"] = data[current + offsets["uuid"] - virt_start:][:16]
                 d["uuid_str"] = str(uuid.UUID(bytes_le=d["raw_uuid"]))
                 d["hint"] = self.uuid_hint.get(d["uuid_str"], "???")
                 # flags
-                d["flags"] = read_int_from_memory(current + offsetof_flags)
+                d["flags"] = self.read_value(data, virt_start, current + offsets["flags"], 4)
                 d["flags_string"] = "(" + self.get_flags_str(d["flags"]) + ")"
                 # ops
-                d["ops"] = read_int_from_memory(current + offsetof_ops)
+                d["ops"] = self.read_value(data, virt_start, current + offsets["ops"])
                 # ref_count
-                d["ref_count"] = read_int_from_memory(current + offsetof_ref_count) & 0xffff_ffff
+                d["ref_count"] = self.read_value(data, virt_start, current + offsets["ref_count"], 4)
+                # state
+                state = []
+                if self.read_value(data, virt_start, current + offsets["busy"], 1):
+                    state.append("busy")
+                if self.read_value(data, virt_start, current + offsets["initializing"], 1):
+                    state.append("initializing")
+                if self.read_value(data, virt_start, current + offsets["panicked"], 4):
+                    panic_code = self.read_value(data, virt_start, current + offsets["panic_code"], 4)
+                    state.append("panicked({:#x})".format(panic_code))
+                d["state"] = "|".join(state)
+                if d["state"] == "":
+                    d["state"] = "-"
                 # append
-                taa_ctx_list.append(GefUtil.dict_to_namedtuple("Ctx", d))
+                ctx_list.append(GefUtil.dict_to_namedtuple("Ctx", d))
                 # goto next
-                current = read_int_from_memory(current + offsetof_link)
+                current = self.read_value(data, virt_start, current + offsets["link"])
 
-            width = max([len(taa.hint) for taa in taa_ctx_list] + [len("hint")])
-            fmt = "{:10s}  {:36s}  {:{:d}s}  {:10s}  {:10s}  {:s}"
-            legend = ["tee_ta_ctx", "uuid", "hint", width, "ops", "ref_count", "flags"]
+            width = max([len(ctx.hint) for ctx in ctx_list] + [len("hint")])
+            state_width = max([len(ctx.state) for ctx in ctx_list] + [len("state")])
+            fmt = "{:10s}  {:36s}  {:{:d}s}  {:10s}  {:9s}  {:{:d}s}  {:s}"
+            legend = ["tee_ta_ctx", "uuid", "hint", width, "ops", "ref_count", "state", state_width, "flags"]
             self.out.append(GefUtil.make_legend(fmt.format(*legend)))
 
-            for ctx in taa_ctx_list:
+            for ctx in ctx_list:
                 # dump
-                self.out.append("{:#010x}  {:36s}  {:{:d}s}  {:#010x}  {:#010x}  {:#010x} {:s}".format(
+                self.out.append("{:#010x}  {:36s}  {:{:d}s}  {:#010x}  {:<9d}  {:{:d}s}  {:#010x} {:s}".format(
                     ctx.addr, ctx.uuid_str, ctx.hint, width,
-                    ctx.ops, ctx.ref_count,
+                    ctx.ops, ctx.ref_count, ctx.state, state_width,
                     ctx.flags, ctx.flags_string,
                 ))
         return
@@ -216823,7 +217045,8 @@ class OpteeTaDumpMemoryCommand(OpteeTaDumpCommand):
             args.for_old_version = True
             list_heads = self.find_list_head(data, entry.vstart)
         if not list_heads:
-            err("Could not find &tee_ctxes")
+            # the head of an empty list is NULL and a pointer to itself, like the other empty lists
+            err("Could not find &tee_ctxes (an empty list cannot be detected, e.g., when no TA has been opened)")
             return
         if len(list_heads) > 1:
             warn("Found multiple candidates for &tee_ctxes")
@@ -216842,10 +217065,20 @@ class OpteeTaDumpDirectoryCommand(OpteeTaDumpCommand):
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("host_dir", metavar="HOST_DIR",
-                        help="The host directory where you extracted the guest's /lib/optee_armtz/.")
+                        help="The host directory of the extracted guest rootfs or /lib/optee_armtz/ (searched recursively).")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     parser.add_argument("-v", "--verbose", action="store_true", help="verbose output.")
     _syntax_ = parser.format_help()
+
+    _example_ = "\n".join([
+        "{0:s} /path/to/rootfs/lib/optee_armtz",
+        "{0:s} /path/to/rootfs  # search lib/optee_armtz/, vendor/lib/optee_armtz/, etc.",
+    ]).format(_cmdline_)
+
+    _note_ = "\n".join([
+        "- Symlink: the symlink points outside HOST_DIR (e.g., an absolute path), so it is not followed.",
+        "- UUID mismatch: the UUID in the header differs from the filename, so OP-TEE refuses to load the TA.",
+    ])
 
     def __init__(self):
         super().__init__(prefix=False, complete=gdb.COMPLETE_FILENAME)
@@ -216860,6 +217093,9 @@ class OpteeTaDumpDirectoryCommand(OpteeTaDumpCommand):
             0x7041_4930: "TEE_ALG_RSASSA_PKCS1_PSS_MGF1_SHA256",
             0x4000_0810: "TEE_ALG_AES_GCM",
         }
+        ENC_KEY_TYPES = {0: "SHDR_ENC_KEY_DEV_SPECIFIC", 1: "SHDR_ENC_KEY_CLASS_WIDE"}
+        ELF_CLASSES = {Elf.ELF_32_BITS: "ELF32", Elf.ELF_64_BITS: "ELF64"}
+        ELF_MACHINES = {Elf.EM_ARM: "ARM", Elf.EM_AARCH64: "AArch64"}
 
         d = {}
         with open(file_path, "rb") as f:
@@ -216903,7 +217139,7 @@ class OpteeTaDumpDirectoryCommand(OpteeTaDumpCommand):
                 tag = read(tag_sz)
                 d.update({
                     "enc_algo": (enc_algo, ALGOS.get(enc_algo, f"unknown-{enc_algo:#x}")),
-                    "enc_flags": flags,
+                    "enc_flags": (flags, ENC_KEY_TYPES.get(flags, f"unknown-{flags:#x}")),
                     "iv_len": iv_sz,
                     "tag_len": tag_sz,
                     "iv_hex": iv.hex(),
@@ -216926,7 +217162,7 @@ class OpteeTaDumpDirectoryCommand(OpteeTaDumpCommand):
                     "subkey_name_size": name_sz,
                     "subkey_version": subk_version,
                     "subkey_max_depth": max_depth,
-                    "subkey_algo": (sk_algo, ALGOS.get(sk_algo, f"unknown-0x{sk_algo:x}")),
+                    "subkey_algo": (sk_algo, ALGOS.get(sk_algo, f"unknown-{sk_algo:#x}")),
                     "subkey_attr_count": attr_cnt,
                     "next_name": name.rstrip("\0"),
                 })
@@ -216935,10 +217171,19 @@ class OpteeTaDumpDirectoryCommand(OpteeTaDumpCommand):
                 raise ValueError("Unknown TA image type")
 
             if img_type != 3:
+                d["payload_offset"] = f.tell()
                 f.seek(img_size, 1)
             processed_size = f.tell()
             if processed_size > file_size:
                 raise ValueError("Truncated TA payload")
+
+            # the payload of a plain TA is an ELF
+            if img_type in (0, 1) and img_size >= 20:
+                f.seek(d["payload_offset"])
+                elf_magic, ei_class, e_machine = struct.unpack("<4sB13xH", read(20))
+                if elf_magic == b"\x7fELF":
+                    d["elf_class"] = (ei_class, ELF_CLASSES.get(ei_class, f"unknown-{ei_class:#x}"))
+                    d["elf_machine"] = (e_machine, ELF_MACHINES.get(e_machine, f"unknown-{e_machine:#x}"))
 
         return GefUtil.dict_to_namedtuple("TAInfo", d), processed_size
 
@@ -216961,31 +217206,50 @@ class OpteeTaDumpDirectoryCommand(OpteeTaDumpCommand):
         return ta_list
 
     def dump_directory(self):
-        fmt = "{:39s}  {:21s}  {:8s}  {:s}"
+        errors = []
+        filenames = []
+        # GefUtil.walk is not used, since it skips the symlinks that tee-supplicant follows
+        for root, dirs, files in os.walk(self.args.host_dir, onerror=errors.append):
+            # os.walk lists the directories in the order of the filesystem
+            dirs.sort()
+            for name in sorted(files):
+                r = re.fullmatch(
+                    r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.ta",
+                    name,
+                )
+                if not r:
+                    continue
+                # the same UUID may be in other directories (e.g., usr/lib/ by usrmerge, vendor/lib/ on Android)
+                filenames.append(os.path.relpath(os.path.join(root, name), self.args.host_dir))
+
+        fmt = "{{:{:d}s}}  {{:21s}}  {{:8s}}  {{:s}}".format(max([39] + [len(x) for x in filenames]))
         legend = ["filename", "TA type", "size", "hint"]
         self.out.append(GefUtil.make_legend(fmt.format(*legend)))
 
-        errors = []
-        count = 0
-        for filepath in GefUtil.walk(self.args.host_dir, onerror=errors.append):
-            filename = os.path.basename(filepath)
-            r = re.fullmatch(
-                r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.ta",
-                filename,
-            )
-            if not r:
-                continue
-            count += 1
+        real_host_dir = os.path.realpath(self.args.host_dir)
+        for filename in filenames:
+            filepath = os.path.join(self.args.host_dir, filename)
 
             # uuid -> hint
-            uuid = filename[:-3]
+            uuid = os.path.basename(filename)[:-3]
             hint = self.uuid_hint.get(uuid, "???")
+
+            # a symlink pointing outside HOST_DIR is not followed, since it may point to a host file
+            if os.path.islink(filepath):
+                hint += " (-> {:s})".format(os.readlink(filepath))
+                if os.path.commonpath([real_host_dir, os.path.realpath(filepath)]) != real_host_dir:
+                    self.out.append(fmt.format(filename, "Symlink", "???", hint))
+                    continue
 
             # other info
             try:
                 ta_list = self.get_ta_info(filepath)
-            except (OSError, ValueError) as error:
-                self.out.append(fmt.format(filename, "Invalid", "???", str(error)))
+            except OSError as error:
+                # str(error) includes the full path
+                self.out.append(fmt.format(filename, "???", "???", "{:s} ({!s})".format(hint, error.strerror)))
+                continue
+            except ValueError as error:
+                self.out.append(fmt.format(filename, "Invalid", "???", "{:s} ({!s})".format(hint, error)))
                 continue
 
             # dump
@@ -216995,6 +217259,9 @@ class OpteeTaDumpDirectoryCommand(OpteeTaDumpCommand):
                 ta_type += "+1 subkey"
             elif len(ta_list) > 2:
                 ta_type += "+{:d} subkeys".format(len(ta_list) - 1)
+            # OP-TEE refuses the TA whose UUID differs from the requested one (the filename)
+            if ta_list[-1].img_type[0] in (1, 2) and ta_list[-1].bootstrap_uuid != uuid:
+                hint += " (UUID mismatch)"
             self.out.append(fmt.format(filename, ta_type, ta_list[-1].img_size[1], hint))
             if self.args.verbose:
                 for ta_info in ta_list:
@@ -217010,12 +217277,13 @@ class OpteeTaDumpDirectoryCommand(OpteeTaDumpCommand):
         # os.walk skips unreadable directories silently
         for error in errors:
             self.warn_add_out("Could not read {!s}: {!s}".format(error.filename, error.strerror))
-        if count == 0:
+        if not filenames:
             self.warn_add_out("No TA file found")
         return
 
     @Decorator.parse_args
     def do_invoke(self, args):
+        args.host_dir = os.path.expanduser(args.host_dir)
         if not os.path.isdir(args.host_dir):
             err("Could not find directory")
             return
@@ -217028,21 +217296,24 @@ class OpteeTaDumpDirectoryCommand(OpteeTaDumpCommand):
 
 @register_command
 class OpteeShmListCommand(GenericCommand, BufferingOutput):
-    """List dynamic shared-memory buffers currently registered in OP-TEE (for OP-TEE v4.3.0~)."""
+    """List dynamic shared-memory buffers currently registered in OP-TEE (for OP-TEE v3.9.0~)."""
 
     _cmdline_ = "optee-shm-list"
     _category_ = "06-j. Qemu-system/KGDB Cooperation - TrustZone"
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("--phys-bits", type=int, choices=(32, 64),
-                        help="paddr_t width (default: debug type, otherwise core pointer width).")
+                        help="paddr_t width of an ARM32 core (default: debug type, otherwise 32).")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     _syntax_ = parser.format_help()
 
-    def find_reg_shm_list(self, data, virt_start, phys_size=None):
+    _note_ = "\n".join([
+        "With CFG_CORE_FFA=y, the shared memory is `mobj_ffa`, which is not linked to `reg_shm_list`.",
+        "- state shows `guarded` (not registered by the normal world, e.g., the one for a call or an RPC),",
+        "  `releasing` (being unregistered), `release_frees` (to be freed), or `-` for none of them.",
+    ])
 
-        if phys_size is None:
-            phys_size = GefUtil.type_size("paddr_t") or current_arch.ptrsize
+    def find_reg_shm_list(self, data, virt_start, phys_size):
 
         def is_valid_rw_addr(addr):
             return virt_start <= addr < virt_start + len(data)
@@ -217053,7 +217324,7 @@ class OpteeShmListCommand(GenericCommand, BufferingOutput):
                 return None
             return GefUtil.get_unpack(size)(data[index:index + size])
 
-        def is_slist_head(addr, head_next, offset):
+        def is_slist_head(head_next, offset):
             current = head_next
             seen = {current}
             while True:
@@ -217069,14 +217340,13 @@ class OpteeShmListCommand(GenericCommand, BufferingOutput):
                 seen.add(current_next)
 
                 current = current_next
-            return False
 
         """
         struct list { // SLIST_ENTRY
             struct list  *next;
         }
 
-        [OP-TEE OS v4.3.0~]
+        [OP-TEE OS v3.9.0~]
         struct mobj_reg_shm {
             struct mobj {
                 const struct mobj_ops *ops;
@@ -217105,15 +217375,19 @@ class OpteeShmListCommand(GenericCommand, BufferingOutput):
         offsetof_cookie = align(offsetof_next + current_arch.ptrsize, 8)
         offsetof_mm = offsetof_cookie + 8
         offsetof_page_offset = align(offsetof_mm + current_arch.ptrsize, phys_size)
-        offsetof_pages = align(offsetof_page_offset + phys_size + 4 + 3, phys_size)
+        offsetof_mapcount = offsetof_page_offset + phys_size
+        offsetof_guarded = offsetof_mapcount + 4
+        offsetof_releasing = offsetof_guarded + 1
+        offsetof_release_frees = offsetof_releasing + 1
+        offsetof_pages = align(offsetof_release_frees + 1, phys_size)
 
         candidate_head = []
         data_list = slice_unpack(data, current_arch.ptrsize)
-        for i in range(len(data_list) - 1):
+        for i in range(len(data_list)):
             # check if head
             head_addr = virt_start + current_arch.ptrsize * i
             next_value = data_list[i]
-            if not is_slist_head(head_addr, next_value, offsetof_next):
+            if not is_slist_head(next_value, offsetof_next):
                 continue
 
             current = next_value
@@ -217134,8 +217408,16 @@ class OpteeShmListCommand(GenericCommand, BufferingOutput):
                 cookie = read_int_from_memory(current + offsetof_cookie, 8)
                 mm = read_int_from_memory(current + offsetof_mm)
                 page_offset = read_int_from_memory(current + offsetof_page_offset, phys_size)
+                mapcount = read_int_from_memory(current + offsetof_mapcount, 4)
+                state = []
+                if read_int_from_memory(current + offsetof_guarded, 1):
+                    state.append("guarded")
+                if read_int_from_memory(current + offsetof_releasing, 1):
+                    state.append("releasing")
+                if read_int_from_memory(current + offsetof_release_frees, 1):
+                    state.append("release_frees")
                 seen.add(current)
-                if None in (ops, size, refc, next_, cookie, mm, page_offset):
+                if None in (ops, size, refc, next_, cookie, mm, page_offset, mapcount):
                     found = False
                     break
 
@@ -217178,7 +217460,7 @@ class OpteeShmListCommand(GenericCommand, BufferingOutput):
                     break
 
                 # add entry
-                entries.append([current, ops, size, refc, cookie, mm, page_offset, pages])
+                entries.append([current, ops, size, refc, cookie, mm, page_offset, mapcount, state, pages])
                 # goto next
                 current = next_
 
@@ -217203,11 +217485,17 @@ class OpteeShmListCommand(GenericCommand, BufferingOutput):
     def dump_list(self, list_heads):
         for head, entries in list_heads:
             self.out.append(titlify("&reg_shm_list: {:#x}".format(head)))
-            fmt = "{:12s}  {:10s}  {:10s}  {:10s}  {:18s}  {:10s}  {:11s}  {:s}"
-            legend = ["mobj_reg_shm", "ops", "size", "refc", "cookie", "mm", "page_offset", "pages (phys)"]
+            width = max([len("|".join(entry[8])) for entry in entries] + [len("state")])
+            fmt ="{:12s}  {:10s}  {:10s}  {:4s}  {:18s}  {:10s}  {:11s}  {:8s}  {:{:d}s}  {:s}"
+            legend = ["mobj_reg_shm", "ops", "size", "refc", "cookie", "mm", "page_offset", "mapcount", "state", width,
+                      "pages (phys)"]
             self.out.append(GefUtil.make_legend(fmt.format(*legend)))
 
-            for addr, ops, size, refc, cookie, mm, page_offset, pages in entries:
+            for addr, ops, size, refc, cookie, mm, page_offset, mapcount, state, pages in entries:
+                state_str = "|".join(state)
+                if state_str == "":
+                    state_str = "-"
+
                 pages_str = []
                 if pages:
                     start = end = pages[0]
@@ -217220,8 +217508,8 @@ class OpteeShmListCommand(GenericCommand, BufferingOutput):
                     pages_str.append("{:#x}-{:#x}".format(start, end + 0x1000))
 
                 self.out.append(
-                    "{:#010x}    {:#010x}  {:#010x}  {:#010x}  {:#018x}  {:#010x}  {:#010x}   {:s}".format(
-                    addr, ops, size, refc, cookie, mm, page_offset, ",".join(pages_str),
+                    "{:#010x}    {:#010x}  {:#010x}  {:<4d}  {:#018x}  {:#010x}  {:#010x}   {:<8d}  {:{:d}s}  {:s}".format(
+                    addr, ops, size, refc, cookie, mm, page_offset, mapcount, state_str, width, ",".join(pages_str),
                 ))
         return
 
@@ -217243,10 +217531,16 @@ class OpteeShmListCommand(GenericCommand, BufferingOutput):
             err("Memory read error ({:s})".format(SecureMemory.PRIVILEGE_HINT))
             return
 
-        if args.phys_bits:
+        # paddr_t is uintptr_t, but uint64_t on ARM32 with CFG_CORE_LARGE_PHYS_ADDR=y (types_ext.h)
+        if is_arm64():
+            if args.phys_bits == 32:
+                err("paddr_t of an ARM64 core is 64-bit")
+                return
+            phys_size = 8
+        elif args.phys_bits:
             phys_size = args.phys_bits // 8
         else:
-            phys_size = None
+            phys_size = GefUtil.type_size("paddr_t") or 4
         parsed_list_heads = self.find_reg_shm_list(data, entry.vstart, phys_size)
         if not parsed_list_heads:
             # the head of an empty list is just a NULL word
@@ -217254,6 +217548,12 @@ class OpteeShmListCommand(GenericCommand, BufferingOutput):
             return
         if len(parsed_list_heads) > 1:
             warn("Found multiple candidates for &reg_shm_list")
+
+        # The shared memory is not at the physical address 0, which is read from the padding or mapcount instead of
+        # a page when the width of paddr_t is wrong (e.g., CFG_CORE_LARGE_PHYS_ADDR=y without the debug type).
+        zero_page = any(0 in entry[-1] for _, entries in parsed_list_heads for entry in entries)
+        if zero_page and is_arm32():
+            warn("Found the physical page 0, so paddr_t may not be {:d}-bit (see --phys-bits)".format(phys_size * 8))
 
         self.out = []
         self.dump_list(parsed_list_heads)
@@ -219617,6 +219917,10 @@ class QemuRegistersCommand(GenericCommand, BufferingOutput):
             [0, "VME", "Virtual 8086 Mode Extensions",
              "If 1, enable support for the virtual interrupt flag (VIF) in virtual-8086 mode"],
         ]
+        # FRED works only in 64-bit mode, where CR4 is 64 bits
+        if long_mode:
+            bit_info.insert(0, [32, "FRED", "Flexible Return and Event Delivery",
+                                "If 1, enables FRED; events are delivered and returned by FRED instead of IDT and IRET"])
         self.out.extend(BitInfo("CR4", bit_info=bit_info, desc=desc).make_out(cr4))
 
         # CR8
@@ -219691,6 +219995,8 @@ class QemuRegistersCommand(GenericCommand, BufferingOutput):
              "If 1, the debug exception was triggered by the single-step execution mode (enabled with EFLAGS.TF)"],
             [13, "BD", "debug register access detected",
              "If 1, the next instruction accesses one of the debug registers"],
+            [11, "BLD", "bus lock detected",
+             "If 0, the debug exception was triggered by a bus lock (only when IA32_DEBUGCTL.BLD is enabled)"],
             [3, "B3", "breakpoint condition detected",
              "If 1, breakpoint condition was met when a debug exception for DR3"],
             [2, "B2", "breakpoint condition detected",
@@ -219766,7 +220072,11 @@ class QemuRegistersCommand(GenericCommand, BufferingOutput):
             ),
         ))
         if tr["base_truncated"]:
-            base_text = "unknown (low32:{:#x})".format(base)
+            inferred_base = QemuMonitor.infer_x86_system_segment_base(res, tr)
+            if inferred_base is None:
+                base_text = "unknown (low32:{:#x})".format(base)
+            else:
+                base_text = "{:s} (inferred from GDT)".format(Color.colorify_hex(inferred_base, "bold"))
         else:
             base_text = Color.colorify_hex(base, "bold")
         self.out.append("  base : {:s}: starting address of TSS".format(base_text))
@@ -219827,7 +220137,11 @@ class QemuRegistersCommand(GenericCommand, BufferingOutput):
             ),
         ))
         if ldtr["base_truncated"]:
-            base_text = "unknown (low32:{:#x})".format(base)
+            inferred_base = QemuMonitor.infer_x86_system_segment_base(res, ldtr)
+            if inferred_base is None:
+                base_text = "unknown (low32:{:#x})".format(base)
+            else:
+                base_text = "{:s} (inferred from GDT)".format(Color.colorify_hex(inferred_base, "bold"))
         else:
             base_text = Color.colorify_hex(base, "bold")
         self.out.append("  base : {:s}: starting address of LDT".format(base_text))
@@ -220371,6 +220685,11 @@ class AddrMap:
             if is_arm64() and force_secure is True:
                 warn("Could not find secure memory maps ({:s})".format(SecureMemory.PRIVILEGE_HINT))
                 return
+            # the secure world is walked via /proc/<qemu-system>/mem, whose privilege is told before the others
+            if force_secure is True or scope == "optee":
+                if SecureMemory.get_area() is not None and SecureMemory.read(0x0, 1) is None:
+                    warn("Could not find secure memory maps ({:s})".format(SecureMemory.PRIVILEGE_HINT))
+                    return
             if scope == "optee":
                 warn("Could not find OP-TEE maps")
                 return

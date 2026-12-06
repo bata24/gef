@@ -11176,7 +11176,7 @@ Dump physical memory taking into account ROM mapping.
 usage: xp [-h] /FMT ADDRESS
 
 positional arguments:
-  /FMT        specified output format.
+  /FMT        output format: /[COUNT][x|i][b|h|w|g] (see the note).
   ADDRESS     dump target address.
 
 options:
@@ -11187,6 +11187,16 @@ options:
 
 ```gdb
 xp /16xg 0x11223344
+xp /10i 0x11223344
+```
+
+### Notes
+
+```text
+/FMT is /[COUNT][x|i][b|h|w|g] (default: /1x and the pointer size).
+  x: hexdump, i: disassemble
+  b/h/w/g: the unit of x (1/2/4/8 bytes)
+On ARM32, an odd ADDRESS is disassembled as Thumb.
 ```
 
 # 06-e. Qemu-system/KGDB Cooperation - Linux Symbol/Type
@@ -11349,6 +11359,8 @@ options:
 ```text
 This command requires CONFIG_DEBUG_INFO_BTF=y and v5.4 or later, which loads .BTF into the memory.
 CONFIG_KALLSYMS_ALL=y is not required.
+This command also requires a C compiler for the target, e.g., `aarch64-linux-gnu-gcc` of Debian
+or `aarch64-linux-gcc` of buildroot. The host `gcc` is used for x86 only on an x86 host.
 ```
 
 ## `vmlinux-to-elf-apply`
@@ -11514,7 +11526,7 @@ usage: kmem-task [-h] [-t] [-n] [-q] PID /FMT ADDRESS
 
 positional arguments:
   PID                   the process or thread ID of the target task.
-  /FMT                  specified output format.
+  /FMT                  output format: /[COUNT][x|i][b|h|w|g] (same as xp).
   ADDRESS               the user-land virtual address of the target task to dump.
 
 options:
@@ -11831,13 +11843,14 @@ Dump the BPF information.
 ### Syntax
 
 ```text
-usage: kbpf [-h] [-hh] [-p] [-m] [--meta] [-n] [-v] [-q]
+usage: kbpf [-h] [-hh] [-p | -m | -l] [--meta] [-n] [-v] [-q]
 
 options:
   -h, --help          show this help message and exit
   -hh, --help-simple  show help without ASCII diagram.
   -p, --only-progs    print progs only.
   -m, --only-maps     print maps only.
+  -l, --only-links    print links only (v5.8~).
   --meta              display offset information.
   -n, --no-pager      do not use the pager.
   -v, --verbose       enable verbose mode.
@@ -11848,6 +11861,7 @@ options:
 
 ```gdb
 kbpf -q
+kbpf -l -q
 ```
 
 ### Notes
@@ -11888,6 +11902,18 @@ Simplified bpf structure:
                                                          | ...                  |
                                                          | value[max_entries-1] |
                                                          +----------------------+
+
++-link_idr----+   +--->+-xa_node----------+   +--------->+-bpf_link-------------+
+| idr_rt      |   |    | shift            |   |          | refcnt               |
+|   xa_lock   |   |    | ...              |   |          | id                   |
+|   xa_flags  |   |    | count            |   |          | type                 |
+|   xa_head   |---+    | ...              |   |          | ops                  |
+| idr_base    |        | slots[0]         |---+          | prog                 |---> bpf_prog
+| idr_next    |        | slots[1]         |--->xa_node   | flags (v6.17~)       |
++-------------+        | ...              |    or        | attach_type (v6.17~) |
+                       | slots[15 or 63]  |    bpf_link  | ...                  |
+                       | ...              |              +----------------------+
+                       +------------------+
 ```
 
 ## `kcdev`
@@ -15064,17 +15090,17 @@ Dump vmalloc used list and freed list.
 ### Syntax
 
 ```text
-usage: vmalloc-dump [-h] [-hh] [--only-used] [--only-freed] [--meta] [--hexdump-used SIZE] [--telescope-used SIZE] [-r] [-n] [-q]
+usage: vmalloc-dump [-h] [-hh] [--only-used | --only-freed] [--meta] [--hexdump-used SIZE] [--telescope-used SIZE] [-r] [-n] [-q]
 
 options:
   -h, --help            show this help message and exit
   -hh, --help-simple    show help without ASCII diagram.
-  --only-used           display only used area.
-  --only-freed          display only free area.
+  --only-used           display only the areas of the vmap_area lists (in-use, unpurged and pooled).
+  --only-freed          display only the free ranges of free_vmap_area_list (v5.2~).
   --meta                display offset information.
-  --hexdump-used SIZE   hexdump `used chunks` if layout is resolved.
+  --hexdump-used SIZE   hexdump the first SIZE bytes of each in-use area except VM_IOREMAP.
   --telescope-used SIZE
-                        telescope `used chunks` if layout is resolved.
+                        telescope the first SIZE bytes of each in-use area except VM_IOREMAP.
   -r, --rescan          do not use cache.
   -n, --no-pager        do not use the pager.
   -q, --quiet           show result only.
@@ -15409,15 +15435,17 @@ Set a breakpoint to OPTEE-TA.
 ### Syntax
 
 ```text
-usage: optee-break-ta [-h] [--ta-base TA_BASE] [--persistent] [-v] (-f TA_FILE | TA_OFFSET)
+usage: optee-break-ta [-h] [--ta-base TA_BASE] [--persistent] [-v] (-f TA_FILE | -r | TA_OFFSET)
 
 positional arguments:
-  TA_OFFSET             The breakpoint target offset of OPTEE-TA.
+  TA_OFFSET             the breakpoint target offset of OPTEE-TA.
 
 options:
   -h, --help            show this help message and exit
   -f, --ta-file TA_FILE
                         parse the TA file (or ELF file) and stop at the entry point.
+  -r, --remove-breakpoint
+                        remove the internal breakpoint.
   --ta-base TA_BASE     select the executable user mapping starting at this address.
   --persistent          arm a new temporary breakpoint on every TA entry.
   -v, --verbose         show memory map if stopped at __thread_enter_user_mode.
@@ -15428,6 +15456,7 @@ options:
 ```gdb
 optee-break-ta 0x2784
 optee-break-ta -f /path/to/deadbeef-dead-dead-dead-deaddeadbeef.ta
+optee-break-ta -r   # remove the internal breakpoint (e.g., the one kept by --persistent)
 ```
 
 ### Notes
@@ -15437,7 +15466,8 @@ It is not straightforward to set a breakpoint on a Trusted Application (TA) whil
 in the normal world, because at that moment the TA has not yet been loaded into the secure world.
 
 The TA is loaded only when the TEE OS routine thread_enter_user_mode stops for the second time.
- - At the 1st stop, only ldelf (the user-space loader that actually loads the TA) is executed, so the TA is still absent.
+ - At the 1st stop, only ldelf (the user-space loader that actually loads the TA) is executed,
+   so the TA is still absent.
  - At the 2nd stop, ldelf has finished and the TA is finally present in memory.
 
 Now, thread_enter_user_mode calls __thread_enter_user_mode.
@@ -15445,15 +15475,18 @@ This __thread_enter_user_mode in TEE OS is written directly in assembly.
 Because of this, it is immune to compiler optimizations. By searching memory for the fixed byte sequence
 of this assembly routine, we can reliably locate its offset and set your breakpoint there.
 
-By default, exactly two executable user mappings are required; the higher one is selected as the TA.
+With -f of a TA, the executable user mapping that has the UUID of the TA (in .ta_head) is selected,
+so the entries of ldelf and other TAs are skipped.
+Otherwise, exactly two executable user mappings are required; the higher one is selected as the TA.
 Use --ta-base when ldelf is absent or shared libraries add mappings. Offsets are relative to this mapping.
-After two unsuccessful selections, execution stops and the internal breakpoint is disabled.
+After two unsuccessful selections, execution stops and the internal breakpoint is deleted.
 The internal breakpoint is deleted after arming the target once; --persistent keeps tracking TA entries.
+It is neither shown by `info breakpoints` nor deleted by `delete`, so use -r to delete it.
 ```
 
 ## `optee-shm-list`
 
-List dynamic shared-memory buffers currently registered in OP-TEE (for OP-TEE v4.3.0~).
+List dynamic shared-memory buffers currently registered in OP-TEE (for OP-TEE v3.9.0~).
 
 ### Syntax
 
@@ -15462,8 +15495,16 @@ usage: optee-shm-list [-h] [--phys-bits {32,64}] [-n]
 
 options:
   -h, --help           show this help message and exit
-  --phys-bits {32,64}  paddr_t width (default: debug type, otherwise core pointer width).
+  --phys-bits {32,64}  paddr_t width of an ARM32 core (default: debug type, otherwise 32).
   -n, --no-pager       do not use the pager.
+```
+
+### Notes
+
+```text
+With CFG_CORE_FFA=y, the shared memory is `mobj_ffa`, which is not linked to `reg_shm_list`.
+- state shows `guarded` (not registered by the normal world, e.g., the one for a call or an RPC),
+  `releasing` (being unregistered), `release_frees` (to be freed), or `-` for none of them.
 ```
 
 ## `optee-smc-service-dump`
@@ -15507,12 +15548,26 @@ Dump the OPTEE-Trusted-App list from host directory.
 usage: optee-ta-dump dir [-h] [-n] [-v] HOST_DIR
 
 positional arguments:
-  HOST_DIR        The host directory where you extracted the guest's /lib/optee_armtz/.
+  HOST_DIR        The host directory of the extracted guest rootfs or /lib/optee_armtz/ (searched recursively).
 
 options:
   -h, --help      show this help message and exit
   -n, --no-pager  do not use the pager.
   -v, --verbose   verbose output.
+```
+
+### Examples
+
+```gdb
+optee-ta-dump dir /path/to/rootfs/lib/optee_armtz
+optee-ta-dump dir /path/to/rootfs  # search lib/optee_armtz/, vendor/lib/optee_armtz/, etc.
+```
+
+### Notes
+
+```text
+- Symlink: the symlink points outside HOST_DIR (e.g., an absolute path), so it is not followed.
+- UUID mismatch: the UUID in the header differs from the filename, so OP-TEE refuses to load the TA.
 ```
 
 ## `optee-ta-dump memory`
@@ -15522,10 +15577,11 @@ Dump the OPTEE-Trusted-App list from OPTEE kernel memory.
 ### Syntax
 
 ```text
-usage: optee-ta-dump memory [-h] [-o] [-n]
+usage: optee-ta-dump memory [-h] [-hh] [-o] [-n]
 
 options:
   -h, --help            show this help message and exit
+  -hh, --help-simple    show help without ASCII diagram.
   -o, --for-old-version
                         for OP-TEE OS before v3.12.0.
   -n, --no-pager        do not use the pager.
@@ -15544,6 +15600,41 @@ Walk the global TEE context list (`tee_ctxes`) and print `struct tee_ta_ctx` cur
   stays linked. Even then, a panicked TA is removed unless it has `TA_FLAG_INSTANCE_KEEP_CRASHED`.
 - ref_count shows the number of sessions currently open for that TA (the live open-session reference counter),
   not a cumulative load count.
+- state shows `busy` (a session is running in the TA), `initializing` (the TA is being loaded by `ldelf`)
+  and `panicked(CODE)` (the TA has panicked with CODE), or `-` for none of them.
+
+Simplified structure (v3.12.0~):
+
++-tee_ctxes-+  +->+-tee_ta_ctx---------------------+  +->+-tee_ta_ctx----+
+| tqh_first |--+  | uint32_t flags                 |  |  | ...           |
+| tqh_last  |     | link.tqe_next                  |--+  | link.tqe_next |---> NULL
++-----------+     | link.tqe_prev                  |     | ...           |
+                  | TEE_UUID ts_ctx.uuid           |     +---------------+
+                  | ts_ops *ts_ctx.ops             |
+                  | uint32_t panicked              |
+                  | uint32_t panic_code            |
+                  | uint32_t ref_count             |
+                  | bool busy                      |
+                  | bool is_initializing (v4.3.0~) |
+                  | bool is_releasing (v4.0.0~)    |
+                  | condvar busy_cv                |
+                  +--------------------------------+
+
+Simplified structure (~v3.11.0, for -o):
+
++-tee_ctxes-+  +->+-tee_ta_ctx------------------+  +->+-tee_ta_ctx----+
+| tqh_first |--+  | TEE_UUID uuid               |  |  | ...           |
+| tqh_last  |     | tee_ta_ops *ops             |  |  | link.tqe_next |---> NULL
++-----------+     | uint32_t flags              |  |  | ...           |
+                  | link.tqe_next               |--+  +---------------+
+                  | link.tqe_prev               |
+                  | uint32_t panicked           |
+                  | uint32_t panic_code         |
+                  | uint32_t ref_count          |
+                  | bool busy                   |
+                  | bool initializing (v3.6.0~) |
+                  | condvar busy_cv             |
+                  +-----------------------------+
 ```
 
 ## `wsm`
@@ -15588,7 +15679,7 @@ Dump secure memory via qemu-system memory map.
 usage: xsm [-h] (--phys | --off | --virt) [-v] /FMT ADDRESS
 
 positional arguments:
-  /FMT           specified output format.
+  /FMT           output format: /[COUNT][x|i][b|h|w|g] (same as xp).
   ADDRESS        dump target address.
 
 options:
