@@ -8882,6 +8882,8 @@ class RISCV(Architecture):
             return True
         if mnemo in ["c.jr", "jr"]:
             return bool(insn.operands) and insn.operands[0] == "ra"
+        if mnemo in ["sret", "mret"]: # the exception returns
+            return True
         return False
 
     def is_conditional_branch(self, insn):
@@ -8941,7 +8943,11 @@ class RISCV(Architecture):
     def get_ra(self, insn, frame):
         ra = None
         try:
-            if self.is_ret(insn):
+            if insn.mnemonic == "sret":
+                ra = get_register("$sepc")
+            elif insn.mnemonic == "mret":
+                ra = get_register("$mepc")
+            elif self.is_ret(insn):
                 ra = get_register("$ra")
             elif frame.older():
                 ra = frame.older().pc()
@@ -9041,8 +9047,8 @@ class ARM(Architecture):
         "ARMV9-A",
     ]
 
-    # the condition code of a mnemonic, e.g. `popne`, `ldmiane.w`
-    RE_CONDITION_SUFFIX = re.compile(r"(?:eq|ne|lt|le|gt|ge|vs|vc|mi|pl|hi|ls|cs|cc|hs|lo|al)(?=(?:\.[nw])?$)")
+    # the condition code of a mnemonic, e.g. `popne`, `ldmiane.w`, but not `vs` of `movs`
+    RE_CONDITION_SUFFIX = re.compile(r"(?<!^mo)(?:eq|ne|lt|le|gt|ge|vs|vc|mi|pl|hi|ls|cs|cc|hs|lo|al)(?=(?:\.[nw])?$)")
 
     cached_is_cortex_m = None
 
@@ -9264,11 +9270,14 @@ class ARM(Architecture):
             return "pc}" in "".join(insn.operands)
         if mnemo in ["b", "b.n", "b.w", "bx", "bx.n", "bx.w"]:
             return insn.operands[0] == "lr"
-        if mnemo in ["mov", "mov.n", "mov.w"]:
+        if mnemo in ["mov", "mov.n", "mov.w", "movs"]: # `movs pc, lr` also returns from an exception
             return insn.operands[:2] == ["pc", "lr"]
         if mnemo == "add" and len(insn.operands) >= 3:
             return insn.operands[:2] == ["pc", "lr"] and int(insn.operands[2].lstrip("#"), 0) == 0
-        if mnemo == "rfe":
+        # the exception returns, e.g., `subs pc, lr, #4` and `rfeia sp!` (capstone shows `subs pc, lr, #0` of Thumb as `eret`)
+        if mnemo == "subs":
+            return insn.operands[:2] == ["pc", "lr"]
+        if mnemo.startswith("rfe") or mnemo == "eret":
             return True
         return False
 
@@ -9411,8 +9420,22 @@ class ARM(Architecture):
                         ra = frame.older().pc()
                     else:
                         ra = None
+                elif insn.mnemonic.startswith("rfe"):
+                    # pc and cpsr are loaded from the base register (+4 by ib, -4 by da, -8 by db), e.g., `rfeia sp!`
+                    offset = {"ib": 4, "da": -4, "db": -8}.get(insn.mnemonic[3:5], 0)
+                    addr = get_register(insn.operands[0].rstrip("!")) + offset
+                    ra = read_int32_from_memory(addr)
+                    # the T bit of the loaded cpsr selects Thumb, which the callers know by the LSB like `bx lr`
+                    if read_int32_from_memory(addr + 4) & 0x20:
+                        ra |= 1
+                elif insn.mnemonic.startswith(("subs", "eret")):
+                    # ERET (also `subs pc, lr, #0` of Thumb) of Hyp mode returns to ELR_hyp, and the others to lr-N
+                    if (get_register("$cpsr") & 0b11111) != 0b11010:
+                        ra = get_register("$lr")
+                        if insn.mnemonic.startswith("subs"):
+                            ra = (ra - int(insn.operands[2].lstrip("#"), 0)) & 0xffff_ffff
                 else:
-                    # 'bx lr' or 'add pc, lr, #0'
+                    # 'bx lr', 'add pc, lr, #0' or 'movs pc, lr'
                     ra = get_register("$lr")
             elif frame.older():
                 ra = frame.older().pc()
@@ -10536,6 +10559,9 @@ class PPC(Architecture):
                 return True
             if mnemo == f"b{m}lrl":
                 return True
+        # the returns from an interrupt (rfci, rfmci and rfdi are of Book E) and from scv
+        if mnemo in ["rfi", "rfid", "hrfid", "rfci", "rfmci", "rfdi", "rfscv"]:
+            return True
         return False
 
     def is_conditional_branch(self, insn):
@@ -10633,7 +10659,11 @@ class PPC(Architecture):
     def get_ra(self, insn, frame):
         ra = None
         try:
-            if self.is_ret(insn):
+            # the interrupts return to SRR0, HSRR0, or CSRR0, MCSRR0 and DSRR0 of Book E (`rfscv` returns to lr)
+            srr = {"rfi": "$srr0", "rfid": "$srr0", "hrfid": "$hsrr0", "rfci": "$csrr0", "rfmci": "$mcsrr0", "rfdi": "$dsrr0"}
+            if insn.mnemonic in srr:
+                ra = get_register(srr[insn.mnemonic])
+            elif self.is_ret(insn):
                 ra = get_register("$lr")
             elif frame.older():
                 ra = frame.older().pc()
@@ -10853,7 +10883,8 @@ class SPARC(Architecture):
         return False
 
     def is_ret(self, insn):
-        return insn.mnemonic in ["ret", "retl", "return"]
+        # `rett` of V8 (capstone shows `return` of V9 as it), and `done` and `retry` of V9 return from a trap
+        return insn.mnemonic in ["ret", "retl", "return", "rett", "done", "retry"]
 
     def is_conditional_branch(self, insn):
         branch_mnemos = [
@@ -11003,6 +11034,12 @@ class SPARC(Architecture):
                 ra = get_register("$o7") + self.instruction_length * 2 # call, delay-slot
             elif insn.mnemonic == "ret":
                 ra = get_register("$i7") + self.instruction_length * 2 # call, delay-slot
+            elif insn.mnemonic in ["rett", "return"]:
+                # the target by the current window, e.g., `rett %l2` of V8 and `return %i7+8` of V9 (`rett` by capstone)
+                ra = to_unsigned_long(gdb.parse_and_eval(insn.operands[0].replace("%", "$")))
+            elif insn.mnemonic in ["done", "retry"]:
+                # the return address is in TNPC or TPC, which gdb does not show
+                return None
             elif frame.older():
                 ra = frame.older().pc()
         except gdb.error:
@@ -11619,6 +11656,9 @@ class S390X(Architecture):
         # BCR to %r14, also the conditional ones (e.g., `ber %r14`, `blr %r14`), but not `nopr %r14` of the mask 0
         if len(insn.opcodes) == 2 and insn.opcodes[0] == 0x07 and (insn.opcodes[1] & 0xf) == 14:
             return (insn.opcodes[1] >> 4) != 0
+        # the exception returns load the new PSW
+        if insn.mnemonic in ["lpswe", "lpswey"]:
+            return True
         return False
 
     def is_conditional_branch(self, insn):
@@ -11896,6 +11936,9 @@ class S390X(Architecture):
     def get_ra(self, insn, frame):
         ra = None
         try:
+            if insn.mnemonic in ["lpswe", "lpswey"]:
+                # the return address is in the new PSW in the memory
+                return None
             if self.is_ret(insn):
                 ra = get_register("$r14")
             elif frame.older():
@@ -12020,7 +12063,7 @@ class SH4(Architecture):
         return insn.mnemonic in ["bra", "braf", "jmp"]
 
     def is_ret(self, insn):
-        return insn.mnemonic == "rts"
+        return insn.mnemonic in ["rts", "rte"] # `rte` returns from an exception
 
     def is_conditional_branch(self, insn):
         return insn.mnemonic in ["bf", "bf.s", "bt", "bt.s"]
@@ -12048,7 +12091,9 @@ class SH4(Architecture):
     def get_ra(self, insn, frame):
         ra = None
         try:
-            if self.is_ret(insn):
+            if insn.mnemonic == "rte":
+                ra = get_register("$spc")
+            elif self.is_ret(insn):
                 ra = get_register("$pr")
             elif frame.older():
                 ra = frame.older().pc()
@@ -12142,7 +12187,8 @@ class M68K(Architecture):
         return insn.mnemonic in ["bras", "braw", "bral", "jmp"]
 
     def is_ret(self, insn):
-        return insn.mnemonic == "rts"
+        # `rtd` also releases the arguments, `rtr` restores ccr, and `rte` returns from an exception
+        return insn.mnemonic in ["rts", "rtd", "rtr", "rte"]
 
     # https://sourceware.org/binutils/docs/as/M68K_002dBranch.html
     # https://web.njit.edu/~rosensta/classes/architecture/252software/code.pdf
@@ -12324,7 +12370,10 @@ class M68K(Architecture):
     def get_ra(self, insn, frame):
         ra = None
         try:
-            if self.is_ret(insn):
+            if insn.mnemonic in ["rtr", "rte"]:
+                # the return address follows the 16-bit ccr or sr on the stack
+                ra = to_unsigned_long(AddressUtil.dereference(current_arch.sp + 2))
+            elif self.is_ret(insn):
                 ra = to_unsigned_long(AddressUtil.dereference(current_arch.sp))
             elif frame.older():
                 ra = frame.older().pc()
@@ -12985,6 +13034,9 @@ class OR1K(Architecture):
         try:
             if insn.mnemonic == "l.jr" and insn.operands[0] == "r9":
                 ra = get_register("$r9")
+            elif insn.mnemonic == "l.rfe":
+                # the return address is in EPCR, which gdb does not show
+                return None
             elif frame.older():
                 ra = frame.older().pc()
         except gdb.error:
@@ -13125,7 +13177,12 @@ class NIOS2(Architecture):
     def get_ra(self, insn, frame):
         ra = None
         try:
-            if self.is_ret(insn):
+            if insn.mnemonic == "eret":
+                ra = get_register("$ea")
+            elif insn.mnemonic == "bret":
+                # ba is r30, which gdb calls sstatus
+                ra = get_register("$sstatus")
+            elif self.is_ret(insn):
                 ra = get_register("$ra")
             elif frame.older():
                 ra = frame.older().pc()
@@ -13214,7 +13271,8 @@ class MICROBLAZE(Architecture):
         return insn.mnemonic in branch_mnemos
 
     def is_ret(self, insn):
-        return insn.mnemonic in ["rtsd"]
+        # `rtid`, `rted` and `rtbd` return from an interrupt, an exception and a break
+        return insn.mnemonic in ["rtsd", "rtid", "rted", "rtbd"]
 
     def is_conditional_branch(self, insn):
         branch_mnemos = [
@@ -13820,6 +13878,8 @@ class LOONGARCH64(Architecture):
         return False
 
     def is_ret(self, insn):
+        if insn.mnemonic == "ertn": # the exception return
+            return True
         return insn.mnemonic == "ret" # gdb interpret "jalr $zero, $ra, 0" as "ret"
 
     def is_conditional_branch(self, insn):
@@ -13865,6 +13925,9 @@ class LOONGARCH64(Architecture):
     def get_ra(self, insn, frame):
         ra = None
         try:
+            if insn.mnemonic == "ertn":
+                # the return address is in ERA of CSR, which gdb does not show
+                return None
             if self.is_ret(insn):
                 ra = get_register("$r1")
             elif frame.older():
@@ -14037,6 +14100,8 @@ class ARC(Architecture):
         return False
 
     def is_ret(self, insn):
+        if insn.mnemonic == "rtie": # the exception return
+            return True
         if insn.operands != ["[blink]"]:
             return False
         if insn.mnemonic in ["j", "j.d", "j_s", "j_s.d"]:
@@ -14219,6 +14284,9 @@ class ARC(Architecture):
     def get_ra(self, insn, frame):
         ra = None
         try:
+            if insn.mnemonic == "rtie":
+                # the return address is in ERET or ILINK by the state of the interrupt
+                return None
             if self.is_ret(insn):
                 ra = get_register("$blink")
             elif frame.older():
@@ -14407,8 +14475,9 @@ class CSKY(Architecture):
         return insn.mnemonic in ["br", "jmpi", "jmp", "jmpix"]
 
     def is_ret(self, insn):
-        # `pop` restores the registers and returns to r15 (e.g., `pop r4-r8, r15`)
-        return insn.mnemonic in ["rts", "pop"]
+        # `pop` restores the registers and returns to r15 (e.g., `pop r4-r8, r15`),
+        # and `rte` and `rfi` return from an exception and a fast interrupt
+        return insn.mnemonic in ["rts", "pop", "rte", "rfi"]
 
     def is_conditional_branch(self, insn):
         return insn.mnemonic in ["bt", "bf", "bez", "bnez", "bhz", "blsz", "blz", "bhsz"]
@@ -14458,6 +14527,10 @@ class CSKY(Architecture):
                 # r15 is restored from the stack
                 if frame.older():
                     ra = frame.older().pc()
+            elif insn.mnemonic == "rte":
+                ra = get_register("$epc")
+            elif insn.mnemonic == "rfi":
+                ra = get_register("$fpc")
             elif self.is_ret(insn):
                 ra = get_register("$r15")
             elif frame.older():
@@ -176299,7 +176372,7 @@ class MultiLineCommand(GenericCommand):
     _aliases_ = ["ml"]
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
-    parser.add_argument("cmd", metavar="GDB_CMD;", nargs="+", help="semicolon-separated gdb command.")
+    parser.add_argument("cmd", metavar="GDB_CMD", nargs="+", help="semicolon-separated gdb commands.")
     _syntax_ = parser.format_help()
 
     _example_ = "\n".join([
@@ -176312,9 +176385,19 @@ class MultiLineCommand(GenericCommand):
         "{0:s} x/4xg $rax; ---t TAG; x/4xg $rbx  # `---t TAG`: bold white line (`=`) separator with TAG",
     ]).format(_cmdline_)
 
+    _note_ = "\n".join([
+        "`;` in `\"...\"`, in a C character literal (e.g., `';'`) or after `\\` does not separate the commands.",
+        "The quotes and `\\` are passed to GDB as they are, except the quotes around the whole arguments.",
+        "The rest is skipped after a GDB error, but not after a GEF command that only prints an error.",
+    ])
+
     def __init__(self):
-        super().__init__(complete=gdb.COMPLETE_COMMAND)
+        super().__init__(complete="use_user_complete")
         return
+
+    def complete(self, text, word):
+        # the command after the last `;`
+        return GefUtil.complete_command(text.split(";")[-1].lstrip(), word)
 
     def do_command(self, commands):
         cmd = commands.strip()
@@ -176435,12 +176518,13 @@ class TimeCommand(GenericCommand):
                 gdb.execute(cmd)
         except gdb.error as e:
             gef_print(e)
-
-        end_time_real = time.perf_counter()
-        end_time_proc = time.process_time()
-        gef_print(titlify("time elapsed"))
-        gef_print("Real: {:.3f} s".format(end_time_real - start_time_real))
-        gef_print("CPU:  {:.3f} s".format(end_time_proc - start_time_proc))
+        finally:
+            # also shown when interrupted (e.g., Ctrl+C, timeout), which is raised again after this
+            end_time_real = time.perf_counter()
+            end_time_proc = time.process_time()
+            gef_print(titlify("time elapsed"))
+            gef_print("Real: {:.3f} s".format(end_time_real - start_time_real))
+            gef_print("CPU:  {:.3f} s".format(end_time_proc - start_time_proc))
         return
 
 
@@ -176474,8 +176558,15 @@ class TimeoutCommand(GenericCommand):
     expired = False
 
     def __init__(self):
-        super().__init__(complete=gdb.COMPLETE_COMMAND)
+        super().__init__(complete="use_user_complete")
         return
+
+    def complete(self, text, word):
+        # the command after SECONDS
+        m = re.match(r"\s*\S+\s+", text)
+        if not m:
+            return []
+        return GefUtil.complete_command(text[m.end():], word)
 
     # GDB runs posted events only while waiting for the inferior (e.g., continue, each stepi of exec-until).
     # GDB API is not thread-safe, so this is run in the main thread.
@@ -176496,6 +176587,9 @@ class TimeoutCommand(GenericCommand):
         # It does not work without the PID, as warned at the start
         if is_qemu_user() or is_pin():
             return
+        # Ctrl+C does not work for KGDB (docs/SUPPORTED-MODE.md)
+        if is_kgdb():
+            warn("KGDB may not be interrupted; if so, use `echo g > /proc/sysrq-trigger` on the target")
         # exec-until and strings-continue also stop, since the interrupted stepi is reported as SIGINT
         gdb.execute("interrupt")
         return
@@ -176630,9 +176724,6 @@ class SaveOutputCommand(GenericCommand):
             self.usage()
             return
 
-        # get settings
-        always_no_pager = Config.get("gef.always_no_pager")
-
         # parse command
         if len(argv) == 1:
             cmd = argv[0].strip()
@@ -176645,21 +176736,21 @@ class SaveOutputCommand(GenericCommand):
         # do the command
         try:
             with ContextManager.config("gef.always_no_pager", True):
-                current_output = Color.remove_color(gdb.execute(cmd, to_string=True))
-        except gdb.error:
-            exc_type, exc_value, exc_traceback = sys.exc_info()
-            gef_print(exc_value)
+                output = gdb.execute(cmd, to_string=True)
+        except gdb.error as e:
+            gef_print(e)
             return
 
         # remove clear_screen code
-        if current_output.startswith("\x1b[H\x1b[2J"):
-            current_output = current_output[7:]
+        if output.startswith("\x1b[H\x1b[2J"):
+            output = output[7:]
 
         # print before saving so that a failure of saving does not lose the output.
         # print() adds a newline, but the output already ends with one.
-        gef_print(current_output.rstrip("\n"), less=not always_no_pager)
+        gef_print(output.rstrip("\n"), less=True)
 
-        # save
+        # save without the colors, which diffo compares
+        current_output = Color.remove_color(output)
         dloc = self.get_save_directory()
         if dloc is None:
             return
@@ -177076,14 +177167,15 @@ class ConstGrepCommand(GenericCommand):
     _category_ = "07-b. Misc - Search"
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
-    parser.add_argument("pattern", metavar="GREP_PATTERN", help="filter by regex.")
+    parser.add_argument("pattern", metavar="GREP_PATTERN",
+                        help="filter by regex, which is matched from within the macro name (not the value).")
     parser.add_argument("-r", "--root", metavar="DIRECTORY", default="/usr/include",
                         help="header search directory (e.g. SYSROOT/usr/include; default: host /usr/include).")
     _syntax_ = parser.format_help()
 
     _example_ = "\n".join([
-        "{0:s} '__NR_*'",
-        "{0:s} -r /path/to/sysroot/usr/include '__NR_*'",
+        "{0:s} '__NR_'",
+        "{0:s} -r /path/to/sysroot/usr/include '__NR_'",
     ]).format(_cmdline_)
 
     def read_normalize(self, path):
@@ -177114,6 +177206,11 @@ class ConstGrepCommand(GenericCommand):
             err("Invalid pattern: {!s}".format(e))
             return
         info("Header search directory: {:s}".format(srcdir))
+        # the headers of the host do not have the values of another architecture
+        if args.root == "/usr/include" and Path.get_filepath() is not None:
+            elf = Elf.get_elf(Path.get_filepath())
+            if elf and elf.is_valid() and elf.e_machine != Elf.get_elf("/proc/self/exe").e_machine:
+                warn("The target architecture differs from the host; use -r for the headers of the target")
         for path in GefUtil.walk(srcdir):
             content = self.read_normalize(path)
             if content is None:
@@ -215079,6 +215176,8 @@ class XStringCommand(GenericCommand, BufferingOutput):
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     parser.add_argument("-q", "--quiet", action="store_true", help="quiet mode.")
     _syntax_ = parser.format_help()
+    # the options may be put between COUNT and ADDRESS (e.g., `xs 2 -q $rdi`)
+    parser.parse_args = parser.parse_intermixed_args
 
     _example_ = "\n".join([
         "{0:s} $rdi       # like x/s $rdi",
@@ -215267,6 +215366,8 @@ class XColoredCommand(GenericCommand, BufferingOutput):
                         help="the format of `x` like /16gx, whose `/` may be omitted.")
     parser.add_argument("address", metavar="ADDRESS", type=AddressUtil.parse_address,
                         help="dump address.")
+    parser.add_argument("--phys", action="store_true",
+                        help="treat ADDRESS as a physical address (qemu-system and vmware only).")
     parser.add_argument("-i", "--interval", type=AddressUtil.parse_address,
                         help="change the color every INTERVAL lines. (default: not changed)")
     parser.add_argument("-c", "--color-num", type=AddressUtil.parse_address, default=4,
@@ -215274,6 +215375,8 @@ class XColoredCommand(GenericCommand, BufferingOutput):
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     parser.add_argument("-q", "--quiet", action="store_true", help="quiet mode.")
     _syntax_ = parser.format_help()
+    # the options may be put between FMT and ADDRESS (e.g., `xc /2gx -q $rsp`)
+    parser.parse_args = parser.parse_intermixed_args
 
     _example_ = "\n".join([
         "{0:s} /32gx -i 2 $rsp  # x/32gx $rsp, changing the color every 2 lines",
@@ -215295,6 +215398,11 @@ class XColoredCommand(GenericCommand, BufferingOutput):
     @Decorator.parse_args
     @Decorator.only_if_gdb_running
     def do_invoke(self, args):
+        if args.phys:
+            # `x` reads the physical memory only in the physical mode of QEMU and VMware
+            if not is_qemu_system() and not is_vmware():
+                err("Unsupported in this gdb mode (qemu-system and vmware only)")
+                return
         if args.color_num < 1 or len(self.colors) < args.color_num:
             err("Invalid --color-num")
             return
@@ -215307,34 +215415,47 @@ class XColoredCommand(GenericCommand, BufferingOutput):
         if fmt and not fmt.startswith("/"):
             fmt = "/" + fmt
 
+        if args.phys:
+            mmu_mode = QemuMonitor.use_mmu_mode("phys")
+        else:
+            mmu_mode = contextlib.nullcontext(True)
+
         error = None
-        try:
-            ret = gdb.execute("x{:s} {:#x}".format(fmt, args.address), to_string=True)
-        except gdb.MemoryError as e:
-            # x returns no output when it reaches an unreadable address, so retry with fewer units.
-            error = e
-            ret = ""
-            m = re.fullmatch(r"/(-?)(\d+)(\w*)", fmt)
-            if m:
-                sign, count, fmt = m.groups()
-                # the first `low` units are readable, but the first `high` units are not
-                low = 0
-                high = int(count)
-                while high - low > 1:
-                    mid = (low + high) // 2
-                    try:
-                        ret = gdb.execute("x/{:s}{:d}{:s} {:#x}".format(sign, mid, fmt, args.address), to_string=True)
-                        low = mid
-                    except gdb.MemoryError:
-                        high = mid
-        except gdb.error as e:
-            err(e)
-            return
+        with mmu_mode as available:
+            if not available:
+                err("Failed to switch to the physical mode")
+                return
+            try:
+                ret = gdb.execute("x{:s} {:#x}".format(fmt, args.address), to_string=True)
+            except gdb.MemoryError as e:
+                # x returns no output when it reaches an unreadable address, so retry with fewer units.
+                error = e
+                ret = ""
+                m = re.fullmatch(r"/(-?)(\d+)(\w*)", fmt)
+                if m:
+                    sign, count, fmt = m.groups()
+                    # the first `low` units are readable, but the first `high` units are not
+                    low = 0
+                    high = int(count)
+                    while high - low > 1:
+                        mid = (low + high) // 2
+                        try:
+                            ret = gdb.execute("x/{:s}{:d}{:s} {:#x}".format(sign, mid, fmt, args.address), to_string=True)
+                            low = mid
+                        except gdb.MemoryError:
+                            high = mid
+            except gdb.error as e:
+                err(e)
+                return
         # x/i indents the lines other than the pc line, so keep the leading spaces
         ret = ret.rstrip()
 
         self.out = []
         for i, line in enumerate(ret.splitlines()):
+            if args.phys:
+                # the pc mark and the symbols of `x` are for the virtual addresses
+                line = re.sub(r"^=> ", "   ", line)
+                line = re.sub(r"^(\s*0x[0-9a-f]+) <[^<>]*>:", r"\1:", line)
             # the quiet mode drops the address column like xs
             if args.quiet and ":\t" in line:
                 _, line = line.split(":\t", 1)
@@ -232929,7 +233050,8 @@ class StringsContinueCommand(GenericCommand):
         string_color = Config.get("theme.dereference_string")
         changed = []
         for regname in DereferenceCommand.get_target_registers():
-            if regname in ("$pc", "$eip", "$rip", "$pswa"):
+            # they change at each step (e.g., $npc of SPARC and OR1K, $pcoqt of HPPA, $rpc of MicroBlaze)
+            if regname in ("$pc", "$eip", "$rip", "$pswa", "$npc", "$ppc", "$pcoqh", "$pcoqt", "$rpc"):
                 continue
             try:
                 addr = get_register(regname)
@@ -233047,7 +233169,7 @@ class XUntilCommand(GenericCommand):
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("address", metavar="ADDRESS", nargs="?", type=AddressUtil.parse_address,
-                        help="the address to stop.")
+                        help="the address to stop. (default: the next instruction)")
     parser.add_argument("--from-wrapper", action="store_true",
                         help="[FOR DEVELOPER] used internally in gef, please don't use it.")
     _syntax_ = parser.format_help()
@@ -233071,6 +233193,13 @@ class XUntilCommand(GenericCommand):
             mnemonic = insn.mnemonic.replace(".hb", "")
             if mnemonic.endswith("c") or mnemonic in ["jraddiusp", "jrcaddiusp"]:
                 # the compact branches of R6 (e.g., `bc`, `beqzc` and `jrc`) and microMIPS have no delay slot
+                delay_slot = False
+            elif mnemonic in ["eret", "deret"]:
+                # the exception returns have no delay slot (`eretnc` is above)
+                delay_slot = False
+        elif is_or1k() or is_sparc():
+            # the exception returns (`l.rfe` of OR1K, `done` and `retry` of SPARC V9) have no delay slot, unlike `rett`
+            if insn.mnemonic in ["l.rfe", "done", "retry"]:
                 delay_slot = False
         elif is_microblaze():
             # only the branches with `d` (e.g., `brid`, `bneid` and `rtsd`) have the delay slot
@@ -233138,8 +233267,9 @@ class XSkipCommand(GenericCommand):
     _repeat_ = True
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
-    parser.add_argument("count", nargs="?", default=1, type=lambda x: AddressUtil.parse_address(x, signed=True),
-                        help="the count to skip.")
+    parser.add_argument("count", metavar="COUNT", nargs="?", default=1,
+                        type=lambda x: AddressUtil.parse_address(x, signed=True),
+                        help="the number of instructions to skip. (default: %(default)s)")
     _syntax_ = parser.format_help()
 
     @Decorator.parse_args
@@ -233243,6 +233373,9 @@ class InterruptAfterCommand(GenericCommand):
         # It does not work without the PID, as warned at the start
         if is_qemu_user() or is_pin():
             return
+        # Ctrl+C does not work for KGDB (docs/SUPPORTED-MODE.md)
+        if is_kgdb():
+            warn("KGDB may not be interrupted; if so, use `echo g > /proc/sysrq-trigger` on the target")
         gdb.execute("interrupt")
         return
 
@@ -233417,25 +233550,23 @@ class ExecUntilCommand(GenericCommand):
         return
 
     def check_jump_taken(self, insn):
-        if not current_arch.is_jump(insn):
-            return False
-
         if (self.args.only_taken, self.args.only_not_taken) == (False, False):
             return True
 
+        if current_arch.is_conditional_branch(insn):
+            taken, reason = current_arch.is_branch_taken(insn)
+            # stop and warn, like break-if-taken
+            if taken is None:
+                self.warning = "Could not determine branch condition: {:s}".format(reason)
+                return True
+        else:
+            taken = True # non-conditional, so always jump
+
         if (self.args.only_taken, self.args.only_not_taken) == (True, False):
-            if current_arch.is_conditional_branch(insn):
-                taken, _reason = current_arch.is_branch_taken(insn)
-                return taken
-            else:
-                return True # non-conditional, so always jump
+            return taken
 
         if (self.args.only_taken, self.args.only_not_taken) == (False, True):
-            if current_arch.is_conditional_branch(insn):
-                taken, _reason = current_arch.is_branch_taken(insn)
-                return taken is False
-            else:
-                return False # non-conditional, so always jump
+            return taken is False
         raise ValueError("check_jump_taken: unexpected filter combination")
 
     def remember_stop(self, event):
@@ -233496,6 +233627,13 @@ class ExecUntilCommand(GenericCommand):
     def exec_step(self, command, insn=None):
         if insn and command in ("si", "ni") and self.requires_continue(insn):
             command = "xuntil"
+        elif is_kgdb() and (is_arm32() or is_arm64()) and command in ("si", "ni"):
+            if command == "ni" and insn and current_arch.is_call(insn):
+                # `nexti` steps into the callee first, so continue to the return address instead
+                command = "xuntil"
+            else:
+                # the step may run into a pending IRQ handler, which stepi-for-kgdb masks
+                command = "stepi-for-kgdb"
         self.stop_event = None
         gdb.execute(command)
         if not is_alive():
@@ -233507,6 +233645,7 @@ class ExecUntilCommand(GenericCommand):
 
     def exec_next(self):
         self.err = None
+        self.warning = None
 
         prev_addr = -1
         with ContextManager.redirect_output() as write_stdout, ContextManager.suspend_stop_handler():
@@ -233524,6 +233663,8 @@ class ExecUntilCommand(GenericCommand):
 
                         # execute 1 instruction
                         insn = get_insn()
+                        if self.args.print_insn:
+                            write_stdout((str(insn) + "\n").encode())
                         is_lib_call = False
                         if self.args.skip_lib:
                             # e.g., `bl <0000001a.plt_call.puts@@GLIBC_2.17>` of PPC64 calls a stub in the binary
@@ -233554,22 +233695,20 @@ class ExecUntilCommand(GenericCommand):
                             self.err = "Detected infinite loop at {:#x}".format(prev_addr)
                             break
 
-                        if self.args.print_insn:
-                            write_stdout((str(insn) + "\n").encode())
-
                         # found and break
                         if self.is_target_insn(insn) and (self.err or current_arch.pc not in self.args.exclude):
                             break
+                        # the warning is only for the target to stop at
+                        self.warning = None
 
                         count += 1
 
             except KeyboardInterrupt:
                 pass
 
-            except Exception:
+            except Exception as e:
                 if is_alive():
-                    exc_type, exc_value, exc_traceback = sys.exc_info()
-                    self.err = exc_value
+                    self.err = e
                 else:
                     pass
 
@@ -233581,6 +233720,8 @@ class ExecUntilCommand(GenericCommand):
         if self.err:
             err(self.err)
         elif is_alive():
+            if self.warning:
+                warn(self.warning)
             gdb.execute("context")
         else:
             # GDB's message of the exit is also discarded with the output during the execution
@@ -233660,6 +233801,8 @@ class ExecUntilJumpCommand(ExecUntilCommand):
         return
 
     def is_target_insn(self, insn):
+        if not current_arch.is_jump(insn):
+            return False
         return self.check_jump_taken(insn)
 
     @Decorator.parse_args
@@ -233686,9 +233829,6 @@ class ExecUntilIndirectBranchCommand(ExecUntilCommand):
                         help="use `ni` instead of `si` for a call to a library (e.g., `call xxx@plt`).")
     parser.add_argument("-e", "--exclude", action="append", type=AddressUtil.parse_address, default=[],
                         help="the address of the target instruction to ignore.")
-    group = parser.add_mutually_exclusive_group()
-    group.add_argument("-t", "--only-taken", action="store_true", help="break only if jump will be taken.")
-    group.add_argument("-T", "--only-not-taken", action="store_true", help="break only if jump will not be taken.")
     _syntax_ = parser.format_help()
     _example_ = None
 
@@ -233697,7 +233837,8 @@ class ExecUntilIndirectBranchCommand(ExecUntilCommand):
         return
 
     def is_target_insn(self, insn):
-        if current_arch.is_call(insn) or self.check_jump_taken(insn):
+        # x86 has no conditional indirect branch, so -t and -T are not provided
+        if current_arch.is_call(insn) or current_arch.is_jump(insn):
             operands = insn.split_last_operands(insn.operands)[0]
             operand = re.sub(r"<[^>]*>", "", X86.get_mnemonic_operands(insn, operands)[1]).strip()
             if "[" in operand or operand.startswith("*") or re.search(r"\b(?:cs|ds|es|fs|gs|ss):", operand, re.I):
@@ -233740,7 +233881,10 @@ class ExecUntilAllBranchCommand(ExecUntilCommand):
         return
 
     def is_target_insn(self, insn):
-        return current_arch.is_call(insn) or self.check_jump_taken(insn) or current_arch.is_ret(insn)
+        # also filter a conditional call or ret (e.g., `blne` and `popne {pc}` of ARM, `beqlr` of PPC)
+        if current_arch.is_call(insn) or current_arch.is_jump(insn) or current_arch.is_ret(insn):
+            return self.check_jump_taken(insn)
+        return False
 
     @Decorator.parse_args
     @Decorator.only_if_gdb_running
@@ -233784,6 +233928,7 @@ class ExecUntilSyscallCommand(ExecUntilCommand):
             if syscall_table is None:
                 return True # for debug
             if nr not in syscall_table.nr_table:
+                self.warning = "There is no system call for {:#x}, so -f and -i are ignored".format(nr)
                 return True # for debug
             syscall_name = syscall_table.nr_table[nr].name
             if self.args.ignore and syscall_name in self.args.ignore:
@@ -233799,6 +233944,19 @@ class ExecUntilSyscallCommand(ExecUntilCommand):
     @Decorator.exclude_specific_gdb_mode(mode=("wine",))
     @Decorator.require_arch_set
     def do_invoke(self, args):
+        if args.filter or args.ignore:
+            syscall_table = Syscall.get_syscall_table()
+            if syscall_table is None:
+                warn("The syscall table does not exist, so -f and -i are ignored")
+            else:
+                names = list(syscall_table.name_table)
+                # x86_64 also uses the 32-bit table for `int 0x80`
+                if is_x86_64():
+                    names += list(Syscall.get_syscall_table("X86", "Emulated-32").name_table)
+                for name in args.filter + args.ignore:
+                    if name not in names:
+                        err("Could not find the system call `{:s}`".format(name))
+                        return
         self.exec_next()
         return
 
@@ -234099,6 +234257,8 @@ class ExecUntilCondCommand(ExecUntilCommand):
             regs = list(current_arch.all_registers)
         if hasattr(current_arch, "flag_register") and current_arch.flag_register in regs:
             regs.remove(current_arch.flag_register)
+        # a register that the target does not have is void, whose comparison fails the whole condition
+        regs = [reg for reg in regs if get_register(reg) is not None]
         result = ""
         position = 0
         for match in matches.finditer(condition):
@@ -234182,6 +234342,9 @@ class ExecUntilUserCodeCommand(ExecUntilCommand):
         return
 
     def is_target_insn(self, insn):
+        # the return to the user space (e.g., from a syscall or an exception)
+        if is_qemu_system() or is_vmware():
+            return not is_in_kernel()
         for p in self.code_addrs:
             if p.page_start <= insn.address < p.page_end:
                 return True
@@ -234189,9 +234352,18 @@ class ExecUntilUserCodeCommand(ExecUntilCommand):
 
     @Decorator.parse_args
     @Decorator.only_if_gdb_running
-    @Decorator.exclude_specific_gdb_mode(mode=("qemu-system", "kgdb", "vmware", "wine"))
+    # KGDB never stops in the user space (x86 resumes the step to it, ARM signals the user process)
+    @Decorator.exclude_specific_gdb_mode(mode=("kgdb", "wine"))
     @Decorator.require_arch_set
     def do_invoke(self, args):
+        if is_qemu_system() or is_vmware():
+            # is_in_kernel() also takes the unsupported architectures as the user space
+            if not is_in_kernel():
+                warn("Run in kernel context")
+                return
+            self.exec_next()
+            return
+
         # the local file may be a copy at another path from the remote one (e.g., gdbserver in docker)
         filepath = Path.get_binary_map_path()
         if filepath is None:
@@ -234224,8 +234396,6 @@ class ExecUntilLibcCodeCommand(ExecUntilCommand):
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("-I", "--print-insn", action="store_true", help="print each instruction during execution.")
     parser.add_argument("-n", "--use-ni", action="store_true", help="use `ni` instead of `si`.")
-    parser.add_argument("-N", "--skip-lib", action="store_true",
-                        help="use `ni` instead of `si` for a call to a library (e.g., `call xxx@plt`).")
     parser.add_argument("-e", "--exclude", action="append", type=AddressUtil.parse_address, default=[],
                         help="the address of the target instruction to ignore.")
     _syntax_ = parser.format_help()
@@ -234247,6 +234417,9 @@ class ExecUntilLibcCodeCommand(ExecUntilCommand):
     @Decorator.exclude_specific_arch(arch=("x86_16", "ARM32M"))
     @Decorator.require_arch_set
     def do_invoke(self, args):
+        # `ni` of `call xxx@plt` would step over the libc function itself
+        self.args.skip_lib = False
+
         maps = ProcessMap.get_process_maps()
         libc_pattern = r"libc-2\.\d+\.so|libc\.so(?:\.6)?|libuClibc-.*\.so|(?:ld-musl|libc\.musl)-[\w-]+\.so\.1"
         libc_pattern = "(?:{})".format(libc_pattern) + r"(?: \(deleted\))?"
@@ -234402,7 +234575,23 @@ class CallTraceCommand(ExecUntilCommand):
             return
 
         def print_registers(regs, indent):
-            res = gdb.execute("registers {:s}".format(regs), to_string=True)
+            if regs is None:
+                # x86_32 and m68k pass the arguments on the stack, which is read at the call (no delay slot)
+                params = []
+                for i in range(Config.get("context_args.nb_guessed_arguments")):
+                    try:
+                        params.append(current_arch.get_ith_parameter(i, in_func=False))
+                    except gdb.MemoryError:
+                        break
+                key_color = Config.get("theme.registers_register_name")
+                width = max([len(key) for key, _ in params], default=0)
+                lines = []
+                for key, val in params:
+                    key = Color.colorify("{:<{:d}s}".format(key, width), key_color)
+                    lines.append("{:s}: {:s}".format(key, AddressUtil.recursive_dereference_to_string(val)))
+                res = "\n".join(lines)
+            else:
+                res = gdb.execute("registers {:s}".format(regs), to_string=True)
             res = "\n".join(" " * indent + x for x in res.splitlines()) + "\n"
             write_trace(res)
             return
@@ -234508,7 +234697,11 @@ class CallTraceCommand(ExecUntilCommand):
                             if not self.args.syscall_only:
                                 print_insn(insn, print_indent)
                                 if self.args.print_args:
-                                    pending_regs = (" ".join(current_arch.function_parameters), print_indent)
+                                    # their function_parameters is a placeholder, so the stack is read instead
+                                    if is_x86_32() or is_m68k():
+                                        pending_regs = (None, print_indent)
+                                    else:
+                                        pending_regs = (" ".join(current_arch.function_parameters), print_indent)
                                 next_should_print = True
                                 called = True
                         elif current_arch.is_ret(insn) and is_taken is not False:
@@ -259276,6 +259469,8 @@ class ContextManager:
     def redirect_output(stderr=True):
         """Temporarily silence stdout and optionally stderr, yielding a writer to the saved stdout."""
         with contextlib.ExitStack() as restore:
+            # the output buffered for a pipe (e.g., `gdb -batch | less`) would go to /dev/null
+            gdb.flush()
             saved = {}
             if stderr:
                 fds = (1, 2)
@@ -259285,6 +259480,8 @@ class ContextManager:
                 saved[fd] = os.dup(fd)
                 restore.callback(os.close, saved[fd])
                 restore.callback(os.dup2, saved[fd], fd)
+            # discard the output buffered while silenced, before restoring
+            restore.callback(gdb.flush)
             with open("/dev/null", "w") as null:
                 for fd in saved:
                     os.dup2(null.fileno(), fd)
@@ -259603,6 +259800,19 @@ class GefUtil:
         if text == "":
             return [s for s in candidates if word is None or (s and word in s)]
         return [s for s in candidates if s and s.startswith(text.strip())]
+
+    @staticmethod
+    def complete_command(text, word):
+        """Complete text as a GDB command line (e.g., the command given to timeout), which GDB completes itself."""
+        if word is None: # GDB asks only the word break characters
+            return []
+        # GDB returns the whole lines, so the rest after `word` is returned
+        prefix = text[:len(text) - len(word)]
+        candidates = []
+        for line in gdb.execute("complete {:s}".format(text), to_string=True).splitlines():
+            if line.startswith(prefix):
+                candidates.append(line[len(prefix):])
+        return candidates
 
     @staticmethod
     def matches_regex(text, filters=None, excludes=None):

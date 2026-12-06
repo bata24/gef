@@ -657,10 +657,10 @@ Execute multiple GDB commands in sequence.
 ### Syntax
 
 ```text
-usage: multi-line [-h] GDB_CMD; [GDB_CMD; ...]
+usage: multi-line [-h] GDB_CMD [GDB_CMD ...]
 
 positional arguments:
-  GDB_CMD;    semicolon-separated gdb command.
+  GDB_CMD     semicolon-separated gdb commands.
 
 options:
   -h, --help  show this help message and exit
@@ -676,6 +676,14 @@ multi-line x/4xg $rax; ---; x/4xg $rbx       # `---`: bold white line (`=`) sepa
 multi-line x/4xg $rax; -t TAG; x/4xg $rbx    # `-t TAG`:   newline separator with TAG
 multi-line x/4xg $rax; --t TAG; x/4xg $rbx   # `--t TAG`:  bold white line (`-`) separator with TAG
 multi-line x/4xg $rax; ---t TAG; x/4xg $rbx  # `---t TAG`: bold white line (`=`) separator with TAG
+```
+
+### Notes
+
+```text
+`;` in `"..."`, in a C character literal (e.g., `';'`) or after `\` does not separate the commands.
+The quotes and `\` are passed to GDB as they are, except the quotes around the whole arguments.
+The rest is skipped after a GDB error, but not after a GEF command that only prints an error.
 ```
 
 ## `nexti-for-qemu-user`
@@ -1000,7 +1008,7 @@ Execute until indirect call/jmp instruction (x64/x86 only).
 ### Syntax
 
 ```text
-usage: exec-until indirect-branch [-h] [-I] [-n] [-N] [-e EXCLUDE] [-t | -T]
+usage: exec-until indirect-branch [-h] [-I] [-n] [-N] [-e EXCLUDE]
 
 options:
   -h, --help            show this help message and exit
@@ -1009,8 +1017,6 @@ options:
   -N, --skip-lib        use `ni` instead of `si` for a call to a library (e.g., `call xxx@plt`).
   -e, --exclude EXCLUDE
                         the address of the target instruction to ignore.
-  -t, --only-taken      break only if jump will be taken.
-  -T, --only-not-taken  break only if jump will not be taken.
 ```
 
 ## `exec-until jmp`
@@ -1082,13 +1088,12 @@ Execute until instruction in libc code.
 ### Syntax
 
 ```text
-usage: exec-until libc-code [-h] [-I] [-n] [-N] [-e EXCLUDE]
+usage: exec-until libc-code [-h] [-I] [-n] [-e EXCLUDE]
 
 options:
   -h, --help            show this help message and exit
   -I, --print-insn      print each instruction during execution.
   -n, --use-ni          use `ni` instead of `si`.
-  -N, --skip-lib        use `ni` instead of `si` for a call to a library (e.g., `call xxx@plt`).
   -e, --exclude EXCLUDE
                         the address of the target instruction to ignore.
 ```
@@ -1286,10 +1291,10 @@ Skip instructions easily.
 ### Syntax
 
 ```text
-usage: xskip [-h] [count]
+usage: xskip [-h] [COUNT]
 
 positional arguments:
-  count       the count to skip.
+  COUNT       the number of instructions to skip. (default: 1)
 
 options:
   -h, --help  show this help message and exit
@@ -1307,7 +1312,7 @@ Execute until specified address easily.
 usage: xuntil [-h] [--from-wrapper] [ADDRESS]
 
 positional arguments:
-  ADDRESS         the address to stop.
+  ADDRESS         the address to stop. (default: the next instruction)
 
 options:
   -h, --help      show this help message and exit
@@ -4597,7 +4602,7 @@ Dump address like x/x command, but with coloring at some intervals.
 ### Syntax
 
 ```text
-usage: xc [-h] [-i INTERVAL] [-c COLOR_NUM] [-n] [-q] [FMT] ADDRESS
+usage: xc [-h] [--phys] [-i INTERVAL] [-c COLOR_NUM] [-n] [-q] [FMT] ADDRESS
 
 positional arguments:
   FMT                   the format of `x` like /16gx, whose `/` may be omitted.
@@ -4605,6 +4610,7 @@ positional arguments:
 
 options:
   -h, --help            show this help message and exit
+  --phys                treat ADDRESS as a physical address (qemu-system and vmware only).
   -i, --interval INTERVAL
                         change the color every INTERVAL lines. (default: not changed)
   -c, --color-num COLOR_NUM
@@ -16028,7 +16034,7 @@ Grep for lines with #define in header files (default: host /usr/include).
 usage: constgrep [-h] [-r DIRECTORY] GREP_PATTERN
 
 positional arguments:
-  GREP_PATTERN          filter by regex.
+  GREP_PATTERN          filter by regex, which is matched from within the macro name (not the value).
 
 options:
   -h, --help            show this help message and exit
@@ -16038,8 +16044,8 @@ options:
 ### Examples
 
 ```gdb
-constgrep '__NR_*'
-constgrep -r /path/to/sysroot/usr/include '__NR_*'
+constgrep '__NR_'
+constgrep -r /path/to/sysroot/usr/include '__NR_'
 ```
 
 # 07-c. Misc - Generation
