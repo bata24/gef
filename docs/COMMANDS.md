@@ -708,6 +708,7 @@ options:
 GEF redirects `ni` when it first stops in OpenRISC 1000 or CRIS under qemu-user.
 On OpenRISC 1000, GEF puts breakpoints for the delay slot and runs native `nexti`.
 On CRIS, GEF puts breakpoints for the next instructions and runs `c` instead.
+CRISv32 (the default CPU of qemu-cris) needs GDB which supports it (e.g., 17.1, but not gdb-multiarch 9.2).
 Run without COUNT on these targets. On other targets, COUNT is passed to GDB's `nexti` command.
 ```
 
@@ -759,6 +760,7 @@ options:
 GEF redirects `si` when it first stops in OpenRISC 1000 or CRIS under qemu-user.
 On OpenRISC 1000, GEF puts breakpoints for the delay slot and runs native `stepi`.
 On CRIS, GEF puts breakpoints for the next instructions and runs `c` instead.
+CRISv32 (the default CPU of qemu-cris) needs GDB which supports it (e.g., 17.1, but not gdb-multiarch 9.2).
 Run without COUNT on these targets. On other targets, COUNT is passed to GDB's `stepi` command.
 ```
 
@@ -996,7 +998,7 @@ options:
 ```gdb
 exec-until cond "$rax==0xdead && $rbx==0xcafe"  # execute until the specified condition is met
 exec-until cond "*(int*)$rbx==0x12"             # memory access is supported
-exec-until cond "$ALL_REG==0x34"                # compare with all regs. e.g., `($rax==0x34||$rbx==0x34||...)`
+exec-until cond "$ALL_REG==0x34"                # compare with all general regs. e.g., `($rax==0x34||$rbx==0x34||...)`
 ```
 
 ## `exec-until indirect-branch`
@@ -7361,7 +7363,8 @@ heap dump-image -s -S 2
 In-use chunks are displayed alternately in dark gray and light gray.
 Freed chunks are displayed alternately in muted red and muted yellow.
 In both cases, the color is determined by whether the chunk's position from the beginning
-is odd-numbered or even-numbered. The top chunk (-t) is displayed as a freed chunk.
+is odd-numbered or even-numbered.
+The top chunk (-t) is displayed in muted blue.
 Corrupted chunks are displayed in red.
 
 The image is made with 16000px height (the limit of ImageMagick 6 on Ubuntu 22.04 and older),
@@ -7632,7 +7635,7 @@ Trace malloc/free to check heap integrity for double free etc.
 ### Syntax
 
 ```text
-usage: heap tracer [-h] [-d] [-o] [-r]
+usage: heap tracer [-h] [-d] [-o] [-r] [--malloc-addr MALLOC_ADDR] [--free-addr FREE_ADDR] [--calloc-addr CALLOC_ADDR] [--realloc-addr REALLOC_ADDR]
 
 options:
   -h, --help            show this help message and exit
@@ -7640,6 +7643,22 @@ options:
                         show the tracked allocations.
   -o, --output          also dump to file.
   -r, --reset           remove breakpoints etc.
+  --malloc-addr MALLOC_ADDR
+                        the memory address of malloc().
+  --free-addr FREE_ADDR
+                        the memory address of free().
+  --calloc-addr CALLOC_ADDR
+                        the memory address of calloc().
+  --realloc-addr REALLOC_ADDR
+                        the memory address of realloc().
+```
+
+### Examples
+
+```gdb
+heap tracer
+heap tracer --malloc-addr 0x4123a0 --free-addr 0x412b70 --calloc-addr 0x413300 --realloc-addr 0x4136e0
+heap tracer -d
 ```
 
 ### Notes
@@ -7647,6 +7666,7 @@ options:
 ```text
 Traced functions: malloc, calloc, realloc, reallocarray, aligned_alloc, memalign, posix_memalign, valloc,
 pvalloc and free.
+Without the symbols (e.g., a stripped static binary), specify the addresses by --malloc-addr and others.
 
 It stops the process when it detects one of the following, and shows the reason in `context extra`
 (and in the log with -o).
@@ -8037,7 +8057,8 @@ heap dump-image -s -S 2
 In-use chunks are displayed alternately in dark gray and light gray.
 Freed chunks are displayed alternately in muted red and muted yellow.
 In both cases, the color is determined by whether the chunk's position from the beginning
-is odd-numbered or even-numbered. The top chunk (-t) is displayed as a freed chunk.
+is odd-numbered or even-numbered.
+The top chunk (-t) is displayed in muted blue.
 Corrupted chunks are displayed in red.
 
 The image is made with 16000px height (the limit of ImageMagick 6 on Ubuntu 22.04 and older),

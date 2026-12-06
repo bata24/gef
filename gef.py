@@ -966,6 +966,8 @@ class Config:
 
     # the int settings which take an address are displayed in hex
     address_settings = ["gef.physmap_base_for_read_physmem_kgdb_work_around"]
+    # got has its own colors besides theme
+    color_settings = ["got.function_resolved", "got.function_not_resolved"]
 
     @staticmethod
     def add(name, value, description=""):
@@ -996,9 +998,10 @@ class Config:
         return [name for name in Config.__gef_config__ if name.startswith(prefix)]
 
     @staticmethod
-    def set(name, value, _type=None, _desc=None, *, reset_all=False):
+    def set(name, value, _type=None, _desc=None, *, reset_all=False, keep_memory=False):
         """Set global gef settings.
-        Raise ValueError if `name` doesn't exist and `type` and `desc` are not provided."""
+        Raise ValueError if `name` doesn't exist and `type` and `desc` are not provided.
+        `keep_memory` keeps the memory cache and `this_session` for a setting which changes only the outputs."""
         if name not in Config.__gef_config__:
             # create new setting
             if _type is None or _desc is None:
@@ -1015,6 +1018,11 @@ class Config:
             if Config.__gef_config__[name]["value"] == value:
                 return
             Config.__gef_config__[name]["value"] = value
+        # a color changes only the outputs, so the memory read from a remote target and the analyses are kept
+        if keep_memory or name.startswith("theme.") or name in Config.color_settings:
+            for fcache in Cache.__gef_caches__["until_next"].values():
+                fcache.clear()
+            return
         Cache.reset_gef_caches(all=reset_all)
         return
 
@@ -1044,8 +1052,7 @@ class Config:
         if name == "continue_for_qemu_user.interrupt_signal":
             if new_value not in signal.Signals.__members__ or new_value in ["SIGKILL", "SIGSTOP"]:
                 raise ValueError("Invalid signal for the program: {:s}".format(new_value))
-        # got has its own colors besides theme
-        if name.startswith("theme.") or name in ["got.function_resolved", "got.function_not_resolved"]:
+        if name.startswith("theme.") or name in Config.color_settings:
             colors = new_value.split()
             invalid = [x for x in colors if x not in Color.colors]
             if invalid:
@@ -9094,6 +9101,10 @@ class ARM(Architecture):
             ]
 
     @property
+    def general_registers(self):
+        return self.all_registers[:17] # without the special registers of Cortex-M (e.g., $primask)
+
+    @property
     def flag_register(self):
         if self.is_cortex_m():
             return "$xpsr"
@@ -9519,6 +9530,7 @@ class AARCH64(ARM):
         "$x24", "$x25", "$x26", "$x27", "$x28", "$x29", "$x30", "$sp",
         "$pc", "$cpsr", "$fpsr", "$fpcr",
     ]
+    general_registers = all_registers[:34] # without $fpsr and $fpcr
     alias_registers = {
         "$x16": "$ip0", "$x17": "$ip1", "$x29": "$fp", "$x30": "$lr",
     }
@@ -10414,6 +10426,7 @@ class PPC(Architecture):
         "$r24", "$r25", "$r26", "$r27", "$r28", "$r29", "$r30", "$r31",
         "$pc", "$msr", "$cr", "$lr", "$ctr", "$xer", "$fpscr",
     ]
+    general_registers = all_registers[:33] # without $msr, $cr, $lr, $ctr, $xer and $fpscr
     alias_registers = {
         "$r1": "$sp", "$r2": "$tp",
     }
@@ -10729,6 +10742,7 @@ class PPC64(PPC):
         "$r24", "$r25", "$r26", "$r27", "$r28", "$r29", "$r30", "$r31",
         "$pc", "$msr", "$cr", "$lr", "$ctr", "$xer", "$fpscr", "$vscr", "$vrsave",
     ]
+    general_registers = all_registers[:33] # without $msr, $cr, $lr, $ctr, $xer, $fpscr, $vscr and $vrsave
     alias_registers = {
         "$r1": "$sp", "$r13": "$tp",
     }
@@ -10821,6 +10835,7 @@ class SPARC(Architecture):
         "$i0", "$i1", "$i2", "$i3", "$i4", "$i5", "$fp", "$i7",
         "$y", "$psr", "$wim", "$tbr", "$pc", "$npc", "$fsr", "$csr",
     ]
+    general_registers = all_registers[:32] + ["$pc"] # without $y, $psr, $wim, $tbr, $npc, $fsr and $csr
     alias_registers = {
         "$g0": "$zero", "$g7": "$tp", "$sp": "$o6", "$fp": "$i6",
     }
@@ -11128,6 +11143,7 @@ class SPARC64(SPARC):
         "$pc", "$npc", "$state", "$fsr", "$fprs", "$y", "$cwp",
         "$pstate", "$asi", "$ccr",
     ]
+    general_registers = all_registers[:33] # without $npc, $state, $fsr, $fprs, $y, $cwp, $pstate, $asi and $ccr
     flag_register = "$state" # sparcv9.pdf, 5.1.5.1 (ccr), because $state includes $ccr.
     flags_table = {
         # xcc
@@ -11220,6 +11236,7 @@ class MIPS(Architecture):
         "$t8", "$t9", "$k0", "$k1", "$gp", "$sp", "$fp", "$ra",
         "$sr", "$lo", "$hi", "$bad", "$cause", "$fsr", "$fir", "$pc",
     ]
+    general_registers = all_registers[:32] + ["$pc"] # without $sr, $lo, $hi, $bad, $cause, $fsr and $fir
     alias_registers = {
         "$zero": "$r0", "$at": "$r1", "$v0": "$r2", "$v1": "$r3",
         "$a0": "$r4", "$a1": "$r5", "$a2": "$r6", "$a3": "$r7",
@@ -11495,6 +11512,7 @@ class MIPS64(MIPS):
         "$t8", "$t9", "$k0", "$k1", "$gp", "$sp", "$fp", "$ra",
         "$sr", "$lo", "$hi", "$bad", "$cause", "$fsr", "$fir", "$pc",
     ]
+    general_registers = all_registers[:32] + ["$pc"] # without $sr, $lo, $hi, $bad, $cause, $fsr and $fir
     alias_registers = {
         "$zero": "$r0", "$at": "$r1", "$v0": "$r2", "$v1": "$r3",
         "$a0": "$r4", "$a1": "$r5", "$a2": "$r6", "$a3": "$r7",
@@ -11590,6 +11608,7 @@ class S390X(Architecture):
         "$pswm", "$pswa", "$fpc", "$gsd", "$gssm", "$gsepla",
         "$gs_reserved", "$pc", "$cc",
     ]
+    general_registers = all_registers[:16] + ["$pc"] # without $pswm, $pswa, $fpc, the guarded storage ones and $cc
     alias_registers = {
         "$r14": "$lr", "$r15": "$sp",
     }
@@ -12016,6 +12035,7 @@ class SH4(Architecture):
         "$r8", "$r9", "$r10", "$r11", "$r12", "$r13", "$r14", "$r15",
         "$pc", "$pr", "$gbr", "$mach", "$macl", "$sr",
     ]
+    general_registers = all_registers[:17] # without $pr, $gbr, $mach, $macl and $sr
     alias_registers = {
         "$r15": "$sp",
     }
@@ -12601,6 +12621,7 @@ class HPPA(Architecture):
         "$r25", "$r26", "$dp", "$ret0", "$ret1", "$sp", "$r31", "$pc",
         "$flags", "$pcoqh", "$pcsqh", "$pcoqt", "$pcsqt",
     ]
+    general_registers = all_registers[:32] # without $flags and the PC queues
     alias_registers = {
         "$rp": "$r2", "$dp": "$r27", "$ret0": "$r28", "$ret1": "$r29",
         "$sp": "$r30",
@@ -12954,6 +12975,7 @@ class OR1K(Architecture):
         "$r24", "$r25", "$r26", "$r27", "$r28", "$r29", "$r30", "$r31",
         "$ppc", "$npc", "$sr",
     ]
+    general_registers = all_registers[:32] + ["$npc"] # without $ppc and $sr
     alias_registers = {
         "$r1": "$sp", "$r2": "$fp", "$r9": "$lr",
     }
@@ -13229,6 +13251,7 @@ class MICROBLAZE(Architecture):
         "$r24", "$r25", "$r26", "$r27", "$r28", "$r29", "$r30", "$r31",
         "$rpc", "$rmsr",
     ]
+    general_registers = all_registers[:33] # without $rmsr
     alias_registers = {
         "$r0": "$zero", "$r1": "$sp", "$r15": "$ra",
     }
@@ -13368,6 +13391,7 @@ class XTENSA(Architecture):
         "$pc", "$lbeg", "$lend", "$lcount", "$sar", "$litbase", "$ps", "$threadptr",
         "$scompare1", "$acclo", "$acchi", "$expstate",
     ]
+    general_registers = all_registers[:17] # without the special registers (e.g., $sar)
     alias_registers = {
         "$a0": "$lr", "$a1": "$sp",
     }
@@ -13619,6 +13643,10 @@ class CRIS(Architecture):
             "$srp", self.flag_register,
         ]
 
+    @property
+    def general_registers(self):
+        return self.all_registers[:16] # without $srp and the flags
+
     alias_registers = {
         "$sp": "$r14", "$pc": "$r15",
     }
@@ -13823,6 +13851,7 @@ class LOONGARCH64(Architecture):
         "$r24", "$r25", "$r26", "$r27", "$r28", "$r29", "$r30", "$r31",
         "$orig_a0", "$pc", "$badv",
     ]
+    general_registers = all_registers[:32] + ["$pc"] # without $orig_a0 and $badv
     alias_registers = {
         "$r0": "$zero", "$r1": "$ra", "$r2": "$tp", "$r3": "$sp",
         "$r4": "$a0/$v0", "$r5": "$a1/$v1", "$r6": "$a2", "$r7": "$a3",
@@ -13987,6 +14016,7 @@ class ARC(Architecture):
         "$r24", "$r25", "$gp", "$fp", "$sp", "$ilink", "$r30", "$blink",
         "$pc", "$status32", "$bta", "$lp_count",
     ]
+    general_registers = all_registers[:33] # without $status32, $bta and $lp_count
     alias_registers = {
         "$r25": "$tp", "$gp": "$r26", "$fp": "$r27", "$sp": "$r28", "$ilink": "$r29", "$blink": "$r31",
         "$lp_count": "$r60", "$pc": "$pcl/$r63",
@@ -14325,6 +14355,7 @@ class ARCv3(ARC):
         "$r24", "$r25", "$r26", "$fp", "$sp", "$ilink", "$gp", "$blink",
         "$pc", "$status32", "$bta", "$eret",
     ]
+    general_registers = all_registers[:33] # without $status32, $bta and $eret
     alias_registers = {
         "$fp": "$r27", "$sp": "$r28", "$ilink": "$r29", "$gp": "$r30", "$blink": "$r31",
         "$pc": "$pcl/$r63",
@@ -14376,6 +14407,7 @@ class CSKY(Architecture):
         "$r24", "$r25", "$r26", "$r27", "$r28", "$r29", "$r30", "$r31",
         "$pc", "$psr", "$hi", "$lo",
     ]
+    general_registers = all_registers[:33] # without $psr, $hi and $lo
     alias_registers = {
         "$r14": "$sp", "$r15": "$lr", "$r28": "$ds", "$r30": "$vec",
         "$r31": "$tp",
@@ -20457,8 +20489,9 @@ class GefThemeCommand(GenericCommand, BufferingOutput):
         for key in sorted(Config.names("theme.")):
             setting = key.split(".", 1)[1]
             value = Config.get(key)
+            # only the sample is colored, since the name in the color may be the same as the background (e.g., __black)
             if value:
-                value = Color.colorify(value, value)
+                value = "{:s} {:s}".format(Color.colorify("##", value), value)
             else:
                 value = '""'
             self.out.append("{:40s}: {:s}".format(setting, value))
@@ -20473,7 +20506,8 @@ class GefThemeCommand(GenericCommand, BufferingOutput):
                 if k.endswith("_off") or k == "normal":
                     continue
                 attrs = "{:s} {:s}".format(mod, k).lstrip()
-                line += Color.colorify("{:20s}".format(k), attrs, force=True) + "  "
+                # only the sample is colored, since the name in the color may be the same as the background
+                line += "{:s} {:20s}  ".format(Color.colorify("##", attrs, force=True), k)
 
                 if k in ["blink", "ansi_white", "bright_white", "_black"]: # group terminators
                     self.out.append(line)
@@ -20489,8 +20523,8 @@ class GefThemeCommand(GenericCommand, BufferingOutput):
                 self.out.append(line)
             return
 
-        # each name takes 22 columns, and up to 5 names are put in a line not to wrap
-        ncols = max(1, min(5, GefUtil.get_terminal_size()[1] // 22))
+        # each name with its sample takes 25 columns, and up to 5 names are put in a line not to wrap
+        ncols = max(1, min(5, GefUtil.get_terminal_size()[1] // 25))
 
         self.out.append(titlify("defined colors"))
         list_all_color_sample("")
@@ -20537,7 +20571,7 @@ class GefThemeCommand(GenericCommand, BufferingOutput):
             raise gdb.GdbError("Invalid key")
         if args.value == []:
             if value:
-                value = Color.colorify(value, value)
+                value = "{:s} {:s}".format(Color.colorify("##", value), value)
             else:
                 value = '""'
             gef_print("{:40s}: {:s}".format(args.key, value), skip_color=True)
@@ -20549,7 +20583,7 @@ class GefThemeCommand(GenericCommand, BufferingOutput):
             value = Config.convert(key, " ".join(args.value))
         except ValueError as e:
             raise gdb.GdbError("{!s} (use `theme --color-sample` for available colors)".format(e)) from None
-        Config.set(key, value, reset_all=True)
+        Config.set(key, value)
         return
 
 
@@ -20731,7 +20765,8 @@ class HighlightListCommand(GenericCommand, BufferingOutput):
         # in the applied order
         for match, color in HighlightCommand.highlight_table.items():
             padding = " " * (left_pad - String.display_width(quoted[match]))
-            line = "{!s}{:s} | {!s}".format(Color.colorify(quoted[match], color), padding, Color.colorify(color, color))
+            # only the sample is colored, since the match in the color may be the same as the background (e.g., __black)
+            line = "{:s}{:s} | {:s} {:s}".format(quoted[match], padding, Color.colorify("##", color), color)
             # an invalid regex is ignored when highlighting, e.g., the text match added before `highlight.regex` is set
             if regex:
                 try:
@@ -21045,6 +21080,7 @@ class NextiForQemuUserCommand(GenericCommand):
         "GEF redirects `ni` when it first stops in OpenRISC 1000 or CRIS under qemu-user.",
         "On OpenRISC 1000, GEF puts breakpoints for the delay slot and runs native `nexti`.",
         "On CRIS, GEF puts breakpoints for the next instructions and runs `c` instead.",
+        "CRISv32 (the default CPU of qemu-cris) needs GDB which supports it (e.g., 17.1, but not gdb-multiarch 9.2).",
         "Run without COUNT on these targets. On other targets, COUNT is passed to GDB's `nexti` command.",
     ])
 
@@ -21240,6 +21276,7 @@ class StepiForQemuUserCommand(GenericCommand):
         "GEF redirects `si` when it first stops in OpenRISC 1000 or CRIS under qemu-user.",
         "On OpenRISC 1000, GEF puts breakpoints for the delay slot and runs native `stepi`.",
         "On CRIS, GEF puts breakpoints for the next instructions and runs `c` instead.",
+        "CRISv32 (the default CPU of qemu-cris) needs GDB which supports it (e.g., 17.1, but not gdb-multiarch 9.2).",
         "Run without COUNT on these targets. On other targets, COUNT is passed to GDB's `stepi` command.",
     ])
 
@@ -35520,7 +35557,8 @@ class AngrCommand(GenericCommand):
         content += "    except Exception:\n"
         content += "        print('Could not set the register: ' + reg)\n" # e.g., ARM64 fpsr
         content += "\n"
-        if hasattr(current_arch, "general_registers"):
+        # x86 skips the segment registers, but the others also set the control registers (e.g., $fpcr of ARM64)
+        if is_x86():
             target_registers = current_arch.general_registers
         else:
             target_registers = current_arch.all_registers
@@ -38832,7 +38870,9 @@ class GlibcHeapDumpImageCommand(GenericCommand):
         Color.colorify("Freed chunks", "underline") + " are displayed alternately in " + \
         Color.colorify("muted red", "terracotta") + " and " + Color.colorify("muted yellow", "khaki") + ".",
         "In both cases, the color is determined by whether the chunk's position from the beginning",
-        "is odd-numbered or even-numbered. The top chunk (-t) is displayed as a freed chunk.",
+        "is odd-numbered or even-numbered.",
+        Color.colorify("The top chunk", "underline") + " (-t) is displayed in " + \
+        Color.colorify("muted blue", "hyacinth") + ".",
         Color.colorify("Corrupted chunks", "underline") + " are displayed in " + Color.colorify("red", "red") + ".",
         "",
         "The image is made with 16000px height (the limit of ImageMagick 6 on Ubuntu 22.04 and older),",
@@ -38923,6 +38963,8 @@ class GlibcHeapDumpImageCommand(GenericCommand):
         def chunk_state(chunk):
             if hasattr(chunk, "corrupted_size"):
                 return None # corrupted
+            if chunk.is_top():
+                return "top"
             return chunk.is_real_used()
 
         line_nums = [chunk_size_to_line_number(c) for c in chunks]
@@ -38931,6 +38973,7 @@ class GlibcHeapDumpImageCommand(GenericCommand):
 
     @staticmethod
     def make_raw_image(line_nums, used_or_freed):
+        # used_or_freed has True (in-use), False (freed), "top" or None (corrupted) for each chunk
         total = sum(line_nums)
         if total <= 0:
             return None
@@ -38945,6 +38988,8 @@ class GlibcHeapDumpImageCommand(GenericCommand):
             b"\xd8\xb4\x5a",  # muted yellow
         ]
 
+        top_col = b"\x5b\x8f\xc6" # muted blue
+
         corrupted_col = b"\xff\x00\x00" # red
 
         # The policy.xml of ImageMagick 6 on Ubuntu 20.04/22.04 limits the width and height to 16KP
@@ -38958,6 +39003,8 @@ class GlibcHeapDumpImageCommand(GenericCommand):
         for i, (h, u) in enumerate(zip(line_nums, used_or_freed)):
             if u is None:
                 color = corrupted_col
+            elif u == "top":
+                color = top_col
             elif u:
                 color = used_cols[i & 1]
             else:
@@ -40783,17 +40830,19 @@ class GlibcHeapTimelineCommand(GenericCommand):
         if prior_number is not None:
             prior_event = state["events"][prior_number - 1]
         prior_chunks = {}
+        prior_data = {}
         if prior_event is not None and prior_event["heap_base"] is not None:
             prior_chunks = {
                 prior_event["heap_base"] + chunk["start_offset"]: chunk for chunk in prior_event["chunks"]
             }
+            prior_data = state["data"][prior_number]
         chunk_data = {}
         aux_data = []
         replay_ready = arena is not None and heap_base is not None and top is not None and bool(regions)
         heap_end = None
         current_chunks = {}
         header_size = current_arch.ptrsize * 2
-        for chunk in chunks:
+        for index, chunk in enumerate(chunks):
             offset = chunk["start_offset"]
             address = heap_base + offset
             previous = prior_chunks.get(address)
@@ -40816,6 +40865,11 @@ class GlibcHeapTimelineCommand(GenericCommand):
             chunk["data_hash"] = None
             if data:
                 chunk["data_hash"] = digest.hex()
+            # Each event has all the chunks, but few of them change at a call (e.g., 13 of 1243 for ls). So an unchanged
+            # chunk shares the dict and the digest of the prior event, and the chunks of a recorded event must not be modified.
+            if chunk == previous:
+                chunks[index] = previous
+                digest = prior_data[offset]
             chunk_data[offset] = digest
             if address == top and not chunk["corrupt"] and chunk["size"] > header_size:
                 if arena is not None and arena.is_main_arena:
@@ -41388,9 +41442,9 @@ class GlibcHeapTimelineCommand(GenericCommand):
                 return
             if not self.exit_hook_installed:
                 EventHooking.gef_on_exit_hook(self.on_exit)
-                # Python runs the gc over all objects several times when gdb exits, and the states have millions of
-                # objects (e.g., 1.3GB for 2000 calls of ls), so quitting took seconds (tens of seconds under the memory
-                # pressure). The process ends anyway, so the gc skips them.
+                # Python runs the gc over all objects several times when gdb exits, and the states may have many objects
+                # (e.g., the changed chunks of a long recording), so quitting took seconds (tens of seconds under the
+                # memory pressure). The process ends anyway, so the gc skips them.
                 import atexit
                 import gc
                 atexit.register(gc.freeze)
@@ -49998,9 +50052,11 @@ class UnwindInfoCommand(GenericCommand):
             proc_path = Path.append_proc_root(mapped_path)
             if proc_path:
                 candidates.append(proc_path)
-            # the main binary rebuilt while running is still read by /proc/PID/exe (map_files needs CAP_SYS_ADMIN)
+            # the file replaced while running (e.g., libc after apt upgrade) is still read by /proc/PID/map_files as root
+            # (it needs CAP_SYS_ADMIN, and os.access refuses it otherwise), and the main binary also by /proc/PID/exe
             pid = Pid.get_pid()
             if section.path.endswith(" (deleted)") and pid:
+                candidates.append("/proc/{:d}/map_files/{:x}-{:x}".format(pid, section.page_start, section.page_end))
                 candidates.append("/proc/{:d}/exe".format(pid))
         candidates.append(mapped_path)
         # the local files may be missing or differ from the mapped one (e.g., on another host), so copy it at last
@@ -64461,11 +64517,22 @@ class GlibcHeapTracerCommand(GenericCommand):
     parser.add_argument("-d", "--dump-current-list", action="store_true", help="show the tracked allocations.")
     parser.add_argument("-o", "--output", action="store_true", help="also dump to file.")
     parser.add_argument("-r", "--reset", action="store_true", help="remove breakpoints etc.")
+    parser.add_argument("--malloc-addr", type=AddressUtil.parse_address, help="the memory address of malloc().")
+    parser.add_argument("--free-addr", type=AddressUtil.parse_address, help="the memory address of free().")
+    parser.add_argument("--calloc-addr", type=AddressUtil.parse_address, help="the memory address of calloc().")
+    parser.add_argument("--realloc-addr", type=AddressUtil.parse_address, help="the memory address of realloc().")
     _syntax_ = parser.format_help()
+
+    _example_ = "\n".join([
+        "{0:s}",
+        "{0:s} --malloc-addr 0x4123a0 --free-addr 0x412b70 --calloc-addr 0x413300 --realloc-addr 0x4136e0",
+        "{0:s} -d",
+    ]).format(_cmdline_)
 
     _note_ = "\n".join([
         "Traced functions: malloc, calloc, realloc, reallocarray, aligned_alloc, memalign, posix_memalign, valloc,",
         "pvalloc and free.",
+        "Without the symbols (e.g., a stripped static binary), specify the addresses by --malloc-addr and others.",
         "",
         "It stops the process when it detects one of the following, and shows the reason in `context extra`",
         "(and in the log with -o).",
@@ -64486,7 +64553,7 @@ class GlibcHeapTracerCommand(GenericCommand):
         if inferior is None:
             inferior = gdb.selected_inferior()
         return GlibcHeapTracerCommand.heap_states.get(inferior, {
-            "allocated": [], "freed": [], "breakpoints": [], "action_index": 0, "result_width": 28,
+            "allocated": [], "freed": [], "breakpoints": [], "action_index": 0, "result_width": 28, "caller_addresses": {},
         })
 
     @staticmethod
@@ -64574,7 +64641,9 @@ class GlibcHeapTracerCommand(GenericCommand):
     def set_breakpoints(self):
 
         def setup_breakpoints(bp_class, name):
-            address = GlibcHeap.resolve_function(name)
+            address = state["caller_addresses"].get(name)
+            if address is None:
+                address = GlibcHeap.resolve_function(name)
             if address is None:
                 return
             names.append(name)
@@ -64615,10 +64684,13 @@ class GlibcHeapTracerCommand(GenericCommand):
 
         return names
 
-    def setup(self):
+    def setup(self, caller_addresses):
         self.clean(None)
         inferior = gdb.selected_inferior()
-        GlibcHeapTracerCommand.heap_states[inferior] = self.get_state(inferior)
+        state = self.get_state(inferior)
+        # kept to set the breakpoints again on a new objfile
+        state["caller_addresses"] = caller_addresses
+        GlibcHeapTracerCommand.heap_states[inferior] = state
         names = self.set_breakpoints()
         if names:
             ok("Tracking {:s}".format(", ".join("{:s}()".format(name) for name in names)))
@@ -64627,7 +64699,7 @@ class GlibcHeapTracerCommand(GenericCommand):
             auxv = Auxv.get_auxiliary_values()
             if auxv and not auxv.get("AT_BASE"):
                 del GlibcHeapTracerCommand.heap_states[inferior]
-                err("No function to trace is found")
+                err("No function to trace is found; specify --malloc-addr and others")
                 return False
             warn("No function to trace is found yet, so they are set when a new objfile is loaded")
         if len(GlibcHeapTracerCommand.heap_states) == 1:
@@ -64678,6 +64750,21 @@ class GlibcHeapTracerCommand(GenericCommand):
             self.clean(None)
             return
 
+        # the addresses without the symbols, like -a of heap try-*
+        caller_addresses = {}
+        for name in ("malloc", "free", "calloc", "realloc"):
+            address = getattr(args, "{:s}_addr".format(name))
+            if address is None:
+                continue
+            if not is_valid_addr(address):
+                err("Invalid address for {:s}: {:#x}".format(name, address))
+                return
+            # a breakpoint traces one function, except for the aliases of memalign
+            if address in caller_addresses.values():
+                err("Invalid address for {:s}: {:#x} is given to another function".format(name, address))
+                return
+            caller_addresses[name] = address
+
         if args.output:
             tmp_fd, tmp_path = GefUtil.mkstemp(prefix="heap-tracer", suffix=".log")
             os.fdopen(tmp_fd, "w").write("")
@@ -64685,7 +64772,7 @@ class GlibcHeapTracerCommand(GenericCommand):
         else:
             self.output_filename = ""
 
-        if not self.setup():
+        if not self.setup(caller_addresses):
             # nothing is traced, so the log is not needed
             if self.output_filename:
                 os.unlink(self.output_filename)
@@ -215444,8 +215531,10 @@ class UclibcNgDumpImageCommand(UclibcNgHeapDumpCommand, GlibcHeapDumpImageComman
             if addr < malloc_state.top < addr + size:
                 size = malloc_state.top - addr
                 used_or_freed.append(None)
+            elif addr == malloc_state.top:
+                used_or_freed.append("top")
             else:
-                used_or_freed.append(addr != malloc_state.top and addr not in self.bins_dict_for_address)
+                used_or_freed.append(addr not in self.bins_dict_for_address)
             line_nums.append(max((size - current_arch.ptrsize * 4) // (current_arch.ptrsize * 2) + 1, 1))
             if args.max_count and args.max_count <= len(line_nums):
                 break
@@ -218488,6 +218577,66 @@ class CpuidCommand(GenericCommand, BufferingOutput):
             o(c(edx, 29, 1,           "EDX    29: IA32_ARCH_CAPABILITIES MSR"))
             o(c(edx, 30, 1,           "EDX    30: IA32_CORE_CAPABILITIES MSR"))
             o(c(edx, 31, 1,           "EDX    31: SSBD (Speculative Store Bypass Disable)"))
+        elif id == 7 and subid == 1:
+            o("eax,ebx,ecx,edx: Extended Feature Information")
+            o(c(eax,  0, 1,           "EAX     0: SHA512 (SHA512 instructions)"))
+            o(c(eax,  1, 1,           "EAX     1: SM3 (SM3 instructions)"))
+            o(c(eax,  2, 1,           "EAX     2: SM4 (SM4 instructions)"))
+            o(c(eax,  3, 1,           "EAX     3: RAO-INT (AADD/AAND/AOR/AXOR instructions)"))
+            o(c(eax,  4, 1,           "EAX     4: AVX-VNNI (AVX Vector Neural Network Instructions)"))
+            o(c(eax,  5, 1,           "EAX     5: AVX512_BF16 (AVX512 BFLOAT16 instructions)"))
+            o(c(eax,  6, 1,           "EAX     6: LASS (Linear Address Space Separation)"))
+            o(c(eax,  7, 1,           "EAX     7: CMPCCXADD (CMPccXADD instructions)"))
+            o(c(eax,  8, 1,           "EAX     8: ArchPerfmonExt (Architectural PerfMon Extension; leaf 0x23)"))
+            o(c(eax,  9, 1,           "EAX     9: Reserved"))
+            o(c(eax, 10, 1,           "EAX    10: FZRM (Fast Zero-length REP MOVSB)"))
+            o(c(eax, 11, 1,           "EAX    11: FSRS (Fast Short REP STOSB)"))
+            o(c(eax, 12, 1,           "EAX    12: FSRC (Fast Short REP CMPSB/SCASB)"))
+            o(c(eax, 13, 0xf,         "EAX 16-13: Reserved"))
+            o(c(eax, 17, 1,           "EAX    17: FRED (Flexible Return and Event Delivery)"))
+            o(c(eax, 18, 1,           "EAX    18: LKGS (LKGS instruction)"))
+            o(c(eax, 19, 1,           "EAX    19: WRMSRNS (Non-serializing WRMSR)"))
+            o(c(eax, 20, 1,           "EAX    20: NMI_SRC (NMI-source reporting with FRED event data)"))
+            o(c(eax, 21, 1,           "EAX    21: AMX-FP16 (Tile computation on FP16)"))
+            o(c(eax, 22, 1,           "EAX    22: HRESET (History reset; leaf 0x20)"))
+            o(c(eax, 23, 1,           "EAX    23: AVX-IFMA (AVX Integer Fused Multiply-Add)"))
+            o(c(eax, 24, 0b11,        "EAX 25-24: Reserved"))
+            o(c(eax, 26, 1,           "EAX    26: LAM (Linear Address Masking)"))
+            o(c(eax, 27, 1,           "EAX    27: MSRLIST (RDMSRLIST/WRMSRLIST instructions)"))
+            o(c(eax, 28, 0b111,       "EAX 30-28: Reserved"))
+            o(c(eax, 31, 1,           "EAX    31: MOVRS (MOVRS instructions)"))
+            o(c(ebx,  0, 1,           "EBX     0: PPIN (Protected Processor Inventory Number)"))
+            o(c(ebx,  1, 0x7fff_ffff, "EBX 31- 1: Reserved"))
+            o(c(ecx,  0, 0x1f,        "ECX  4- 0: Reserved"))
+            o(c(ecx,  5, 1,           "ECX     5: MSR_IMM (Immediate form of MSR access instructions)"))
+            o(c(ecx,  6, 0x3ff_ffff,  "ECX 31- 6: Reserved"))
+            o(c(edx,  0, 0xf,         "EDX  3- 0: Reserved"))
+            o(c(edx,  4, 1,           "EDX     4: AVX-VNNI-INT8"))
+            o(c(edx,  5, 1,           "EDX     5: AVX-NE-CONVERT"))
+            o(c(edx,  6, 0b11,        "EDX  7- 6: Reserved"))
+            o(c(edx,  8, 1,           "EDX     8: AMX-COMPLEX"))
+            o(c(edx,  9, 1,           "EDX     9: Reserved"))
+            o(c(edx, 10, 1,           "EDX    10: AVX-VNNI-INT16"))
+            o(c(edx, 11, 0b111,       "EDX 13-11: Reserved"))
+            o(c(edx, 14, 1,           "EDX    14: PREFETCHI (PREFETCHIT0/1 instructions)"))
+            o(c(edx, 15, 1,           "EDX    15: USER_MSR (URDMSR/UWRMSR instructions)"))
+            o(c(edx, 16, 0b11,        "EDX 17-16: Reserved"))
+            o(c(edx, 18, 1,           "EDX    18: CET_SSS (CET supervisor shadow stacks safe to use)"))
+            o(c(edx, 19, 1,           "EDX    19: AVX10 (AVX10 Converged Vector ISA; leaf 0x24)"))
+            o(c(edx, 20, 1,           "EDX    20: Reserved"))
+            o(c(edx, 21, 1,           "EDX    21: APX_F (Advanced Performance Extensions Foundation)"))
+            o(c(edx, 22, 0x3ff,       "EDX 31-22: Reserved"))
+        elif id == 7 and subid == 2:
+            o("eax,ebx,ecx: Reserved")
+            o("edx: Extended Feature Information")
+            o(c(edx,  0, 1,           "EDX     0: PSFD (Predictive Store Forward Disable)"))
+            o(c(edx,  1, 1,           "EDX     1: IPRED_CTRL (IA32_SPEC_CTRL.IPRED_DIS_{U,S})"))
+            o(c(edx,  2, 1,           "EDX     2: RRSBA_CTRL (IA32_SPEC_CTRL.RRSBA_DIS_{U,S})"))
+            o(c(edx,  3, 1,           "EDX     3: DDPD_U (IA32_SPEC_CTRL.DDPD_U)"))
+            o(c(edx,  4, 1,           "EDX     4: BHI_CTRL (IA32_SPEC_CTRL.BHI_DIS_S)"))
+            o(c(edx,  5, 1,           "EDX     5: MCDT_NO (MCDT mitigation not needed)"))
+            o(c(edx,  6, 1,           "EDX     6: UC-lock disable"))
+            o(c(edx,  7, 0x1ff_ffff,  "EDX 31- 7: Reserved"))
         elif id == 7 and subid != 0:
             o("ebx,ecx,edx: Extended Feature Information")
         elif id == 8:
@@ -218542,7 +218691,7 @@ class CpuidCommand(GenericCommand, BufferingOutput):
             o("Intel Resource Director Technology (Intel RDT), Cache, Memory Bandwidth Allocation Enumeration")
         elif id == 18:
             o("Information of Intel SGX")
-        elif id == 20:
+        elif id == 20 and subid == 0:
             o("Information of Intel Processor Trace Enumeration")
             o(c(ebx,  0, 1,           "EBX     0: CR3 filtering"))
             o(c(ebx,  1, 1,           "EBX     1: Configurable PSB, Cycle-Accurate Mode"))
@@ -218560,6 +218709,8 @@ class CpuidCommand(GenericCommand, BufferingOutput):
             o(c(ecx,  3, 1,           "ECX     3: Trace Transport output support"))
             o(c(ecx,  4, 0x7ff_ffff,  "ECX 30- 4: Reserved"))
             o(c(ecx, 31, 1,           "ECX    31: IP payloads are LIP"))
+        elif id == 20:
+            o("Information of Intel Processor Trace Enumeration")
         elif id == 21:
             o("TSC and Nominal Core Crystal Clock")
         elif id == 22:
@@ -218579,6 +218730,10 @@ class CpuidCommand(GenericCommand, BufferingOutput):
             o("Information of Hybrid Information Enumeration")
         elif id == 31:
             o("Information of V2 Extended Topology Enumeration")
+        elif id == 35:
+            o("Information of Architectural Performance Monitoring Extended Enumeration")
+        elif id == 36:
+            o("Information of Intel AVX10 Converged Vector ISA Enumeration")
         elif hv_leaf == 0x00:
             vid = String.bytes2str(p32(ebx) + p32(ecx) + p32(edx))
             o("eax: Maximum Input Value for Hypervisor Function CPUID Information")
@@ -219010,7 +219165,7 @@ class CpuidCommand(GenericCommand, BufferingOutput):
         # Basic Information
         max_cpuid, ebx, ecx, edx = self.execute_cpuid(0)
         vendor = p32(ebx) + p32(edx) + p32(ecx)
-        valid_max_cpuid = min(max_cpuid, 0x20)
+        valid_max_cpuid = min(max_cpuid, 0x24) # AVX10 (0x24) is the last leaf defined in Intel SDM
         _, ebx, _, _ = self.execute_cpuid(1)
         apic_id = ebx >> 24
 
@@ -219023,21 +219178,81 @@ class CpuidCommand(GenericCommand, BufferingOutput):
                     self.make_out(id, subid, eax, ebx, ecx, edx)
                 else:
                     self.warn_add_out("Cache enumeration is incomplete: subleaf limit reached (64)")
-            elif id == 7:
-                eax, _, _, _ = self.execute_cpuid(id, 0)
-                for subid in range(eax + 1):
+            elif id in [7, 20, 23, 24, 29, 30, 36]:
+                # EAX of sub-leaf 0 is the maximum sub-leaf
+                eax, ebx, ecx, edx = self.execute_cpuid(id, 0)
+                self.make_out(id, 0, eax, ebx, ecx, edx)
+                max_subid = eax
+                for subid in range(1, min(max_subid, 63) + 1):
                     eax, ebx, ecx, edx = self.execute_cpuid(id, subid)
                     self.make_out(id, subid, eax, ebx, ecx, edx)
+                if max_subid > 63:
+                    self.warn_add_out("Leaf {:#x} enumeration is incomplete: subleaf limit reached (64)".format(id))
+            elif id in [11, 31]:
+                # sub-leaf 0 has the x2APIC ID even if its level is invalid (e.g., KVM without the topology)
+                eax, ebx, ecx, edx = self.execute_cpuid(id, 0)
+                self.make_out(id, 0, eax, ebx, ecx, edx)
+                # the topology levels until the invalid level type of ECX[15:8]
+                for subid in range(1, 64):
+                    eax, ebx, ecx, edx = self.execute_cpuid(id, subid)
+                    if ((ecx >> 8) & 0xff) == 0:
+                        break
+                    self.make_out(id, subid, eax, ebx, ecx, edx)
+                else:
+                    self.warn_add_out("Leaf {:#x} enumeration is incomplete: subleaf limit reached (64)".format(id))
             elif id == 13:
-                for subid in range(63):
+                # only the components supported by XCR0 (EDX:EAX of sub-leaf 0) or IA32_XSS (EDX:ECX of sub-leaf 1)
+                eax, ebx, ecx, edx = self.execute_cpuid(id, 0)
+                self.make_out(id, 0, eax, ebx, ecx, edx)
+                components = (edx << 32) | eax
+                eax, ebx, ecx, edx = self.execute_cpuid(id, 1)
+                self.make_out(id, 1, eax, ebx, ecx, edx)
+                components |= (edx << 32) | ecx
+                for subid in range(2, 63):
+                    if (components >> subid) & 1:
+                        eax, ebx, ecx, edx = self.execute_cpuid(id, subid)
+                        self.make_out(id, subid, eax, ebx, ecx, edx)
+            elif id in [15, 16, 35]:
+                # the bits of sub-leaf 0 tell the valid sub-leaves; EDX of 0xf, EBX of 0x10 and EAX of 0x23
+                eax, ebx, ecx, edx = self.execute_cpuid(id, 0)
+                self.make_out(id, 0, eax, ebx, ecx, edx)
+                if id == 15:
+                    valid_subids = edx
+                elif id == 16:
+                    valid_subids = ebx
+                else:
+                    valid_subids = eax
+                for subid in range(1, 32):
+                    if (valid_subids >> subid) & 1:
+                        eax, ebx, ecx, edx = self.execute_cpuid(id, subid)
+                        self.make_out(id, subid, eax, ebx, ecx, edx)
+            elif id == 18:
+                # SGX capabilities, attributes, and the EPC sections until the invalid sub-leaf type of EAX[3:0]
+                for subid in range(64):
                     eax, ebx, ecx, edx = self.execute_cpuid(id, subid)
+                    if subid >= 2:
+                        if (eax & 0xf) == 0:
+                            break
                     self.make_out(id, subid, eax, ebx, ecx, edx)
-            elif id in [16, 18, 19, 20, 23, 24, 26, 31]:
+                else:
+                    self.warn_add_out("Leaf {:#x} enumeration is incomplete: subleaf limit reached (64)".format(id))
+            elif id == 27:
+                # PCONFIG targets until the invalid sub-leaf type of EAX[11:0]
+                for subid in range(64):
+                    eax, ebx, ecx, edx = self.execute_cpuid(id, subid)
+                    if (eax & 0xfff) == 0:
+                        break
+                    self.make_out(id, subid, eax, ebx, ecx, edx)
+                else:
+                    self.warn_add_out("Leaf {:#x} enumeration is incomplete: subleaf limit reached (64)".format(id))
+            elif id in [19, 26]:
                 eax, ebx, ecx, edx = self.execute_cpuid(id, 0)
                 self.make_out(id, 0, eax, ebx, ecx, edx)
             else:
                 eax, ebx, ecx, edx = self.execute_cpuid(id)
                 self.make_out(id, None, eax, ebx, ecx, edx)
+        if max_cpuid > valid_max_cpuid:
+            self.warn_add_out("Basic leaf enumeration is incomplete: leaf limit reached ({:#x})".format(valid_max_cpuid))
 
         # Hypervisor Information
         # like cpuid_base_hypervisor() of Linux; e.g., KVM moves to 0x40000100 when Hyper-V enlightenments are enabled
@@ -219052,9 +219267,48 @@ class CpuidCommand(GenericCommand, BufferingOutput):
 
         # Extended Information
         valid_max_cpuid, _, _, _ = self.execute_cpuid(0x8000_0000)
+        brand = b""
         for id in range(0x8000_0000, valid_max_cpuid + 1):
-            eax, ebx, ecx, edx = self.execute_cpuid(id)
-            self.make_out(id, None, eax, ebx, ecx, edx)
+            if id == 0x8000_001d:
+                # the cache levels of AMD until the null cache type of EAX[4:0]
+                for subid in range(64):
+                    eax, ebx, ecx, edx = self.execute_cpuid(id, subid)
+                    if (eax & 0x1f) == 0:
+                        break
+                    self.make_out(id, subid, eax, ebx, ecx, edx)
+                else:
+                    self.warn_add_out("Cache enumeration is incomplete: subleaf limit reached (64)")
+            elif id == 0x8000_0020:
+                # the bits of EBX of sub-leaf 0 tell the valid sub-leaves
+                eax, ebx, ecx, edx = self.execute_cpuid(id, 0)
+                self.make_out(id, 0, eax, ebx, ecx, edx)
+                valid_subids = ebx
+                for subid in range(1, 32):
+                    if (valid_subids >> subid) & 1:
+                        eax, ebx, ecx, edx = self.execute_cpuid(id, subid)
+                        self.make_out(id, subid, eax, ebx, ecx, edx)
+            elif id == 0x8000_0026:
+                # sub-leaf 0 has the extended APIC ID even if its level is invalid
+                eax, ebx, ecx, edx = self.execute_cpuid(id, 0)
+                self.make_out(id, 0, eax, ebx, ecx, edx)
+                # the topology levels of AMD until the invalid level type of ECX[15:8]
+                for subid in range(1, 64):
+                    eax, ebx, ecx, edx = self.execute_cpuid(id, subid)
+                    if ((ecx >> 8) & 0xff) == 0:
+                        break
+                    self.make_out(id, subid, eax, ebx, ecx, edx)
+                else:
+                    self.warn_add_out("Leaf {:#x} enumeration is incomplete: subleaf limit reached (64)".format(id))
+            else:
+                eax, ebx, ecx, edx = self.execute_cpuid(id)
+                self.make_out(id, None, eax, ebx, ecx, edx)
+            if id in [0x8000_0002, 0x8000_0003, 0x8000_0004]:
+                brand += p32(eax) + p32(ebx) + p32(ecx) + p32(edx)
+            if id == 0x8000_0004:
+                # the brand string is NUL-terminated and is split into 3 leaves
+                brand = brand.split(b"\0")[0]
+                if brand:
+                    self.out.append("0x80000002-0x80000004: Processor Brand String (={!r})".format(String.bytes2str(brand)))
         # Easter egg of AMD; Intel and QEMU return the values of the maximum basic leaf for out-of-range leaves
         if vendor == b"AuthenticAMD":
             eax, ebx, ecx, edx = self.execute_cpuid(0x8fff_ffff)
@@ -219081,7 +219335,7 @@ class CpuidCommand(GenericCommand, BufferingOutput):
 
     @Decorator.parse_args
     @Decorator.only_if_gdb_running
-    @Decorator.exclude_specific_gdb_mode(mode=("rr", "kgdb"))
+    @Decorator.exclude_specific_gdb_mode(mode=("core", "rr", "kgdb"))
     @Decorator.only_if_specific_arch(arch=("x86_32", "x86_64"))
     @Decorator.only_if_kvm_disabled
     def do_invoke(self, args):
@@ -235345,7 +235599,7 @@ class ExecUntilCondCommand(ExecUntilCommand):
     _example_ = "\n".join([
         '{0:s} "$rax==0xdead && $rbx==0xcafe"  # execute until the specified condition is met',
         '{0:s} "*(int*)$rbx==0x12"             # memory access is supported',
-        '{0:s} "$ALL_REG==0x34"                # compare with all regs. e.g., `($rax==0x34||$rbx==0x34||...)`',
+        '{0:s} "$ALL_REG==0x34"                # compare with all general regs. e.g., `($rax==0x34||$rbx==0x34||...)`',
     ]).format(_cmdline_)
 
     def __init__(self):
@@ -257046,34 +257300,66 @@ class XRefTelescopeCommand(SearchPatternCommand, BufferingOutput):
         if self.check_limit():
             return
 
-        if String.is_hex(pattern):
-            if Endian.get_endian() == Elf.BIG_ENDIAN:
-                pattern = "".join(["\\x" + pattern[i:i + 2] for i in range(2, len(pattern), 2)])
-            else:
-                pattern = "".join(["\\x" + pattern[i:i + 2] for i in range(len(pattern) - 2, 0, -2)])
+        level = len(history) - 1
+        if level == 0:
+            if String.is_hex(pattern):
+                if Endian.get_endian() == Elf.BIG_ENDIAN:
+                    pattern = "".join(["\\x" + pattern[i:i + 2] for i in range(2, len(pattern), 2)])
+                else:
+                    pattern = "".join(["\\x" + pattern[i:i + 2] for i in range(len(pattern) - 2, 0, -2)])
 
-        locs = []
-        for section in self.sections:
-            locs += self.search_pattern_by_address(pattern, section.page_start, section.page_end)
-            if self.check_limit():
-                break
+            locs = []
+            for section in self.sections:
+                for loc, _ustr in self.search_pattern_by_address(pattern, section.page_start, section.page_end):
+                    locs.append(loc)
+                if self.check_limit():
+                    break
+            self.levels = [locs]
+            self.references = []
+        else:
+            # the references to all addresses of the same depth are searched by one scan of the sections
+            if len(self.references) < level:
+                targets = set(self.levels[level - 1])
+                references = {}
+                reader = functools.partial(read_memory, safe=True)
+                for section in self.sections:
+                    chunks = GefUtil.iter_readable_chunks(
+                        section.page_start, section.page_end, 0x400 * get_pagesize(), reader,
+                        show_progress=self.args.verbose,
+                    )
+                    for chunk_addr, mem in chunks:
+                        if mem is None:
+                            continue
+                        # a reference is a pointer, which is aligned and has the full width in the endianness
+                        values = slice_unpack(mem, current_arch.ptrsize)
+                        if targets.isdisjoint(values):
+                            continue
+                        for i, value in enumerate(values):
+                            if value in targets:
+                                references.setdefault(value, []).append(chunk_addr + i * current_arch.ptrsize)
+                self.references.append(references)
+                self.levels.append(list(itertools.chain.from_iterable(references.values())))
+
+            # counted in the same way as search_pattern_by_address
+            locs = []
+            for loc in self.references[level - 1].get(history[0], []):
+                self.found_count += 1
+                if self.check_limit():
+                    break
+                locs.append(loc)
 
         # DEPTH is the max, so a chain whose references end earlier is also shown, but not the one cut by -l
         if not locs:
-            if len(history) > 1 and not self.check_limit():
+            if level > 0 and not self.check_limit():
                 self.print_history(history)
             return
 
-        # a reference is a pointer, which is aligned and has the full width in the endianness
-        self.args.aligned = current_arch.ptrsize
-        pack = {4: p32, 8: p64}[current_arch.ptrsize]
-        for loc, _ustr in locs:
+        for loc in locs:
             # a pointer to itself (e.g., `self` of the TCB of glibc) would repeat the same address
             if loc in history:
                 self.print_history(["{:#x} [loop detected]".format(loc)] + history)
                 continue
-            ref_pattern = "".join("\\x{:02x}".format(x) for x in pack(loc))
-            self.xref_telescope(ref_pattern, depth - 1, [loc] + history)
+            self.xref_telescope(loc, depth - 1, [loc] + history)
         return
 
     @Decorator.parse_args
@@ -257305,7 +257591,35 @@ class LsixCommand(GenericCommand):
 
     def show_image(self, path):
         # the sixel escape sequences are garbage in a file or a pipe
-        if os.isatty(1):
+        is_sixel_terminal = os.isatty(1)
+        if not is_sixel_terminal:
+            warn("The output is not a terminal, so the image is not shown")
+        elif os.isatty(0):
+            import select
+            import termios
+
+            # the terminal answers DA1 (Primary Device Attributes) with the attribute 4 if it supports sixel graphics,
+            # e.g., `ESC [ ? 62 ; 4 ; 22 c`
+            attrs = termios.tcgetattr(0)
+            raw_attrs = termios.tcgetattr(0)
+            raw_attrs[3] &= ~(termios.ICANON | termios.ECHO)
+            termios.tcsetattr(0, termios.TCSANOW, raw_attrs)
+            response = b""
+            try:
+                os.write(1, b"\033[c")
+                while not response.endswith(b"c"):
+                    readable, _, _ = select.select([0], [], [], 1)
+                    if not readable:
+                        break
+                    response += os.read(0, 0x100)
+            finally:
+                termios.tcsetattr(0, termios.TCSANOW, attrs)
+            m = re.search(rb"\033\[\?([\d;]*)c", response)
+            if m is None or b"4" not in m.group(1).split(b";"):
+                is_sixel_terminal = False
+                warn("The terminal does not support sixel, so the image is not shown")
+
+        if is_sixel_terminal:
             try:
                 convert_command = GefUtil.which("convert") # imagemagick
             except FileNotFoundError as e:
@@ -257321,8 +257635,6 @@ class LsixCommand(GenericCommand):
             if ret != 0:
                 err("Failed to convert")
                 return
-        else:
-            warn("The output is not a terminal, so the image is not shown")
         if self.args.decode_barcode:
             self.decode_barcode(path)
         return
@@ -258822,6 +259134,8 @@ class GefReloadCommand(GenericCommand):
             if not alias._pre_defined_:
                 user_aliases.append((alias._alias_, alias._command_, alias._repeat_))
         registered_aliases = set(GEF_REGISTERED_ALIASES)
+        # the new GEF defines the pre-defined aliases again and loads the aliases in the rc
+        removed_aliases = [alias for alias in GEF_REGISTERED_ALIASES if alias not in GEF_ALIAS_INSTANCES]
         hiding_aliases = set(GefAlias.hiding_aliases)
         patch_history = PatchCommand.patch_history
         redo_history = PatchCommand.redo_history
@@ -258859,6 +259173,9 @@ class GefReloadCommand(GenericCommand):
         new.GefAlias.hiding_aliases.update(hiding_aliases)
         for alias, command, repeat in user_aliases:
             new.AliasesAddCommand.add_alias(alias, command, repeat)
+        for alias in removed_aliases:
+            if alias in new.GEF_ALIAS_INSTANCES:
+                new.AliasesRmCommand.remove_alias(alias)
         new.PatchCommand.patch_history = patch_history
         new.PatchCommand.redo_history = redo_history
         new.PatchCommand.history_epochs = history_epochs
@@ -259243,7 +259560,11 @@ class GefAvailableCommandListCommand(GenericCommand, BufferingOutput):
             SlubDumpCommand: "slub_dump",
             PagewalkCommand: "invoke_subcommand",
         }
-        method = delegates.get(type(instance))
+        # instance is the class of a command which could not be loaded
+        if isinstance(instance, type):
+            method = delegates.get(instance)
+        else:
+            method = delegates.get(type(instance))
         if method is not None:
             decorators = decorators + getattr(instance, method).gef_decorators
         return decorators
@@ -259413,7 +259734,11 @@ class GefAvailableCommandListCommand(GenericCommand, BufferingOutput):
                 left = columns[mid - 1 - i]
             self.out.append("{:>{:d}s}{:s} {:s}".format(left, 33 + (mid - i) * 2, " |" * (i * 2), right))
 
-        instances = GEF_COMMAND_INSTANCES.items()
+        instances = list(GEF_COMMAND_INSTANCES.items())
+        # the commands which could not be loaded are judged from their classes
+        for cmd_class in GEF_COMMANDS:
+            if cmd_class._cmdline_ in Gef.missing_commands:
+                instances.append((cmd_class._cmdline_, cmd_class))
         if self.args.sort:
             instances = sorted(instances)
         for cmdline, instance in instances:
@@ -259430,7 +259755,8 @@ class GefAvailableCommandListCommand(GenericCommand, BufferingOutput):
                 # The GDB modes other than core and normal connect to a remote target (e.g., qemu-user and rr).
                 supported &= {"core", "normal"}
             if self.args.only_unavailable and len(supported) == len(columns):
-                continue
+                if cmdline not in Gef.missing_commands:
+                    continue
             marks = []
             for column in columns:
                 if column not in supported:
@@ -259439,7 +259765,10 @@ class GefAvailableCommandListCommand(GenericCommand, BufferingOutput):
                     marks.append(Color.colorify("L", "bold yellow"))
                 else:
                     marks.append(Color.colorify("O", "bold green"))
-            self.out.append("{:<34s}{:s}".format(cmdline, " ".join(marks)))
+            line = "{:<34s}{:s}".format(cmdline, " ".join(marks))
+            if cmdline in Gef.missing_commands:
+                line += " " + Color.colorify("(not loaded, see `gef missing`)", "bold red")
+            self.out.append(line)
         return
 
     @Decorator.parse_args
@@ -260556,16 +260885,17 @@ class ContextManager:
     @staticmethod
     @contextlib.contextmanager
     def config(name, value, enabled=True):
-        """Temporarily set a GEF setting and restore its original value on exit, unless disabled."""
+        """Temporarily set a GEF setting and restore its original value on exit, unless disabled.
+        It is for a setting which changes only the outputs (e.g., `dt -n -s`), so the memory cache is kept."""
         if not enabled:
             yield
             return
         original = Config.get(name)
-        Config.set(name, value)
+        Config.set(name, value, keep_memory=True)
         try:
             yield
         finally:
-            Config.set(name, original)
+            Config.set(name, original, keep_memory=True)
         return
 
     @staticmethod
