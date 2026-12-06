@@ -3845,6 +3845,7 @@ options:
 
 ```text
 Reads dispositions by running rt_sigaction in the inferior; seccomp may block or terminate it.
+Flags and Mask are ??? if the target refuses to query SIGKILL or SIGSTOP (always SIG_DFL).
 ```
 
 # 02-g. Process Information - Symbol
@@ -3875,14 +3876,15 @@ List all symbols (shortcut for `maintenance print msymbols`) with coloring.
 ### Syntax
 
 ```text
-usage: symbols [-h] [-t TYPE] [-c] [-n] [-q]
+usage: symbols [-h] [-t {t,d,b,a,s,i,u,?}] [-c] [-n] [-q]
 
 options:
-  -h, --help       show this help message and exit
-  -t, --type TYPE  filter by symbol type.
-  -c, --use-cache  use previous result.
-  -n, --no-pager   do not use the pager.
-  -q, --quiet      quiet execution.
+  -h, --help            show this help message and exit
+  -t, --type {t,d,b,a,s,i,u,?}
+                        filter by symbol type, ignoring the case (e.g., `t` for both T and t).
+  -c, --use-cache       use previous result.
+  -n, --no-pager        do not use the pager.
+  -q, --quiet           quiet execution.
 ```
 
 # 02-h. Process Information - Type
@@ -6677,7 +6679,7 @@ Heuristically recover the call chain from the stack when `bt` is unusable.
 usage: stack-recover [-h] [-l LENGTH] [-v] [-n] [ADDRESS]
 
 positional arguments:
-  ADDRESS              the stack address to start scanning from. (default: current_arch.sp)
+  ADDRESS              the stack address to start scanning from. (default: current_arch.sp, plus the bias on SPARC64)
 
 options:
   -h, --help           show this help message and exit
@@ -16258,7 +16260,7 @@ options:
   -h, --help            show this help message and exit
   -f {py,c,js,asm,gas,hex,hexn,hexs,hexsn}
                         the output format. (default: hex)
-  -b {8,16,32,64}       the bit width of each element. (default: 8)
+  -b {8,16,32,64}       the bit width of each element, which must be 8 for the hex formats. (default: 8)
   -l LENGTH             the number of elements. (default: 256)
   -t TO_ADDR            the end address (exclusive) instead of the length.
 ```
@@ -16272,8 +16274,9 @@ print-format -f py -b 8 -l 256 $rsp
 ### Notes
 
 ```text
-"hexn" means hex with new-line.
-"hexs" means hex with separator.
+"hexn" means hex with a new-line every 16 bytes.
+"hexs" means hex with a space as the separator.
+"hexsn" means both of them.
 JavaScript uses BigInt for 64-bit values.
 "asm" uses NASM directives (db/dw/dd/dq), and "gas" uses GNU as directives (.byte/.2byte/.4byte/.8byte).
 On big-endian targets, use -f asm -b 8 to preserve the original byte order.
