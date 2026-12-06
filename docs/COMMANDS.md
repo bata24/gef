@@ -10338,11 +10338,11 @@ Print GDT/LDT entries. If user-land, show sample entries.
 ### Syntax
 
 ```text
-usage: gdtinfo [-h] [--only-gdt] [--only-ldt] [--ldt-base ADDRESS] [-q] [-v] [-n]
+usage: gdtinfo [-h] [--only-gdt | --only-ldt] [--ldt-base ADDRESS] [-q] [-v] [-n]
 
 options:
   -h, --help          show this help message and exit
-  --only-gdt          show only GDT entries (qemu-system/VMware only).
+  --only-gdt          show only GDT entries (qemu-system/VMware/KGDB only).
   --only-ldt          show only LDT entries (qemu-system/VMware only).
   --ldt-base ADDRESS  supply a known full cached LDT base instead of inferring it from the GDT.
   -q, --quiet         enable quiet mode.
@@ -10357,6 +10357,8 @@ This command is intended to dump the GDTR and LDTR when working with qemu-system
 When you're debugging a normal userland app you can't read the GDTR or LDTR,
 so this is just to show you an example of what information is stored there.
 However, the segment registers show the correct (real) values.
+KGDB can't read them either, so it shows the per-cpu `gdt_page` of Linux, and LDT is not supported.
+The segment names follow Linux, and they are omitted if the TSS is not at the index used by Linux.
 In long-mode compatibility code, QEMU may print only the low 32 bits of the cached LDT base.
 The full LDT base is inferred from a matching GDT descriptor; it may differ from the CPU's cached value.
 Use --ldt-base with a known full address to override this inference.
@@ -10381,9 +10383,10 @@ options:
 ### Notes
 
 ```text
-This command is intended to dump the IDTR when working with qemu-system.
+This command is intended to dump the IDTR when working with qemu-system or VMware.
 When you're debugging a normal userland app you can't read the IDTR,
 so this is just to show you an example of what information is stored there.
+KGDB can't read it either, so it shows `idt_table` of Linux.
 ```
 
 ## `msr`
@@ -14740,12 +14743,12 @@ options:
                         telescope `used chunks` if layout is resolved (SIZE is hex).
   --telescope-freed SIZE
                         telescope `unused (freed) chunks` if layout is resolved (SIZE is hex).
-  --slub-debug-y        assumes `CONFIG_SLUB_DEBUG=y` and dumps kmem_cache_node->full slabs.
+  --slub-debug-y        dump kmem_cache_node->full slabs (CONFIG_SLUB_DEBUG=y), which only the caches with SLAB_STORE_USER (e.g., `slub_debug=U`) link.
   -r, --rescan          do not use cached offset.
   -n, --no-pager        do not use the pager.
   -q, --quiet           enable quiet mode.
   --tlbflush-queue      dump `slub_tlbflush_queue` (x86-64 only && CONFIG_SLAB_VIRTUAL=y).
-  --skip-page2virt      [FOR DEVELOPER] used internally in gef, please don't use it.
+  --skip-page2virt      [FOR DEVELOPER] find the virtual address of a slab from its freelist, not by page2virt.
   --no-xor              [FOR DEVELOPER] skip xor to chunk->next when `kmem_cache.random` is falsely detected.
   --no-byte-swap        [FOR DEVELOPER] skip byteswap to chunk->next when `kmem_cache.random` is falsely detected.
   --offset-random OFFSET_RANDOM
@@ -14794,8 +14797,8 @@ Simplified SLUB structure:
   |  |  +-----| cpu0_offset      |------+------->+-slub_percpu_sheaves-+   |   |  ptr       |->chunk
   |  |  |     | cpu1_offset      |               | main                |---+   |  ptr       |->chunk
   |  |  |     | cpu2_offset      |               | spare               |-->... |  ...       |
-  |  |  |     | ...              |               +---------------------+       +------------+
-  |  |  |     +------------------+
+  |  |  |     | ...              |               | rcu_free            |-->... +------------+
+  |  |  |     +------------------+               +---------------------+
   |  |  |                                                  [active page freelist (fast path)]
   |  |  |                                                    +-chunk---+  +-chunk---+
   |  |  |                                                    | ^       |  | ^       |
@@ -14890,7 +14893,7 @@ options:
   -r, --rescan          do not use cached offset.
   -n, --no-pager        do not use the pager.
   -q, --quiet           enable quiet mode.
-  --skip-page2virt      [FOR DEVELOPER] used internally in gef, please don't use it.
+  --skip-page2virt      [FOR DEVELOPER] find the virtual address of a slab from its freelist, not by page2virt.
 ```
 
 ### Examples
@@ -14913,14 +14916,16 @@ Simplified SLUB-TINY structure:
                          | offset              |     | offset      |   | offset      |
        +-slab_caches-+   | name                |     | name        |   | name        |
  ...<->| list_head   |<->| list_head           |<--->| list_head   |<->| list_head   |<-> ...
-       +-------------+   | node[]              |--+  | node[]      |   | node[]      |
-                         +---------------------+  |  +-------------+   +-------------+
+       +-------------+   | node[] (~7.0)       |--+  | node[]      |   | node[]      |
+                         | per_node[] (7.1~)   |  |  +-------------+   +-------------+
+                         |   [0].node          |--+
+                         +---------------------+  |
                                                   |
     +---------------------------------------------+
     |                                               [numa node partial page freelist]
     v                     +-slab-----------+          +-chunk---+  +-chunk---+
   +-kmem_cache_node-+     | freelist       |----+     | ^       |  | ^       |
-  | partial         |---->| next           |--+ |     | |offset |  | |offset |
+  | partial         |---->| slab_list      |--+ |     | |offset |  | |offset |
   +-----------------+     +----------------+  | |     | v       |  | v       |
   | ...             |                         | +---->| next    |->| next    |->NULL
   +-----------------+  +----------------------+       +---------+  +---------+
@@ -14928,7 +14933,7 @@ Simplified SLUB-TINY structure:
                        |                            [numa node partial page freelist]
                        |  +-slab-----------+          +-chunk---+  +-chunk---+
                        |  | freelist       |----+     | ^       |  | ^       |
-                       +->| next           |--+ |     | |offset |  | |offset |
+                       +->| slab_list      |--+ |     | |offset |  | |offset |
                           +----------------+  | |     | v       |  | v       |
                                               | +---->| next    |->| next    |->NULL
                        +----------------------+       +---------+  +---------+
@@ -15579,7 +15584,7 @@ kdiff save                         # append a snapshot
 kdiff list                         # list saved snapshots
 kdiff diff 0 2                     # compare two saved snapshots
 kdiff diff 2                       # compare snapshot 2 with current state
-kdiff diff                         # compare the latest snapshot with current state
+kdiff diff                         # compare the latest snapshot of the current kernel with current state
 kdiff clear 0 1                    # delete snapshots 0 and 1
 kdiff clear all                    # delete all snapshots
 kdiff save -t task -t syscall      # select targets
@@ -15605,9 +15610,16 @@ options:
   -h, --help            show this help message and exit
   -d, --depth DEPTH     depth of reference. (default: 1)
   -r, --max-range MAX_RANGE
-                        allowable offset range for each reference. (default: 0)
+                        allowable offset range for each reference after the first (requires -d 2 or more). (default: 0)
   -n, --no-pager        do not use the pager.
   -q, --quiet           enable quiet mode.
+```
+
+### Examples
+
+```gdb
+ksearch-code-ptr                 # search .data/.bss for code pointers
+ksearch-code-ptr -d 2 -r 0x100   # search .data/.bss for pointers to an object with a code pointer at +0x0-0x100
 ```
 
 ## `qemu-device-info`

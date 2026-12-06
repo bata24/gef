@@ -73682,6 +73682,12 @@ class Syscall:
             args_register = ARM.syscall_parameters
             syscall_list = SyscallARM32Native.make_syscall_list() # only support EABI
 
+        elif arch == "ARM" and mode == "OABI":
+            # the table of CONFIG_OABI_COMPAT, which is used only to check `sys_oabi_call_table`
+            return_register = ARM.return_register
+            args_register = ARM.syscall_parameters
+            syscall_list = SyscallARM32Native.make_syscall_list("oabi")
+
         elif arch == "ARM64" and mode == "Secure-World":
             return_register = AARCH64.return_register
             args_register = AARCH64.syscall_parameters + ["$x6", "$x7"] # OPTEE uses 8 args
@@ -74317,6 +74323,7 @@ class SyscallARM32Native(Syscall):
             "int fanotify_fd", "unsigned int flags", "u64 mask", "int fd",
             "const char __user *pathname",
         ], # fs/notify/fanotify/fanotify_user.c
+        "sys_syscall": ["..."], # arch/arm/kernel/entry-common.S (OABI)
     }
 
     arch_specific_extra = [
@@ -74333,13 +74340,14 @@ class SyscallARM32Native(Syscall):
     ]
 
     @classmethod
-    def make_syscall_list(cls):
+    def make_syscall_list(cls, abi_str="eabi"):
         sc_def = cls.parse_common_syscall_defs()
         tbl = cls.parse_syscall_table_defs(arm_native_syscall_tbl)
         syscall_list = []
         for entry in tbl:
-            nr, abi, name, func = entry[:4] # don't use OABI
-            if abi not in ["common", "eabi"]:
+            # the OABI wrappers in the 5th column (e.g., sys_oabi_stat64) are shown with the args of the native ones
+            nr, abi, name, func = entry[:4]
+            if abi not in ["common", abi_str]:
                 continue
             # special case
             if func in cls.arch_specific_dic:
@@ -87281,6 +87289,8 @@ class KernelAddressHeuristicFinder:
         symbol_sequences = [
             ("__ia32_sys_restart_syscall", "__ia32_sys_exit", "__ia32_sys_fork", "__ia32_sys_read"),
             ("sys_restart_syscall", "sys_exit", "sys_fork", "sys_read"),
+            # ia32_sys_call_table of old x86_64 (e.g., v3.0~v4.1) has the compat stub of fork
+            ("sys_restart_syscall", "sys_exit", "stub32_fork", "sys_read"),
         ]
         address_sequences = []
         for symbol_sequence in symbol_sequences:
@@ -87306,15 +87316,21 @@ class KernelAddressHeuristicFinder:
 
     @staticmethod
     @Cache.cache_this_session(per_inferior=True, until_new_objfile=True)
-    def get_sys_call_table_arm32():
+    def get_sys_call_table_arm32(oabi=False):
         if not is_arm32():
             return None
 
         # plan 1 (directly)
         if KernelAddressHeuristicFinder.USE_DIRECTLY:
-            x = Ksym.get_addr("sys_call_table")
+            if oabi:
+                x = Ksym.get_addr("sys_oabi_call_table")
+            else:
+                x = Ksym.get_addr("sys_call_table")
             if x:
                 return x
+            # both are text symbols, so only `sys_call_table` means CONFIG_OABI_COMPAT=n
+            if oabi and Ksym.get_addr("sys_call_table"):
+                return None
 
         # KGDB uses the symbols of vmlinux, so the table is absent here, and reading the image is too slow.
         if is_kgdb():
@@ -87337,6 +87353,9 @@ class KernelAddressHeuristicFinder:
                         syscalls = (sys_restart_syscall, sys_exit, sys_fork, sys_read)
                         seq_to_find = b"".join(p32(addr & ~1 | thumb_bit) for addr in syscalls)
                         sys_call_table_offset = text_data.find(seq_to_find)
+                        if oabi and sys_call_table_offset >= 0:
+                            # `sys_oabi_call_table` follows `sys_call_table` and begins with the same entries
+                            sys_call_table_offset = text_data.find(seq_to_find, sys_call_table_offset + 1)
                         if sys_call_table_offset >= 0:
                             return klayout.text_base + sys_call_table_offset
         return None
@@ -91260,7 +91279,26 @@ class KernelAddressHeuristicFinder:
                     KernelAddressHeuristicFinderUtil.arm32_movw_movt_str(res),
                     KernelAddressHeuristicFinderUtil.arm32_ldr_pc_relative_str(res),
                 ))
+            elif is_mips():
+                pointer_refs = list(KernelAddressHeuristicFinderUtil.mips_lui_use(res))
+                data_refs = list(KernelAddressHeuristicFinderUtil.mips_lui_use(res, access=("lw", "sw")))
+                stores = list(KernelAddressHeuristicFinderUtil.mips_lui_use(res, access=("sw",)))
+            elif is_ppc32():
+                # GCC builds the section anchor (`addi r9,r9,-30308`) and accesses the variables from it
+                # (`lwz r8,240(r9)`). The anchor is not a variable, so it is tried last, and the stores are not used
+                # as they come with the anchor
+                pointer_refs = KernelAddressHeuristicFinderUtil.ppc_addis_use_anchored(res)
+                data_refs = pointer_refs
+                stores = []
+            elif is_s390x():
+                pointer_refs = list(KernelAddressHeuristicFinderUtil.s390x_larl_use(res))
+                data_refs = list(KernelAddressHeuristicFinderUtil.s390x_larl_use(
+                    res, access=("larl", "lrl", "llgfrl", "lgfrl"),
+                ))
+                stores = list(KernelAddressHeuristicFinderUtil.s390x_larl_use(res, access=("strl",)))
             else:
+                # PPC64 reads the variables through the minimal TOC (`ld r30,-19944(r2)` and `ld r11,-32752(r30)`)
+                # SPARC32 has no sample to confirm the pattern
                 continue
 
             if not buffer_pointer:
@@ -94704,7 +94742,8 @@ class Kernel:
                 return "SLUB"
             elif kversion < "7.0":
                 # care for both deactivate_slab and deactivate_slab.cold, but not defer_deactivate_slab,
-                # which is out of `#ifndef CONFIG_SLUB_TINY` since 6.18
+                # which is out of `#ifndef CONFIG_SLUB_TINY` since 6.18.
+                # SLUB_TINY of 6.19 has deactivate_slab and cpu_slab like SLUB, so it is taken as SLUB.
                 if Ksym.get_addrs("deactivate_slab", match="split"):
                     return "SLUB"
                 else:
@@ -111933,6 +111972,10 @@ class KernelAddressHeuristicSelftestCommand(GenericCommand, BufferingOutput):
             if is_riscv64():
                 return "compat_sys_call_table"
             return None
+        if finder_name == "get_sys_call_table_arm32_oabi":
+            if is_arm32():
+                return "sys_oabi_call_table"
+            return None
         if finder_name.startswith("get_sys_call_table_other_"):
             abi = finder_name[len("get_sys_call_table_other_"):]
             return KernelAddressHeuristicFinder.SYS_CALL_TABLE_OTHER_NAMES.get(abi, "sys_call_table")
@@ -112005,6 +112048,9 @@ class KernelAddressHeuristicSelftestCommand(GenericCommand, BufferingOutput):
             "get_loadpin_enforce": KernelAddressHeuristicFinder.get_loadpin_enforce,
             "get_sys_call_table_riscv_compat": functools.partial(
                 KernelAddressHeuristicFinder.get_sys_call_table_riscv, compat=True,
+            ),
+            "get_sys_call_table_arm32_oabi": functools.partial(
+                KernelAddressHeuristicFinder.get_sys_call_table_arm32, oabi=True,
             ),
             "find_per_cpu_static_range": KernelAddressHeuristicFinder.find_per_cpu_static_range,
             "find_per_cpu_unit_size": KernelAddressHeuristicFinder.find_per_cpu_unit_size,
@@ -126036,6 +126082,10 @@ class KernelPciDevice:
         self.no_devices = False
         # the output of `monitor info qtree`, read once per invocation by find_qemu_device()
         self.qtree = None
+        # pci.ids, read once by lookup_description(). The instance lives through the session, so a failed download
+        # is kept too (pci_ids_error), and an offline gdb waits for it only once.
+        self.pci_ids = None
+        self.pci_ids_error = None
         return
 
     def type_offset(self, type_name, member, fallback=None):
@@ -126314,10 +126364,11 @@ class KernelPciDevice:
             resource_offset, self.resource_layout, resource_source = self.infer_resource_array(dev, dev_name)
             if resource_offset is not None:
                 break
-        if resource_offset is None:
-            self.meta.append(("err", "Could not find pci_dev->resource"))
-            return None
         self.offset_pci_dev_resource = resource_offset
+        if resource_offset is None:
+            # only `-v` uses it, so the devices are listed without their resources
+            self.meta.append(("warn", "Could not find pci_dev->resource"))
+            return True
         self.sizeof_resource = self.resource_layout["size"]
         self.meta.append(
             ("info", "offsetof(pci_dev, resource): {:#x} ({:s})".format(resource_offset, resource_source))
@@ -126325,30 +126376,6 @@ class KernelPciDevice:
         self.meta.append(("info", "struct resource: source={:s}, size={:#x}, resource_size_t={:d}".format(
             self.resource_layout["source"], self.sizeof_resource, self.resource_layout["width"],
         )))
-
-        # pci.ids
-        pci_ids_file_name = "/usr/share/misc/pci.ids"
-        if os.path.exists(pci_ids_file_name) and os.path.getsize(pci_ids_file_name) > 0:
-            self.meta.append(("info", "use {:s}".format(pci_ids_file_name)))
-            # pci.ids is UTF-8, but the default encoding depends on the locale (e.g., ASCII if LC_ALL=C)
-            with open(pci_ids_file_name, encoding="utf-8", errors="replace") as f:
-                content = f.read()
-        else:
-            pci_ids_file_name = os.path.join(GEF_TEMP_DIR, "pci.ids")
-            if os.path.exists(pci_ids_file_name) and os.path.getsize(pci_ids_file_name) > 0:
-                self.meta.append(("info", "use {:s}".format(pci_ids_file_name)))
-                with open(pci_ids_file_name, encoding="utf-8", errors="replace") as f:
-                    content = f.read()
-            else:
-                url = "https://raw.githubusercontent.com/pciutils/pciids/master/pci.ids"
-                self.meta.append(("info", "use {:s}".format(url)))
-                content = (http_get(url) or b"").decode("utf-8", errors="replace")
-                if content:
-                    with open(pci_ids_file_name, "w", encoding="utf-8") as f:
-                        f.write(content)
-                else:
-                    self.meta.append(("info", "Connection timed out: {:s}".format(url)))
-        self.pci_ids = self.parse_pci_ids(content)
         return True
 
     def parse_pci_ids(self, content):
@@ -126409,7 +126436,33 @@ class KernelPciDevice:
         return dic
 
     def lookup_description(self, base_class, sub_class, prgif, vendor, device, subv, subd):
-        """Return (class description, device description) from pci.ids."""
+        """Return (class description, device description) from pci.ids, which is read at the first call."""
+        if self.pci_ids is None:
+            pci_ids_file_name = "/usr/share/misc/pci.ids"
+            # Fedora and Arch have it in /usr/share/hwdata instead
+            if not os.path.exists(pci_ids_file_name):
+                pci_ids_file_name = "/usr/share/hwdata/pci.ids"
+            if os.path.exists(pci_ids_file_name) and os.path.getsize(pci_ids_file_name) > 0:
+                # pci.ids is UTF-8, but the default encoding depends on the locale (e.g., ASCII if LC_ALL=C)
+                with open(pci_ids_file_name, encoding="utf-8", errors="replace") as f:
+                    content = f.read()
+            else:
+                pci_ids_file_name = os.path.join(GEF_TEMP_DIR, "pci.ids")
+                if os.path.exists(pci_ids_file_name) and os.path.getsize(pci_ids_file_name) > 0:
+                    with open(pci_ids_file_name, encoding="utf-8", errors="replace") as f:
+                        content = f.read()
+                else:
+                    url = "https://raw.githubusercontent.com/pciutils/pciids/master/pci.ids"
+                    content = (http_get(url) or b"").decode("utf-8", errors="replace")
+                    if content:
+                        with open(pci_ids_file_name, "w", encoding="utf-8") as f:
+                            f.write(content)
+                    else:
+                        # http_get gives None for any failure (e.g., timeout, DNS, TLS and HTTP 404)
+                        msg = "Failed to download {:s}, so the descriptions are ??? (retry by `gef reset-cache`)"
+                        self.pci_ids_error = msg.format(url)
+            self.pci_ids = self.parse_pci_ids(content)
+
         # The information provided by the programming interface (prgif) is too detailed,
         # so it is not used.
         class_str = self.pci_ids.get(("C", base_class, sub_class), None)
@@ -126465,6 +126518,8 @@ class KernelPciDevice:
         self.seen_bus = set()
         self.seen_dev = set()
         self.incomplete = list(self.root_incomplete)
+        if resources and self.offset_pci_dev_resource is None:
+            self.incomplete.append("pci_dev->resource is not found, so no resources are shown")
         buses = []
         stack = list(reversed(self.root_buses))
         while stack:
@@ -126530,6 +126585,8 @@ class KernelPciDevice:
     def read_resources(self, dev, dev_name):
         """Return [(index, start, end, flags), ...] of the assigned pci_dev->resource[] of `dev`."""
         resources = []
+        if self.offset_pci_dev_resource is None:
+            return resources
         for i in range(16):
             resource_i = dev + self.offset_pci_dev_resource + self.sizeof_resource * i
             resource_name_ptr = read_int_from_memory(resource_i + self.resource_layout["name"], safe=True)
@@ -126668,8 +126725,10 @@ class KernelPciDeviceCommand(GenericCommand, BufferingOutput):
         for bus in self.kpci.walk_buses(resources=self.args.verbose):
             self.out.append(titlify("Bus {:s}: {:#x}".format(bus["name"], bus["bus"])))
             self.dump_devices(bus["devices"])
-        if self.kpci.incomplete:
-            self.out.extend("Incomplete: {:s}".format(reason) for reason in self.kpci.incomplete)
+        if self.kpci.pci_ids_error:
+            self.warn_add_out(self.kpci.pci_ids_error)
+        for reason in self.kpci.incomplete:
+            self.warn_add_out("Incomplete: {:s}".format(reason))
         return
 
     @Decorator.parse_args
@@ -126768,10 +126827,16 @@ class KernelSearchCodePtrCommand(GenericCommand, BufferingOutput):
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("-d", "--depth", type=int, default=1, help="depth of reference. (default: %(default)s)")
     parser.add_argument("-r", "--max-range", type=AddressUtil.parse_address, default=0,
-                        help="allowable offset range for each reference. (default: %(default)s)")
+                        help="allowable offset range for each reference after the first (requires -d 2 or more). "
+                        "(default: %(default)s)")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     parser.add_argument("-q", "--quiet", action="store_true", help="enable quiet mode.")
     _syntax_ = parser.format_help()
+
+    _example_ = "\n".join([
+        "{0:s}                 # search .data/.bss for code pointers",
+        "{0:s} -d 2 -r 0x100   # search .data/.bss for pointers to an object with a code pointer at +0x0-0x100",
+    ]).format(_cmdline_)
 
     def get_permission(self, addr):
         entry = AddrMap.find_virtual(addr, maps=self.klayout.maps)
@@ -126812,11 +126877,11 @@ class KernelSearchCodePtrCommand(GenericCommand, BufferingOutput):
             # is kernel address?
             if not self.is_kernel_addr(cur):
                 continue
-            # is accessible?
-            if not is_valid_addr(cur):
+            # is accessible? (is_valid_addr does not use the memory cache)
+            v = read_int_from_memory(cur, safe=True)
+            if v is None:
                 continue
             # check result of previous recursive
-            v = read_int_from_memory(cur)
             if v in self.invalid_addrs[depth]:
                 continue
             # add to backtrack
@@ -126837,12 +126902,17 @@ class KernelSearchCodePtrCommand(GenericCommand, BufferingOutput):
     ))
     @Decorator.only_if_in_kernel_or_kpti_disabled
     def do_invoke(self, args):
-        if args.max_range and args.max_range % current_arch.ptrsize:
-            err("The range must be a multiple of the pointer size")
+        if args.max_range < 0 or args.max_range % current_arch.ptrsize:
+            err("The range must be a non-negative multiple of the pointer size")
             return
 
         if args.depth <= 0:
             err("The depth must be larger than 0")
+            return
+
+        # the first reference is the word of .data/.bss itself
+        if args.max_range and args.depth == 1:
+            err("-r requires -d 2 or more")
             return
 
         self.quiet_info("Wait for memory scan")
@@ -126851,11 +126921,9 @@ class KernelSearchCodePtrCommand(GenericCommand, BufferingOutput):
         if not self.klayout.is_complete:
             err("The kernel memory layout could not be determined correctly")
             return
-        # The other arches may map the whole image as RWX (e.g., the KSEG0 of MIPS), where .data is resolved apart from .rodata
+        # The whole image may be mapped as RWX (e.g., the KSEG0 of MIPS, or ARM32 and x86 without STRICT_KERNEL_RWX),
+        # where .data is resolved apart from .rodata (e.g., by `Kernel data` of /proc/iomem or `_sdata` of kallsyms)
         if self.klayout.rwx:
-            if is_x86() or is_arm():
-                err("Unsupported environment which has RWX data area")
-                return
             if not self.klayout.ro_end <= self.klayout.rw_base < self.klayout.rw_end:
                 err("Unsupported environment which has RWX data area")
                 return
@@ -126880,7 +126948,7 @@ class KernelSearchCodePtrCommand(GenericCommand, BufferingOutput):
         self.out = []
 
         # The data area may contain unmapped holes (e.g., freed __init between .data and .bss)
-        rw_data = []
+        rw_chunks = []
         unreadable = []
         for map_start, map_end in zip(self.map_starts, self.map_ends):
             start = max(map_start, self.klayout.rw_base)
@@ -126909,10 +126977,8 @@ class KernelSearchCodePtrCommand(GenericCommand, BufferingOutput):
                 if aligned_start >= aligned_end:
                     continue
                 chunk = chunk[aligned_start - chunk_start:aligned_end - chunk_start]
-                chunk_start = aligned_start
-                for i, rw_d in enumerate(slice_unpack(chunk, current_arch.ptrsize)):
-                    rw_data.append((chunk_start + i * current_arch.ptrsize, rw_d))
-        if not rw_data:
+                rw_chunks.append((aligned_start, chunk))
+        if not rw_chunks:
             err("Memory read error")
             return
         if unreadable:
@@ -126920,9 +126986,18 @@ class KernelSearchCodePtrCommand(GenericCommand, BufferingOutput):
             self.warn_add_out("Incomplete: {:d} unreadable range(s), first {:#x}-{:#x}".format(
                 len(unreadable), first_start, first_end))
 
-        for rw_addr, rw_d in ProgressBar(rw_data, total=len(rw_data), disable=self.args.quiet):
+        # unpack each chunk on the way, since the tuples of all words would take about 10 times the memory of the data
+        total = sum(len(chunk) // current_arch.ptrsize for _, chunk in rw_chunks)
+        rw_data = (
+            (chunk_start + i * current_arch.ptrsize, rw_d)
+            for chunk_start, chunk in rw_chunks for i, rw_d in enumerate(slice_unpack(chunk, current_arch.ptrsize))
+        )
+        found = False
+        for rw_addr, rw_d in ProgressBar(rw_data, total=total, disable=self.args.quiet):
             backtrack_info = [(rw_addr, 0)]
-            self.search(backtrack_info, rw_d, args.max_range, args.depth - 1)
+            found |= self.search(backtrack_info, rw_d, args.max_range, args.depth - 1)
+        if not found:
+            self.info_add_out("Not found")
 
         self.print_output(check_terminal_size=True)
         return
@@ -126962,7 +127037,7 @@ class KernelDiffCommand(GenericCommand, BufferingOutput):
     list_parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
 
     diff_parser = subparsers.add_parser("diff", help="compare snapshots or a snapshot with current state.")
-    diff_parser.add_argument("index", metavar="N", nargs="*", type=int, help="snapshot index.")
+    diff_parser.add_argument("index", metavar="N", nargs="*", type=lambda x: int(x, 0), help="snapshot index.")
     diff_parser.add_argument("-t", "--target", action="append", choices=target_commands, default=[],
                              help="target to compare; may be specified multiple times. (default: saved targets)")
     diff_parser.add_argument("-c", "--command", action="append", dest="commands", default=[], metavar="COMMAND",
@@ -126971,14 +127046,15 @@ class KernelDiffCommand(GenericCommand, BufferingOutput):
 
     clear_parser = subparsers.add_parser("clear", help="delete saved snapshots.")
     clear_parser.add_argument("index", metavar="N|all", nargs="+", help="snapshot index or all.")
-    _syntax_ = parser.format_help()
+    # the options of each subcommand are not in the help of the parent
+    _syntax_ = "\n".join([parser.format_help()] + [p.format_help() for p in subparsers.choices.values()])
 
     _example_ = "\n".join([
         "{0:s} save                         # append a snapshot",
         "{0:s} list                         # list saved snapshots",
         "{0:s} diff 0 2                     # compare two saved snapshots",
         "{0:s} diff 2                       # compare snapshot 2 with current state",
-        "{0:s} diff                         # compare the latest snapshot with current state",
+        "{0:s} diff                         # compare the latest snapshot of the current kernel with current state",
         "{0:s} clear 0 1                    # delete snapshots 0 and 1",
         "{0:s} clear all                    # delete all snapshots",
         "{0:s} save -t task -t syscall      # select targets",
@@ -127180,22 +127256,27 @@ class KernelDiffCommand(GenericCommand, BufferingOutput):
 
     def list_snapshots(self, args):
         files = self.get_saved_files()
-        fmt = "{:<3}  {:26s}  {:<9s}  {:<12s}  {:<8s}  {:s}"
-        legend = ["#", "mtime", "size", "kernel", "commands", "path"]
+        fmt = "{:<3}  {:26s}  {:<9s}  {:<11s}  {:<12s}  {:<18s}  {:<8s}  {:s}"
+        legend = ["#", "mtime", "size", "arch", "kernel", "text_base", "commands", "path"]
         self.out = [GefUtil.make_legend(fmt.format(*legend))]
         for index, path in enumerate(files):
             snapshot = self.load_snapshot(path)
             if snapshot is None:
                 continue
-            version = snapshot.get("kernel", [None, None])[1]
+            # the snapshots of the other kernels (e.g., another VM) are also there
+            arch, version, text_base, _ = snapshot["kernel"]
             if version is None:
                 version = "?"
             else:
                 version = ".".join(str(x) for x in version)
+            if isinstance(text_base, int):
+                text_base = "{:#x}".format(text_base)
+            else:
+                text_base = "?"
             mtime = datetime.datetime.fromtimestamp(os.path.getmtime(path))
             self.out.append(fmt.format(
                 index, str(mtime), GefUtil.get_size_str(os.path.getsize(path), enable_color=False),
-                version, str(len(snapshot.get("commands", {}))), path,
+                str(arch), version, text_base, str(len(snapshot.get("commands", {}))), path,
             ))
         self.print_output()
         return
@@ -127204,7 +127285,7 @@ class KernelDiffCommand(GenericCommand, BufferingOutput):
         files = self.get_saved_files()
         if clear_all:
             paths = files
-        elif indexes:
+        else:
             paths = []
             for index in indexes:
                 if not 0 <= index < len(files):
@@ -127213,9 +127294,6 @@ class KernelDiffCommand(GenericCommand, BufferingOutput):
                 path = files[index]
                 if path not in paths:
                     paths.append(path)
-        else:
-            err("Specify snapshot indexes or use `kdiff clear all`")
-            return
 
         for path in paths:
             os.unlink(path)
@@ -127223,8 +127301,11 @@ class KernelDiffCommand(GenericCommand, BufferingOutput):
         return
 
     @Decorator.only_if_gdb_running
-    @Decorator.only_if_specific_gdb_mode(mode=("qemu-system", "vmware"))
-    @Decorator.only_if_specific_arch(arch=("x86_32", "x86_64", "ARM32", "ARM64", "RISCV32", "RISCV64"))
+    @Decorator.only_if_specific_gdb_mode(mode=("qemu-system", "vmware", "kgdb"))
+    @Decorator.only_if_specific_arch(arch=(
+        "x86_32", "x86_64", "ARM32", "ARM64", "RISCV32", "RISCV64", "MIPS32", "MIPS64", "PPC32", "PPC64",
+        "S390X", "LOONGARCH64", "SPARC32",
+    ))
     @Decorator.only_if_in_kernel_or_kpti_disabled
     def save_current_snapshot(self, args):
         commands = self.get_commands(args)
@@ -127248,10 +127329,26 @@ class KernelDiffCommand(GenericCommand, BufferingOutput):
         return
 
     @Decorator.only_if_gdb_running
-    @Decorator.only_if_specific_gdb_mode(mode=("qemu-system", "vmware"))
-    @Decorator.only_if_specific_arch(arch=("x86_32", "x86_64", "ARM32", "ARM64", "RISCV32", "RISCV64"))
+    @Decorator.only_if_specific_gdb_mode(mode=("qemu-system", "vmware", "kgdb"))
+    @Decorator.only_if_specific_arch(arch=(
+        "x86_32", "x86_64", "ARM32", "ARM64", "RISCV32", "RISCV64", "MIPS32", "MIPS64", "PPC32", "PPC64",
+        "S390X", "LOONGARCH64", "SPARC32",
+    ))
     @Decorator.only_if_in_kernel_or_kpti_disabled
     def compare_with_current(self, args, index):
+        kernel_id = self.get_kernel_id()
+        if index is None:
+            # the latest one may be of another kernel (e.g., another VM)
+            files = self.get_saved_files()
+            for i in reversed(range(len(files))):
+                snapshot = self.load_snapshot(files[i])
+                if snapshot is not None and snapshot["kernel"] == kernel_id:
+                    index = i
+                    break
+            else:
+                err("No snapshots of the current kernel; run `kdiff save` first")
+                return
+
         ret = self.get_snapshot_by_index(index)
         if ret is None:
             return
@@ -127264,7 +127361,6 @@ class KernelDiffCommand(GenericCommand, BufferingOutput):
             err("No snapshot target specified")
             return
 
-        kernel_id = self.get_kernel_id()
         if kernel_id != saved.get("kernel"):
             err("The snapshot belongs to a different kernel")
             return
@@ -127339,14 +127435,13 @@ class KernelDiffCommand(GenericCommand, BufferingOutput):
             self.compare_saved_snapshots(*indexes)
             return
 
-        files = self.get_saved_files()
-        if not files:
+        if not self.get_saved_files():
             err("No snapshots; run `kdiff save` first")
             return
         if indexes:
             index = indexes[0]
         else:
-            index = len(files) - 1
+            index = None
         self.compare_with_current(args, index)
         return
 
@@ -127472,7 +127567,9 @@ class KernelDmesgOldestRing(KernelDmesgRing):
                 text += read_memory(address, length)
             except gdb.error:
                 partial = True
-        self.out.extend(text.decode("utf-8", errors="backslashreplace").splitlines())
+        # each line begins with the log level (e.g., `<6>`), which is dropped as the records of v3.5~ do not show it
+        for line in text.decode("utf-8", errors="backslashreplace").splitlines():
+            self.out.append(re.sub(r"^<\d+>", "", line))
         return partial
 
 
@@ -127517,9 +127614,13 @@ class KernelDmesgLegacyRing(KernelDmesgRing):
 
     def get_legacy_layout(self, buf_start, buf_len, first_idx, next_idx):
         """Resolve and validate the printk_log record header layout."""
-        offsets, size, source = self.get_type_layout(
-            "struct printk_log", ("ts_nsec", "len", "text_len", "dict_len", "caller_id"),
-        )
+        # the struct is `struct log` before v3.11, also in VMCOREINFO (`SIZE(log)`)
+        for type_name in ("struct printk_log", "struct log"):
+            offsets, size, source = self.get_type_layout(
+                type_name, ("ts_nsec", "len", "text_len", "dict_len", "caller_id"),
+            )
+            if source != "fallback":
+                break
         offsets.setdefault("dict_len", 12)
         if all(name in offsets for name in ("ts_nsec", "len", "text_len")) and size:
             return {"offsets": offsets, "size": size, "source": source}
@@ -127977,14 +128078,16 @@ class KernelDmesgModernRing(KernelDmesgRing):
                             caller = "T{:d}".format(caller_id)
                         sec = ts_nsec // 1_000_000_000
                         nsec = "{:09d}".format(ts_nsec % 1_000_000_000)[:6]
-                        output = "[{:5d}.{:s}] [{:>6s}] {:s}".format(sec, nsec, caller, entry)
+                        header = "[{:5d}.{:s}] [{:>6s}]".format(sec, nsec, caller)
+                        # each line of the text has the header as record_print_text() does, and an empty text has one
+                        output = ["{:s} {:s}".format(header, line) for line in entry.split("\n")]
                         state_address = desc_addr + ring["descriptor_offsets"]["state_var"] + ring["atomic_offset"]
                         state_after = read_int_from_memory(state_address)
                         seq_after = read_int64_from_memory(info_addr + ring["info_offsets"]["seq"])
                         if state_after != state_var or seq_after != seq:
                             partial = True
                         else:
-                            self.out.append(output)
+                            self.out.extend(output)
                     elif state == 0 and not is_head:
                         partial = True
             except gdb.error:
@@ -128064,8 +128167,10 @@ class KernelDmesg:
             log_end_addr = Ksym.get_addr("log_end")
             log_buf_len_addr = Ksym.get_addr("log_buf_len")
             is_legacy_text = bool((log_end_addr and log_buf_len_addr) or Ksym.get_addr("emit_log_char"))
-            has_log_type = GefUtil.cached_lookup_type("struct printk_log") is not None
-            if not has_log_type and ("SIZE", "printk_log") not in vmcoreinfo and not is_legacy_text:
+            # the struct is `struct log` before v3.11
+            has_log_type = any(GefUtil.cached_lookup_type(x) is not None for x in ("struct printk_log", "struct log"))
+            has_log_size = ("SIZE", "printk_log") in vmcoreinfo or ("SIZE", "log") in vmcoreinfo
+            if not has_log_type and not has_log_size and not is_legacy_text:
                 self.meta.append(("err", "Could not determine the Linux printk layout"))
                 return None
 
@@ -128402,6 +128507,9 @@ class KernelSyscall:
             defs = [
                 ("sys_call_table (arm32)", "arm32", KernelAddressHeuristicFinder.get_sys_call_table_arm32,
                  Syscall.get_syscall_table("ARM", "N32"), 0),
+                ("sys_oabi_call_table (oabi)", "arm32_oabi",
+                 lambda: KernelAddressHeuristicFinder.get_sys_call_table_arm32(oabi=True),
+                 Syscall.get_syscall_table("ARM", "OABI"), 0),
             ]
         elif is_arm64():
             defs = [
@@ -128854,6 +128962,22 @@ class KernelSyscallsCommand(GenericCommand, BufferingOutput):
                 "x86_32": ("ia32_sys_call_table", "ia32_sys_call"),
                 "x86_x32": ("x32_sys_call_table", "x32_sys_call"),
             }.get(table["abi"])
+            # a disabled ABI has neither the table nor the functions only for it. The tables in .text (ARM, MIPS) are in
+            # kallsyms even with CONFIG_KALLSYMS_ALL=n, but the others are not, so the entry or a syscall of the ABI is used
+            abi_symbols = {
+                "x86_32": ("ia32_sys_call_table", "ia32_syscall", "entry_SYSCALL_compat"),
+                "x86_x32": (
+                    "x32_sys_call_table", "sys32_x32_rt_sigreturn", "__x32_compat_sys_x32_rt_sigreturn",
+                    "__x64_compat_sys_x32_rt_sigreturn",
+                ),
+                "arm32_oabi": ("sys_oabi_call_table",),
+                "arm64_32": ("compat_sys_call_table", "el0_svc_compat", "el0_svc_compat_handler", "do_el0_svc_compat"),
+                "riscv64_32": ("compat_sys_call_table", "compat_sys_ioctl", "__riscv_compat_sys_ioctl"),
+                "n32": ("sysn32_call_table",),
+                "mips64_o32": ("sys32_call_table",),
+                # PPC64 ELFv1 names the function `.compat_sys_ioctl`
+                "ppc64_32": ("compat_sys_call_table", "compat_sys_ioctl", ".compat_sys_ioctl"),
+            }.get(table["abi"])
             kversion = Kernel.version()
             if removed_table and Ksym.get_addr(removed_table[1]):
                 self.quiet_add_out("{:s} is replaced by `{:s}()`.".format(*removed_table))
@@ -128862,6 +128986,9 @@ class KernelSyscallsCommand(GenericCommand, BufferingOutput):
                 self.quiet_add_out("The x32 entries are at 512~ of sys_call_table (x64).")
             elif removed_table and kversion and "6.6.26" <= kversion:
                 self.quiet_add_out("`{:s}()` is unavailable; the corresponding ABI may be disabled.".format(removed_table[1]))
+            elif abi_symbols and Ksym.get_kallsyms() and not any(Ksym.get_addr(x) for x in abi_symbols):
+                msg = "Neither the table nor the functions of the ABI are in kallsyms; the ABI may be disabled."
+                self.quiet_add_out(Color.grayify(msg))
             else:
                 self.quiet_add_out("{} {}".format(Color.colorify("[!]", "bold red"), "Could not find the symbol"))
             return
@@ -128869,21 +128996,25 @@ class KernelSyscallsCommand(GenericCommand, BufferingOutput):
         self.quiet_add_out(titlify(table["title"]))
 
         # print legend
+        # the ABI column fits the longest name (e.g., loongarch64)
+        abi_width = max(8, len(table["abi"]))
         if not self.args.quiet:
-            fmt = "{:8s} {:5s} {:7s} {:30s} {:18s} {:18s} {:s}"
+            fmt = "{:{w}s} {:5s} {:7s} {:30s} {:18s} {:18s} {:s}"
             legend = ["ABI", "Index", "IsValid", "Syscall Name", "Table Address", "Function Address", "Symbol"]
-            self.out.append(GefUtil.make_legend(fmt.format(*legend)))
+            self.out.append(GefUtil.make_legend(fmt.format(*legend, w=abi_width)))
 
         # print
         for entry in table["entries"]:
-            fmt = "{:8s} [{:03d}] {:7s} {:30s} {:#018x} {:#018x} {:s}"
+            fmt = "{:{w}s} [{:03d}] {:7s} {:30s} {:#018x} {:#018x} {:s}"
             if entry["valid"]: # valid entry
                 msg = fmt.format(
-                    table["abi"], entry["index"], "valid", entry["name"], entry["address"], entry["function"], entry["symbol"]
+                    table["abi"], entry["index"], "valid", entry["name"], entry["address"], entry["function"],
+                    entry["symbol"], w=abi_width,
                 )
             else: # invalid entry
                 msg = fmt.format(
-                    table["abi"], entry["index"], "invalid", entry["name"], entry["address"], entry["function"], entry["symbol"]
+                    table["abi"], entry["index"], "invalid", entry["name"], entry["address"], entry["function"],
+                    entry["symbol"], w=abi_width,
                 )
                 msg = Color.grayify(msg)
             self.out.append(msg)
@@ -129702,8 +129833,9 @@ class GdtInfoCommand(GenericCommand, BufferingOutput):
     _category_ = "06-b. Qemu-system/KGDB Cooperation - Register"
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
-    parser.add_argument("--only-gdt", action="store_true", help="show only GDT entries (qemu-system/VMware only).")
-    parser.add_argument("--only-ldt", action="store_true", help="show only LDT entries (qemu-system/VMware only).")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--only-gdt", action="store_true", help="show only GDT entries (qemu-system/VMware/KGDB only).")
+    group.add_argument("--only-ldt", action="store_true", help="show only LDT entries (qemu-system/VMware only).")
     parser.add_argument("--ldt-base", type=AddressUtil.parse_address, metavar="ADDRESS",
                         help="supply a known full cached LDT base instead of inferring it from the GDT.")
     parser.add_argument("-q", "--quiet", action="store_true", help="enable quiet mode.")
@@ -129716,6 +129848,8 @@ class GdtInfoCommand(GenericCommand, BufferingOutput):
         "When you're debugging a normal userland app you can't read the GDTR or LDTR,",
         "so this is just to show you an example of what information is stored there.",
         "However, the segment registers show the correct (real) values.",
+        "KGDB can't read them either, so it shows the per-cpu `gdt_page` of Linux, and LDT is not supported.",
+        "The segment names follow Linux, and they are omitted if the TSS is not at the index used by Linux.",
         "In long-mode compatibility code, QEMU may print only the low 32 bits of the cached LDT base.",
         "The full LDT base is inferred from a matching GDT descriptor; it may differ from the CPU's cached value.",
         "Use --ldt-base with a known full address to override this inference.",
@@ -129924,8 +130058,9 @@ class GdtInfoCommand(GenericCommand, BufferingOutput):
         out = ""
         out += "{:#018x} ".format(entry.value)
         if entry.s == 0 and entry.type_bytes in (0b0100, 0b1100): # SYSTEM - call gate
-            out += "{:#018x} ".format(entry.segsel)
-            out += "{:#010x} ".format(entry.offseg)
+            # the offset of a 64bit call gate does not fit in LIMIT, so it goes in BASE
+            out += "{:#018x} ".format(entry.offseg)
+            out += "{:#010x} ".format(entry.segsel)
             out += "{:15s}".format("")
 
             out += "{:<1d} ".format(entry.p)
@@ -129970,6 +130105,13 @@ class GdtInfoCommand(GenericCommand, BufferingOutput):
                 index = int(v >> 3)
                 if v & ~0b11 != 0 and ti == ldt:
                     regs.setdefault(index, []).append(k)
+        # TR and LDTR select the TSS and LDT descriptors in use
+        if not ldt and is_qemu_system():
+            res = PageTable.execute_monitor("info registers")
+            for name, reg in [("TR", "tr"), ("LDT", "ldtr")]:
+                segment = QemuMonitor.parse_x86_system_segment(res, name)
+                if segment and segment["selector"] >> 3 and segment["selector"] & 0b100 == 0:
+                    regs.setdefault(segment["selector"] >> 3, []).append(reg)
         return regs
 
     def print_entries(self, entries, segm_desc=None, skip_null=False, ldt=False):
@@ -130113,11 +130255,36 @@ class GdtInfoCommand(GenericCommand, BufferingOutput):
         return
 
     def print_gdt_real(self):
+        if GefUtil.get_x86_descriptor_mode() == "long":
+            segm_desc = self.SEGMENT_DESCRIPTION_64
+            tss_index = 8
+        else:
+            segm_desc = self.SEGMENT_DESCRIPTION_32
+            tss_index = 16
+
         # parse real value
-        base, limit = GefUtil.get_x86_descriptor_table_register("gdtr")
-        if base is None:
-            self.err_add_out("Could not find GDTR")
-            return
+        if is_kgdb():
+            # KGDB can't read GDTR, but Linux loads the per-cpu `gdt_page` (or its read-only alias [4.12~]).
+            # A task thread is not a CPU, so use the CPU that KGDB stopped on
+            cpu = KernelPerCpu.get_cpu_index(gdb.selected_thread())
+            if cpu is None:
+                kgdb_active = Ksym.get_addr("kgdb_active")
+                if kgdb_active:
+                    cpu = read_int32_from_memory(kgdb_active, signed=True)
+            gdt_page = Ksym.get_addr("gdt_page")
+            offset = None
+            if gdt_page and cpu is not None:
+                offset = Kernel.per_cpu().get_offset(cpu)
+            if offset is None:
+                self.err_add_out("Could not find gdt_page of the current CPU")
+                return
+            base = AddressUtil.normalize_address(gdt_page + offset)
+            limit = len(segm_desc) * 8 - 1 # GDT_SIZE - 1
+        else:
+            base, limit = GefUtil.get_x86_descriptor_table_register("gdtr")
+            if base is None:
+                self.err_add_out("Could not find GDTR")
+                return
 
         # print title
         self.out.append(titlify("GDT Entry: base:{:#x} / limit:{:#x}".format(base, limit)))
@@ -130137,10 +130304,13 @@ class GdtInfoCommand(GenericCommand, BufferingOutput):
             return
         entries = slice_unpack(gdt_data, 8)
 
-        if GefUtil.get_x86_descriptor_mode() == "long":
-            segm_desc = self.SEGMENT_DESCRIPTION_64
-        else:
-            segm_desc = self.SEGMENT_DESCRIPTION_32
+        # e.g., the GDT of the boot code or the firmware has no TSS there
+        tss = None
+        if tss_index < len(entries):
+            tss = self.entry_unpack(entries[tss_index])
+        if tss is None or tss.s != 0 or tss.type_bytes not in (0b1001, 0b1011):
+            self.info_add_out("The TSS is not at the index used by Linux; segment names are omitted")
+            segm_desc = None
         self.print_entries(entries, segm_desc)
         return
 
@@ -130167,6 +130337,10 @@ class GdtInfoCommand(GenericCommand, BufferingOutput):
             except ValueError:
                 self.err_add_out("Could not find LDTR")
                 return
+        else:
+            # KGDB can't read LDTR
+            self.err_add_out("LDT is not supported on KGDB")
+            return
 
         if truncated:
             if base_override is None:
@@ -130295,6 +130469,8 @@ class GdtInfoCommand(GenericCommand, BufferingOutput):
         self.out.append("|       SegmentSelector 15:0       |        OffsetInSegment0 15:0        |")
         self.out.append("-------------------------------------------------------------------------- 0byte")
         self.out.append(" * ParamCount           : Number of copied 32bit stack parameters; reserved (0) in 64bit call gates")
+        self.out.append(" * Displayed BASE       : OffsetInSegment")
+        self.out.append(" * Displayed LIMIT      : SegmentSelector")
         return
 
     @Decorator.parse_args
@@ -130306,7 +130482,7 @@ class GdtInfoCommand(GenericCommand, BufferingOutput):
         if not args.quiet:
             self.print_seg_info()
 
-        if is_qemu_system() or is_vmware():
+        if is_qemu_system() or is_vmware() or is_kgdb():
             if not args.only_ldt:
                 self.print_gdt_real()
             if not args.only_gdt:
@@ -130337,9 +130513,10 @@ class IdtInfoCommand(GenericCommand, BufferingOutput):
     _syntax_ = parser.format_help()
 
     _note_ = "\n".join([
-        "This command is intended to dump the IDTR when working with qemu-system.",
+        "This command is intended to dump the IDTR when working with qemu-system or VMware.",
         "When you're debugging a normal userland app you can't read the IDTR,",
         "so this is just to show you an example of what information is stored there.",
+        "KGDB can't read it either, so it shows `idt_table` of Linux.",
     ])
 
     # arch/x86/include/asm/trapnr.h; X86_TRAP_IRET (32) is not an IDT vector.
@@ -130367,6 +130544,26 @@ class IdtInfoCommand(GenericCommand, BufferingOutput):
         20: "#VE: Virtualization Exception",
         21: "#CP: Control Protection Exception",
         29: "#VC: VMM Communication Exception",
+    }
+
+    # the real-mode interrupt vector table of IBM PC BIOS
+    BIOS_INTERRUPT_DESCRIPTION = {
+        0x10: "BIOS: Video Services",
+        0x11: "BIOS: Equipment List",
+        0x12: "BIOS: Memory Size",
+        0x13: "BIOS: Disk Services",
+        0x14: "BIOS: Serial Port Services",
+        0x15: "BIOS: System Services",
+        0x16: "BIOS: Keyboard Services",
+        0x17: "BIOS: Printer Services",
+        0x18: "BIOS: Boot Failure",
+        0x19: "BIOS: Bootstrap Loader",
+        0x1a: "BIOS: Time Services",
+        0x1b: "BIOS: Ctrl-Break Handler",
+        0x1c: "BIOS: User Timer Tick",
+        0x1d: "BIOS: Video Parameter Table",
+        0x1e: "BIOS: Diskette Parameter Table",
+        0x1f: "BIOS: Video Graphics Characters",
     }
 
     @staticmethod
@@ -130435,7 +130632,7 @@ class IdtInfoCommand(GenericCommand, BufferingOutput):
         if entry_size is None:
             entry_size = IdtInfoCommand.get_entry_size()
         if entry_size == 4:
-            return "{:3s} {:36s} {:10s} {:6s}:{:6s}".format("#", "name", "value", "segm", "offset")
+            return "{:3s} {:36s} {:10s} {:6s}:{:6s} {:s}".format("#", "name", "value", "segm", "offset", "linear")
         val_width = entry_size * 2 + 2
         ofs_width = entry_size + 2
         return "{:3s} {:36s} {:{:d}s} {:3s} {:3s} {:3s} {:3s} {:6s}:{:{:d}s}".format(
@@ -130519,19 +130716,33 @@ class IdtInfoCommand(GenericCommand, BufferingOutput):
         return
 
     def print_idt_real(self):
-        # parse real value
-        base, limit = GefUtil.get_x86_descriptor_table_register("idtr")
-        if base is None:
-            self.err_add_out("Could not find IDTR")
-            return
-
         entry_size = self.get_entry_size()
+
+        # parse real value
+        if is_kgdb():
+            # KGDB can't read IDTR, but Linux loads `idt_table` (or its read-only alias)
+            base = Ksym.get_addr("idt_table")
+            if not base:
+                self.err_add_out("Could not find idt_table")
+                return
+            limit = entry_size * 256 - 1
+        else:
+            base, limit = GefUtil.get_x86_descriptor_table_register("idtr")
+            if base is None:
+                self.err_add_out("Could not find IDTR")
+                return
 
         # print title
         self.out.append(titlify("IDT Entry: base:{:#x} / limit:{:#x}".format(base, limit)))
 
         # print legend
         self.out.append(GefUtil.make_legend(self.idtval2str_legend(entry_size)))
+
+        # FRED [6.9~] invalidates the IDT after setting CR4.FRED, and delivers the events without it
+        cr4 = get_register("cr4", use_monitor=True)
+        if cr4 is not None and cr4 & (1 << 32):
+            self.info_add_out("FRED is enabled; IDT is not used")
+            return
 
         # Reset IDTR values can also name a live table; keep this guard to avoid dumping up to 256 unset vectors.
         if (base == 0x0 and limit == 0xffff) or limit == 0x0:
@@ -130548,19 +130759,30 @@ class IdtInfoCommand(GenericCommand, BufferingOutput):
 
         # print entry
         for i, b in enumerate(entries):
+            if entry_size == 4:
+                # the BIOS maps IRQ0-7 at 0x8-0xf over the exceptions of protected mode, and IRQ8-15 at 0x70-0x77
+                if i < 8:
+                    int_name = self.INTERRUPT_DESCRIPTION[i]
+                elif i < 0x10:
+                    int_name = "IRQ{:d} (master PIC)".format(i - 8)
+                elif i < 0x20:
+                    int_name = self.BIOS_INTERRUPT_DESCRIPTION[i]
+                elif 0x70 <= i < 0x78:
+                    int_name = "IRQ{:d} (slave PIC)".format(i - 0x70 + 8)
+                else:
+                    int_name = "User defined Interrupt {:#x}".format(i)
             # Intel reserves the vectors under 32, and the user defined ones start at 32
-            if i < 32:
+            elif i < 32:
                 int_name = self.INTERRUPT_DESCRIPTION.get(i, "Reserved")
             else:
                 int_name = "User defined Interrupt {:#x}".format(i)
             valstr = self.idtval2str(b, entry_size)
             idt = self.idt_unpack(b, entry_size)
             if entry_size == 4:
-                address = (idt.segment << 4) + idt.offset
-            else:
-                address = idt.offset
-            if entry_size == 4 or (idt.present and idt.gate_type != 5):
-                sym = " " + Symbol.format(address, missing="NO_SYMBOL")
+                # a real-mode handler rarely has a symbol
+                sym = " {:#08x}".format((idt.segment << 4) + idt.offset)
+            elif idt.present and idt.gate_type != 5:
+                sym = " " + Symbol.format(idt.offset, missing="NO_SYMBOL")
             else:
                 sym = ""
             self.out.append("{:<3d} {:36s} {:s}{:s}".format(i, int_name, valstr, sym))
@@ -130611,7 +130833,7 @@ class IdtInfoCommand(GenericCommand, BufferingOutput):
     def do_invoke(self, args):
         self.out = []
 
-        if is_qemu_system() or is_vmware():
+        if is_qemu_system() or is_vmware() or is_kgdb():
             self.print_idt_real()
         else:
             self.print_idt_example()
@@ -176283,11 +176505,21 @@ class KernelSlub(KernelSlabAllocator):
         else:
             self.meta.append(("info", "offsetof(kmem_cache_node, partial): {:#x}".format(self.kmem_cache_node_offset_partial)))
 
-        # offsetof(kmem_cache_node, full)
+        # offsetof(kmem_cache_node, full), which needs CONFIG_SLUB_DEBUG=y
         if self.kmem_cache_node_offset_partial is None:
             self.kmem_cache_node_offset_full = None
-        else:
+        elif GefUtil.sizeof("kmem_cache_node") is not None:
+            self.kmem_cache_node_offset_full = GefUtil.offsetof("kmem_cache_node", "full")
+        # setup_slub_debug() parses `slub_debug=` only with CONFIG_SLUB_DEBUG=y. The list heads after `partial`
+        # do not tell it, since the next kmem_cache_node of 32 bytes has its `partial` there.
+        elif Ksym.get_addr("setup_slub_debug"):
             self.kmem_cache_node_offset_full = self.kmem_cache_node_offset_partial + current_arch.ptrsize * 4
+        else:
+            self.kmem_cache_node_offset_full = None
+        if self.kmem_cache_node_offset_full is None:
+            self.meta.append(("info", "offsetof(kmem_cache_node, full): Not present"))
+        else:
+            self.meta.append(("info", "offsetof(kmem_cache_node, full): {:#x}".format(self.kmem_cache_node_offset_full)))
 
         # for sheaves / barn
         self.resolve_sheaves()
@@ -177353,6 +177585,9 @@ class KernelSlub(KernelSlabAllocator):
         # offsetof(slub_percpu_sheaves, spare)
         self.slub_percpu_sheaves_offset_spare = self.slub_percpu_sheaves_offset_main + current_arch.ptrsize
 
+        # offsetof(slub_percpu_sheaves, rcu_free)
+        self.slub_percpu_sheaves_offset_rcu_free = self.slub_percpu_sheaves_offset_spare + current_arch.ptrsize
+
         """
         struct slab_sheaf {
             union {
@@ -177813,7 +178048,8 @@ class KernelSlub(KernelSlabAllocator):
         kmem_cache["nodes_partial"] = []
         kmem_cache["node_addresses"] = []
         kmem_cache["node_ids"] = []
-        if slub_debug_y:
+        # node list (full; exists when CONFIG_SLUB_DEBUG=y)
+        if slub_debug_y and self.kmem_cache_node_offset_full is not None:
             kmem_cache["nodes_full"] = []
 
         kmem_cache_node_array = kmem_cache["address"] + self.kmem_cache_offset_node
@@ -177829,8 +178065,12 @@ class KernelSlub(KernelSlabAllocator):
         count = GefUtil.get_kernel_cache_node_count(self, offset, self.kmem_cache_node_step)
         for node_index, current_kmem_cache_node in GefUtil.iter_kernel_node_pointers(
                 kmem_cache_node_array, array, self.kmem_cache_node_step, count):
+            # Check only the head. is_double_link_list() checks all the prev, and would drop the whole node
+            # (and the barn) with a broken entry, which walk_node_list() shows as far as it can be read.
             node_page_head = current_kmem_cache_node + self.kmem_cache_node_offset_partial
-            if not is_double_link_list(node_page_head):
+            first_node_page = read_int_from_memory(node_page_head, safe=True)
+            # NULL is readable on s390x (the lowcore)
+            if not first_node_page or not is_valid_addr(first_node_page):
                 continue
 
             kmem_cache["node_ids"].append(node_index)
@@ -177843,7 +178083,7 @@ class KernelSlub(KernelSlabAllocator):
             kmem_cache["nodes_partial"].append(node_page_list_partial)
 
             # node list (full; exists when CONFIG_SLUB_DEBUG=y)
-            if slub_debug_y and self.kmem_cache_node_offset_full:
+            if "nodes_full" in kmem_cache:
                 node_page_list_full = self.walk_node_list(
                     kmem_cache, current_kmem_cache_node, self.kmem_cache_node_offset_full,
                  simple=simple, skip_page2virt=skip_page2virt)
@@ -177915,6 +178155,12 @@ class KernelSlub(KernelSlabAllocator):
             read_int_from_memory(kmem_cache["cpu_sheaves"][cpu]["address"] + self.slub_percpu_sheaves_offset_spare),
             kmem_cache["address"],
         )
+
+        # cpu_sheaves->rcu_free, which has the objects of kfree_rcu() waiting for the grace period
+        kmem_cache["cpu_sheaves"][cpu]["rcu_free"] = self.walk_sheaf(
+            read_int_from_memory(kmem_cache["cpu_sheaves"][cpu]["address"] + self.slub_percpu_sheaves_offset_rcu_free),
+            kmem_cache["address"],
+        )
         return
 
     @staticmethod
@@ -177924,7 +178170,7 @@ class KernelSlub(KernelSlabAllocator):
         # cpu sheaves
         if "cpu_sheaves" in kmem_cache:
             for cpu_sheaves in kmem_cache["cpu_sheaves"].values():
-                for name in ["main", "spare"]:
+                for name in ["main", "spare", "rcu_free"]:
                     if name in cpu_sheaves and "objects" in cpu_sheaves[name]:
                         objects += cpu_sheaves[name]["objects"]
 
@@ -178063,11 +178309,15 @@ class KernelSlub(KernelSlabAllocator):
     @staticmethod
     def get_page_layout(kmem_cache, page, freelist_fastpath, freelist_sheaf):
         """Return [(index, chunk, state, next), ...] of the objects in `page`. The state is "fast" or "slow" with the
-        next chunk of the freelist, "sheaf", "never-used" or "in-use"."""
+        next chunk of the freelist, "rcu_free", "sheaf", "never-used" or "in-use"."""
         pagesize = Kernel.slab_page_size()
         freelist = page["freelist"]
         end_virt = page["virt_addr"] + page["num_pages"] * pagesize
         start_addr = page["virt_addr"] + kmem_cache["red_left_pad"]
+        # the objects of kfree_rcu() in cpu_sheaves->rcu_free are also in `freelist_sheaf`
+        freelist_rcu = set()
+        for cpu_sheaves in kmem_cache.get("cpu_sheaves", {}).values():
+            freelist_rcu.update(cpu_sheaves.get("rcu_free", {}).get("objects", []))
         layout = []
         for idx, chunk in enumerate(range(start_addr, end_virt, kmem_cache["size"])):
             # an object takes `size` bytes from its left red zone, which is before `chunk`
@@ -178077,6 +178327,8 @@ class KernelSlub(KernelSlabAllocator):
                 layout.append((idx, chunk, "fast", freelist_fastpath[freelist_fastpath.index(chunk) + 1]))
             elif chunk in freelist[:-1]:
                 layout.append((idx, chunk, "slow", freelist[freelist.index(chunk) + 1]))
+            elif chunk in freelist_rcu:
+                layout.append((idx, chunk, "rcu_free", None))
             elif chunk in freelist_sheaf:
                 layout.append((idx, chunk, "sheaf", None))
             elif page["objects"] <= idx:
@@ -178115,14 +178367,17 @@ class SlabDumpCommandMixin:
             self.out.append("{:18s} {:18s} {:{:d}s} {:s}".format(objsz, chunksz, chunk_name, name_width, address))
         return
 
-    # for slub-dump and slub-tiny-dump
-    @Cache.cache_this_session
-    def warmup_page2virt(self):
-        if is_x86() or is_arm() or is_riscv() or is_mips() or is_ppc() or is_s390x() or is_loongarch64() or is_sparc32():
-            args = self.args # backup
-            KernelSlub.warmup_page2virt()
-            # self.args will be overwritten. this is workaround.
-            self.args = args # revert
+    def warn_not_found(self, target_names, parsed_caches, alias_hint=False):
+        """Warn the names in `target_names` that are not in slab_caches. A cache merged into another one has no
+        kmem_cache of its own name, and only SLUB can find it with kmem-cache-alias."""
+        parsed_names = [x["name"] for x in parsed_caches[1:]]
+        for name in target_names:
+            if name in parsed_names:
+                continue
+            if alias_hint:
+                self.quiet_warn("Not found in slab_caches: {:s} (if merged, see `kmem-cache-alias {:s}`)".format(name, name))
+            else:
+                self.quiet_warn("Not found in slab_caches: {:s}".format(name))
         return
 
 
@@ -178164,14 +178419,15 @@ class SlubDumpCommand(GenericCommand, BufferingOutput, SlabDumpCommandMixin):
     parser.add_argument("--telescope-freed", metavar="SIZE", type=lambda x: int(x, 16), default=0,
                         help="telescope `unused (freed) chunks` if layout is resolved (SIZE is hex).")
     parser.add_argument("--slub-debug-y", action="store_true",
-                        help="assumes `CONFIG_SLUB_DEBUG=y` and dumps kmem_cache_node->full slabs.")
+                        help="dump kmem_cache_node->full slabs (CONFIG_SLUB_DEBUG=y), which only the caches "
+                             "with SLAB_STORE_USER (e.g., `slub_debug=U`) link.")
     parser.add_argument("-r", "--rescan", action="store_true", help="do not use cached offset.")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     parser.add_argument("-q", "--quiet", action="store_true", help="enable quiet mode.")
     parser.add_argument("--tlbflush-queue", action="store_true",
                         help="dump `slub_tlbflush_queue` (x86-64 only && CONFIG_SLAB_VIRTUAL=y).")
     parser.add_argument("--skip-page2virt", action="store_true",
-                        help="[FOR DEVELOPER] used internally in gef, please don't use it.")
+                        help="[FOR DEVELOPER] find the virtual address of a slab from its freelist, not by page2virt.")
     parser.add_argument("--no-xor", action="store_true",
                         help="[FOR DEVELOPER] skip xor to chunk->next when `kmem_cache.random` is falsely detected.")
     parser.add_argument("--no-byte-swap", action="store_true", default=None,
@@ -178220,8 +178476,8 @@ class SlubDumpCommand(GenericCommand, BufferingOutput, SlabDumpCommandMixin):
         "  |  |  +-----| cpu0_offset      |------+------->+-slub_percpu_sheaves-+   |   |  ptr       |->chunk",
         "  |  |  |     | cpu1_offset      |               | main                |---+   |  ptr       |->chunk",
         "  |  |  |     | cpu2_offset      |               | spare               |-->... |  ...       |",
-        "  |  |  |     | ...              |               +---------------------+       +------------+",
-        "  |  |  |     +------------------+",
+        "  |  |  |     | ...              |               | rcu_free            |-->... +------------+",
+        "  |  |  |     +------------------+               +---------------------+",
         "  |  |  |                                                  [active page freelist (fast path)]",
         "  |  |  |                                                    +-chunk---+  +-chunk---+",
         "  |  |  |                                                    | ^       |  | ^       |",
@@ -178409,6 +178665,8 @@ class SlubDumpCommand(GenericCommand, BufferingOutput, SlabDumpCommandMixin):
                 next_msg = state
             elif state == "sheaf":
                 next_msg = "in-use (sheaf)"
+            elif state == "rcu_free":
+                next_msg = "in-use (rcu_free sheaf)"
             elif isinstance(next_chunk, str):
                 next_msg = "next: {:s}".format(next_chunk)
             else:
@@ -178665,6 +178923,12 @@ class SlubDumpCommand(GenericCommand, BufferingOutput, SlabDumpCommandMixin):
             if cpu_sheaves["spare"]["address"]:
                 tag = Color.colorify("spare sheaf", label_inactive_color)
                 self.dump_sheaf(cpu_sheaves["spare"], tag)
+
+        # rcu_free
+        if "rcu_free" in cpu_sheaves:
+            if cpu_sheaves["rcu_free"]["address"]:
+                tag = Color.colorify("rcu_free sheaf", label_inactive_color) + " (kfree_rcu)"
+                self.dump_sheaf(cpu_sheaves["rcu_free"], tag)
         return
 
     def dump_caches(self, target_names, cpus, parsed_caches):
@@ -178844,6 +179108,14 @@ class SlubDumpCommand(GenericCommand, BufferingOutput, SlabDumpCommandMixin):
             self.dump_names(parsed_caches, Config.get("theme.heap_slab_address"))
             return
 
+        # walk_caches_node_page() skips the nodes without these offsets, and resolve_sheaves() needs them too
+        if self.kslub.kmem_cache_offset_node is None or self.kslub.kmem_cache_node_offset_partial is None:
+            if self.dump_target_node or self.dump_target_cpu_sheaves:
+                self.quiet_warn("Failed to resolve kmem_cache_node, so the node slabs and the sheaves (6.18~) are skipped")
+        elif self.dump_target_node and self.args.slub_debug_y:
+            if self.kslub.kmem_cache_node_offset_full is None:
+                self.quiet_warn("kmem_cache_node has no `full` (CONFIG_SLUB_DEBUG=n), so `--slub-debug-y` is ignored")
+
         parsed_caches = self.kslub.walk_caches(
             target_names, target_cpus,
             reverse_walk=self.args.reverse_walk,
@@ -178856,6 +179128,7 @@ class SlubDumpCommand(GenericCommand, BufferingOutput, SlabDumpCommandMixin):
             node=self.dump_target_node,
             cpu_sheaves=self.dump_target_cpu_sheaves,
         )
+        self.warn_not_found(target_names, parsed_caches, alias_hint=True)
         self.dump_caches(target_names, target_cpus, parsed_caches)
         return
 
@@ -178900,9 +179173,6 @@ class SlubDumpCommand(GenericCommand, BufferingOutput, SlabDumpCommandMixin):
                 self.dump_target_cpu_sheaves = False
         return True
 
-    def get_kmem_caches(self, target_names):
-        return Kernel.slub().get_kmem_caches(target_names)
-
     @Decorator.parse_args
     def do_invoke(self, args):
         # like -hh, the diagram is shown without connecting to the kernel
@@ -178945,17 +179215,13 @@ class SlubDumpCommand(GenericCommand, BufferingOutput, SlabDumpCommandMixin):
             self.quiet_err("Unsupported: Unknown allocator")
             return
 
-        # The slub-dump command is used by page2virt and kmagic to find vmemmap and sizeof(struct page).
-        # Therefore, slub-dump itself may be called recursively (up to once) from slub-dump.
-        # If a recursive call is made, various parameters held by self will be destroyed.
-        # It's very tricky, but if we make sure to call page2virt first,
-        # no further calls will be made and it will work without any problems.
+        # page2virt walks the kmalloc caches with the resolver (skip_page2virt=True) to find vmemmap and
+        # sizeof(struct page). Resolve it first, so that the walk does not run in the middle of this walk.
         if not args.skip_page2virt:
-            self.warmup_page2virt()
+            KernelSlub.warmup_page2virt()
 
         if not self.setup(args):
             return
-        self.maps = None
         self.out = []
         self.slubwalk(args.cache_name, args.cpu)
         self.print_output()
@@ -178967,15 +179233,15 @@ class KernelSlubTiny(KernelSlabAllocator):
 
     """
     struct kmem_cache {
-        struct kmem_cache_cpu *cpu_slab;         // if 6.18 <= kernel < 7.0; In fact, the offset value, not the pointer
-        struct lock_class_key {                            // if CONFIG_LOCKDEP=y && 6.18 <= kernel < 7.0
-            union {                                        // if CONFIG_LOCKDEP=y && 6.18 <= kernel < 7.0
-                struct hlist_node hash_entry;              // if CONFIG_LOCKDEP=y && 6.18 <= kernel < 7.0
-                struct lockdep_subclass_key {              // if CONFIG_LOCKDEP=y && 6.18 <= kernel < 7.0
-                    char __one_byte;                       // if CONFIG_LOCKDEP=y && 6.18 <= kernel < 7.0
-                } __attribute__ ((__packed__)) subkeys[8]; // if CONFIG_LOCKDEP=y && 6.18 <= kernel < 7.0
-            };                                             // if CONFIG_LOCKDEP=y && 6.18 <= kernel < 7.0
-        } lock_key;                                        // if CONFIG_LOCKDEP=y && 6.18 <= kernel < 7.0
+        struct kmem_cache_cpu *cpu_slab;         // if 6.19 <= kernel < 7.0; In fact, the offset value, not the pointer
+        struct lock_class_key {                            // if CONFIG_LOCKDEP=y && 6.19 <= kernel < 7.0
+            union {                                        // if CONFIG_LOCKDEP=y && 6.19 <= kernel < 7.0
+                struct hlist_node hash_entry;              // if CONFIG_LOCKDEP=y && 6.19 <= kernel < 7.0
+                struct lockdep_subclass_key {              // if CONFIG_LOCKDEP=y && 6.19 <= kernel < 7.0
+                    char __one_byte;                       // if CONFIG_LOCKDEP=y && 6.19 <= kernel < 7.0
+                } __attribute__ ((__packed__)) subkeys[8]; // if CONFIG_LOCKDEP=y && 6.19 <= kernel < 7.0
+            };                                             // if CONFIG_LOCKDEP=y && 6.19 <= kernel < 7.0
+        } lock_key;                                        // if CONFIG_LOCKDEP=y && 6.19 <= kernel < 7.0
         struct slub_percpu_sheaves __percpu *cpu_sheaves;  // if 6.18 <= kernel
         slab_flags_t flags;                      // unsigned int (+ padding 4 byte)
         unsigned long min_partial;
@@ -178986,8 +179252,6 @@ class KernelSlubTiny(KernelSlabAllocator):
             u8 sh1, sh2;                         // (+ padding 2 byte)
         } reciprocal_size;                       //
         unsigned int offset;
-        unsigned int cpu_partial;                // if CONFIG_SLUB_CPU_PARTIAL=y && kernel < 7.0
-        unsigned int cpu_partial_slabs;          // if CONFIG_SLUB_CPU_PARTIAL=y && kernel < 7.0
         unsigned int sheaf_capacity;             // if 6.18 <= kernel
         struct kmem_cache_order_objects oo;
         struct kmem_cache_order_objects min;
@@ -179015,22 +179279,20 @@ class KernelSlubTiny(KernelSlabAllocator):
             unsigned int uevent_suppress:1;
         } kobj;                                  // if CONFIG_SYSFS=y
         unsigned int remote_node_defrag_ratio;   // if CONFIG_NUMA=y
-        struct kasan_cache {
-            int alloc_meta_offset;
-            int free_meta_offset;
-            bool is_kmalloc;
-        } kasan_info;                            // if CONFIG_KASAN=y
         unsigned int useroffset;                 // if CONFIG_HARDENED_USERCOPY=y
         unsigned int usersize;                   // if CONFIG_HARDENED_USERCOPY=y
-        struct kmem_cache_stats __percpu *cpu_stats // CONFIG_SLUB_STATS && 7.0 <= kernel
-        struct kmem_cache_node *node[MAX_NUMNODES];
+        struct kmem_cache_node *node[MAX_NUMNODES]; // kernel < 7.1
+        struct kmem_cache_per_node_ptrs {           // 7.1 <= kernel
+            struct node_barn *barn;                 // 7.1 <= kernel
+            struct kmem_cache_node *node;           // 7.1 <= kernel
+        } per_node[MAX_NUMNODES];                   // 7.1 <= kernel
     };
 
     struct slab {
-        unsigned long __page_flags;
+        unsigned long __page_flags;              // if kernel < 6.18
+        memdesc_flags_t flags;                   // if 6.18 <= kernel
         struct kmem_cache *slab_cache;
-        struct slab *next;
-        int slabs;
+        struct list_head slab_list;
         void *freelist;
         unsigned inuse:16, objects:15, frozen:1;
         ...
@@ -179040,9 +179302,7 @@ class KernelSlubTiny(KernelSlabAllocator):
         spinlock_t list_lock;
         unsigned long nr_partial;
         struct list_head partial;
-        atomic_long_t nr_slabs;                  // if CONFIG_SLUB_DEBUG=y
-        atomic_long_t total_objects;             // if CONFIG_SLUB_DEBUG=y
-        struct list_head full;                   // if CONFIG_SLUB_DEBUG=y
+        struct node_barn *barn;                  // 6.18 <= kernel < 7.1
     };
     """
 
@@ -179078,8 +179338,10 @@ class KernelSlubTiny(KernelSlabAllocator):
             self.meta.append(("info", "slab_caches: {:#x}".format(self.slab_caches)))
 
         # offsetof(kmem_cache, flags)
-        # `cpu_slab` and `lock_key` are inside `#ifndef CONFIG_SLUB_TINY`, and v7.0 dropped them
+        # `cpu_slab` and `lock_key` are inside `#ifndef CONFIG_SLUB_TINY` until v6.18, and v7.0 dropped them
         # for everyone, so only `cpu_sheaves` (v6.18~) is ever in front of `flags` here.
+        # v6.19 has them without the condition, but also deactivate_slab(), so get_slab_type() takes
+        # SLUB_TINY of v6.19 as SLUB, and slub-dump reads it instead of this resolver.
         if kversion < "6.18":
             self.kmem_cache_offset_flags = 0
         else:
@@ -179415,14 +179677,13 @@ class KernelSlubTiny(KernelSlabAllocator):
                 if not is_valid_addr(node_page["address"]):
                     node_page_list.append(node_page)
                     break
-                inuse, objects, frozen = self.read_inuse_objects_frozen(
+                inuse, objects, _ = self.read_inuse_objects_frozen(
                     node_page["address"] + self.slab_offset_inuse_objects_frozen,
                 )
                 node_page["inuse"] = inuse
                 node_page["objects"] = objects
                 if node_page["objects"] == 0 or node_page["inuse"] > node_page["objects"]:
                     break # something is wrong
-                node_page["frozen"] = frozen
                 node_chunk = read_int_from_memory(node_page["address"] + self.slab_offset_freelist)
                 node_page["freelist"] = self.walk_freelist(node_chunk, kmem_cache, simple=simple)
                 pages_needed = (
@@ -179544,7 +179805,7 @@ class SlubTinyDumpCommand(GenericCommand, BufferingOutput, SlabDumpCommandMixin)
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     parser.add_argument("-q", "--quiet", action="store_true", help="enable quiet mode.")
     parser.add_argument("--skip-page2virt", action="store_true",
-                        help="[FOR DEVELOPER] used internally in gef, please don't use it.")
+                        help="[FOR DEVELOPER] find the virtual address of a slab from its freelist, not by page2virt.")
     _syntax_ = parser.format_help()
 
     _example_ = "\n".join([
@@ -179563,14 +179824,16 @@ class SlubTinyDumpCommand(GenericCommand, BufferingOutput, SlabDumpCommandMixin)
         "                         | offset              |     | offset      |   | offset      |",
         "       +-slab_caches-+   | name                |     | name        |   | name        |",
         " ...<->| list_head   |<->| list_head           |<--->| list_head   |<->| list_head   |<-> ...",
-        "       +-------------+   | node[]              |--+  | node[]      |   | node[]      |",
-        "                         +---------------------+  |  +-------------+   +-------------+",
+        "       +-------------+   | node[] (~7.0)       |--+  | node[]      |   | node[]      |",
+        "                         | per_node[] (7.1~)   |  |  +-------------+   +-------------+",
+        "                         |   [0].node          |--+",
+        "                         +---------------------+  |",
         "                                                  |",
         "    +---------------------------------------------+",
         "    |                                               [numa node partial page freelist]",
         "    v                     +-slab-----------+          +-chunk---+  +-chunk---+",
         "  +-kmem_cache_node-+     | freelist       |----+     | ^       |  | ^       |",
-        "  | partial         |---->| next           |--+ |     | |offset |  | |offset |",
+        "  | partial         |---->| slab_list      |--+ |     | |offset |  | |offset |",
         "  +-----------------+     +----------------+  | |     | v       |  | v       |",
         "  | ...             |                         | +---->| next    |->| next    |->NULL",
         "  +-----------------+  +----------------------+       +---------+  +---------+",
@@ -179578,7 +179841,7 @@ class SlubTinyDumpCommand(GenericCommand, BufferingOutput, SlabDumpCommandMixin)
         "                       |                            [numa node partial page freelist]",
         "                       |  +-slab-----------+          +-chunk---+  +-chunk---+",
         "                       |  | freelist       |----+     | ^       |  | ^       |",
-        "                       +->| next           |--+ |     | |offset |  | |offset |",
+        "                       +->| slab_list      |--+ |     | |offset |  | |offset |",
         "                          +----------------+  | |     | v       |  | v       |",
         "                                              | +---->| next    |->| next    |->NULL",
         "                       +----------------------+       +---------+  +---------+",
@@ -179682,21 +179945,17 @@ class SlubTinyDumpCommand(GenericCommand, BufferingOutput, SlabDumpCommandMixin)
                 self.out.append("        {:9s}       {:s}".format(freelist_msg, msg))
         return
 
-    def dump_page(self, page, kmem_cache, tag, freelist=None):
-        label_active_color = Config.get("theme.heap_label_active")
+    def dump_page(self, page, kmem_cache, tag):
+        label_inactive_color = Config.get("theme.heap_label_inactive")
         heap_page_color = Config.get("theme.heap_page_address")
 
-        # page address
-        tag_s = Color.colorify("{:s} page".format(tag), label_active_color)
+        # page address (SLUB_TINY has only the node pages, which slub-dump colors as inactive)
+        tag_s = Color.colorify("{:s} page".format(tag), label_inactive_color)
         self.out.append("      {:s}: {:#x}".format(tag_s, page["address"]))
 
         # fast return if invalid
         if not is_valid_addr(page["address"]):
             return
-
-        # for partial or node page
-        if freelist is None:
-            freelist = page["freelist"]
 
         # print virtual address
         if page["virt_addr"] is None:
@@ -179711,19 +179970,14 @@ class SlubTinyDumpCommand(GenericCommand, BufferingOutput, SlabDumpCommandMixin)
         if self.args.simple:
             return
 
-        if tag == "active":
-            freelist_len = len({x for x in freelist if isinstance(x, int) and x != 0}) # ignore str and last 0
-            inuse = page["objects"] - freelist_len
-        else:
-            inuse = page["inuse"]
-        self.out.append("        in-use: {:d}/{:d}".format(inuse, page["objects"]))
-        self.out.append("        frozen: {:d}".format(page["frozen"]))
+        # `frozen` is not shown, since SLUB_TINY has no cpu slab to freeze
+        self.out.append("        in-use: {:d}/{:d}".format(page["inuse"], page["objects"]))
 
         # print layout
         self.dump_page_print_layout(kmem_cache, page)
 
         # print freelist
-        self.dump_page_print_freelist(kmem_cache, page, freelist)
+        self.dump_page_print_freelist(kmem_cache, page, page["freelist"])
         return
 
     def dump_caches(self, target_names, parsed_caches):
@@ -179795,11 +180049,9 @@ class SlubTinyDumpCommand(GenericCommand, BufferingOutput, SlabDumpCommandMixin)
             self.dump_names(parsed_caches)
             return
 
+        self.warn_not_found(target_names, parsed_caches)
         self.dump_caches(target_names, parsed_caches)
         return
-
-    def get_kmem_caches(self, target_names):
-        return Kernel.slub_tiny().get_kmem_caches(target_names)
 
     @Decorator.parse_args
     @Decorator.only_if_gdb_running
@@ -179834,15 +180086,11 @@ class SlubTinyDumpCommand(GenericCommand, BufferingOutput, SlabDumpCommandMixin)
             self.quiet_err("Unsupported: Unknown allocator")
             return
 
-        # The slub-tiny-dump command is used by page2virt and kmagic to find vmemmap and sizeof(struct page).
-        # Therefore, slub-tiny-dump itself may be called recursively (up to once) from slub-tiny-dump.
-        # If a recursive call is made, various parameters held by self will be destroyed.
-        # It's very tricky, but if we make sure to call page2virt first,
-        # no further calls will be made and it will work without any problems.
+        # page2virt walks the kmalloc caches with the resolver (skip_page2virt=True) to find vmemmap and
+        # sizeof(struct page). Resolve it first, so that the walk does not run in the middle of this walk.
         if not args.skip_page2virt:
-            self.warmup_page2virt()
+            KernelSlub.warmup_page2virt()
 
-        self.maps = None
         self.out = []
         self.slub_tiny_walk(args.cache_name)
         self.print_output()
@@ -180650,6 +180898,26 @@ class KernelSlab(KernelSlabAllocator):
         current_kmem_cache = self.get_next_kmem_cache(self.slab_caches, point_to_base=False, reverse_walk=reverse_walk)
         parsed_caches = [{"name": "slab_caches", "next": current_kmem_cache}]
 
+        # SLAB (~v6.7) has no `enum _slab_flag_bits` (v6.9~) and the values of SLAB_* change across versions,
+        # so only the internal flags of mm/slab.c, which tell where the freelist is, are named.
+        # CFLGS_OBJFREELIST_SLAB is since v4.6, and the bit is not used by SLAB before.
+        flag_names = {0x8000_0000: "CFLGS_OFF_SLAB", 0x4000_0000: "CFLGS_OBJFREELIST_SLAB"}
+
+        # the width of freelist_idx_t (v3.15~) is the same in all caches
+        if "3.15" <= kversion:
+            index_type = GefUtil.cached_lookup_type("freelist_idx_t")
+            min_size = 16
+            try:
+                min_size = to_unsigned_long(gdb.parse_and_eval("SLAB_OBJ_MIN_SIZE"))
+            except gdb.error:
+                pass
+            if index_type is not None:
+                freelist_idx_size = int(index_type.sizeof)
+            elif Kernel.slab_page_size() >> 8 <= min_size:
+                freelist_idx_size = 1
+            else:
+                freelist_idx_size = 2
+
         # first, parse kmem_cache
         seen = set()
         while current_kmem_cache + self.kmem_cache_offset_list != self.slab_caches:
@@ -180665,23 +180933,15 @@ class KernelSlab(KernelSlabAllocator):
                 continue
             kmem_cache["address"] = current_kmem_cache
             kmem_cache["flags"] = read_int32_from_memory(current_kmem_cache + self.kmem_cache_offset_flags)
-            kmem_cache["flags_str"] = KernelSlub.get_flags_str(kmem_cache["flags"])
+            flags, unparsed_flags = GefUtil.flags_to_names(kmem_cache["flags"], flag_names)
+            if flags and unparsed_flags:
+                flags.append(hex(unparsed_flags))
+            kmem_cache["flags_str"] = "|".join(flags) or None
             kmem_cache["size"] = read_int32_from_memory(current_kmem_cache + self.kmem_cache_offset_size)
             kmem_cache["object_size"] = read_int32_from_memory(current_kmem_cache + self.kmem_cache_offset_object_size)
             kmem_cache["objperslab"] = read_int32_from_memory(current_kmem_cache + self.kmem_cache_offset_num)
             if "3.15" <= kversion:
-                index_type = GefUtil.cached_lookup_type("freelist_idx_t")
-                min_size = 16
-                try:
-                    min_size = to_unsigned_long(gdb.parse_and_eval("SLAB_OBJ_MIN_SIZE"))
-                except gdb.error:
-                    pass
-                if index_type is not None:
-                    kmem_cache["freelist_idx_size"] = int(index_type.sizeof)
-                elif Kernel.slab_page_size() >> 8 <= min_size:
-                    kmem_cache["freelist_idx_size"] = 1
-                else:
-                    kmem_cache["freelist_idx_size"] = 2
+                kmem_cache["freelist_idx_size"] = freelist_idx_size
             gfporder = read_int32_from_memory(current_kmem_cache + self.kmem_cache_offset_gfporder)
             kmem_cache["pagesperslab"] = 1 << gfporder
             kmem_cache["next"] = self.get_next_kmem_cache(current_kmem_cache, reverse_walk=reverse_walk)
@@ -180798,6 +181058,15 @@ class KernelSlab(KernelSlabAllocator):
             management = "struct slab + freelist"
         else:
             management = "freelist"
+        # look up the objects in sets, since a cache has many objects and the array_caches of all cpus
+        next_index = {}
+        for idx, next_idx in zip(freelist, freelist[1:] + [None]):
+            # the first one counts if an index appears twice (corrupted)
+            next_index.setdefault(idx, next_idx)
+        if "array_cache" in kmem_cache:
+            array_chunks = set(kmem_cache["array_cache"]["freelist_all"])
+        else:
+            array_chunks = set()
         layout = []
         if page["colour_off"]:
             layout.append((None, page["s_mem_base"], "never-used", None))
@@ -180807,13 +181076,9 @@ class KernelSlab(KernelSlabAllocator):
         # the remainder of the slab after the last object is not an object
         for idx in range(kmem_cache["objperslab"]):
             chunk = page["s_mem"] + idx * kmem_cache["size"]
-            if idx in freelist:
-                next_idx = freelist.index(idx) + 1
-                if next_idx == len(freelist):
-                    layout.append((idx, chunk, "freed", None))
-                else:
-                    layout.append((idx, chunk, "freed", freelist[next_idx]))
-            elif "array_cache" in kmem_cache and chunk in kmem_cache["array_cache"]["freelist_all"]:
+            if idx in next_index:
+                layout.append((idx, chunk, "freed", next_index[idx]))
+            elif chunk in array_chunks:
                 layout.append((idx, chunk, "array_cache", None))
             else:
                 layout.append((idx, chunk, "in-use", None))
@@ -181131,11 +181396,9 @@ class SlabDumpCommand(GenericCommand, BufferingOutput, SlabDumpCommandMixin):
             self.dump_names(parsed_caches)
             return
 
+        self.warn_not_found(target_names, parsed_caches)
         self.dump_caches(target_names, target_cpus, parsed_caches)
         return
-
-    def get_kmem_caches(self, target_names):
-        return Kernel.slab().get_kmem_caches(target_names)
 
     @Decorator.parse_args
     @Decorator.only_if_gdb_running
@@ -181170,7 +181433,6 @@ class SlabDumpCommand(GenericCommand, BufferingOutput, SlabDumpCommandMixin):
             self.quiet_err("Unsupported: Unknown allocator")
             return
 
-        self.maps = None
         self.out = []
         self.slabwalk(args.cache_name, args.cpu)
         self.print_output()
@@ -181553,7 +181815,7 @@ class KernelSlob(KernelSlabAllocator):
         parsed_caches, _ = self.walk_caches(list(target_names), names_only=True)
         return parsed_caches[1:]
 
-    def walk_freelist(self, head, page, *, simple=False):
+    def walk_freelist(self, head, *, simple=False):
         if simple:
             return []
 
@@ -181607,8 +181869,13 @@ class KernelSlob(KernelSlabAllocator):
             freelist_head = read_int_from_memory(page["address"] + self.page_offset_freelist)
             page["virt_addr"] = freelist_head & -pagesize
             page["num_pages"] = 1
-            page["freelist"] = self.walk_freelist(freelist_head, page, simple=simple)
-            page["next"] = next = read_int_from_memory(current)
+            page["freelist"] = self.walk_freelist(freelist_head, simple=simple)
+            next = read_int_from_memory(current)
+            # the next page/slab like `page` (not slab_list), and None for the list head at the end
+            if next == head:
+                page["next"] = None
+            else:
+                page["next"] = next - self.page_offset_next
             page_freelist.append(page)
             current = next
         if current != head:
@@ -181749,7 +182016,10 @@ class SlobDumpCommand(GenericCommand, BufferingOutput, SlabDumpCommandMixin):
                     units,
                     Color.colorify_hex(units * unit_size, chunk_size_color),
                 ))
-            self.out.append("    next: {:#x}".format(page["next"]))
+            if page["next"] is None:
+                self.out.append("    next: {:#x} ({:s})".format(getattr(self.kslob, tag), tag))
+            else:
+                self.out.append("    next: {:#x}".format(page["next"]))
             self.out.append("")
         return
 
@@ -181813,11 +182083,9 @@ class SlobDumpCommand(GenericCommand, BufferingOutput, SlabDumpCommandMixin):
             self.dump_names(parsed_caches)
             return
 
+        self.warn_not_found(target_names, parsed_caches)
         self.dump_caches(target_names, parsed_caches, parsed_freelist)
         return
-
-    def get_kmem_caches(self, target_names):
-        return Kernel.slob().get_kmem_caches(target_names)
 
     @Decorator.parse_args
     @Decorator.only_if_gdb_running
@@ -181851,7 +182119,6 @@ class SlobDumpCommand(GenericCommand, BufferingOutput, SlabDumpCommandMixin):
             self.args.medium = True
             self.args.small = True
 
-        self.maps = None
         self.out = []
         self.slobwalk(args.cache_name)
         self.print_output()
@@ -181878,6 +182145,8 @@ class KernelSlabContains:
             resolver = Kernel.slub_tiny()
         else:
             resolver = Kernel.slub()
+        # slab-contains shows the meta of the resolver if it fails
+        self.resolver = resolver
         if not resolver.initialize():
             return None
         if allocator == "SLAB" and Kernel.version() < "3.13":
@@ -182199,29 +182468,30 @@ class SlabContainsCommand(GenericCommand):
     def print_meta(self):
         resolver = self.kslab_contains
         if self.allocator == "SLAB" and Kernel.version() < "3.13":
-            for func, line in Kernel.export_meta(self, Kernel.slab().meta):
+            for func, line in Kernel.export_meta(self, self.kslab_contains.resolver.meta):
                 func(line)
             return
-        info("offsetof({:s}, slab_cache): {:#x}".format(Kernel.slab_page_str(), resolver.page_offset_slab_cache))
-        info("offsetof({:s}, next): {:#x}".format(Kernel.slab_page_str(), resolver.page_offset_next))
-        info("offsetof(kmem_cache, name): {:#x}".format(resolver.kmem_cache_offset_name))
-        info("offsetof(kmem_cache, size): {:#x}".format(resolver.kmem_cache_offset_size))
-        info("offsetof(kmem_cache, object_size): {:#x}".format(resolver.kmem_cache_offset_object_size))
+        self.quiet_info("offsetof({:s}, slab_cache): {:#x}".format(Kernel.slab_page_str(), resolver.page_offset_slab_cache))
+        self.quiet_info("offsetof({:s}, next): {:#x}".format(Kernel.slab_page_str(), resolver.page_offset_next))
+        self.quiet_info("offsetof(kmem_cache, name): {:#x}".format(resolver.kmem_cache_offset_name))
+        self.quiet_info("offsetof(kmem_cache, size): {:#x}".format(resolver.kmem_cache_offset_size))
+        self.quiet_info("offsetof(kmem_cache, object_size): {:#x}".format(resolver.kmem_cache_offset_object_size))
         if self.allocator in ["SLUB", "SLUB_TINY"]:
             if resolver.kmem_cache_offset_red_left_pad is None:
-                info("offsetof(kmem_cache, red_left_pad): Not present")
+                self.quiet_info("offsetof(kmem_cache, red_left_pad): Not present")
             else:
-                info("offsetof(kmem_cache, red_left_pad): {:#x}".format(resolver.kmem_cache_offset_red_left_pad))
+                self.quiet_info("offsetof(kmem_cache, red_left_pad): {:#x}".format(resolver.kmem_cache_offset_red_left_pad))
         if self.allocator == "SLAB":
-            info("offsetof({:s}, s_mem): {:#x}".format(Kernel.slab_page_str(), resolver.page_offset_s_mem))
+            self.quiet_info("offsetof({:s}, s_mem): {:#x}".format(Kernel.slab_page_str(), resolver.page_offset_s_mem))
         if resolver.slab_virtual_enabled:
-            info("offsetof(kmem_cache, freed_slabs_min): {:#x}".format(resolver.kmem_cache_offset_freed_slabs_min))
+            self.quiet_info("offsetof(kmem_cache, freed_slabs_min): {:#x}".format(resolver.kmem_cache_offset_freed_slabs_min))
         if self.allocator in ["SLUB", "SLUB_TINY"]:
-            info("offsetof({:s}, inuse_objects_frozen): {:#x}".format(
+            self.quiet_info("offsetof({:s}, inuse_objects_frozen): {:#x}".format(
                 Kernel.slab_page_str(), resolver.page_offset_inuse_objects_frozen,
             ))
         elif self.allocator == "SLAB":
-            info("offsetof(kmem_cache, gfporder): {:#x}".format(resolver.kmem_cache_offset_gfporder))
+            self.quiet_info("offsetof(kmem_cache, gfporder): {:#x}".format(resolver.kmem_cache_offset_gfporder))
+            self.quiet_info("offsetof(kmem_cache, num): {:#x}".format(resolver.kmem_cache_offset_num))
         return
 
     def slab_contains(self):
@@ -182297,6 +182567,8 @@ class SlabContainsCommand(GenericCommand):
             return
 
         if not self.kslab_contains.initialize(self.allocator):
+            for func, line in Kernel.export_meta(self, self.kslab_contains.resolver.meta):
+                func(line)
             self.quiet_err("Failed to initialize")
             return
 
@@ -182344,7 +182616,6 @@ class KobjCommand(GenericCommand):
         "skbuff_head_cache": "struct sk_buff",
         "skbuff_fclone_cache": "struct sk_buff_fclones (paired/fclone sk_buff instances)",
         "key_jar": "struct key",
-        "mnt_cache": "struct mount",
         "uid_cache": "struct user_struct",
         "pool_workqueue": "struct pool_workqueue",
         "task_delay_info": "struct task_delay_info",
@@ -182359,7 +182630,6 @@ class KobjCommand(GenericCommand):
         "vm_area_struct": "struct vm_area_struct",
         "anon_vma": "struct anon_vma",
         "anon_vma_chain": "struct anon_vma_chain",
-        "cred": "struct cred",
         "pid": "struct pid",
         "nsproxy": "struct nsproxy",
         "seq_file": "struct seq_file",
@@ -182381,8 +182651,9 @@ class KobjCommand(GenericCommand):
         gef_print("{:14s}{}".format(label, value))
         return
 
-    def classify(self, addr):
-        """Return (start, end, label, kind) of the most specific known region containing addr, or None."""
+    def classify(self, addr, modules):
+        """Return (start, end, label, kind) of the most specific known region containing addr, or None.
+        `modules` is the result of `Kernel.modules().get_loaded()`."""
         F = KernelAddressHeuristicFinder
         ranges = []
 
@@ -182420,7 +182691,7 @@ class KobjCommand(GenericCommand):
                 pass
 
         # modules may be outside MODULES_VADDR~MODULES_END (e.g., ARM64 with KASLR allocates them in vmalloc)
-        for _module, _name, regions in Kernel.modules().get_loaded() or []:
+        for _module, _name, regions in modules:
             for _type, base, size in regions:
                 add(base, base + size, "modules", "module")
 
@@ -182430,6 +182701,9 @@ class KobjCommand(GenericCommand):
             # Then the modules are told only by the regions of the loaded modules above.
             if (consts.MODULES_VADDR, consts.MODULES_END) != (F.get_VMALLOC_START(), F.get_VMALLOC_END()):
                 add(consts.MODULES_VADDR, consts.MODULES_END, "modules", "module")
+            # ARM64 v5.0~v5.14 vmallocs the BPF JIT images in their own region below the modules
+            if is_arm64():
+                add(consts.BPF_JIT_REGION_START, consts.BPF_JIT_REGION_END, "bpf jit region (vmalloc)", "vmalloc")
             if is_x86_64() or is_arm64() or is_riscv() or is_ppc64() or is_s390x() or is_loongarch64():
                 add(F.get_VMEMMAP_START(), F.get_VMEMMAP_END(), "vmemmap (struct page array)", "vmemmap")
             add(F.get_VMALLOC_START(), F.get_VMALLOC_END(), "vmalloc", "vmalloc")
@@ -182455,11 +182729,9 @@ class KobjCommand(GenericCommand):
         """Infer a C type candidate from the slab cache name. Returns (candidate, confidence)."""
         if aligned:
             conf_ok = "high"
-        else:
-            conf_ok = "low"
-        if aligned:
             conf_maybe = "medium"
         else:
+            conf_ok = "low"
             conf_maybe = "low"
 
         if name == "mnt_cache":
@@ -182496,7 +182768,19 @@ class KobjCommand(GenericCommand):
             if name.startswith(prefix):
                 return "generic kmalloc buffer ({:s}); type not determinable".format(name), conf_maybe
         if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
-            return "struct {:s} (guessed from cache name)".format(name), conf_maybe
+            # A dedicated cache is often named after its struct (KMEM_CACHE), but not always (e.g., `TCP` of struct
+            # tcp_sock), so the guess is trusted only if DWARF has the struct and it fits in the object.
+            size = GefUtil.type_size("struct " + name)
+            if size is not None and (object_size is None or size <= object_size):
+                return "struct {:s} (guessed from cache name)".format(name), conf_maybe
+            # `X_cache` is often struct X (e.g., kernfs_node_cache), but only the exact size is trusted, since a smaller
+            # struct X may be a part of the object (e.g., ext4_inode_cache of struct ext4_inode_info, not ext4_inode)
+            if name.endswith("_cache"):
+                base_name = name[:-len("_cache")]
+                size = GefUtil.type_size("struct " + base_name)
+                if size is not None and size == object_size:
+                    return "struct {:s} (guessed from cache name)".format(base_name), conf_maybe
+            return "struct {:s} (guessed from cache name)".format(name), "low"
         return "object from '{:s}' cache (type unknown)".format(name), conf_maybe
 
     def get_slab(self, addr):
@@ -182505,7 +182789,7 @@ class KobjCommand(GenericCommand):
         if allocator not in ["SLUB", "SLUB_TINY", "SLAB"]:
             return None
         resolver = Kernel.slab_contains()
-        if self.rr:
+        if self.args.rescan:
             # the same as `slab-contains -r`
             for allocator_resolver in (KernelSlub, KernelSlubTiny, KernelSlab, KernelSlabVirtual):
                 Cache.clear_cache_for(allocator_resolver.initialize)
@@ -182591,7 +182875,7 @@ class KobjCommand(GenericCommand):
         """Return the caches merged into the same physical cache as `name` (excluding itself),
         [] when verified not merged, or None when merge status could not be determined."""
         kcache_alias = Kernel.kmem_cache_alias()
-        if self.rr:
+        if self.args.rescan:
             Cache.clear_cache_for(kcache_alias.initialize)
         groups = kcache_alias.get_alias_groups()
         if groups is None:
@@ -182636,7 +182920,7 @@ class KobjCommand(GenericCommand):
             if kversion is None or kversion < "3.0":
                 return None
             kcontains = Kernel.buddy_contains()
-            if self.rr:
+            if self.args.rescan:
                 Cache.clear_cache_for(kcontains.buddy.initialize)
             if not kcontains.buddy.initialize():
                 return None
@@ -182659,7 +182943,7 @@ class KobjCommand(GenericCommand):
             self.emit("Confidence", "low")
             return
 
-        in_buddy, refcount, ptype, _ = page_state
+        in_buddy, refcount, ptype, flags = page_state
 
         self.emit("Allocator", "buddy (page allocator)")
         # Only the head page of a free buddy block has PG_buddy and the order, and the other pages have refcount 0.
@@ -182695,6 +182979,12 @@ class KobjCommand(GenericCommand):
                     candidate, confidence = "{:s} ({:s})".format(hint, ptype), "medium"
                     pcp_remark = False
                     break
+            else:
+                # the pages that memblock reserved (e.g., the first per-cpu chunk, the mem_map of FLATMEM and the
+                # boot-time page tables) are not given to buddy and keep PG_reserved, like the init sections
+                if KernelPage.has_flag(flags, "PG_reserved"):
+                    candidate, confidence = "reserved page (memblock / boot-time allocation)", "medium"
+                    pcp_remark = False
         self.emit("Candidate", candidate)
         self.emit("Confidence", confidence)
         if pcp_remark:
@@ -182770,7 +183060,7 @@ class KobjCommand(GenericCommand):
         """Return (start, end, flags) of the vmalloc used chunk containing addr, or None."""
         try:
             kvmalloc = Kernel.vmalloc()
-            if self.rr:
+            if self.args.rescan:
                 Cache.clear_cache_for(kvmalloc.initialize)
             if not kvmalloc.initialize():
                 return None
@@ -182793,12 +183083,11 @@ class KobjCommand(GenericCommand):
         self.emit("Object base", "{:#x}".format(start))
         self.emit("Object offset", "+{:#x}".format(addr - start))
         self.emit("Size", "{:#x}".format(end - start))
-        if flags:
-            self.emit("Flags", flags)
-        if flags:
-            self.emit("Candidate", candidate_prefix + " ({:s})".format(flags))
-        else:
+        self.emit("Flags", flags)
+        if flags == "-":
             self.emit("Candidate", candidate_prefix)
+        else:
+            self.emit("Candidate", candidate_prefix + " ({:s})".format(flags))
         self.emit("Confidence", "medium")
         return
 
@@ -182812,9 +183101,9 @@ class KobjCommand(GenericCommand):
         self.emit("Confidence", "low")
         return
 
-    def report_module(self, addr):
+    def report_module(self, addr, modules):
         self.emit("Allocator", "module loader (vmalloc-backed)")
-        for _module, name, regions in Kernel.modules().get_loaded() or []:
+        for _module, name, regions in modules:
             for region_name, base, size in regions:
                 if not base <= addr < base + size:
                     continue
@@ -182883,15 +183172,12 @@ class KobjCommand(GenericCommand):
             return
 
         self.quiet_info("Resolving")
-        if args.rescan:
-            self.rr = "-r "
-        else:
-            self.rr = ""
-
         addr = args.address
         self.emit("Address", "{:#x}".format(addr))
 
-        region = self.classify(addr)
+        # walking the modules is slow in KGDB, so it is done once for classify() and report_module()
+        modules = Kernel.modules().get_loaded() or []
+        region = self.classify(addr, modules)
         if region is None:
             self.emit("Mapping", "unknown")
             kind = None
@@ -182904,7 +183190,7 @@ class KobjCommand(GenericCommand):
         elif kind == "vmalloc":
             self.report_vmalloc(addr)
         elif kind == "module":
-            self.report_module(addr)
+            self.report_module(addr, modules)
         elif kind == "kernel_image":
             self.report_kernel_image(addr)
         elif kind == "kernel_init":
@@ -186939,10 +187225,17 @@ class KernelIrq:
         # is right below it (e.g., ARM32 v3.0, RISC-V v5.4), so each flow handler must be a function itself.
         ptrsize = current_arch.ptrsize
         klayout = Kernel.layout()
+        # PPC64 ELFv1 points to the function descriptor in .opd, and kallsyms names its entry `.name`
+        elfv1 = is_ppc64() and Ksym.get_addr(".schedule") is not None
         irqs = [read_int32_from_memory(d + offset_irq, safe=True) for d in descs]
         for offset in range(align_to_ptrsize(offset_irq + 4), offset_irq + 0x200, ptrsize):
             values = [read_int_from_memory(d + offset, safe=True) for d in descs]
             values = [v for v in values if v is not None]
+            if elfv1:
+                # the function descriptor of PPC64 ELFv1 has the entry at the first word
+                values = [read_int_from_memory(v, safe=True) if v else None for v in values]
+                if None in values:
+                    continue
             if not values or not all(klayout.text_base <= v < klayout.text_end for v in values):
                 continue
             if not all(Ksym.get_name(v) for v in set(values)):
@@ -258228,7 +258521,12 @@ class GefUtil:
             if efer is not None and efer & (1 << 10):
                 return "long"
             return "protected"
-        if is_x86_64() or is_emulated32():
+        if is_x86_64():
+            return "long"
+        # a 32bit kernel; is_emulated32() would walk its page tables for minutes
+        if is_kgdb():
+            return "protected"
+        if is_emulated32():
             return "long"
         return "protected"
 
