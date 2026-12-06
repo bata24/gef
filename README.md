@@ -1259,9 +1259,9 @@ For the supported architectures, see [docs/QEMU-USER-SUPPORTED-ARCH.md](docs/QEM
     - ![](images/patch.png)
 - `stub`: skips a function and supplies a return value during debugging.
 - `memset`: sets the value to the memory range, whether virtual or physical.
-- `memcpy`: copies the contents from the address A to B, whether virtual or physical.
+- `memcpy`: copies the contents of FROM_ADDRESS to TO_ADDRESS, whether virtual or physical.
 - `memswap`: swaps the contents of the address A and B, whether virtual or physical.
-- `meminsert`: inserts the contents of the address A to B, whether virtual or physical.
+- `meminsert`: inserts the contents of FROM_ADDRESS into TO_ADDRESS, whether virtual or physical.
     - ![](images/meminsert.png)
 
 </details>

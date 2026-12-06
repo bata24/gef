@@ -7328,15 +7328,20 @@ class String:
 
     @staticmethod
     def morse_decode(a):
-        """Decode Morse code with one space between letters and three between words."""
+        """Decode Morse code with one space between letters and three (or a slash) between words."""
         if isinstance(a, str):
             a = String.str2bytes(a)
 
-        words = []
-        for word in a.split(b"   "):
-            # an unknown code is bracketed to keep the boundaries
-            words.append(b"".join(String.MORSE_CODE_DICT.get(elem, b"[" + elem + b"]") for elem in word.split()))
-        return b" ".join(words)
+        lines = []
+        # a line break is kept (split() would take it as a space between letters)
+        for line in a.split(b"\n"):
+            words = []
+            # a slash is also used between words (e.g., ".- / -...")
+            for word in re.split(rb" */ *|   ", line):
+                # an unknown code is bracketed to keep the boundaries
+                words.append(b"".join(String.MORSE_CODE_DICT.get(elem, b"[" + elem + b"]") for elem in word.split()))
+            lines.append(b" ".join(words))
+        return b"\n".join(lines)
 
     @staticmethod
     def morse_encode(a):
@@ -7346,10 +7351,14 @@ class String:
 
         MORSE_CODE_REVERSE_DICT = {v: k for k, v in String.MORSE_CODE_DICT.items()}
 
-        words = []
-        for word in a.split(b" "):
-            words.append(b" ".join(MORSE_CODE_REVERSE_DICT.get(bytes([elem]).upper(), bytes([elem])) for elem in word))
-        return b"   ".join(words)
+        lines = []
+        # a line break is kept, so that morse_decode() restores it
+        for line in a.split(b"\n"):
+            words = []
+            for word in line.split(b" "):
+                words.append(b" ".join(MORSE_CODE_REVERSE_DICT.get(bytes([elem]).upper(), bytes([elem])) for elem in word))
+            lines.append(b"   ".join(words))
+        return b"\n".join(lines)
 
     @staticmethod
     def is_hex(pattern):
@@ -9972,6 +9981,13 @@ class X86(Architecture):
             ret = libc.ptrace(PTRACE_ARCH_PRCTL, lwpid, value, ARCH_GET_GS)
             if ret == 0: # success
                 return value.contents.value or 0
+            # the 32-bit kernel has no PTRACE_ARCH_PRCTL, but reads the TLS entry of the GDT
+            PTRACE_GET_THREAD_AREA = 25
+            index = get_register("$gs") >> 3 # the selector has the index of the GDT entry above bit 3
+            user_desc = ctypes.create_string_buffer(16) # entry_number, base_addr, limit, flags
+            ret = libc.ptrace(PTRACE_GET_THREAD_AREA, lwpid, index, user_desc)
+            if ret == 0: # success
+                return u32(user_desc.raw[4:8])
         return None
 
     def get_ith_parameter(self, i, in_func=True, sp=None):
@@ -57953,7 +57969,8 @@ class XorFileCommand(GenericCommand, BufferingOutput):
 
     def xor_blocks(self, filename, key, start_pos, size):
         # a large file is processed in blocks, since the whole data and its result do not fit in memory
-        step = 0x400 * get_pagesize()
+        # 0x400 pages of 4KB. the file is on the GDB host, so the page size of the target is not used
+        step = 0x400000
         done = 0
         with open(filename, "rb") as f:
             f.seek(start_pos)
@@ -81136,7 +81153,8 @@ class CppDemangleCommand(GenericCommand):
     @staticmethod
     def demangle(name, is_type=False):
         if is_type:
-            name = "_ZTS" + name
+            # GCC prefixes `*` to the name of a type with internal linkage in the memory (e.g., `*Z4mainE3Loc`)
+            name = "_ZTS" + name.lstrip("*")
         try:
             demangled = gdb.execute("demangle -l c++ -- {:s}".format(name), to_string=True).strip()
         except gdb.error:
@@ -128372,7 +128390,8 @@ class StringsCommand(GenericCommand, BufferingOutput):
 
     def strings(self, data, len_threshold):
         strings_result = []
-        for m in re.finditer(b"[\x20-\x7E]+\x00", data):
+        # a C string may have the tab and the newline (e.g., `usage: %s <file>\n`)
+        for m in re.finditer(b"[\t\n\r\x20-\x7E]+\x00", data):
             s = m.group(0).rstrip(b"\0")
             if len(s) >= len_threshold:
                 strings_result.append((m.span(0)[0], String.bytes2str(s)))
@@ -128380,7 +128399,8 @@ class StringsCommand(GenericCommand, BufferingOutput):
 
     def search_ascii(self, queue):
         seen_addr = set()
-        seen_cstr = []
+        seen_cstr_starts = [] # sorted
+        seen_cstr_ends = {}
 
         show_progress = len(queue) > 1
         if show_progress:
@@ -128395,7 +128415,7 @@ class StringsCommand(GenericCommand, BufferingOutput):
                 # read range
                 data += read_memory(location, search_range)
                 # read extra
-                while data and data[-1] in range(0x20, 0x7f):
+                while data and (data[-1] in range(0x20, 0x7f) or data[-1] in b"\t\n\r"):
                     data += read_memory(location + len(data), 1)
             except gdb.MemoryError:
                 pass
@@ -128404,17 +128424,17 @@ class StringsCommand(GenericCommand, BufferingOutput):
             for offset, cstr in self.strings(data, self.args.minlen):
                 address = location + offset
 
-                seen = False
-                for seen_addr_start, seen_addr_end in seen_cstr:
-                    if seen_addr_start <= address < seen_addr_end:
-                        seen = True
-                        break
-                if seen:
+                # the overlapping strings end at the same NUL, so the nearest start below decides it
+                i = bisect.bisect_right(seen_cstr_starts, address)
+                if i > 0 and address < seen_cstr_ends[seen_cstr_starts[i - 1]]:
                     continue
 
                 if GefUtil.matches_regex(cstr, self.args.filter, self.args.exclude):
-                    self.out.append("{!s}: {:s}".format(ProcessMap.lookup(address), cstr))
-                seen_cstr.append((address, address + len(cstr) + 1))
+                    # keep a string in a line
+                    escaped = cstr.replace("\t", "\\t").replace("\n", "\\n").replace("\r", "\\r")
+                    self.out.append("{!s}: {:s}".format(ProcessMap.lookup(address), escaped))
+                bisect.insort(seen_cstr_starts, address)
+                seen_cstr_ends[address] = address + len(cstr) + 1
 
             if depth == 0:
                 continue
@@ -128444,7 +128464,8 @@ class StringsCommand(GenericCommand, BufferingOutput):
                 err("Searching all regions is only supported in userland")
                 return
             maps = ProcessMap.get_process_maps_exclude_special_regions()
-            queue = [(m.page_start, m.size, args.depth) for m in maps]
+            # ptrace reads even the reservations of `---p` (e.g., the arena of glibc), which have no string
+            queue = [(m.page_start, m.size, args.depth) for m in maps if m.is_readable()]
         else:
             if args.end_location is not None:
                 if args.end_location < args.location:
@@ -129698,6 +129719,7 @@ class TlsCommand(GenericCommand, BufferingOutput):
     def get_varnames(self):
         tp = GefUtil.cached_lookup_type("tcbhead_t")
         if tp is None:
+            warn("-s is ignored because `tcbhead_t` is not found (the debug info of libc is required)")
             return ""
 
         aligned_members = []
@@ -129713,7 +129735,7 @@ class TlsCommand(GenericCommand, BufferingOutput):
 
     def dump_tls(self, tls):
         self.out.append("$tls = {:#x}".format(tls))
-        gdb.execute("p $tls = {:#x}".format(tls), to_string=True)
+        gdb.set_convenience_variable("tls", tls)
 
         n_entries = (16 * self.args.verbose) + (256 * self.args.more_verbose)
 
@@ -129728,6 +129750,8 @@ class TlsCommand(GenericCommand, BufferingOutput):
             args_string = self.get_varnames()
             r = gdb.execute("dereference $tls {:d} --no-pager {}".format(n_entries, args_string), to_string=True)
         else:
+            if self.args.symbol_hint:
+                warn("-s is ignored because it is supported only on x64/x86")
             r = gdb.execute("dereference $tls {:d} --no-pager".format(n_entries), to_string=True)
         self.out.extend(r.rstrip().splitlines())
         return
@@ -129790,8 +129814,8 @@ class FsbaseCommand(GenericCommand):
 
     @Decorator.parse_args
     @Decorator.only_if_gdb_running
-    @Decorator.only_if_specific_arch(arch=("x86_32", "x86_64"))
     @Decorator.exclude_specific_gdb_mode(mode=("qiling", "kgdb"))
+    @Decorator.only_if_specific_arch(arch=("x86_32", "x86_64"))
     def do_invoke(self, args):
         fsbase = current_arch.get_fs()
         if fsbase is not None:
@@ -129818,6 +129842,17 @@ class GsbaseCommand(GenericCommand):
     @Decorator.only_if_specific_arch(arch=("x86_32", "x86_64"))
     def do_invoke(self, args):
         gsbase = current_arch.get_gs()
+        if gsbase is None and is_x86_32() and is_remote_debug() and not is_rr() and not is_in_kernel():
+            # gdbserver does not show $gs_base of x86_32, so get_thread_area(2) reads the TLS entry of the GDT
+            # (get_gs does not run it, since the context calls get_gs at each stop)
+            sp = current_arch.sp
+            index = get_register("$gs") >> 3 # the selector has the index of the GDT entry above bit 3
+            user_desc = struct.pack("<IIII", index, 0, 0, 0) # entry_number, base_addr, limit, flags
+            with ContextManager.temporary_memory(sp, user_desc):
+                syscall_table = Syscall.get_syscall_table()
+                ret = ExecSyscall(syscall_table.name_table["get_thread_area"].nr, [sp]).exec_code(check_complete=True)
+                if ret is not None and ret["reg"]["$eax"] == 0:
+                    gsbase = u32(read_memory(sp + 4, 4))
         if gsbase is not None:
             gef_print("$gs_base: {:#x}".format(gsbase))
         else:
@@ -130867,6 +130902,17 @@ class MemoryCompareCommand(GenericCommand, BufferingOutput):
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     _syntax_ = parser.format_help()
 
+    _example_ = "\n".join([
+        "{0:s} $rdi $rsi 0x40",
+        "{0:s} -t $rdi $rsi 0x40  # compare pointer-sized values",
+    ]).format(_cmdline_)
+
+    _note_ = "\n".join([
+        "`*` stands for the omitted lines that are the same on both sides (shown with -f).",
+        "Each line of -t is `ADDRESS|OFFSET|INDEX: VALUE` of both sides, compared in units of the pointer size.",
+        "The differing bytes, or OFFSET|INDEX of the differing values with -t, are shown in bold.",
+    ])
+
     def __init__(self):
         super().__init__(complete=gdb.COMPLETE_LOCATION)
         return
@@ -130912,20 +130958,29 @@ class MemoryCompareCommand(GenericCommand, BufferingOutput):
                         asterisk = True
                     continue
 
-            diff_found = True
             asterisk = False
 
             f1_hex = ProcessMap.lookup(unpack(f1_bin))
             f2_hex = ProcessMap.lookup(unpack(f2_bin))
 
+            # mark the differing line like the bytes of hexdump_diff, since -f shows the same lines too.
+            # the value is not boldified, since its color would replace the bold (see Color.colorify)
+            offset = "{:+#07x}|{:+04d}".format(pos, pos // current_arch.ptrsize)
+            if f1_bin != f2_bin:
+                diff_found = True
+                offset = Color.boldify(offset)
+
             addr1 = ProcessMap.lookup(self.args.location1 + pos)
             addr2 = ProcessMap.lookup(self.args.location2 + pos)
-            self.out.append("{!s}|{:+#07x}|{:+04d}: {:s}  |  {!s}|{:+#07x}|{:+04d}: {:s}".format(
-                addr1, pos, pos // current_arch.ptrsize, f1_hex.long_fmt(),
-                addr2, pos, pos // current_arch.ptrsize, f2_hex.long_fmt(),
+            self.out.append("{!s}|{:s}: {:s}  |  {!s}|{:s}: {:s}".format(
+                addr1, offset, f1_hex.long_fmt(),
+                addr2, offset, f2_hex.long_fmt(),
             ))
 
         if diff_found is False:
+            # show only the message like the hexdump form, instead of the "*" for all the lines
+            if asterisk:
+                self.out.pop()
             self.info_add_out("No difference")
         return
 
@@ -130949,9 +131004,21 @@ class MemoryCompareCommand(GenericCommand, BufferingOutput):
     @Decorator.parse_args
     @Decorator.only_if_gdb_running
     def do_invoke(self, args):
+        # read_physmem reads them also with VMware and KGDB
         if args.phys1 or args.phys2:
-            if not is_qemu_system():
-                err("Unsupported `--phys` option in this gdb mode")
+            if not is_qemu_system() and not is_vmware() and not is_kgdb():
+                err("Unsupported `--phys` option in this gdb mode (qemu-system, vmware and kgdb only)")
+                return
+
+        if args.size < 0:
+            err("SIZE must not be negative")
+            return
+        if args.telescope_like:
+            if current_arch is None:
+                err("current_arch is None")
+                return
+            if args.size % current_arch.ptrsize != 0:
+                err("The size must be aligned to {:#x}".format(current_arch.ptrsize))
                 return
 
         self.out = []
@@ -130964,12 +131031,6 @@ class MemoryCompareCommand(GenericCommand, BufferingOutput):
 
         from1data, from2data = ret
         if args.telescope_like:
-            if current_arch is None:
-                err("current_arch is None")
-                return
-            if args.size % current_arch.ptrsize != 0:
-                err("The size must be aligned {:#x}".format(current_arch.ptrsize))
-                return
             self.memcmp_telescope_like(from1data, from2data)
         else:
             self.memcmp(from1data, from2data)
@@ -131019,12 +131080,17 @@ class MemorySetCommand(GenericCommand):
 
     @Decorator.parse_args
     @Decorator.only_if_gdb_running
+    @Decorator.exclude_specific_gdb_mode(mode=("rr", "core"))
     def do_invoke(self, args):
+        # write_physmem writes it only with QEMU and VMware
         if args.phys:
-            if not is_qemu_system():
-                err("Unsupported `--phys` option in this gdb mode")
+            if not is_qemu_system() and not is_vmware():
+                err("Unsupported `--phys` option in this gdb mode (qemu-system and vmware only)")
                 return
 
+        if args.size < 0:
+            err("SIZE must not be negative")
+            return
         if args.size == 0:
             info("The size is zero, maybe wrong")
 
@@ -131051,6 +131117,10 @@ class MemoryCopyCommand(GenericCommand):
     parser.add_argument("size", metavar="SIZE", type=AddressUtil.parse_address, help="the size for memcpy.")
     _syntax_ = parser.format_help()
 
+    _example_ = "\n".join([
+        "{0:s} $rdi $rsi 0x20  # copy 0x20 bytes from [rsi] to [rdi]",
+    ]).format(_cmdline_)
+
     _note_ = "\n".join([
         "memcpy dst src 8",
         "                                 <--size-->",
@@ -131069,6 +131139,7 @@ class MemoryCopyCommand(GenericCommand):
         "            dst                   src",
         "  Before: [ AAAAAAAA | BBBBBBBB | CCCCCCCC ]",
         "  After : [ CCCCCCCC | AAAAAAAA | BBBBBBBB ]",
+        "  It writes size1+size2 bytes from dst, so the size2 bytes at dst+size1 are lost unless src is there.",
     ])
 
     def __init__(self):
@@ -131093,7 +131164,6 @@ class MemoryCopyCommand(GenericCommand):
             err("Read error {:#x}".format(from_addr))
             return None
 
-        info("Read count: {:#x}".format(len(data)))
         return data
 
     def memcpy(self, to_phys, to_addr, from_phys, from_addr, size):
@@ -131110,12 +131180,21 @@ class MemoryCopyCommand(GenericCommand):
 
     @Decorator.parse_args
     @Decorator.only_if_gdb_running
+    @Decorator.exclude_specific_gdb_mode(mode=("rr", "core"))
     def do_invoke(self, args):
-        if args.phys1 or args.phys2:
-            if not is_qemu_system():
-                err("Unsupported `--phys` option in this gdb mode")
+        # write_physmem writes it only with QEMU and VMware, but read_physmem reads it also with KGDB
+        if args.phys1:
+            if not is_qemu_system() and not is_vmware():
+                err("Unsupported `--phys1` option in this gdb mode (qemu-system and vmware only)")
+                return
+        if args.phys2:
+            if not is_qemu_system() and not is_vmware() and not is_kgdb():
+                err("Unsupported `--phys2` option in this gdb mode (qemu-system, vmware and kgdb only)")
                 return
 
+        if args.size < 0:
+            err("SIZE must not be negative")
+            return
         if args.size == 0:
             info("The size is zero, maybe wrong")
 
@@ -131139,6 +131218,10 @@ class MemorySwapCommand(GenericCommand):
                         help="another swap target address.")
     parser.add_argument("size", metavar="SIZE", type=AddressUtil.parse_address, help="the size for memory swap.")
     _syntax_ = parser.format_help()
+
+    _example_ = "\n".join([
+        "{0:s} $rdi $rsi 0x20",
+    ]).format(_cmdline_)
 
     _note_ = MemoryCopyCommand._note_
 
@@ -131196,12 +131279,17 @@ class MemorySwapCommand(GenericCommand):
 
     @Decorator.parse_args
     @Decorator.only_if_gdb_running
+    @Decorator.exclude_specific_gdb_mode(mode=("rr", "core"))
     def do_invoke(self, args):
+        # both are written, and write_physmem writes them only with QEMU and VMware
         if args.phys1 or args.phys2:
-            if not is_qemu_system():
-                err("Unsupported `--phys` option in this gdb mode")
+            if not is_qemu_system() and not is_vmware():
+                err("Unsupported `--phys` option in this gdb mode (qemu-system and vmware only)")
                 return
 
+        if args.size < 0:
+            err("SIZE must not be negative")
+            return
         if args.size == 0:
             info("The size is zero, maybe wrong")
 
@@ -131235,6 +131323,10 @@ class MemoryInsertCommand(GenericCommand):
                         help="the inserted (slid) size for meminsert.")
     _syntax_ = parser.format_help()
 
+    _example_ = "\n".join([
+        "{0:s} $rdi $rdi+0x10 0x10 8",
+    ]).format(_cmdline_)
+
     _note_ = MemoryCopyCommand._note_
 
     def __init__(self):
@@ -131251,21 +131343,36 @@ class MemoryInsertCommand(GenericCommand):
 
         to_write_data = data2 + data1
 
+        # [addr1+size1, addr1+size1+size2) is also written, whose contents remain only when they are the source
+        if phys1 != phys2 or addr2 != addr1 + size1:
+            warn("FROM_ADDRESS is not TO_ADDRESS+SIZE1, so {:#x} - {:#x} is overwritten".format(
+                addr1 + size1, addr1 + size1 + size2,
+            ))
+
         try:
             PatchCommand.PatchInfo(addr1, to_write_data, phys=phys1).patch()
         except Exception as e:
-            err("Write error {:#x}: {}".format(addr1, e))
+            err("Write error {:#x} - {:#x}: {}".format(addr1, addr1 + len(to_write_data), e))
             return
         return
 
     @Decorator.parse_args
     @Decorator.only_if_gdb_running
+    @Decorator.exclude_specific_gdb_mode(mode=("rr", "core"))
     def do_invoke(self, args):
-        if args.phys1 or args.phys2:
-            if not is_qemu_system():
-                err("Unsupported `--phys` option in this gdb mode")
+        # write_physmem writes it only with QEMU and VMware, but read_physmem reads it also with KGDB
+        if args.phys1:
+            if not is_qemu_system() and not is_vmware():
+                err("Unsupported `--phys1` option in this gdb mode (qemu-system and vmware only)")
+                return
+        if args.phys2:
+            if not is_qemu_system() and not is_vmware() and not is_kgdb():
+                err("Unsupported `--phys2` option in this gdb mode (qemu-system, vmware and kgdb only)")
                 return
 
+        if args.size1 < 0 or args.size2 < 0:
+            err("SIZE1 and SIZE2 must not be negative")
+            return
         # nothing is inserted, and writing SIZE1 bytes back would only clear the redo history
         if args.size2 == 0:
             info("The size2 is zero, maybe wrong")
@@ -138935,6 +139042,7 @@ class Hash:
                 lo, hi = self.cityhash128_with_seed(self.data, seed_lo, seed_hi)
             else:
                 lo, hi = self.cityhash128(self.data)
+            # FarmHash128 is printed as high64||low64 to match common calculators
             return f"{hi:016x}{lo:016x}"
 
     class SipHashBase:
@@ -169783,7 +169891,7 @@ class HashCommand(GenericCommand):
     _syntax_ = parser.format_help()
 
     _note_ = "\n".join([
-        "[ 128b/ 16B] means 128 bits (16 bytes).",
+        "[ 128b/ 16B] means 128 bits (16 bytes), and [  variable] means the length depends on the input.",
         'The salt for BLAKE2s and BLAKE2b is blank.',
         'The key for KMAC128 and KMAC256 is blank.',
         'The key for SipHash is "\\0" * 16.',
@@ -170200,12 +170308,12 @@ class HashCommand(GenericCommand):
         yield ("RadioGatun-32", 32, Hash.RadioGatun32)
         yield ("RadioGatun-64", 32, Hash.RadioGatun64)
         yield ("RIPEMD-128", 16, Hash.RIPEMD128)
-        yield ("RIPEMD-160", 20, Hash.RIPEMD160)
+        yield ("RIPEMD-160 (Python)", 20, Hash.RIPEMD160) # distinguished from that of hashlib
         yield ("RIPEMD-256", 32, Hash.RIPEMD256)
         yield ("RIPEMD-320", 40, Hash.RIPEMD320)
         yield ("SHA-0", 20, Hash.SHA0)
-        yield ("SHA-512/224", 28, Hash.SHA512_224)
-        yield ("SHA-512/256", 32, Hash.SHA512_256)
+        yield ("SHA-512/224 (Python)", 28, Hash.SHA512_224) # distinguished from that of hashlib
+        yield ("SHA-512/256 (Python)", 32, Hash.SHA512_256) # distinguished from that of hashlib
         yield ("Snefru-128", 16, Hash.Snefru128)
         yield ("Snefru-256", 32, Hash.Snefru256)
         yield ("Streebog-256", 32, Hash.Streebog256)
@@ -170337,7 +170445,7 @@ class HashCommand(GenericCommand):
 
         return None
 
-    def get_valid_hash_funcs(self, filtered=False):
+    def get_valid_hash_funcs(self, filtered=False, skipped=False):
         category = None
         for elem in self.get_hash_factories():
             if isinstance(elem, str):
@@ -170353,13 +170461,18 @@ class HashCommand(GenericCommand):
             if hname.startswith("FSB-"):
                 try:
                     __import__("gmpy2")
-                except ImportError:
+                except ImportError as e:
+                    # the unavailable one is yielded with the exception, to be reported by hash test
+                    if skipped and self.should_be_displayed(hname, digest_size):
+                        yield (hname, e)
                     continue
             try:
                 hfunc = factory()
-            except Exception:
+            except Exception as e:
                 # e.g., md5 is disabled in the FIPS mode of OpenSSL
                 if category in ("hashlib", "MD5/SHA1/SHA256 n-times"):
+                    if skipped and self.should_be_displayed(hname, digest_size):
+                        yield (hname, e)
                     continue
                 raise
             yield (hname, hfunc)
@@ -170368,6 +170481,10 @@ class HashCommand(GenericCommand):
     def make_line(self, hname, hfunc, h):
         if h is None:
             byte = hfunc.digest_size
+            # the length of NHash depends on the input
+            if byte == 0:
+                line = "{:26s}:[  variable]".format(hname)
+                return line
             bit = byte * 8
             line = "{:26s}:[{:4d}b/{:3d}B]".format(hname, bit, byte)
             return line
@@ -170382,11 +170499,13 @@ class HashCommand(GenericCommand):
         return line
 
     def should_be_displayed(self, hname, digest_size):
+        # the -s of hash test is a flag to show only failed, which is never 2
         if self.args.smart >= 2:
             if hname not in ["MD5", "SHA1", "SHA-256"]:
                 return False
 
-        if self.args.length_filter is not None:
+        # the length of NHash (0) depends on the input, so it is checked with the result
+        if self.args.length_filter is not None and digest_size != 0:
             if self.args.length_filter != digest_size:
                 return False
 
@@ -170431,7 +170550,8 @@ class HashMemoryCommand(HashCommand, BufferingOutput):
                         help="filter by REGEX pattern. the case and separators (-, /) are also ignored.")
     parser.add_argument("-l", "--length-filter", type=AddressUtil.parse_address,
                         help="filter by hash byte length.")
-    parser.add_argument("-s", "--smart", action="count", default=0, help="increase output smart level. (-s, -ss)")
+    parser.add_argument("-s", "--smart", action="count", default=0,
+                        help="increase output smart level. (-s: hashlib only, -ss: MD5, SHA1 and SHA-256 only)")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     parser.add_argument("-q", "--quiet", action="store_true", help="enable quiet mode.")
     _syntax_ = parser.format_help()
@@ -170444,61 +170564,94 @@ class HashMemoryCommand(HashCommand, BufferingOutput):
         super().__init__(prefix=False, complete=gdb.COMPLETE_LOCATION)
         return
 
-    def calc_hash(self, hfunc, start_address, end_address):
+    def calc_hash(self, hash_funcs, start_address, end_address):
         # When calculating the hash of a very large range,
         # it is not practical to store the entire data in memory.
         # It is preferable to calculate it in blocks.
+        # Each block is read only once and given to all hashes, since reading is slow on gdbserver etc.
 
-        if end_address < start_address:
-            err("Size must be >= 0")
-            return False
-        update = hfunc.update
-        if isinstance(hfunc, Hash.TupleHashBase):
-            hfunc.begin_element(end_address - start_address)
-            update = hfunc.update_element
+        updates = []
+        for _, _, hfunc in hash_funcs:
+            update = hfunc.update
+            if isinstance(hfunc, Hash.TupleHashBase):
+                hfunc.begin_element(end_address - start_address)
+                update = hfunc.update_element
+            updates.append(update)
 
         step = 0x400 * get_pagesize()
         if is_qemu_system():
             step = get_pagesize()
 
-        for chunk_addr in range(start_address, end_address, step):
+        chunks = range(start_address, end_address, step)
+        # each hash is counted for each block and for its digest
+        pbar = ProgressBar(total=len(hash_funcs) * (len(chunks) + 1), disable=self.args.quiet)
+        for chunk_addr in chunks:
             chunk_size = min(end_address - chunk_addr, step)
             mem = read_memory(chunk_addr, chunk_size, safe=True)
             if mem is None:
-                raise gdb.MemoryError("Memory read error at {:#x}".format(chunk_addr))
-            try:
-                update(mem)
-            except ValueError:
-                return None
-            del mem
-        return hfunc.hexdigest()
-
-    def process(self):
-        hash_funcs = list(self.get_valid_hash_funcs(filtered=True))
-        pbar = ProgressBar(hash_funcs, total=len(hash_funcs), disable=self.args.quiet)
-        for elem in pbar:
-            if isinstance(elem, str):
-                if not self.args.quiet:
-                    self.out.append(titlify(elem))
-                continue
-
-            hname, hfunc = elem
-            if not self.args.quiet:
-                pbar.set_description(hname)
-
-            try:
-                h = self.calc_hash(hfunc, self.args.location, self.args.location + self.args.size)
-            except gdb.MemoryError as e:
                 # the error must not follow the progress bar on its line
                 pbar.close()
-                err(str(e))
-                return False
-            if h is False:
-                return False
+                err("Memory read error at {:#x}".format(chunk_addr))
+                return None
+            for i, (_, hname, _) in enumerate(hash_funcs):
+                if not self.args.quiet:
+                    pbar.set_description(hname)
+                # the hash rejecting the data is not shown
+                if updates[i] is not None:
+                    try:
+                        updates[i](mem)
+                    except ValueError:
+                        updates[i] = None
+                pbar.update(1)
+            del mem
+
+        digests = []
+        for i, (_, hname, hfunc) in enumerate(hash_funcs):
+            if not self.args.quiet:
+                pbar.set_description(hname)
+            if updates[i] is None:
+                digests.append(None)
+            else:
+                digests.append(hfunc.hexdigest())
+            pbar.update(1)
+        pbar.close()
+        return digests
+
+    def process(self):
+        hash_funcs = []
+        category = None
+        for elem in self.get_valid_hash_funcs(filtered=True):
+            if isinstance(elem, str):
+                category = elem
+                continue
+            hname, hfunc = elem
+            hash_funcs.append((category, hname, hfunc))
+        if not hash_funcs:
+            err("No hash matched")
+            return False
+
+        digests = self.calc_hash(hash_funcs, self.args.location, self.args.location + self.args.size)
+        if digests is None:
+            return False
+
+        # the title of a category is added with its first line
+        prev_category = None
+        for (category, hname, hfunc), h in zip(hash_funcs, digests):
             if h is None:
                 continue
+            # the length of NHash depends on the input
+            if self.args.length_filter is not None:
+                if self.args.length_filter != len(h) // 2:
+                    continue
+            if prev_category != category:
+                if not self.args.quiet:
+                    self.out.append(titlify(category))
+                prev_category = category
             line = self.make_line(hname, hfunc, h)
             self.out.append(line)
+        if prev_category is None:
+            err("No hash matched")
+            return False
         return True
 
     @Decorator.parse_args
@@ -170524,7 +170677,7 @@ class HashFileCommand(HashCommand, BufferingOutput):
     _category_ = "03-e. Memory - Calculation"
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
-    parser.add_argument("filename", metavar="FILE", help="the filepath for hash calculation.")
+    parser.add_argument("filename", metavar="FILE", help="the filepath for hash calculation on the GDB host.")
     parser.add_argument("start", metavar="START_POS", nargs="?", default=0, type=AddressUtil.parse_address,
                         help="the start position for hash calculation.")
     parser.add_argument("size", metavar="SIZE", nargs="?", type=AddressUtil.parse_address,
@@ -170533,73 +170686,116 @@ class HashFileCommand(HashCommand, BufferingOutput):
                         help="filter by REGEX pattern. the case and separators (-, /) are also ignored.")
     parser.add_argument("-l", "--length-filter", type=AddressUtil.parse_address,
                         help="filter by hash byte length.")
-    parser.add_argument("-s", "--smart", action="count", default=0, help="increase output smart level. (-s, -ss)")
+    parser.add_argument("-s", "--smart", action="count", default=0,
+                        help="increase output smart level. (-s: hashlib only, -ss: MD5, SHA1 and SHA-256 only)")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     parser.add_argument("-q", "--quiet", action="store_true", help="enable quiet mode.")
     _syntax_ = parser.format_help()
+
+    _example_ = "\n".join([
+        "{0:s} /bin/ls",
+        "{0:s} /bin/ls 0x1000 0x100 -s",
+    ]).format(_cmdline_)
 
     def __init__(self):
         super().__init__(prefix=False, complete=gdb.COMPLETE_FILENAME)
         return
 
-    def calc_hash(self, hfunc, filename, start_pos, end_pos):
+    def calc_hash(self, hash_funcs, filename, start_pos, end_pos):
         # When calculating the hash of a very large range,
         # it is not practical to store the entire data in memory.
         # It is preferable to calculate it in blocks.
+        # Each block is read only once and given to all hashes, so all of them see the same content.
 
-        if start_pos < 0 or end_pos < start_pos:
-            err("Start position and size must be >= 0")
-            return False
-        step = 0x400 * get_pagesize()
+        updates = []
+        for _, _, hfunc in hash_funcs:
+            update = hfunc.update
+            if isinstance(hfunc, Hash.TupleHashBase):
+                hfunc.begin_element(end_pos - start_pos)
+                update = hfunc.update_element
+            updates.append(update)
 
-        update = hfunc.update
-        if isinstance(hfunc, Hash.TupleHashBase):
-            hfunc.begin_element(end_pos - start_pos)
-            update = hfunc.update_element
+        # 0x400 pages of 4KB. the file is on the GDB host, so the page size of the target is not used
+        step = 0x400000
+        chunks = range(start_pos, end_pos, step)
+        # each hash is counted for each block and for its digest
+        pbar = ProgressBar(total=len(hash_funcs) * (len(chunks) + 1), disable=self.args.quiet)
         # the empty range is not read, since seek() may fail at a position after EOF
         if start_pos < end_pos:
-            with open(filename, "rb") as f:
-                f.seek(start_pos)
-                for chunk_pos in range(start_pos, end_pos, step):
-                    chunk_size = min(end_pos - chunk_pos, step)
-                    data = f.read(chunk_size)
-                    try:
-                        update(data)
-                    except ValueError:
-                        return None
-                    del data
-        try:
-            return hfunc.hexdigest()
-        except ValueError:
-            # the content was changed after its size was read (e.g., procfs), which TupleHash rejects
-            return None
-
-    def process(self, filename, start_pos, end_pos):
-        hash_funcs = list(self.get_valid_hash_funcs(filtered=True))
-        pbar = ProgressBar(hash_funcs, total=len(hash_funcs), disable=self.args.quiet)
-        for elem in pbar:
-            if isinstance(elem, str):
-                if not self.args.quiet:
-                    self.out.append(titlify(elem))
-                continue
-
-            hname, hfunc = elem
-            if not self.args.quiet:
-                pbar.set_description(hname)
-
             try:
-                h = self.calc_hash(hfunc, filename, start_pos, end_pos)
+                with open(filename, "rb") as f:
+                    f.seek(start_pos)
+                    for chunk_pos in chunks:
+                        chunk_size = min(end_pos - chunk_pos, step)
+                        data = f.read(chunk_size)
+                        for i, (_, hname, _) in enumerate(hash_funcs):
+                            if not self.args.quiet:
+                                pbar.set_description(hname)
+                            # the hash rejecting the data is not shown
+                            if updates[i] is not None:
+                                try:
+                                    updates[i](data)
+                                except ValueError:
+                                    updates[i] = None
+                            pbar.update(1)
+                        del data
             except OSError as e:
                 # the error must not follow the progress bar on its line
                 pbar.close()
                 err("Cannot read file {:s}: {:s}".format(filename, str(e)))
-                return False
-            if h is False:
-                return False
+                return None
+
+        digests = []
+        for i, (_, hname, hfunc) in enumerate(hash_funcs):
+            if not self.args.quiet:
+                pbar.set_description(hname)
+            if updates[i] is None:
+                digests.append(None)
+            else:
+                try:
+                    digests.append(hfunc.hexdigest())
+                except ValueError:
+                    # the content was changed after its size was read (e.g., procfs), which TupleHash rejects
+                    digests.append(None)
+            pbar.update(1)
+        pbar.close()
+        return digests
+
+    def process(self, filename, start_pos, end_pos):
+        hash_funcs = []
+        category = None
+        for elem in self.get_valid_hash_funcs(filtered=True):
+            if isinstance(elem, str):
+                category = elem
+                continue
+            hname, hfunc = elem
+            hash_funcs.append((category, hname, hfunc))
+        if not hash_funcs:
+            err("No hash matched")
+            return False
+
+        digests = self.calc_hash(hash_funcs, filename, start_pos, end_pos)
+        if digests is None:
+            return False
+
+        # the title of a category is added with its first line
+        prev_category = None
+        for (category, hname, hfunc), h in zip(hash_funcs, digests):
             if h is None:
                 continue
+            # the length of NHash depends on the input
+            if self.args.length_filter is not None:
+                if self.args.length_filter != len(h) // 2:
+                    continue
+            if prev_category != category:
+                if not self.args.quiet:
+                    self.out.append(titlify(category))
+                prev_category = category
             line = self.make_line(hname, hfunc, h)
             self.out.append(line)
+        if prev_category is None:
+            err("No hash matched")
+            return False
         return True
 
     @Decorator.parse_args
@@ -170621,7 +170817,8 @@ class HashFileCommand(HashCommand, BufferingOutput):
         self.out.append("FileSize: {:#x}".format(file_size))
 
         # st_size is not the length of the content in procfs (0) and sysfs (the page size), so read it until EOF
-        step = 0x400 * get_pagesize()
+        # 0x400 pages of 4KB. the file is on the GDB host, so the page size of the target is not used
+        step = 0x400000
         actual_size = 0
         try:
             with open(filename, "rb") as f:
@@ -170665,7 +170862,8 @@ class HashValueCommand(HashCommand, BufferingOutput):
                         help="filter by REGEX pattern. the case and separators (-, /) are also ignored.")
     parser.add_argument("-l", "--length-filter", type=AddressUtil.parse_address,
                         help="filter by hash byte length.")
-    parser.add_argument("-s", "--smart", action="count", default=0, help="increase output smart level. (-s, -ss)")
+    parser.add_argument("-s", "--smart", action="count", default=0,
+                        help="increase output smart level. (-s: hashlib only, -ss: MD5, SHA1 and SHA-256 only)")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     parser.add_argument("-q", "--quiet", action="store_true", help="enable quiet mode.")
     _syntax_ = parser.format_help()
@@ -170680,23 +170878,38 @@ class HashValueCommand(HashCommand, BufferingOutput):
         return
 
     def process(self, value):
-        hash_funcs = list(self.get_valid_hash_funcs(filtered=True))
-        pbar = ProgressBar(hash_funcs, total=len(hash_funcs), disable=self.args.quiet)
-        for elem in pbar:
+        hash_funcs = []
+        category = None
+        for elem in self.get_valid_hash_funcs(filtered=True):
             if isinstance(elem, str):
-                if not self.args.quiet:
-                    self.out.append(titlify(elem))
+                category = elem
                 continue
-
             hname, hfunc = elem
+            hash_funcs.append((category, hname, hfunc))
+
+        # the title of a category is added with its first line
+        prev_category = None
+        pbar = ProgressBar(hash_funcs, total=len(hash_funcs), disable=self.args.quiet)
+        for category, hname, hfunc in pbar:
             if not self.args.quiet:
                 pbar.set_description(hname)
 
             hfunc.update(value)
             h = hfunc.hexdigest()
+            # the length of NHash depends on the input
+            if self.args.length_filter is not None:
+                if self.args.length_filter != len(h) // 2:
+                    continue
+            if prev_category != category:
+                if not self.args.quiet:
+                    self.out.append(titlify(category))
+                prev_category = category
             line = self.make_line(hname, hfunc, h)
             self.out.append(line)
-        return
+        if prev_category is None:
+            err("No hash matched")
+            return False
+        return True
 
     @Decorator.parse_args
     def do_invoke(self, args):
@@ -170712,7 +170925,8 @@ class HashValueCommand(HashCommand, BufferingOutput):
                 return
 
         self.out = []
-        self.process(value)
+        if not self.process(value):
+            return
         self.print_output(check_terminal_size=True)
         return
 
@@ -170729,39 +170943,53 @@ class HashListCommand(HashCommand, BufferingOutput):
                         help="filter by REGEX pattern. the case and separators (-, /) are also ignored.")
     parser.add_argument("-l", "--length-filter", type=AddressUtil.parse_address,
                         help="filter by hash byte length.")
-    parser.add_argument("-s", "--smart", action="count", default=0, help="increase output smart level. (-s, -ss)")
+    parser.add_argument("-s", "--smart", action="count", default=0,
+                        help="increase output smart level. (-s: hashlib only, -ss: MD5, SHA1 and SHA-256 only)")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     _syntax_ = parser.format_help()
 
-    _note_ = None
+    _example_ = "\n".join([
+        "{0:s} -f sha3",
+        "{0:s} -l 32",
+    ]).format(_cmdline_)
 
     def __init__(self):
         super().__init__(prefix=False, complete=gdb.COMPLETE_NONE)
         return
 
     def process(self):
-        i = 0
-        for elem in self.get_valid_hash_funcs():
+        # the index is the position in all hashes, while only the displayed ones are created
+        indexes = {}
+        for elem in self.get_hash_factories():
             if isinstance(elem, str):
-                if self.args.smart:
-                    if elem != "hashlib":
-                        break
-                self.out.append(titlify(elem))
+                continue
+            hname, _, _ = elem
+            indexes[hname] = len(indexes)
+
+        # the title of a category is added with its first line
+        category = None
+        prev_category = None
+        for elem in self.get_valid_hash_funcs(filtered=True):
+            if isinstance(elem, str):
+                category = elem
                 continue
 
             hname, hfunc = elem
-            if not self.should_be_displayed(hname, hfunc.digest_size):
-                i += 1
-                continue
+            if prev_category != category:
+                self.out.append(titlify(category))
+                prev_category = category
             line = self.make_line(hname, hfunc, None)
-            self.out.append("[{:3d}] {:s}".format(i, line))
-            i += 1
-        return
+            self.out.append("[{:3d}] {:s}".format(indexes[hname], line))
+        if prev_category is None:
+            err("No hash matched")
+            return False
+        return True
 
     @Decorator.parse_args
     def do_invoke(self, args):
         self.out = []
-        self.process()
+        if not self.process():
+            return
         self.print_output(check_terminal_size=True)
         return
 
@@ -170778,22 +171006,21 @@ class HashTestCommand(HashCommand, BufferingOutput):
                         help="filter by REGEX pattern. the case and separators (-, /) are also ignored.")
     parser.add_argument("-l", "--length-filter", type=AddressUtil.parse_address,
                         help="filter by hash byte length.")
-    parser.add_argument("-s", "--smart", action="store_true", help="show only failed.")
+    parser.add_argument("-s", "--smart", action="store_true", help="show only failed and errors. ignored with -t and -T.")
     group = parser.add_mutually_exclusive_group(required=False)
     group.add_argument("--extended", action="store_true",
-                        help="also check split input, repeated digests and independent instances.")
+                        help="also check a long input for tree hashes, repeated digests, split input, "
+                        "independent states, update after digest and interleaved updates.")
     group.add_argument("-t", "--time", action="store_true",
                         help="measure the time taken to compute the hash using large bytes of data.")
     group.add_argument("-T", "--time-with-sort", action="store_true",
                         help="measure and sort the time taken to compute the hash using large bytes of data.")
     parser.add_argument("--size", type=AddressUtil.parse_address, default=0x1000,
-                        help="the data size of 'AAAA...' to measure the time taken to compute the hash.")
+                        help="the data size of 'AAAA...' to measure the time taken to compute the hash with -t and -T.")
     parser.add_argument("--no-cffi", action="store_true",
                         help="disable CFFI accelerated hash implementations during this test.")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     _syntax_ = parser.format_help()
-
-    _note_ = None
 
     def __init__(self):
         super().__init__(prefix=False, complete=gdb.COMPLETE_NONE)
@@ -170808,7 +171035,7 @@ class HashTestCommand(HashCommand, BufferingOutput):
         "SHA1":
             "2fd4e1c67a2d28fced849ee1bb76e7391b93eb12",
         "MD5-SHA1":
-            "9e107d9d372bb6826bd81d3542a419d62fd4e1c67a2d28fced849ee1bb76e7391b93eb12", \
+            "9e107d9d372bb6826bd81d3542a419d62fd4e1c67a2d28fced849ee1bb76e7391b93eb12",
         "SHA-224":
             "730e109bd7a8a32b1cb9d9a09aa2325d2430587ddbc0c38bad911525",
         "SHA-256":
@@ -171662,6 +171889,8 @@ class HashTestCommand(HashCommand, BufferingOutput):
             "3fa9b57f053c053fbe2735b2380db596",
         "RIPEMD-160":
             "37f332f68db77bd9d7edd4969571ad671cf9dd3b",
+        "RIPEMD-160 (Python)":
+            "37f332f68db77bd9d7edd4969571ad671cf9dd3b",
         "RIPEMD-256":
             "c3b0c2f764ac6d576a6c430fb61a6f2255b4fa833e094b1ba8c1e29b6353036f",
         "RIPEMD-320":
@@ -171669,6 +171898,11 @@ class HashTestCommand(HashCommand, BufferingOutput):
         # https://marekknapek.github.io/hash/
         "SHA-0":
             "b03b401ba92d77666221e843feebf8c561cea5f7",
+        # hashlib
+        "SHA-512/224 (Python)":
+            "944cd2847fb54558d4775db0485a50003111c8e5daa63fe722c6aa37",
+        "SHA-512/256 (Python)":
+            "dd9d67b371519c339ed8dbd25af90e976a1eeefd4ad3d889005e532fc5bef04d",
         # https://md5hashing.net/hash/snefru
         "Snefru-128":
             "59d9539d0dd96d635b5bdbd1395bb86c",
@@ -171957,35 +172191,539 @@ class HashTestCommand(HashCommand, BufferingOutput):
             "fb26873649b20d04274ebc569a8b6a06a5d80fcae6025b9631ecb25bc5f22a7c",
     }
 
+    # b"" (only the ones confirmed by independent implementations)
+    test_vectors_empty = {
+        # hashlib
+        "MD5":
+            "d41d8cd98f00b204e9800998ecf8427e",
+        "SHA1":
+            "da39a3ee5e6b4b0d3255bfef95601890afd80709",
+        "MD5-SHA1":
+            "d41d8cd98f00b204e9800998ecf8427eda39a3ee5e6b4b0d3255bfef95601890afd80709",
+        "SHA-224":
+            "d14a028c2a3a2bc9476102bb288234c415a2b01f828ea62ac5b3e42f",
+        "SHA-256":
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "SHA-384":
+            "38b060a751ac96384cd9327eb1b1e36a21fdb71114be07434c0cc7bf63f6e1da274edebfe76f65fbd51ad2f14898b95b",
+        "SHA-512":
+            "cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4a921d36ce9ce47d0d13c5d85f2b0ff8318d2877eec2f63b931bd47417a81a538327af927da3e",
+        "SHA-512/224":
+            "6ed0dd02806fa89e25de060c19d3ac86cabb87d6a0ddd05c333b84f4",
+        "SHA-512/256":
+            "c672b8d1ef56ed28ab87c3622c5114069bdd3ad7b8f9737498d0c01ecef0967a",
+        "SHA3-224":
+            "6b4e03423667dbb73b6e15454f0eb1abd4597f9a1b078e3f5b5a6bc7",
+        "SHA3-256":
+            "a7ffc6f8bf1ed76651c14756a061d662f580ff4de43b49fa82d80a4b80f8434a",
+        "SHA3-384":
+            "0c63a75b845e4f7d01107d852e4c2485c51a50aaaa94fc61995e71bbee983a2ac3713831264adb47fb6bd1e058d5f004",
+        "SHA3-512":
+            "a69f73cca23a9ac5c8b567dc185a756e97c982164fe25859e0d1dcc1475c80a615b2123af1f5f94c11e3e9402c3ac558f500199d95b6d3e301758586281dcd26",
+        "BLAKE2s":
+            "69217a3079908094e11121d042354a7c1f55b6482ca1a51e1b250dfd1ed0eef9",
+        "BLAKE2b":
+            "786a02f742015903c6c6fd852552d272912f4740e15847618a86e217f71f5419d25e1031afee585313896444934eb04b903a685b1448b755d56f701afe9be2ce",
+        "SM3":
+            "1ab21d8355cfa17f8e61194831e81a8f22bec8c728fefb747ed035eb5082aa2b",
+        "RIPEMD-160":
+            "9c1185a5c5e9fc54612808977ee8f548b2258d31",
+        "SHAKE128-128":
+            "7f9c2ba4e88f827d616045507605853e",
+        "SHAKE128-256":
+            "7f9c2ba4e88f827d616045507605853ed73b8093f6efbc88eb1a6eacfa66ef26",
+        "SHAKE128-512":
+            "7f9c2ba4e88f827d616045507605853ed73b8093f6efbc88eb1a6eacfa66ef263cb1eea988004b93103cfb0aeefd2a686e01fa4a58e8a3639ca8a1e3f9ae57e2",
+        "SHAKE256-128":
+            "46b9dd2b0ba88d13233b3feb743eeb24",
+        "SHAKE256-256":
+            "46b9dd2b0ba88d13233b3feb743eeb243fcd52ea62b81b82b50c27646ed5762f",
+        "SHAKE256-512":
+            "46b9dd2b0ba88d13233b3feb743eeb243fcd52ea62b81b82b50c27646ed5762fd75dc4ddd8c0f200cb05019d67b592f6fc821c49479ab48640292eacb3b7c4be",
+        # https://github.com/jonelo/jacksum
+        "BLAKE-224":
+            "7dc5313b1c04512a174bd6503b89607aecbee0903d40a8a569c94eed",
+        "BLAKE-256":
+            "716f6e863f744b9ac22c97ec7b76ea5f5908bc5b2f67c61510bfc4751384ea7a",
+        "BLAKE-384":
+            "c6cbd89c926ab525c242e6621f2f5fa73aa4afe3d9e24aed727faaadd6af38b620bdb623dd2b4788b1c8086984af8706",
+        "BLAKE-512":
+            "a8cfbbd73726062df0c6864dda65defe58ef0cc52a5625090fa17601e1eecd1b628e94f396ae402a00acc9eab77b4d4c2e852aaaa25a636d80af3fc7913ef5b8",
+        "Groestl-224":
+            "f2e180fb5947be964cd584e22e496242c6a329c577fc4ce8c36d34c3",
+        "Groestl-256":
+            "1a52d11d550039be16107f9c58db9ebcc417f16f736adb2502567119f0083467",
+        "Groestl-384":
+            "ac353c1095ace21439251007862d6c62f829ddbe6de4f78e68d310a9205a736d8b11d99bffe448f57a1cfa2934f044a5",
+        "Groestl-512":
+            "6d3ad29d279110eef3adbd66de2a0345a77baede1557f5d099fce0c03d6dc2ba8e6d4a6633dfbd66053c20faa87d1a11f39a7fbe4a6c2f009801370308fc4ad8",
+        "JH-224":
+            "2c99df889b019309051c60fecc2bd285a774940e43175b76b2626630",
+        "JH-256":
+            "46e64619c18bb0a92a5e87185a47eef83ca747b8fcc8e1412921357e326df434",
+        "JH-384":
+            "2fe5f71b1b3290d3c017fb3c1a4d02a5cbeb03a0476481e25082434a881994b0ff99e078d2c16b105ad069b569315328",
+        "JH-512":
+            "90ecf2f76f9d2c8017d979ad5ab96b87d58fc8fc4b83060f3f900774faa2c8fabe69c5f4ff1ec2b61d6b316941cedee117fb04b1f4c5bc1b919ae841c50eec4f",
+        "Keccak-224":
+            "f71837502ba8e10837bdd8d365adb85591895602fc552b48b7390abd",
+        "Keccak-256":
+            "c5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470",
+        "Keccak-384":
+            "2c23146a63a29acf99e73b88f8c24eaa7dc60aa771780ccc006afbfa8fe2479b2dd2b21362337441ac12b515911957ff",
+        "Keccak-512":
+            "0eab42de4c3ceb9235fc91acffe746b29c29a8c366b7c60e4e67c466f36a4304c00fa9caf9d87976ba469bcbe06713b435f091ef2769fb160cdab33d3670680e",
+        "Skein256-256":
+            "c8877087da56e072870daa843f176e9453115929094c3a40c463a196c29bf7ba",
+        "Skein512-256":
+            "39ccc4554a8b31853b9de7a1fe638a24cce6b35a55f2431009e18780335d2621",
+        "Skein512-512":
+            "bc5b4c50925519c290cc634277ae3d6257212395cba733bbad37a4af0fa06af41fca7903d06564fea7a2d3730dbdb80c1f85562dfcc070334ea4d1d9e72cba7a",
+        "Skein1024-256":
+            "0e5203ea7b10d1e3320f0b015eb852b82619ad599880bcf156ed2e75c59bf1fc",
+        "Skein1024-512":
+            "e2943eb0bc0efabd49503a76edf7cfcf072db25bad94ed44fe537284163f3119c47ac6f78699b4272255966e0aba65c75a0a64bd23df6996d1bc3174afd9fa8b",
+        "Skein1024-1024":
+            "0fff9563bb3279289227ac77d319b6fff8d7e9f09da1247b72a0a265cd6d2a62645ad547ed8193db48cff847c06494a03f55666d3b47eb4c20456c9373c86297" \
+            "d630d5578ebd34cb40991578f9f52b18003efa35d3da6553ff35db91b81ab890bec1b189b7f52cb2a783ebb7d823d725b0b4a71f6824e88f68f982eefc6d19c6",
+        "ECHO-224":
+            "17da087595166f733fff7cdb0bca6438f303d0e00c48b5e7a3075905",
+        "ECHO-256":
+            "4496cd09d425999aefa75189ee7fd3c97362aa9e4ca898328002d20a4b519788",
+        "ECHO-384":
+            "134040763f840559b84b7a1ae5d6d64fc3659821a789cc64a7f1444c09ee7f81a54d72beee8273bae5ef18ec43aa5f34",
+        "ECHO-512":
+            "158f58cc79d300a9aa292515049275d051a28ab931726d0ec44bdd9faef4a702c36db9e7922fff077402236465833c5cc76af4efc352b4b44c7fa15aa0ef234e",
+        "Fugue-224":
+            "e2cd30d51a913c4ed2388a141f90caa4914de43010849e7b8a7a9ccd",
+        "Fugue-256":
+            "d6ec528980c130aad1d1acd28b9dd8dbdeae0d79eded1fca72c2af9f37c2246f",
+        "Fugue-384":
+            "466d05f6812b58b8628e53816b2a99d173b804a964de971829159c3791ac8b524eebbf5fc73ba40ea8eea446d5424a30",
+        "Fugue-512":
+            "3124f0cbb5a1c2fb3ce747ada63ed2ab3bcd74795cef2b0e805d5319fcc360b4617b6a7eb631d66f6d106ed0724b56fa8c1110f9b8df1c6898e7ca3c2dfccf79",
+        "Luffa-224":
+            "dbb8665871f4154d3e4396aefbba417cb7837dd683c332ba6be87e02",
+        "Luffa-256":
+            "dbb8665871f4154d3e4396aefbba417cb7837dd683c332ba6be87e02a2712d6f",
+        "Luffa-384":
+            "117d3ad49024dfe2994f4e335c9b330b48c537a13a9b7fa465938e1a02ff862bcdf33838bc0f371b045d26952d3ea0c5",
+        "Luffa-512":
+            "6e7de4501189b3ca58f3ac114916654bbcd4922024b4cc1cd764acfe8ab4b7805df133eab345ffdb1c414564c924f48e0a301824e2ac4c34bd4efde2e43da90e",
+        # https://csrc.nist.rip/groups/ST/hash/sha-3/Round1/documents/MD6.zip
+        "MD6-128":
+            "032f75b3ca02a393196a818328bd32e8",
+        "MD6-256":
+            "bca38b24a804aa37d821d31af00f5598230122c5bbfc4c4ad5ed40e4258f04ca",
+        "MD6-512":
+            "6b7f33821a2c060ecdd81aefddea2fd3c4720270e18654f4cb08ece49ccb469f8beeee7c831206bd577f9f2630d9177979203a9489e47e04df4e6deaa0f8e0c0",
+        "MD6-128Spec":
+            "6229a68030baa7c9e9407136f9acfa3e",
+        "MD6-256Spec":
+            "3a262fdf04040d1ce70d2d1f7b1da085a3c461a55fd2d963cbca87cec85149df",
+        "MD6-512Spec":
+            "e3bde7f708d2006335b09d95a0e8648a87f782e7a1ef17d676d84cc91fe006331749fcf14bf2a4c80ae1aeb52ed0799c8fc9420c59344d4731690e18f7a2cef3",
+        # https://github.com/jonelo/jacksum
+        "Ascon-Hash":
+            "7346bc14f036e87ae03d0997913088f5f68411434b3cf8b54fa796a80d251f91",
+        "Ascon-HashA":
+            "aecd027026d0675f9de7a8ad8ccf512db64b1edcf0b20c388a0c7cc617aaa2c4",
+        "BLAKE2sp":
+            "dd0e891776933f43c7d032b08a917e25741f8aa9a12c12e1cac8801500f2ca4f",
+        "BLAKE2bp":
+            "b5ef811a8038f70b628fa8b294daae7492b1ebe343a80eaabbf1f6ae664dd67b9d90b0120791eab81dc96985f28849f6a305186a85501b405114bfa678df9380",
+        # https://pypi.org/project/blake3/
+        "BLAKE3-128":
+            "af1349b9f5f9a1a6a0404dea36dcc949",
+        "BLAKE3-256":
+            "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262",
+        "BLAKE3-512":
+            "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262e00f03e7b69af26b7faaf09fcd333050338ddfe085b8cc869ca98b206c08243a",
+        # pycryptodome
+        "ED2K-Blue":
+            "31d6cfe0d16ae931b73c59d7e0c089c0",
+        "ED2K-Red":
+            "31d6cfe0d16ae931b73c59d7e0c089c0",
+        # https://github.com/jonelo/jacksum
+        "ESCH-256":
+            "c0e815d78b875dc768c6c8b3afa51987cd69e5c087d387368628a511cfad5730",
+        "ESCH-384":
+            "2981715e2263ebd0cb6e5c2c99d0776d5e691ee737fde05247895e75d02e7447fd6ab707e2ec8385a539777965e472ee",
+        "FNV1-32":
+            "811c9dc5",
+        "FNV1-64":
+            "cbf29ce484222325",
+        "FNV1-128":
+            "6c62272e07bb014262b821756295c58d",
+        "FNV1-256":
+            "dd268dbcaac550362d98c384c4e576ccc8b1536847b6bbb31023b4c8caee0535",
+        "FNV1-512":
+            "b86db0b1171f4416dca1e50f309990acac87d059c90000000000000000000d21e948f68a34c192f62ea79bc942dbe7ce182036415f56e34bac982aac4afe9fd9",
+        "FNV1-1024":
+            "0000000000000000005f7a76758ecc4d32e56d5a591028b74b29fc4223fdada16c3bf34eda3674da9a21d9000000000000000000000000000000000000000000" \
+            "000000000000000000000000000000000000000000000000000000000004c6d7eb6e73802734510a555f256cc005ae556bde8cc9c6a93b21aff4b16c71ee90b3",
+        "FNV1a-32":
+            "811c9dc5",
+        "FNV1a-64":
+            "cbf29ce484222325",
+        "FNV1a-128":
+            "6c62272e07bb014262b821756295c58d",
+        "FNV1a-256":
+            "dd268dbcaac550362d98c384c4e576ccc8b1536847b6bbb31023b4c8caee0535",
+        "FNV1a-512":
+            "b86db0b1171f4416dca1e50f309990acac87d059c90000000000000000000d21e948f68a34c192f62ea79bc942dbe7ce182036415f56e34bac982aac4afe9fd9",
+        "FNV1a-1024":
+            "0000000000000000005f7a76758ecc4d32e56d5a591028b74b29fc4223fdada16c3bf34eda3674da9a21d9000000000000000000000000000000000000000000" \
+            "000000000000000000000000000000000000000000000000000000000004c6d7eb6e73802734510a555f256cc005ae556bde8cc9c6a93b21aff4b16c71ee90b3",
+        "FNV0-32":
+            "00000000",
+        "FNV0-64":
+            "0000000000000000",
+        "FNV0-128":
+            "00000000000000000000000000000000",
+        "FNV0-256":
+            "0000000000000000000000000000000000000000000000000000000000000000",
+        "FNV0-512":
+            "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "FNV0-1024":
+            "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000" \
+            "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "FORK-256":
+            "e6a3c4881d6b1ee37f70847d9c8424a3e2ac408079570ed5ed9d20d0214d7599",
+        "GOST":
+            "ce85b99cc46752fffee35cab9a7b0278abb4c2d2055cff685af4912c49490f8d",
+        "HAS-160":
+            "307964ef34151d37c8047adec7ab50f4ff89762d",
+        "HAVAL-128,3":
+            "c68f39913f901f3ddf44c707357a7d70",
+        "HAVAL-128,4":
+            "ee6bbf4d6a46a679b3a856c88538bb98",
+        "HAVAL-128,5":
+            "184b8482a0c050dca54b59c7f05bf5dd",
+        "HAVAL-160,3":
+            "d353c3ae22a25401d257643836d7231a9a95f953",
+        "HAVAL-160,4":
+            "1d33aae1be4146dbaaca0b6e70d7a11f10801525",
+        "HAVAL-160,5":
+            "255158cfc1eed1a7be7c55ddd64d9790415b933b",
+        "HAVAL-192,3":
+            "e9c48d7903eaf2a91c5b350151efcb175c0fc82de2289a4e",
+        "HAVAL-192,4":
+            "4a8372945afa55c7dead800311272523ca19d42ea47b72da",
+        "HAVAL-192,5":
+            "4839d0626f95935e17ee2fc4509387bbe2cc46cb382ffe85",
+        "HAVAL-224,3":
+            "c5aae9d47bffcaaf84a8c6e7ccacd60a0dd1932be7b1a192b9214b6d",
+        "HAVAL-224,4":
+            "3e56243275b3b81561750550e36fcd676ad2f5dd9e15f2e89e6ed78e",
+        "HAVAL-224,5":
+            "4a0513c032754f5582a758d35917ac9adf3854219b39e3ac77d1837e",
+        "HAVAL-256,3":
+            "4f6938531f0bc8991f62da7bbd6f7de3fad44562b8c6f4ebf146d5b4e46f7c17",
+        "HAVAL-256,4":
+            "c92b2e23091e80e375dadce26982482d197b1a2521be82da819f8ca2c579b99b",
+        "HAVAL-256,5":
+            "be417bb4dd5cfb76c7126f4f8eeb1553a449039307b1a3cd451dbfdc0fbbe330",
+        # pycryptodome
+        "KangarooTwelve128-128":
+            "1ac2d450fc3b4205d19da7bfca1b3751",
+        "KangarooTwelve128-256":
+            "1ac2d450fc3b4205d19da7bfca1b37513c0803577ac7167f06fe2ce1f0ef39e5",
+        "KangarooTwelve128-512":
+            "1ac2d450fc3b4205d19da7bfca1b37513c0803577ac7167f06fe2ce1f0ef39e54269c056b8c82e48276038b6d292966cc07a3d4645272e31ff38508139eb0a71",
+        # https://www.rfc-editor.org/rfc/rfc9861
+        "KangarooTwelve256-128":
+            "b23d2e9cea9f4904e02bec06817fc10c",
+        "KangarooTwelve256-256":
+            "b23d2e9cea9f4904e02bec06817fc10ce38ce8e93ef4c89e6537076af8646404",
+        "KangarooTwelve256-512":
+            "b23d2e9cea9f4904e02bec06817fc10ce38ce8e93ef4c89e6537076af8646404e3e8b68107b8833a5d30490aa33482353fd4adc7148ecb782855003aaebde4a9",
+        # https://github.com/jonelo/jacksum
+        "Kupyna-256":
+            "cd5101d1ccdf0d1d1f4ada56e888cd724ca1a0838a3521e7131d4fb78d0f5eb6",
+        "Kupyna-384":
+            "e445d452aecd46c3298343314ef04019bcfa3f04265a9857f91be91fce197096187ceda78c9c1c021c294a0689198538",
+        "Kupyna-512":
+            "656b2f4cd71462388b64a37043ea55dbe445d452aecd46c3298343314ef04019bcfa3f04265a9857f91be91fce197096187ceda78c9c1c021c294a0689198538",
+        "LSH256-224":
+            "48a0d55b2b3d91f26e06f7110fe9ce8ea0e2656bbe344cb1c5930653",
+        "LSH256-256":
+            "f3cd416a03818217726cb47f4e4d2881c9c29fd445c18b66fb19dea1a81007c1",
+        "LSH512-224":
+            "3c124edfe149b45c067965dae681322cdf52aa2c9d738b8f271b9318",
+        "LSH512-256":
+            "706df4ebf100f06d5cc9f6c79be5297c3f6f515801dd10fbc1b665a2d7bdb653",
+        "LSH512-384":
+            "dbb259cf22459368ab2c52b3e1c977288b38670adcb91cae6b8b6a2d646e76f8bd53e5cab0e47c856f55249b895c1730",
+        "LSH512-512":
+            "118a2ff2a99e3b2134125e2baf20ebe3bdd034d5a69b29c22fc4995063340b46697801d7f7fb0070568f78e8ed514215fc70af27d6f27b01aa8a1da72b14ce7c",
+        "MarsupilamiFourteen":
+            "6f66ef1474eb53807aa329257c768bb88893d9f086e51da2f5c80d17ca0fc57d5a24fac879014f8b30a3fdf5ac56ebafa219eb891d4bbbab7e1df3b27205b459",
+        "MD2":
+            "8350e5a3e24c153df2275c9f80692773",
+        "MD4":
+            "31d6cfe0d16ae931b73c59d7e0c089c0",
+        "MDC-2":
+            "52525252525252522525252525252525",
+        "Panama":
+            "aa0cc954d757d7ac7779ca3342334ca471abd47d5952ac91ed837ecd5b16922b",
+        "PhotonBeetle":
+            "44a99882fea033566856a27e7f0c94dc84fac7e411b08b890a4a574e3db75d4a",
+        "RadioGatun-32":
+            "f30028b54afab6b3e55355d277711109a19beda7091067e9a492fb5ed9f20117",
+        "RadioGatun-64":
+            "64a9a7fa139905b57bdab35d33aa216370d5eae13e77bfcdd85513408311a584",
+        "RIPEMD-128":
+            "cdf26213a150dc3ecb610f18f6b38b46",
+        "RIPEMD-160 (Python)":
+            "9c1185a5c5e9fc54612808977ee8f548b2258d31",
+        "RIPEMD-256":
+            "02ba4c4e5f8ecd1877fc52d64d30e37a2d9774fb1e5d026380ae0168e3c5522d",
+        "RIPEMD-320":
+            "22d65d5661536cdc75c1fdf5c6de7b41b9f27325ebc61e8557177d705a0ec880151c3a32a00899b8",
+        "SHA-0":
+            "f96cea198ad1dd5617ac084a3d92c6107708c0ef",
+        "SHA-512/224 (Python)":
+            "6ed0dd02806fa89e25de060c19d3ac86cabb87d6a0ddd05c333b84f4",
+        "SHA-512/256 (Python)":
+            "c672b8d1ef56ed28ab87c3622c5114069bdd3ad7b8f9737498d0c01ecef0967a",
+        "Streebog-256":
+            "3f539a213e97c802cc229d474c6aa32a825a360b2a933a949fd925208d9ce1bb",
+        "Streebog-512":
+            "8e945da209aa869f0455928529bcae4679e9873ab707b55315f56ceb98bef0a7362f715528356ee83cda5f2aac4c6ad2ba3a715c1bcd81cb8e9f90bf4c1c1a8a",
+        "TIGER-128,3":
+            "3293ac630c13f0245f92bbb1766e1616",
+        "TIGER-160,3":
+            "3293ac630c13f0245f92bbb1766e16167a4e5849",
+        "TIGER-192,3":
+            "3293ac630c13f0245f92bbb1766e16167a4e58492dde73f3",
+        "TIGER-128,4":
+            "24cc78a7f6ff3546e7984e59695ca13d",
+        "TIGER-160,4":
+            "24cc78a7f6ff3546e7984e59695ca13d804e0b68",
+        "TIGER-192,4":
+            "24cc78a7f6ff3546e7984e59695ca13d804e0b686e255194",
+        "TIGER2-192,3":
+            "4441be75f6018773c206c22745374b924aa8313fef919f41",
+        # pycryptodome
+        "TupleHash128-128":
+            "5e11c1db5e0e0b2ead2dcd343f18b98c",
+        "TupleHash128-256":
+            "549330469327c593eb95b1d467c48e5781939e135e10632c804ef8a69c73281c",
+        "TupleHash128-512":
+            "65ce18bce8a9d159bf6d1f49577cda81c57c5532f17fbb54a2d138a6abab08e61bdb64f04e87059c01eb234f1f3de61d94c3f1a1b0636fa3120564befdc1d345",
+        "TupleHash256-128":
+            "92c1213a4ba5eddc2a4cb0226ddc132f",
+        "TupleHash256-256":
+            "98d7c9efb8ca52eb68785cd328682df26a5da9106b3b53d7b87b474955bb66f6",
+        "TupleHash256-512":
+            "910249ee1253f50db0c195e4b88e9a15a008b2c73ac680aa1825284f04332b5de22c889ec355d0569a8475412169dd0e815f92b33571f418bd38352f130862a6",
+        "TurboSHAKE128-128":
+            "1e415f1c5983aff2169217277d17bb53",
+        "TurboSHAKE128-256":
+            "1e415f1c5983aff2169217277d17bb538cd945a397ddec541f1ce41af2c1b74c",
+        "TurboSHAKE128-512":
+            "1e415f1c5983aff2169217277d17bb538cd945a397ddec541f1ce41af2c1b74c3e8ccae2a4dae56c84a04c2385c03c15e8193bdf58737363321691c05462c8df",
+        "TurboSHAKE256-128":
+            "367a329dafea871c7802ec67f905ae13",
+        "TurboSHAKE256-256":
+            "367a329dafea871c7802ec67f905ae13c57695dc2c6663c61035f59a18f8e7db",
+        "TurboSHAKE256-512":
+            "367a329dafea871c7802ec67f905ae13c57695dc2c6663c61035f59a18f8e7db11edc0e12e91ea60eb6b32df06dd7f002fbafabb6e13ec1cc20d995547600db0",
+        # https://github.com/jonelo/jacksum
+        "VSH-1024":
+            "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000" \
+            "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001",
+        "Whirlpool-0":
+            "b3e1ab6eaf640a34f784593f2074416accd3b8e62c620175fca0997b1ba2347339aa0d79e754c308209ea36811dfa40c1c32f1a2b9004725d987d3635165d3c8",
+        "Whirlpool-T":
+            "470f0409abaa446e49667d4ebe12a14387cedbd10dd17b8243cad550a089dc0feea7aa40f6c2aaab71c6ebd076e43c7cfca0ad32567897dcb5969861049a0f5a",
+        "Whirlpool":
+            "19fa61d75522a4669b44e39c1d2e1726c530232130d407f89afee0964997f7a73e83be698b288febcf88e3e03c4f0757ea8964e59b63d93708b138cc42a66eb3",
+        "Xoodyak":
+            "ea152f2b47bce24efb66c479d4adf17bd324d806e85ff75ee369ee50dc8f8bd1",
+        # https://pypi.org/project/cityhash/
+        "CityHash-32":
+            "dc56d17a",
+        "CityHash-64":
+            "9ae16a3b2f90404f",
+        "CityHash-128":
+            "3df09dfc64c09a2b3cb540c392e51e29",
+        # https://pypi.org/project/pyfarmhash/
+        "FarmHash-32 (fp)":
+            "dc56d17a",
+        "FarmHash-64 (fp)":
+            "9ae16a3b2f90404f",
+        "FarmHash-128 (fp)":
+            "3cb540c392e51e293df09dfc64c09a2b",
+        # https://pypi.org/project/metrohash/
+        "MetroHash-64":
+            "7d961e0708b05f70",
+        "MetroHash-128":
+            "cbd1413dcaf30500b65fc68446b10646",
+        # https://pypi.org/project/mmh3/
+        "Murmur3a":
+            "00000000",
+        "Murmur3c":
+            "00000000000000000000000000000000",
+        "Murmur3f":
+            "00000000000000000000000000000000",
+        # https://pypi.org/project/siphash24/
+        "SipHash-64_2_4":
+            "d70077739d4b921e",
+        "SipHash-64_1_3":
+            "2c530c1562a7fbd1",
+        # https://pypi.org/project/spookyhash/
+        "SpookyHash-32":
+            "1909f56b",
+        "SpookyHash-64":
+            "1909f56bfc062723",
+        "SpookyHash-128":
+            "1909f56bfc062723c751e8b465ee728b",
+        # https://github.com/jonelo/jacksum
+        "xxHash-32":
+            "02cc5d05",
+        # https://pypi.org/project/xxhash/
+        "xxHash-64":
+            "ef46db3751d8e999",
+        "xxHash3-64":
+            "2d06800538d394c2",
+        "xxHash3-128":
+            "99aa06d3014798d86001c324468d497f",
+        # https://github.com/jonelo/jacksum
+        "PJW Hash":
+            "00000000",
+        "ELF Hash":
+            "00000000",
+        "JOAAT":
+            "00000000",
+        "Adler32":
+            "00000001",
+    }
+
+    # bytes(pos % 251 for pos in range(17 ** 4)), ptn(17 ** 4) of RFC 9861 (only the tree hashes)
+    test_vectors_long = {
+        # https://csrc.nist.rip/groups/ST/hash/sha-3/Round1/documents/MD6.zip
+        "MD6-128":
+            "fbbdde1006ed91a950c5c9d7611b8513",
+        "MD6-256":
+            "f7e5558f72bb14bb4f9cd19f3c4bf88f9282c4a23e473fd646dd440908dee92c",
+        "MD6-512":
+            "0a1e886578ff6291bde9e5a223e21409ee46ee4e5c6519906da4d94201678bfa2de86cb0d9e1b4b310b2c67f0b4bf0557b82e2e8c3bb500ad0b695a3fc3048f2",
+        "MD6-128Spec":
+            "01dc9f882fdb6f99cf0e972ab678521a",
+        "MD6-256Spec":
+            "04d45436513342f3524ca5f9cb8cc9649d8f621c377b1f690ee880349f5b4b47",
+        "MD6-512Spec":
+            "62ec10392776c0f146d6ac0225a68734a29eac292810f59f7017b1565f4d476a85962ef80754e3332df590eaf1f940a4187eabedaa1f4a645cde68bdad10f9fc",
+        # https://github.com/jonelo/jacksum
+        "BLAKE2sp":
+            "597fede3ff4735a32cf9b012b48280c28f8559e48cec633ba3ea5f34549f9c7b",
+        "BLAKE2bp":
+            "7cc934c6939c17fe2ab34b800c843fa9cc577565e86e313cc91ea1f4467525c71d9989ce1064fe63113acb57fd9c9db83fcd58f3f9dc2e7e5a64b5e4ca0d0532",
+        # https://pypi.org/project/blake3/
+        "BLAKE3-128":
+            "5bd405a4b25a9520bd344cb908be27d9",
+        "BLAKE3-256":
+            "5bd405a4b25a9520bd344cb908be27d92a574479ff605ca420c21fbf351c3c4d",
+        "BLAKE3-512":
+            "5bd405a4b25a9520bd344cb908be27d92a574479ff605ca420c21fbf351c3c4d4e5f6b5fd8ebeefb95cadab72a6901caa0190fb88b5a500209ac3ed4c3c5f199",
+        # pycryptodome
+        "KangarooTwelve128-128":
+            "8701045e22205345ff4dda05555cbb5c",
+        "KangarooTwelve128-256":
+            "8701045e22205345ff4dda05555cbb5c3af1a771c2b89baef37db43d9998b9fe",
+        "KangarooTwelve128-512":
+            "8701045e22205345ff4dda05555cbb5c3af1a771c2b89baef37db43d9998b9fee5788027f15e50079905bd723b3aca6b9d6ff2e0fefcabc0b3cee774b800606f",
+        # https://www.rfc-editor.org/rfc/rfc9861
+        "KangarooTwelve256-128":
+            "b06275d284cd1cf205bcbe57dccd3ec1",
+        "KangarooTwelve256-256":
+            "b06275d284cd1cf205bcbe57dccd3ec1ff6686e3ed15776383e1f2fa3c6ac8f0",
+        "KangarooTwelve256-512":
+            "b06275d284cd1cf205bcbe57dccd3ec1ff6686e3ed15776383e1f2fa3c6ac8f08bf8a162829db1a44b2a43ff83dd89c3cf1ceb61ede659766d5ccf817a62ba8d",
+        # https://github.com/jonelo/jacksum
+        "MarsupilamiFourteen":
+            "35af0a5fc6c4d111fbc68f879d05506aafd300b5ab136986d7aed8a9f1be331e8664381864672e81ba32d828b2c05192a5886846f6c7570e7ebaeb97b59bd73e",
+    }
+
     def hash_check_one(self, hname, h, expected=None, label=None):
         bit = len(h) * 4
         byte = bit // 8
 
+        # the length of NHash depends on the input, so it is checked with the result
+        if self.args.length_filter is not None:
+            if self.args.length_filter != byte:
+                return
+
         if expected is None:
             expected = self.test_vectors.get(hname, None)
+        line = "{:26s}:[{:4d}b/{:3d}B]".format(hname, bit, byte)
+        # the label has its own column, so that a long name does not shift the result
         if label is not None:
-            hname = "{:s} ({:s})".format(hname, label)
+            line = "{:s} {:19s}".format(line, label)
         if expected is None:
-            self.err_add_out("{:26s}:[{:4d}b/{:3d}B] {:s}".format(hname, bit, byte, "Not found"))
+            self.err_add_out("{:s} {:s}".format(line, "Not found"))
+            self.counts["Not found"] += 1
             return
 
         if expected != h:
-            self.err_add_out("{:26s}:[{:4d}b/{:3d}B] {:s}".format(hname, bit, byte, "Failed"))
+            self.err_add_out("{:s} {:s}".format(line, "Failed"))
+            self.out.append("    calculated: {:s}".format(h))
+            self.out.append("    expected:   {:s}".format(expected))
+            self.counts["Failed"] += 1
             return
 
+        self.counts["Success"] += 1
         if not self.args.smart:
-            self.info_add_out("{:26s}:[{:4d}b/{:3d}B] {:s}".format(hname, bit, byte, "Success"))
+            self.info_add_out("{:s} {:s}".format(line, "Success"))
         return
 
     def hash_test(self):
         value = b"The quick brown fox jumps over the lazy dog"
         self.out.append(titlify("Hash({!r})".format(value)))
 
-        for elem in self.get_valid_hash_funcs():
+        title = None
+        for elem in self.get_valid_hash_funcs(skipped=True):
             if isinstance(elem, str):
-                self.out.append(titlify(elem))
+                title = elem
                 continue
             hname, hfunc = elem
+            # e.g., the one that OpenSSL lacks, and FSB without gmpy2
+            if isinstance(hfunc, Exception):
+                self.counts["Skipped"] += 1
+                if not self.args.smart:
+                    if title is not None:
+                        self.out.append(titlify(title))
+                        title = None
+                    self.warn_add_out("{:26s}: Skipped (unavailable: {!s})".format(hname, hfunc))
+                continue
+            if not self.should_be_displayed(hname, hfunc.digest_size):
+                continue
+            # the title of a category is added with its first tested hash, but not with -s showing only failed
+            if title is not None and not self.args.smart:
+                self.out.append(titlify(title))
+                title = None
+            # a broken algorithm is reported, and the others are still checked
+            try:
+                hfunc.update(value)
+                h = hfunc.hexdigest()
+            except Exception as e:
+                self.err_add_out("{:26s}: Error: {!s}".format(hname, e))
+                self.counts["Error"] += 1
+                continue
+            self.hash_check_one(hname, h)
+        return
+
+    def hash_test_known_answers(self, title, value, test_vectors):
+        self.out.append(titlify("Hash({:s})".format(title)))
+        for elem in self.get_valid_hash_funcs():
+            if isinstance(elem, str):
+                continue
+            hname, hfunc = elem
+            # only some hashes have the known answers of this input
+            if hname not in test_vectors:
+                continue
             if not self.should_be_displayed(hname, hfunc.digest_size):
                 continue
             # a broken algorithm is reported, and the others are still checked
@@ -171994,21 +172732,27 @@ class HashTestCommand(HashCommand, BufferingOutput):
                 h = hfunc.hexdigest()
             except Exception as e:
                 self.err_add_out("{:26s}: Error: {!s}".format(hname, e))
+                self.counts["Error"] += 1
                 continue
-            self.hash_check_one(hname, h)
+            self.hash_check_one(hname, h, test_vectors[hname])
         return
 
     def hash_test_extended(self):
         tail = b"\x00\xffabc"
-        sources = [self.get_valid_hash_funcs() for i in range(5)]
+        sources = [self.get_valid_hash_funcs() for _ in range(5)]
         self.out.append(titlify("Hash state tests"))
+        title = None
         for elems in zip(*sources):
             if isinstance(elems[0], str):
-                self.out.append(titlify(elems[0]))
+                title = elems[0]
                 continue
             hname, hfunc = elems[0]
             if not self.should_be_displayed(hname, hfunc.digest_size):
                 continue
+            # the title of a category is added with its first tested hash, but not with -s showing only failed
+            if title is not None and not self.args.smart:
+                self.out.append(titlify(title))
+                title = None
             split, other, expected, other_expected = [elem[1] for elem in elems[1:]]
             size = max(129, min(getattr(hfunc, "block_size", 128), 4096) + 1)
             value = bytes(pos % 256 for pos in range(size))
@@ -172040,6 +172784,7 @@ class HashTestCommand(HashCommand, BufferingOutput):
                 self.hash_check_one(hname, other.hexdigest(), other_digest, "interleaved updates")
             except Exception as e:
                 self.err_add_out("{:26s}: Error: {!s}".format(hname, e))
+                self.counts["Error"] += 1
         return
 
     def hash_test_time(self):
@@ -172109,10 +172854,9 @@ class HashTestCommand(HashCommand, BufferingOutput):
             seen_classes = set()
 
             def walk_hash_classes(cls):
-                cls_id = id(cls)
-                if cls_id in seen_classes:
+                if cls in seen_classes:
                     return
-                seen_classes.add(cls_id)
+                seen_classes.add(cls)
 
                 if "init_cffi_backend" in cls.__dict__:
                     saved_methods.append((cls, cls.__dict__["init_cffi_backend"]))
@@ -172137,21 +172881,33 @@ class HashTestCommand(HashCommand, BufferingOutput):
     @Decorator.parse_args
     def do_invoke(self, args):
         self.out = []
+        self.counts = collections.Counter()
+        cffi_context = contextlib.nullcontext()
         if args.no_cffi:
-            with self.disable_hash_cffi():
-                if args.time or args.time_with_sort:
-                    self.hash_test_time()
-                else:
-                    self.hash_test()
-                    if args.extended:
-                        self.hash_test_extended()
-        else:
+            cffi_context = self.disable_hash_cffi()
+        with cffi_context:
             if args.time or args.time_with_sort:
                 self.hash_test_time()
             else:
                 self.hash_test()
+                self.hash_test_known_answers("b''", b"", self.test_vectors_empty)
                 if args.extended:
+                    # ptn(17 ** 4) of RFC 9861 is long enough to use the trees of K12, BLAKE3, MD6, etc.
+                    # it takes a few seconds, so it is not checked by default
+                    value = bytes(pos % 251 for pos in range(17 ** 4))
+                    self.hash_test_known_answers("ptn(17 ** 4)", value, self.test_vectors_long)
                     self.hash_test_extended()
+
+                # shown even with -s, to tell all passed from nothing tested
+                summary = "Success: {:d}, Failed: {:d}, Not found: {:d}, Error: {:d}, Skipped: {:d}".format(
+                    self.counts["Success"], self.counts["Failed"], self.counts["Not found"],
+                    self.counts["Error"], self.counts["Skipped"],
+                )
+                self.out.append(titlify("Summary"))
+                if self.counts["Failed"] or self.counts["Not found"] or self.counts["Error"]:
+                    self.err_add_out(summary)
+                else:
+                    self.info_add_out(summary)
         self.print_output(check_terminal_size=True)
         return
 
@@ -172175,12 +172931,9 @@ class HashKnownCollisionCommand(HashCommand, BufferingOutput):
         super().__init__(prefix=False, complete=gdb.COMPLETE_NONE)
         return
 
-    def make_cmp(self, data1, data2, show_full=True):
-        lines = GefUtil.hexdump_diff(data1, data2, lambda pos: "{:#06x}".format(pos), full=show_full)
+    def make_cmp(self, data1, data2):
+        lines = GefUtil.hexdump_diff(data1, data2, lambda pos: "{:#06x}".format(pos), full=True)
         self.out.extend(lines)
-
-        if all(line == "*" for line in lines):
-            self.info_add_out("No difference")
         return
 
     def get_hex_colored(self, data1, data2):
@@ -172196,11 +172949,6 @@ class HashKnownCollisionCommand(HashCommand, BufferingOutput):
         return data1_hex_colored, data2_hex_colored
 
     def show_hash_info(self, data1, data2, hash_name):
-        if hash_name == "md5":
-            hash_func = hashlib.md5
-        elif hash_name == "sha1":
-            hash_func = hashlib.sha1
-
         self.make_cmp(data1, data2)
 
         data1_hex_colored, data2_hex_colored = self.get_hex_colored(data1, data2)
@@ -172208,14 +172956,14 @@ class HashKnownCollisionCommand(HashCommand, BufferingOutput):
         self.out.append("data2: {:s}".format(data2_hex_colored))
 
         bold_yellow = lambda x: Color.colorify(x, "bold yellow")
-        self.out.append("{:13s}: {:s}".format(hash_name + "(data1)", bold_yellow(hash_func(data1).hexdigest())))
-        self.out.append("{:13s}: {:s}".format(hash_name + "(data2)", bold_yellow(hash_func(data2).hexdigest())))
+        self.out.append("{:13s}: {:s}".format(hash_name + "(data1)", bold_yellow(hashlib.new(hash_name, data1).hexdigest())))
+        self.out.append("{:13s}: {:s}".format(hash_name + "(data2)", bold_yellow(hashlib.new(hash_name, data2).hexdigest())))
         self.out.append("sha256(data1): {:s}".format(hashlib.sha256(data1).hexdigest()))
         self.out.append("sha256(data2): {:s}".format(hashlib.sha256(data2).hexdigest()))
         return
 
     def show_md5_hash_collision(self):
-        self.out.append(titlify("MD5 (md5-1block-collision-attack)"))
+        self.out.append(titlify("MD5 (single-block identical-prefix)"))
         self.out.append(
             "https://marc-stevens.nl/research/md5-1block-collision/message1.bin "
             "(https://github.com/corkami/collisions/blob/master/examples/single-ipc1.bin)"
@@ -172238,7 +172986,7 @@ class HashKnownCollisionCommand(HashCommand, BufferingOutput):
         )
         self.show_hash_info(md5_1, md5_2, "md5")
 
-        self.out.append(titlify("MD5 (HashClash)"))
+        self.out.append(titlify("MD5 (HashClash, single-block chosen-prefix)"))
         self.out.append(
             "https://marc-stevens.nl/research/hashclash/SingleBlock/downloads/sbcpc1.bin "
             "(https://github.com/corkami/collisions/blob/master/examples/single-cpc1.bin)"
@@ -172269,7 +173017,7 @@ class HashKnownCollisionCommand(HashCommand, BufferingOutput):
         )
         self.show_hash_info(md5_1, md5_2, "md5")
 
-        self.out.append(titlify("MD5 (FastColl)"))
+        self.out.append(titlify("MD5 (FastColl, identical-prefix, empty prefix)"))
         self.out.append("https://github.com/corkami/collisions/blob/master/README.md")
         md5_1 = bytes.fromhex(
             "37 75 c1 f1 c4 a7 5a e7 9c e0 de 7a 5b 10 80 26"
@@ -172293,7 +173041,7 @@ class HashKnownCollisionCommand(HashCommand, BufferingOutput):
         )
         self.show_hash_info(md5_1, md5_2, "md5")
 
-        self.out.append(titlify("MD5 (FastColl)"))
+        self.out.append(titlify("MD5 (FastColl, identical-prefix, 64-byte prefix)"))
         self.out.append("https://github.com/corkami/collisions/blob/master/examples/fastcoll1.bin")
         self.out.append("https://github.com/corkami/collisions/blob/master/examples/fastcoll2.bin")
         md5_1 = bytes.fromhex(
@@ -172326,7 +173074,7 @@ class HashKnownCollisionCommand(HashCommand, BufferingOutput):
         )
         self.show_hash_info(md5_1, md5_2, "md5")
 
-        self.out.append(titlify("MD5 (UniColl)"))
+        self.out.append(titlify("MD5 (UniColl, identical-prefix)"))
         self.out.append("https://github.com/corkami/collisions/blob/master/README.md")
         md5_1 = bytes.fromhex(
             "55 6e 69 43 6f 6c 6c 20 31 20 70 72 65 66 69 78"
@@ -172350,7 +173098,7 @@ class HashKnownCollisionCommand(HashCommand, BufferingOutput):
         )
         self.show_hash_info(md5_1, md5_2, "md5")
 
-        self.out.append(titlify("MD5 (Hashclash)"))
+        self.out.append(titlify("MD5 (HashClash, chosen-prefix)"))
         self.out.append("https://github.com/corkami/collisions/blob/master/README.md")
         md5_1 = bytes.fromhex(
             "79 65 73 0a 3d 62 84 11 01 75 d3 4d eb 80 93 de"
@@ -172422,7 +173170,7 @@ class HashKnownCollisionCommand(HashCommand, BufferingOutput):
         )
         self.show_hash_info(md5_1, md5_2, "md5")
 
-        self.out.append(titlify("MD5 (TextColl)"))
+        self.out.append(titlify("MD5 (TextColl, identical-prefix)"))
         self.out.append("https://github.com/cr-marcstevens/hashclash")
         md5_1 = b"TEXTCOLLBYfGiJUETHQ4hAcKSMd5zYpgqf1YRDhkmxHkhPWptrkoyz28wnI9V0aHeAuaKnak"
         md5_2 = b"TEXTCOLLBYfGiJUETHQ4hEcKSMd5zYpgqf1YRDhkmxHkhPWptrkoyz28wnI9V0aHeAuaKnak"
@@ -172430,7 +173178,7 @@ class HashKnownCollisionCommand(HashCommand, BufferingOutput):
         return
 
     def show_sha1_hash_collision(self):
-        self.out.append(titlify("SHA-1 (SHAttered)"))
+        self.out.append(titlify("SHA-1 (SHAttered, identical-prefix)"))
         self.out.append("https://shattered.io/static/shattered-1.pdf (The first 320 bytes of 422435 bytes)")
         self.out.append("https://shattered.io/static/shattered-2.pdf (The first 320 bytes of 422435 bytes)")
         sha1_1 = bytes.fromhex(
@@ -172479,7 +173227,7 @@ class HashKnownCollisionCommand(HashCommand, BufferingOutput):
         )
         self.show_hash_info(sha1_1, sha1_2, "sha1")
 
-        self.out.append(titlify("SHA-1 (Shambles)"))
+        self.out.append(titlify("SHA-1 (Shambles, chosen-prefix)"))
         self.out.append("https://sha-mbles.github.io/messageA")
         self.out.append("https://sha-mbles.github.io/messageB")
         sha1_1 = bytes.fromhex(
@@ -172694,10 +173442,23 @@ class JsonMemoryCommand(JsonCommand):
             err("Could not find JSON")
             return
 
+        encoding = json.detect_encoding(j)
         try:
-            jstr = self.format_json(j.decode(json.detect_encoding(j)))
-        except (ValueError, UnicodeDecodeError):
-            err("Invalid JSON")
+            text = j.decode(encoding)
+        except UnicodeDecodeError as e:
+            # the data after JSON may not be a text, so JSON must end before it
+            text = j[:e.start].decode(encoding)
+
+        try:
+            # JSON in a buffer with the length may be followed by other data than NUL (e.g., std::string)
+            _, end = json.JSONDecoder(parse_int=str, parse_float=str).raw_decode(text, len(text) - len(text.lstrip()))
+            json_size = len(text[:end].encode(encoding))
+            if json_size < len(j.rstrip()):
+                warn("The data after JSON is ignored (at {:#x})".format(args.location + json_size))
+                text = text[:end]
+            jstr = self.format_json(text)
+        except ValueError as e:
+            err("Invalid JSON: {!s}".format(e))
             return
         except RecursionError:
             err("Too deeply nested JSON")
@@ -172733,8 +173494,8 @@ class JsonValueCommand(JsonCommand):
     def do_invoke(self, args):
         try:
             jstr = self.format_json(args.value)
-        except (ValueError, UnicodeDecodeError):
-            err("Invalid JSON")
+        except ValueError as e:
+            err("Invalid JSON: {!s}".format(e))
             return
         except RecursionError:
             err("Too deeply nested JSON")
@@ -172752,10 +173513,8 @@ class CrcEngine:
     REFLECT8 = bytes(int("{:08b}".format(i)[::-1], 2) for i in range(256))
 
     # name, width, poly, initvalue, reflect_input, reflect_output, xor_output[, append_length]
+    # the names with the same parameters are the aliases of the first one
     PARAMETERS = [
-        ("Crc8Base", 8, 0x7, 0x0, False, False, 0x0),
-        ("Crc16Base", 16, 0x1021, 0x0, False, False, 0x0),
-        ("Crc32Base", 32, 0x4c11db7, 0xffffffff, True, True, 0xffffffff),
         ("Crc3Gsm", 3, 0x3, 0x0, False, False, 0x7),
         ("Crc3Rohc", 3, 0x3, 0x7, True, True, 0x0),
         ("Crc4G704", 4, 0x3, 0x0, True, True, 0x0),
@@ -172798,6 +173557,7 @@ class CrcEngine:
         ("Crc8SaeJ1850", 8, 0x1d, 0xff, False, False, 0xff),
         ("Crc8Smbus", 8, 0x7, 0x0, False, False, 0x0),
         ("Crc8", 8, 0x7, 0x0, False, False, 0x0),
+        ("Crc8Base", 8, 0x7, 0x0, False, False, 0x0),
         ("Crc8Tech3250", 8, 0x1d, 0xff, True, True, 0x0),
         ("Crc8Aes", 8, 0x1d, 0xff, True, True, 0x0),
         ("Crc8Ebu", 8, 0x1d, 0xff, True, True, 0x0),
@@ -172889,6 +173649,7 @@ class CrcEngine:
         ("CrcXmodem", 16, 0x1021, 0x0, False, False, 0x0),
         ("CrcZmodem", 16, 0x1021, 0x0, False, False, 0x0),
         ("Crc16", 16, 0x1021, 0x0, False, False, 0x0),
+        ("Crc16Base", 16, 0x1021, 0x0, False, False, 0x0),
         ("Crc17CanFd", 17, 0x1685b, 0x0, False, False, 0x0),
         ("Crc21CanFd", 21, 0x102899, 0x0, False, False, 0x0),
         ("Crc24Ble", 24, 0x65b, 0x555555, True, True, 0x0),
@@ -172930,6 +173691,7 @@ class CrcEngine:
         ("Crc32V42", 32, 0x4c11db7, 0xffffffff, True, True, 0xffffffff),
         ("Crc32Xz", 32, 0x4c11db7, 0xffffffff, True, True, 0xffffffff),
         ("CrcPkzip", 32, 0x4c11db7, 0xffffffff, True, True, 0xffffffff),
+        ("Crc32Base", 32, 0x4c11db7, 0xffffffff, True, True, 0xffffffff),
         ("Crc32Jamcrc", 32, 0x4c11db7, 0xffffffff, True, True, 0x0),
         ("CrcJamcrc", 32, 0x4c11db7, 0xffffffff, True, True, 0x0),
         ("Crc32Mef", 32, 0x741b8cd7, 0xffffffff, True, True, 0x0),
@@ -172965,36 +173727,42 @@ class CrcEngine:
         self.append_length = append_length
         self.value = initvalue
         self.length = 0
-        return
 
-    def process(self, data):
-        crc = self.value
-        highbit = 1 << (self._width - 1)
-        mask = (1 << self._width) - 1
-        poly = self.poly
-        shift = self._width - 8
+        # the register after shifting out each top byte, so that process() goes by the byte, not by the bit
+        highbit = 1 << (width - 1)
+        mask = (1 << width) - 1
+        shift = width - 8
         if shift < 0:
             # enlarge temporarily to fit 8-bit
-            diff8 = -shift
             mask, shift, highbit = 0xff, 0, 0x80
-            crc <<= diff8
-            poly <<= diff8
-        else:
-            diff8 = 0
-        if self.reflect_input:
-            table = self.REFLECT8
-        else:
-            table = None
-        for byte in data:
-            if table:
-                byte = table[byte]
-            crc ^= byte << shift
+            poly <<= 8 - width
+        self.table = []
+        for byte in range(256):
+            crc = byte << shift
             for _ in range(8):
                 if crc & highbit:
                     crc = (crc << 1) ^ poly
                 else:
                     crc <<= 1
-            crc &= mask
+            self.table.append(crc & mask)
+        return
+
+    def process(self, data):
+        crc = self.value
+        mask = (1 << self._width) - 1
+        shift = self._width - 8
+        if shift < 0:
+            # enlarge temporarily to fit 8-bit
+            diff8 = -shift
+            mask, shift = 0xff, 0
+            crc <<= diff8
+        else:
+            diff8 = 0
+        if self.reflect_input:
+            data = data.translate(self.REFLECT8)
+        table = self.table
+        for byte in data:
+            crc = ((crc << 8) & mask) ^ table[(crc >> shift) ^ byte]
         if diff8:
             crc >>= diff8
         self.value = crc
@@ -173037,6 +173805,7 @@ class CrcCommand(GenericCommand, BufferingOutput):
 
     _note_ = "\n".join([
         "[32b/ 4B] means 32 bits (4 bytes).",
+        "The names in () are the aliases with the same parameters.",
     ])
 
     def __init__(self, *args, **kwargs):
@@ -173046,21 +173815,31 @@ class CrcCommand(GenericCommand, BufferingOutput):
         return
 
     def get_valid_crc_funcs(self):
-        for cname, *params in CrcEngine.PARAMETERS:
-            if not GefUtil.matches_regex(cname, self.args.filter):
-                continue
-            yield (cname, CrcEngine(*params))
-        return None
+        # the case is ignored, since the names are in CamelCase (e.g., Crc32)
+        filters = []
+        for filt in self.args.filter:
+            filters.append(re.compile(filt.pattern, filt.flags | re.IGNORECASE))
 
-    def make_line(self, cname, cfunc, crc):
-        if hasattr(cfunc, "_width"):
-            bit = cfunc._width
-        elif hasattr(cfunc, "width"):
-            bit = cfunc.width()
-        else:
-            bit = len(crc) * 8
+        # the aliases are shown in the line of the same parameters
+        aliases = {}
+        for cname, *params in CrcEngine.PARAMETERS:
+            aliases.setdefault(tuple(params), []).append(cname)
+
+        crc_funcs = []
+        for params, cnames in aliases.items():
+            if not any(GefUtil.matches_regex(cname, filters) for cname in cnames):
+                continue
+            crc_funcs.append((cnames, CrcEngine(*params)))
+        if not crc_funcs:
+            err("No crc matched the filter")
+        return crc_funcs
+
+    def make_line(self, cnames, cfunc, crc):
+        bit = cfunc._width
         byte = (bit + 7) // 8
-        line = "{:20s}:[{:2d}b/{:2d}B] {:s}".format(cname, bit, byte, crc)
+        line = "{:20s}:[{:2d}b/{:2d}B] {:s}".format(cnames[0], bit, byte, crc)
+        if len(cnames) > 1:
+            line += " ({:s})".format(", ".join(cnames[1:]))
         return line
 
     @Decorator.parse_args
@@ -173082,7 +173861,7 @@ class CrcMemoryCommand(CrcCommand):
     parser.add_argument("size", metavar="SIZE", type=AddressUtil.parse_address,
                         help="the size for crc calculation.")
     parser.add_argument("-f", "--filter", metavar="REGEX", type=re.compile, default=[], action="append",
-                        help="filter by REGEX pattern.")
+                        help="filter by REGEX pattern. the case is ignored and the aliases also match.")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     _syntax_ = parser.format_help()
 
@@ -173094,7 +173873,7 @@ class CrcMemoryCommand(CrcCommand):
         super().__init__(prefix=False, complete=gdb.COMPLETE_LOCATION)
         return
 
-    def calc_crc(self, cfunc, start_address, end_address):
+    def calc_crc(self, crc_funcs, start_address, end_address):
         # When calculating the crc of a very large range,
         # it is not practical to store the entire data in memory.
         # It is preferable to calculate it in blocks.
@@ -173103,6 +173882,7 @@ class CrcMemoryCommand(CrcCommand):
         if is_qemu_system():
             step = get_pagesize()
 
+        # each block is read once for all crcs
         for chunk_addr in range(start_address, end_address, step):
             if chunk_addr + step > end_address:
                 chunk_size = end_address - chunk_addr
@@ -173112,9 +173892,10 @@ class CrcMemoryCommand(CrcCommand):
             if mem is None:
                 err("Memory read error")
                 return False
-            cfunc.process(mem)
+            for _, cfunc in crc_funcs:
+                cfunc.process(mem)
             del mem
-        return cfunc.finalhex()
+        return True
 
     @Decorator.parse_args
     @Decorator.only_if_gdb_running
@@ -173122,15 +173903,17 @@ class CrcMemoryCommand(CrcCommand):
         if args.size < 0:
             err("Invalid size")
             return
+        crc_funcs = self.get_valid_crc_funcs()
+        if not crc_funcs:
+            return
         self.out = []
         self.out.append("Address: {:#x}".format(args.location))
         self.out.append("Size: {:#x}".format(args.size))
 
-        for cname, cfunc in self.get_valid_crc_funcs():
-            crc = self.calc_crc(cfunc, args.location, args.location + args.size)
-            if crc is False:
-                return
-            line = self.make_line(cname, cfunc, crc)
+        if not self.calc_crc(crc_funcs, args.location, args.location + args.size):
+            return
+        for cnames, cfunc in crc_funcs:
+            line = self.make_line(cnames, cfunc, cfunc.finalhex())
             self.out.append(line)
         self.print_output(check_terminal_size=True)
         return
@@ -173144,42 +173927,32 @@ class CrcFileCommand(CrcCommand):
     _category_ = "03-e. Memory - Calculation"
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
-    parser.add_argument("filename", metavar="FILE", help="the filepath for crc calculation.")
+    parser.add_argument("filename", metavar="FILE", help="the filepath for crc calculation on the GDB host.")
     parser.add_argument("start", metavar="START_POS", nargs="?", default=0, type=AddressUtil.parse_address,
                         help="the start position for crc calculation.")
     parser.add_argument("size", metavar="SIZE", nargs="?", type=AddressUtil.parse_address,
                         help="the size for crc calculation.")
     parser.add_argument("-f", "--filter", metavar="REGEX", type=re.compile, default=[], action="append",
-                        help="filter by REGEX pattern.")
+                        help="filter by REGEX pattern. the case is ignored and the aliases also match.")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     _syntax_ = parser.format_help()
+
+    _example_ = "\n".join([
+        "{0:s} /bin/ls",
+        "{0:s} /bin/ls 0x1000 0x20 -f crc32",
+    ]).format(_cmdline_)
 
     def __init__(self):
         super().__init__(prefix=False, complete=gdb.COMPLETE_FILENAME)
         return
 
-    def calc_crc(self, cfunc, filename, start_pos, end_pos):
-        # When calculating the crc of a very large range,
-        # it is not practical to store the entire data in memory.
-        # It is preferable to calculate it in blocks.
-
-        step = 0x400 * get_pagesize()
-
-        # the empty range is not read, since seek() may fail at a position after EOF
-        if start_pos < end_pos:
-            with open(filename, "rb") as f:
-                f.seek(start_pos)
-                for chunk_pos in range(start_pos, end_pos, step):
-                    chunk_size = min(end_pos - chunk_pos, step)
-                    data = f.read(chunk_size)
-                    cfunc.process(data)
-                    del data
-        return cfunc.finalhex()
-
     @Decorator.parse_args
     def do_invoke(self, args):
         if args.start < 0 or (args.size is not None and args.size < 0):
             err("Invalid range")
+            return
+        crc_funcs = self.get_valid_crc_funcs()
+        if not crc_funcs:
             return
         self.out = []
         # gdb completes the path with ~ left
@@ -173194,8 +173967,13 @@ class CrcFileCommand(CrcCommand):
         self.out.append("Path: {:s}".format(filename))
         self.out.append("FileSize: {:#x}".format(file_size))
 
+        # When calculating the crc of a very large range,
+        # it is not practical to store the entire data in memory.
+        # It is preferable to calculate it in blocks.
+
         # st_size is not the length of the content in procfs (0) and sysfs (the page size), so read it until EOF
-        step = 0x400 * get_pagesize()
+        # 0x400 pages of 4KB. the file is on the GDB host, so the page size of the target is not used
+        step = 0x400000
         actual_size = 0
         try:
             with open(filename, "rb") as f:
@@ -173211,6 +173989,9 @@ class CrcFileCommand(CrcCommand):
                         if not data:
                             break
                         actual_size += len(data)
+                        # each block is read once for all crcs
+                        for _, cfunc in crc_funcs:
+                            cfunc.process(data)
         except (OSError, ValueError) as e:
             err("Cannot read file {:s}: {:s}".format(filename, str(e)))
             return
@@ -173219,15 +174000,8 @@ class CrcFileCommand(CrcCommand):
         if args.size is not None and actual_size < args.size:
             self.out.append("Requested {:d} bytes; truncated at EOF".format(args.size))
 
-        for cname, cfunc in self.get_valid_crc_funcs():
-            try:
-                crc = self.calc_crc(cfunc, filename, args.start, actual_end)
-            except OSError as e:
-                err("Cannot read file {:s}: {:s}".format(filename, str(e)))
-                return
-            if crc is False:
-                return
-            line = self.make_line(cname, cfunc, crc)
+        for cnames, cfunc in crc_funcs:
+            line = self.make_line(cnames, cfunc, cfunc.finalhex())
             self.out.append(line)
         self.print_output(check_terminal_size=True)
         return
@@ -173244,7 +174018,7 @@ class CrcValueCommand(CrcCommand):
     parser.add_argument("value", metavar="VALUE", help="the string for crc calculation.")
     parser.add_argument("--hex", action="store_true", help="interpret VALUE as hex. invalid character is ignored.")
     parser.add_argument("-f", "--filter", metavar="REGEX", type=re.compile, default=[], action="append",
-                        help="filter by REGEX pattern.")
+                        help="filter by REGEX pattern. the case is ignored and the aliases also match.")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     _syntax_ = parser.format_help()
 
@@ -173271,9 +174045,9 @@ class CrcValueCommand(CrcCommand):
                 return
 
         self.out = []
-        for cname, cfunc in self.get_valid_crc_funcs():
+        for cnames, cfunc in self.get_valid_crc_funcs():
             crc = cfunc.calchex(value)
-            line = self.make_line(cname, cfunc, crc)
+            line = self.make_line(cnames, cfunc, crc)
             self.out.append(line)
         self.print_output(check_terminal_size=True)
         return
@@ -173319,15 +174093,15 @@ class Crc32revCommand(GenericCommand):
     parser.add_argument("--prefix-hex", default="", help="prefix string (HEX).")
     parser.add_argument("--suffix-hex", default="", help="suffix string (HEX).")
     parser.add_argument("--charset", default="0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_",
-                        help="the character set for bruteforce (default: %(default)s).")
+                        help="the character set (ASCII) for bruteforce (default: %(default)s).")
     parser.add_argument("-b", "--bridge-length", type=AddressUtil.parse_address,
                         help="specific bridge length.")
-    parser.add_argument("-c", dest="cont", action="store_true", help="do not terminate midway.")
+    parser.add_argument("-c", dest="cont", action="store_true",
+                        help="search up to the length 10, not stopping at the length (>= 6) with bridges found.")
     parser.add_argument("-k", "--known", nargs=2, action="append", metavar=("IDX", "CHAR"),
-                        help="specified known fixed value.")
+                        help="specified known fixed value at IDX (0-origin) of the bridge.")
     parser.add_argument("-K", "--known-hex", nargs=2, action="append", metavar=("IDX", "HEX_CHAR"),
-                        help="specified known fixed value.")
-    parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
+                        help="specified known fixed value at IDX (0-origin) of the bridge.")
     _syntax_ = parser.format_help()
 
     _example_ = "\n".join([
@@ -173502,16 +174276,8 @@ class Crc32revCommand(GenericCommand):
         crc = self.calc_forward(crc, msg_bytes)
         return crc ^ self.CRC.xorout
 
-    def find_bridge_tail(self, init_value, wanted_crc, prefix, suffix):
-        """Compute a 4-byte bridge so that CRC(prefix + bridge + suffix) == wanted_crc."""
-        # forward state after prefix (raw)
-        fwd_crc = self.calc_forward(init_value, prefix)
-
-        # map external wanted -> raw wanted (invert output formatting)
-        wanted_raw = wanted_crc ^ self.CRC.xorout
-
-        # rewind suffix to get the raw state right before suffix
-        bkd_crc = self.calc_backward(wanted_raw, suffix)
+    def find_bridge_tail(self, fwd_crc, bkd_crc):
+        """Compute a 4-byte bridge from the raw state fwd_crc to the raw state bkd_crc."""
 
         def state_bytes(x):
             if not self.CRC.refin and not self.CRC.refout:
@@ -173524,10 +174290,6 @@ class Crc32revCommand(GenericCommand):
         # 4-byte exact bridge between fwd_crc and bkd_crc
         bridge_word = self.calc_backward(bkd_crc, state_bytes(fwd_crc))
         bridge_bytes = state_bytes(bridge_word)
-
-        # sanity check
-        test_seq = prefix + bridge_bytes + suffix
-        assert self.calc_crc32(test_seq) == wanted_crc
         return bridge_bytes
 
     def build_known_map(self):
@@ -173563,7 +174325,6 @@ class Crc32revCommand(GenericCommand):
                 return None
             bs = GefUtil.fromhex_ignore_invalid(hex_char)
             if bs is None:
-                err("Invalid HEX_CHAR")
                 return None
             if len(bs) != 1:
                 err("known HEX_CHAR must be exactly 1 byte")
@@ -173600,22 +174361,38 @@ class Crc32revCommand(GenericCommand):
         init_value = self.CRC.init_value
         wanted_crc = self.args.wanted_crc & 0xffff_ffff
 
+        # forward state after prefix (raw)
+        prefix_crc = self.calc_forward(init_value, prefix)
+
+        # map external wanted -> raw wanted (invert output formatting)
+        wanted_raw = wanted_crc ^ self.CRC.xorout
+
+        # rewind suffix to get the raw state right before suffix
+        bkd_crc = self.calc_backward(wanted_raw, suffix)
+
         found = False
         for bridge_length in lengths:
             #            bridge
             #          ~~~~~~~~~~~
             # prefix + head + tail + suffix
             # ~~~~~~~~~~~~~   ~~~~
-            #  new_prefix     4bytes
+            #    fwd_crc      4bytes
             constraints = self.build_known_constraints(bridge_length, charset, known_map)
             if constraints is None:
                 continue
             head_choices, tail_choices = constraints
 
+            # each length multiplies the candidates by the charset (e.g., 63 ** 6 of the length 10 take days)
+            count = 1
+            for choices in head_choices:
+                count *= len(choices)
+            if count > 10 ** 7:
+                warn("{:d} candidates for the bridge length {:d}, which may take a long time".format(count, bridge_length))
+
             for head in itertools.product(*head_choices):
                 head = list(head)
-                new_prefix = prefix + head
-                tail = list(self.find_bridge_tail(init_value, wanted_crc, new_prefix, suffix))
+                fwd_crc = self.calc_forward(prefix_crc, head)
+                tail = list(self.find_bridge_tail(fwd_crc, bkd_crc))
 
                 if not all(c in choices for c, choices in zip(tail, tail_choices)):
                     continue
@@ -173623,8 +174400,10 @@ class Crc32revCommand(GenericCommand):
                 bridge = head + tail
                 msg = prefix + bridge + suffix
                 crc = self.calc_crc32(msg)
+                # sanity check
+                assert crc == wanted_crc
                 gef_print("{}: CRC32({}) = {:#010x}".format(bytes(bridge), bytes(msg), crc))
-                found |= True
+                found = True
 
             if found:
                 if bridge_length >= 6 and not self.args.cont:
@@ -173636,19 +174415,19 @@ class Crc32revCommand(GenericCommand):
 
     @Decorator.parse_args
     def do_invoke(self, args):
-        if self.args.list == (self.args.wanted_crc is not None):
+        if args.list == (args.wanted_crc is not None):
             self.usage()
             return
 
-        if self.args.list:
+        if args.list:
             self.print_preset_dict()
             return
 
-        if self.args.bridge_length is not None:
-            if self.args.bridge_length < 4:
+        if args.bridge_length is not None:
+            if args.bridge_length < 4:
                 err("bridge_length must be >= 4")
                 return
-            lengths = (self.args.bridge_length,)
+            lengths = (args.bridge_length,)
         else:
             max_length = 10
             lengths = range(4, max_length + 1)
@@ -173667,20 +174446,18 @@ class Crc32revCommand(GenericCommand):
         if args.prefix_hex:
             prefix = GefUtil.fromhex_ignore_invalid(args.prefix_hex)
             if prefix is None:
-                err("Invalid prefix")
                 return
             prefix = list(prefix)
         else:
-            prefix = [ord(c) for c in self.args.prefix]
+            prefix = [ord(c) for c in args.prefix]
 
         if args.suffix_hex:
             suffix = GefUtil.fromhex_ignore_invalid(args.suffix_hex)
             if suffix is None:
-                err("Invalid suffix")
                 return
             suffix = list(suffix)
         else:
-            suffix = [ord(c) for c in self.args.suffix]
+            suffix = [ord(c) for c in args.suffix]
 
         if prefix:
             info("prefix: {}".format(bytes(prefix)))
@@ -173694,7 +174471,11 @@ class Crc32revCommand(GenericCommand):
             err("known IDX must be < {:d}".format(lengths[-1]))
             return
 
-        charset = tuple(String.str2bytes(self.args.charset))
+        if not args.charset.isascii():
+            err("charset must be ASCII")
+            return
+        # the same bridges are found again for a duplicated character
+        charset = tuple(dict.fromkeys(String.str2bytes(args.charset)))
         if not charset:
             err("charset must not be empty")
             return
@@ -173739,6 +174520,8 @@ class BaseNCodec:
     UNPADDED = ("base32-crockford", "base32-geohash", "base32-z")
     # the integer bases (CHARSETS) take the square of the length to convert (e.g., 0x2000 bytes take a second)
     GENERIC_SIZE_LIMIT = 0x2000
+    # base1 repeats the symbol as many times as the value (e.g., 0x4142 times for "AB")
+    BASE1_VALUE_LIMIT = 0xff
     BASE45 = DIGITS + UPPER + " $%*+-./:"
     BASE91 = UPPER + LOWER + DIGITS + "!#$%&()*+,./:;<=>?@[]^_`{|}~\""
     BASE85_ASCII = "!\"#$%&'()*+,-./" + DIGITS + ":;<=>?@" + UPPER + "[\\]^_`" + LOWER[:21]
@@ -173921,12 +174704,12 @@ class BaseNCodec:
     @staticmethod
     def encode85(data, name):
         if name == "base85-zeromq" and len(data) % 4:
-            raise ValueError("Incorrect Z85 length")
+            raise ValueError("Z85 length must be a multiple of 4")
         charset = BaseNCodec.BASE85[name]
         xbtoa = name == "base85-xbtoa"
         checks = (0, 0, 0)
         result = ""
-        padding = align(len(data), 4) - len(data)
+        padding = -len(data) % 4
         for pos in range(0, len(data), 4):
             block = data[pos:pos + 4]
             if xbtoa:
@@ -173967,7 +174750,7 @@ class BaseNCodec:
         if not text:
             return b""
         if name == "base85-zeromq" and len(text) % 5:
-            raise ValueError("Incorrect Z85 length")
+            raise ValueError("Z85 length must be a multiple of 5")
         charset = BaseNCodec.BASE85[name]
         xbtoa = name == "base85-xbtoa"
         expected = None
@@ -174018,7 +174801,7 @@ class BaseNCodec:
             del result[-padding:]
         if xbtoa:
             data_len = int(expected[0])
-            if len(result) != align(data_len, 4):
+            if len(result) != (data_len + 3) // 4 * 4:
                 raise ValueError("Incorrect xbtoa length")
             checks = BaseNCodec.update_xbtoa((0, 0, 0), result)
             del result[data_len:]
@@ -174143,15 +174926,24 @@ class BaseNCodec:
 
     @staticmethod
     def decode122(data):
-        text = BaseNCodec.as_text(data)
+        # the encoder of https://github.com/kevinAlbs/Base122 makes only the 1-byte characters other than BAD122 and
+        # the 2-byte ones (110sss1x 10xxxxxx), whose sss is an index of BAD122 or 7 (the last 7 bits)
+        try:
+            text = data.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ValueError("Invalid base122 UTF-8 sequence") from exc
         chunks = []
         for char in text:
             value = ord(char)
             if value >= 128:
-                bad_index = value >> 8 & 7
+                bad_index = value >> 8
                 if bad_index < len(BaseNCodec.BAD122):
                     chunks.append(BaseNCodec.BAD122[bad_index])
+                elif bad_index != 7:
+                    raise ValueError("Invalid base122 character {!r}".format(char))
                 chunks.append(value & 127)
+            elif value in BaseNCodec.BAD122:
+                raise ValueError("Invalid base122 character {!r}".format(char))
             else:
                 chunks.append(value)
         bits = "".join(format(value, "07b") for value in chunks)
@@ -174284,6 +175076,10 @@ class BaseNDecodeMemoryCommand(BaseNDecodeCommand):
     @Decorator.parse_args
     @Decorator.only_if_gdb_running
     def do_invoke(self, args):
+        if args.size < 0:
+            err("SIZE must not be negative")
+            return
+
         self.out = []
         self.out.append("Address: {:#x}".format(args.location))
         self.out.append("Size: {:#x}".format(args.size))
@@ -174301,8 +175097,8 @@ class BaseNDecodeMemoryCommand(BaseNDecodeCommand):
             try:
                 b = bfunc(mem)
                 self.out.append("{:17s}: {!s}".format(bname, b))
-            except ValueError:
-                self.out.append("{:17s}: ERROR".format(bname))
+            except ValueError as exc:
+                self.out.append("{:17s}: ERROR ({!s})".format(bname, exc))
         self.print_output(check_terminal_size=True)
         return
 
@@ -174377,8 +175173,8 @@ class BaseNDecodeFileCommand(BaseNDecodeCommand):
             try:
                 b = bfunc(value)
                 self.out.append("{:17s}: {!s}".format(bname, b))
-            except ValueError:
-                self.out.append("{:17s}: ERROR".format(bname))
+            except ValueError as exc:
+                self.out.append("{:17s}: ERROR ({!s})".format(bname, exc))
         self.print_output(check_terminal_size=True)
         return
 
@@ -174423,8 +175219,8 @@ class BaseNDecodeValueCommand(BaseNDecodeCommand):
             try:
                 b = bfunc(value)
                 self.out.append("{:17s}: {!s}".format(bname, b))
-            except ValueError:
-                self.out.append("{:17s}: ERROR".format(bname))
+            except ValueError as exc:
+                self.out.append("{:17s}: ERROR ({!s})".format(bname, exc))
         self.print_output(check_terminal_size=True)
         return
 
@@ -174503,6 +175299,10 @@ class BaseNEncodeMemoryCommand(BaseNEncodeCommand):
     @Decorator.parse_args
     @Decorator.only_if_gdb_running
     def do_invoke(self, args):
+        if args.size < 0:
+            err("SIZE must not be negative")
+            return
+
         self.out = []
         self.out.append("Address: {:#x}".format(args.location))
         self.out.append("Size: {:#x}".format(args.size))
@@ -174513,15 +175313,27 @@ class BaseNEncodeMemoryCommand(BaseNEncodeCommand):
             return False
 
         for bname, bfunc in self.get_valid_base_encode_funcs():
-            # base1 is too long, and the integer bases take the square of the length to convert
-            if bname == "base1" or (bname in BaseNCodec.CHARSETS and len(mem) > BaseNCodec.GENERIC_SIZE_LIMIT):
+            # base1 repeats the symbol as many times as the value
+            if bname == "base1":
+                count = int.from_bytes(mem, "big")
+                if count > BaseNCodec.BASE1_VALUE_LIMIT:
+                    self.out.append("{:17s}: Skipped because too long (2^{:d} or more characters)".format(
+                        bname, count.bit_length() - 1,
+                    ))
+                    continue
+            # the integer bases take the square of the length to convert
+            if bname != "base1" and bname in BaseNCodec.CHARSETS and len(mem) > BaseNCodec.GENERIC_SIZE_LIMIT:
                 self.out.append("{:17s}: Skipped because too long".format(bname))
                 continue
             try:
                 b = bfunc(mem)
-                self.out.append("{:17s}: {!s}".format(bname, b))
-            except ValueError:
-                self.out.append("{:17s}: ERROR".format(bname))
+                # base122 may have control characters (e.g., ESC) for the terminal, so it is shown by repr
+                if bname == "base122":
+                    self.out.append("{:17s}: {!r}".format(bname, b.decode("utf-8")))
+                else:
+                    self.out.append("{:17s}: {:s}".format(bname, b.decode("utf-8")))
+            except ValueError as exc:
+                self.out.append("{:17s}: ERROR ({!s})".format(bname, exc))
         self.print_output(check_terminal_size=True)
         return
 
@@ -174589,15 +175401,27 @@ class BaseNEncodeFileCommand(BaseNEncodeCommand):
         if args.size is not None and size < args.size:
             self.out.append("Requested {:d} bytes; truncated at EOF".format(args.size))
         for bname, bfunc in self.get_valid_base_encode_funcs():
-            # base1 is too long, and the integer bases take the square of the length to convert
-            if bname == "base1" or (bname in BaseNCodec.CHARSETS and len(value) > BaseNCodec.GENERIC_SIZE_LIMIT):
+            # base1 repeats the symbol as many times as the value
+            if bname == "base1":
+                count = int.from_bytes(value, "big")
+                if count > BaseNCodec.BASE1_VALUE_LIMIT:
+                    self.out.append("{:17s}: Skipped because too long (2^{:d} or more characters)".format(
+                        bname, count.bit_length() - 1,
+                    ))
+                    continue
+            # the integer bases take the square of the length to convert
+            if bname != "base1" and bname in BaseNCodec.CHARSETS and len(value) > BaseNCodec.GENERIC_SIZE_LIMIT:
                 self.out.append("{:17s}: Skipped because too long".format(bname))
                 continue
             try:
                 b = bfunc(value)
-                self.out.append("{:17s}: {!s}".format(bname, b))
-            except ValueError:
-                self.out.append("{:17s}: ERROR".format(bname))
+                # base122 may have control characters (e.g., ESC) for the terminal, so it is shown by repr
+                if bname == "base122":
+                    self.out.append("{:17s}: {!r}".format(bname, b.decode("utf-8")))
+                else:
+                    self.out.append("{:17s}: {:s}".format(bname, b.decode("utf-8")))
+            except ValueError as exc:
+                self.out.append("{:17s}: ERROR ({!s})".format(bname, exc))
         self.print_output(check_terminal_size=True)
         return
 
@@ -174639,14 +175463,23 @@ class BaseNEncodeValueCommand(BaseNEncodeCommand):
 
         self.out = []
         for bname, bfunc in self.get_valid_base_encode_funcs():
+            # base1 repeats the symbol as many times as the value
             if bname == "base1":
-                self.out.append("{:17s}: Skipped because too long".format(bname))
-                continue
+                count = int.from_bytes(value, "big")
+                if count > BaseNCodec.BASE1_VALUE_LIMIT:
+                    self.out.append("{:17s}: Skipped because too long (2^{:d} or more characters)".format(
+                        bname, count.bit_length() - 1,
+                    ))
+                    continue
             try:
                 b = bfunc(value)
-                self.out.append("{:17s}: {!s}".format(bname, b))
-            except ValueError:
-                self.out.append("{:17s}: ERROR".format(bname))
+                # base122 may have control characters (e.g., ESC) for the terminal, so it is shown by repr
+                if bname == "base122":
+                    self.out.append("{:17s}: {!r}".format(bname, b.decode("utf-8")))
+                else:
+                    self.out.append("{:17s}: {:s}".format(bname, b.decode("utf-8")))
+            except ValueError as exc:
+                self.out.append("{:17s}: ERROR ({!s})".format(bname, exc))
         self.print_output(check_terminal_size=True)
         return
 
@@ -174669,6 +175502,7 @@ class MorseDecodeCommand(GenericCommand):
 
     _note_ = "\n".join([
         "Uses one space between letters and three spaces between words.",
+        "A slash (e.g., `.- / -...`) also separates words, and line breaks are kept.",
     ])
 
     def __init__(self, *args, **kwargs):
@@ -174708,6 +175542,10 @@ class MorseDecodeMemoryCommand(MorseDecodeCommand):
     @Decorator.parse_args
     @Decorator.only_if_gdb_running
     def do_invoke(self, args):
+        if args.size < 0:
+            err("SIZE must not be negative")
+            return
+
         gef_print("Address: {:#x}".format(args.location))
         gef_print("Size: {:#x}".format(args.size))
 
@@ -174766,7 +175604,7 @@ class MorseEncodeCommand(GenericCommand):
     _syntax_ = parser.format_help()
 
     _note_ = "\n".join([
-        "Uses one space between letters and three spaces between words.",
+        "Uses one space between letters and three spaces between words, and keeps line breaks.",
     ])
 
     def __init__(self, *args, **kwargs):
@@ -174806,6 +175644,14 @@ class MorseEncodeMemoryCommand(MorseEncodeCommand):
     @Decorator.parse_args
     @Decorator.only_if_gdb_running
     def do_invoke(self, args):
+        if args.size < 0:
+            err("SIZE must not be negative")
+            return
+        # the code is about 4 times as long as the text, and it is printed as one line
+        if args.size > 0x10_0000:
+            err("Maximum read size is 1 MiB; split the range")
+            return
+
         gef_print("Address: {:#x}".format(args.location))
         gef_print("Size: {:#x}".format(args.size))
 
@@ -174860,6 +175706,10 @@ class IsMemoryZeroCommand(GenericCommand):
     parser.add_argument("size", metavar="SIZE", type=AddressUtil.parse_address, help="the size for checking.")
     _syntax_ = parser.format_help()
 
+    _example_ = "\n".join([
+        "{0:s} $rsp 0x100",
+    ]).format(_cmdline_)
+
     def __init__(self):
         super().__init__(complete=gdb.COMPLETE_LOCATION)
         return
@@ -174887,8 +175737,13 @@ class IsMemoryZeroCommand(GenericCommand):
                 if data is None or len(data) != read_size:
                     raise gdb.MemoryError
             except (gdb.MemoryError, ValueError, OverflowError):
-                err("Read error {:#x}".format(current))
-                return
+                if current == start:
+                    err("Read error {:#x}".format(current))
+                    return
+                # show the result of the readable part, like seq-length
+                warn("Read error {:#x}, stopped checking there".format(current))
+                end = current
+                break
             if data == b"\0" * len(data):
                 is_ff = False
             elif data == b"\xff" * len(data):
@@ -174902,7 +175757,6 @@ class IsMemoryZeroCommand(GenericCommand):
                         nonzero_addr = current + i
                         break
             if is_zero is False and is_ff is False:
-                end = current + read_size
                 break
             current += read_size
 
@@ -174924,8 +175778,8 @@ class IsMemoryZeroCommand(GenericCommand):
         else:
             found_addr = ProcessMap.lookup(nonzero_addr)
         info("{:#x} - {:#x} is {:s}".format(start, end, Color.colorify("NON-ZERO", "bold red")))
-        info("Around {!s} is NON-ZERO".format(found_addr))
-        info("Length of 0x00: {:d}".format(nonzero_addr - start))
+        info("{!s} is the first non-zero byte".format(found_addr))
+        info("Length of 0x00: {:#x}".format(nonzero_addr - start))
         return
 
     @Decorator.parse_args
@@ -174934,13 +175788,15 @@ class IsMemoryZeroCommand(GenericCommand):
         if args.size < 0:
             err("Invalid size")
             return
+        # read_physmem reads it also with VMware and KGDB
         if args.phys:
-            if not is_qemu_system():
-                err("Unsupported `--phys` option in this gdb mode")
+            if not is_qemu_system() and not is_vmware() and not is_kgdb():
+                err("Unsupported `--phys` option in this gdb mode (qemu-system, vmware and kgdb only)")
                 return
 
         if args.size == 0:
             info("The size is zero, maybe wrong")
+            return
 
         self.memcheck(args.phys, args.addr, args.size)
         return
@@ -174955,12 +175811,25 @@ class StringLengthCommand(GenericCommand):
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("--phys", action="store_true", help="treat ADDRESS as a physical address.")
+    parser.add_argument("--unit", type=AddressUtil.parse_address, default=1,
+                        help="the size of a character (default: %(default)s).")
     parser.add_argument("addr", metavar="ADDRESS", type=AddressUtil.parse_address,
                         help="target address for checking.")
     _syntax_ = parser.format_help()
 
-    def check(self, phys_mode, addr):
+    _example_ = "\n".join([
+        "{0:s} $rdi",
+        "{0:s} --unit 4 $rdi  # wchar_t of Linux",
+        "{0:s} --unit 2 $rcx  # UTF-16 of Windows",
+    ]).format(_cmdline_)
+
+    def __init__(self):
+        super().__init__(complete=gdb.COMPLETE_LOCATION)
+        return
+
+    def check(self, phys_mode, addr, unit):
         count = 0
+        data = b""
         current = addr
         while True:
             # calc read_size
@@ -174971,36 +175840,58 @@ class StringLengthCommand(GenericCommand):
             # read
             try:
                 if phys_mode:
-                    data = read_physmem(current, read_size)
+                    chunk = read_physmem(current, read_size)
                 else:
-                    data = read_memory(current, read_size)
-                if data is None or len(data) != read_size:
+                    chunk = read_memory(current, read_size)
+                if chunk is None or len(chunk) != read_size:
                     raise gdb.MemoryError
             except (gdb.MemoryError, ValueError, OverflowError):
-                err("Read error {:#x}".format(current))
+                if count == 0:
+                    err("Read error {:#x}".format(current))
+                    return None
+                warn("Read error {:#x}, no NUL in the first {:#x} bytes".format(current, count))
                 return None
+            data += chunk
             # count
-            idx = data.find(b"\0")
-            if idx != -1:
-                return count + idx
-            # goto next
-            count += len(data)
-            current += len(data)
-        return None
+            pos = data.find(b"\0" * unit)
+            while pos != -1:
+                # the terminator is a NUL character, which starts at a multiple of the unit
+                if pos % unit == 0:
+                    return count + pos
+                pos = data.find(b"\0" * unit, pos + 1)
+            # goto next, keeping the last partial character
+            size = len(data) - len(data) % unit
+            count += size
+            data = data[size:]
+            current += read_size
 
     @Decorator.parse_args
     @Decorator.only_if_gdb_running
     def do_invoke(self, args):
+        # read_physmem reads it also with VMware and KGDB
         if args.phys:
-            if not is_qemu_system():
-                err("Unsupported `--phys` option in this gdb mode")
+            if not is_qemu_system() and not is_vmware() and not is_kgdb():
+                err("Unsupported `--phys` option in this gdb mode (qemu-system, vmware and kgdb only)")
                 return
 
-        length = self.check(args.phys, args.addr)
+        if args.unit <= 0:
+            err("Invalid unit size")
+            return
+        if args.unit >= 0x100_000:
+            err("Too large unit size")
+            return
+
+        length = self.check(args.phys, args.addr, args.unit)
         if length is None:
             return
 
-        gef_print("{:s} bytes".format(Color.colorify_hex(length, "bold")))
+        if args.unit == 1:
+            gef_print("{:s} bytes".format(Color.colorify_hex(length, "bold")))
+        else:
+            gef_print("{:s} bytes ({:s} units)".format(
+                Color.colorify_hex(length, "bold"),
+                Color.colorify_hex(length // args.unit, "bold"),
+            ))
         return
 
 
@@ -175018,6 +175909,11 @@ class SequenceLengthCommand(GenericCommand):
     parser.add_argument("unit", metavar="UNIT", nargs="?", type=AddressUtil.parse_address, default=1,
                         help="the size for a target value (default: %(default)s).")
     _syntax_ = parser.format_help()
+
+    _example_ = "\n".join([
+        "{0:s} $rsp",
+        "{0:s} $rsp 8",
+    ]).format(_cmdline_)
 
     def __init__(self):
         super().__init__(complete=gdb.COMPLETE_LOCATION)
@@ -175057,27 +175953,26 @@ class SequenceLengthCommand(GenericCommand):
             # init target
             if target is None:
                 target = data[:unit]
-            # count
-            for elem in slicer(data, unit):
-                if elem == target:
-                    # Equal in length and content
-                    count += 1
-                elif len(elem) == len(target):
-                    # The length is sufficient, but the content is different.
-                    return count, target
-            # Consider the case where the length of the final element is insufficient
-            if len(elem) != len(target):
-                data = elem
+            # count; the whole units are compared at once, since a Python loop for each unit is slow for a large region
+            size = len(data) - len(data) % unit
+            if data[:size] == target * (size // unit):
+                count += size // unit
             else:
-                data = b""
-        return None
+                for elem in slicer(data[:size], unit):
+                    if elem != target:
+                        # The length is sufficient, but the content is different.
+                        return count, target
+                    count += 1
+            # Consider the case where the length of the final element is insufficient
+            data = data[size:]
 
     @Decorator.parse_args
     @Decorator.only_if_gdb_running
     def do_invoke(self, args):
+        # read_physmem reads it also with VMware and KGDB
         if args.phys:
-            if not is_qemu_system():
-                err("Unsupported `--phys` option in this gdb mode")
+            if not is_qemu_system() and not is_vmware() and not is_kgdb():
+                err("Unsupported `--phys` option in this gdb mode (qemu-system, vmware and kgdb only)")
                 return
 
         if args.unit <= 0:
@@ -175586,6 +176481,8 @@ class DiffOutputColordiffCommand(DiffOutputCommand):
         except ValueError as e:
             err("Invalid diffo.colordiff_option: {!s}".format(e))
             return None
+        if Color.disable_color():
+            option.append("--color=no")
         cmd = [self.colordiff] + option + ["--", path1, path2]
         result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         # diff -y of diffutils 3.10 or older cuts a line by bytes, so a multibyte character may be split
@@ -175657,7 +176554,11 @@ class DiffOutputGitDiffCommand(DiffOutputCommand):
         return
 
     def make_diff(self, path1, path2):
-        cmd = [self.git, "diff", "--no-index", "--color=always", "--", path1, path2]
+        if Color.disable_color():
+            color = "--color=never"
+        else:
+            color = "--color=always"
+        cmd = [self.git, "diff", "--no-index", color, "--", path1, path2]
         result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         # the outputs saved on gdb with a UTF-8 locale may be compared on gdb with the C locale
         output = result.stdout.decode("utf-8", errors="replace").rstrip("\n")

@@ -4739,6 +4739,21 @@ options:
   -n, --no-pager        do not use the pager.
 ```
 
+### Examples
+
+```gdb
+memcmp $rdi $rsi 0x40
+memcmp -t $rdi $rsi 0x40  # compare pointer-sized values
+```
+
+### Notes
+
+```text
+`*` stands for the omitted lines that are the same on both sides (shown with -f).
+Each line of -t is `ADDRESS|OFFSET|INDEX: VALUE` of both sides, compared in units of the pointer size.
+The differing bytes, or OFFSET|INDEX of the differing values with -t, are shown in bold.
+```
+
 # 03-d. Memory - Patch
 
 ## `memcpy`
@@ -4761,6 +4776,12 @@ options:
   --phys2       treat FROM_ADDRESS as a physical address.
 ```
 
+### Examples
+
+```gdb
+memcpy $rdi $rsi 0x20  # copy 0x20 bytes from [rsi] to [rdi]
+```
+
 ### Notes
 
 ```text
@@ -4781,6 +4802,7 @@ meminsert dst src 16 8
             dst                   src
   Before: [ AAAAAAAA | BBBBBBBB | CCCCCCCC ]
   After : [ CCCCCCCC | AAAAAAAA | BBBBBBBB ]
+  It writes size1+size2 bytes from dst, so the size2 bytes at dst+size1 are lost unless src is there.
 ```
 
 ## `meminsert`
@@ -4804,6 +4826,12 @@ options:
   --phys2       treat FROM_ADDRESS as a physical address.
 ```
 
+### Examples
+
+```gdb
+meminsert $rdi $rdi+0x10 0x10 8
+```
+
 ### Notes
 
 ```text
@@ -4824,6 +4852,7 @@ meminsert dst src 16 8
             dst                   src
   Before: [ AAAAAAAA | BBBBBBBB | CCCCCCCC ]
   After : [ CCCCCCCC | AAAAAAAA | BBBBBBBB ]
+  It writes size1+size2 bytes from dst, so the size2 bytes at dst+size1 are lost unless src is there.
 ```
 
 ## `memset`
@@ -4877,6 +4906,12 @@ options:
   --phys2        treat SWAP_ADDRESS2 as a physical address.
 ```
 
+### Examples
+
+```gdb
+memswap $rdi $rsi 0x20
+```
+
 ### Notes
 
 ```text
@@ -4897,6 +4932,7 @@ meminsert dst src 16 8
             dst                   src
   Before: [ AAAAAAAA | BBBBBBBB | CCCCCCCC ]
   After : [ CCCCCCCC | AAAAAAAA | BBBBBBBB ]
+  It writes size1+size2 bytes from dst, so the size2 bytes at dst+size1 are lost unless src is there.
 ```
 
 ## `patch`
@@ -5653,6 +5689,7 @@ command:
 
 ```text
 [32b/ 4B] means 32 bits (4 bytes).
+The names in () are the aliases with the same parameters.
 ```
 
 ## `crc file`
@@ -5665,20 +5702,28 @@ Calculate crc from file.
 usage: crc file [-h] [-f REGEX] [-n] FILE [START_POS] [SIZE]
 
 positional arguments:
-  FILE                the filepath for crc calculation.
+  FILE                the filepath for crc calculation on the GDB host.
   START_POS           the start position for crc calculation.
   SIZE                the size for crc calculation.
 
 options:
   -h, --help          show this help message and exit
-  -f, --filter REGEX  filter by REGEX pattern.
+  -f, --filter REGEX  filter by REGEX pattern. the case is ignored and the aliases also match.
   -n, --no-pager      do not use the pager.
+```
+
+### Examples
+
+```gdb
+crc file /bin/ls
+crc file /bin/ls 0x1000 0x20 -f crc32
 ```
 
 ### Notes
 
 ```text
 [32b/ 4B] means 32 bits (4 bytes).
+The names in () are the aliases with the same parameters.
 ```
 
 ## `crc memory`
@@ -5696,7 +5741,7 @@ positional arguments:
 
 options:
   -h, --help          show this help message and exit
-  -f, --filter REGEX  filter by REGEX pattern.
+  -f, --filter REGEX  filter by REGEX pattern. the case is ignored and the aliases also match.
   -n, --no-pager      do not use the pager.
 ```
 
@@ -5710,6 +5755,7 @@ crc memory $rsp 0x20
 
 ```text
 [32b/ 4B] means 32 bits (4 bytes).
+The names in () are the aliases with the same parameters.
 ```
 
 ## `crc value`
@@ -5727,7 +5773,7 @@ positional arguments:
 options:
   -h, --help          show this help message and exit
   --hex               interpret VALUE as hex. invalid character is ignored.
-  -f, --filter REGEX  filter by REGEX pattern.
+  -f, --filter REGEX  filter by REGEX pattern. the case is ignored and the aliases also match.
   -n, --no-pager      do not use the pager.
 ```
 
@@ -5742,6 +5788,7 @@ crc value --hex "41 42 43 44"
 
 ```text
 [32b/ 4B] means 32 bits (4 bytes).
+The names in () are the aliases with the same parameters.
 ```
 
 ## `hash`
@@ -5763,7 +5810,7 @@ command:
 ### Notes
 
 ```text
-[ 128b/ 16B] means 128 bits (16 bytes).
+[ 128b/ 16B] means 128 bits (16 bytes), and [  variable] means the length depends on the input.
 The salt for BLAKE2s and BLAKE2b is blank.
 The key for KMAC128 and KMAC256 is blank.
 The key for SipHash is "\0" * 16.
@@ -5781,7 +5828,7 @@ Calculate hash from file.
 usage: hash file [-h] [-f REGEX] [-l LENGTH_FILTER] [-s] [-n] [-q] FILE [START_POS] [SIZE]
 
 positional arguments:
-  FILE                  the filepath for hash calculation.
+  FILE                  the filepath for hash calculation on the GDB host.
   START_POS             the start position for hash calculation.
   SIZE                  the size for hash calculation.
 
@@ -5790,15 +5837,22 @@ options:
   -f, --filter REGEX    filter by REGEX pattern. the case and separators (-, /) are also ignored.
   -l, --length-filter LENGTH_FILTER
                         filter by hash byte length.
-  -s, --smart           increase output smart level. (-s, -ss)
+  -s, --smart           increase output smart level. (-s: hashlib only, -ss: MD5, SHA1 and SHA-256 only)
   -n, --no-pager        do not use the pager.
   -q, --quiet           enable quiet mode.
+```
+
+### Examples
+
+```gdb
+hash file /bin/ls
+hash file /bin/ls 0x1000 0x100 -s
 ```
 
 ### Notes
 
 ```text
-[ 128b/ 16B] means 128 bits (16 bytes).
+[ 128b/ 16B] means 128 bits (16 bytes), and [  variable] means the length depends on the input.
 The salt for BLAKE2s and BLAKE2b is blank.
 The key for KMAC128 and KMAC256 is blank.
 The key for SipHash is "\0" * 16.
@@ -5834,8 +5888,26 @@ options:
   -f, --filter REGEX    filter by REGEX pattern. the case and separators (-, /) are also ignored.
   -l, --length-filter LENGTH_FILTER
                         filter by hash byte length.
-  -s, --smart           increase output smart level. (-s, -ss)
+  -s, --smart           increase output smart level. (-s: hashlib only, -ss: MD5, SHA1 and SHA-256 only)
   -n, --no-pager        do not use the pager.
+```
+
+### Examples
+
+```gdb
+hash list -f sha3
+hash list -l 32
+```
+
+### Notes
+
+```text
+[ 128b/ 16B] means 128 bits (16 bytes), and [  variable] means the length depends on the input.
+The salt for BLAKE2s and BLAKE2b is blank.
+The key for KMAC128 and KMAC256 is blank.
+The key for SipHash is "\0" * 16.
+The key for HalfSipHash is "\0" * 8.
+To calculate FSB hash, install `gmpy2` into the Python environment used by GEF.
 ```
 
 ## `hash memory`
@@ -5856,7 +5928,7 @@ options:
   -f, --filter REGEX    filter by REGEX pattern. the case and separators (-, /) are also ignored.
   -l, --length-filter LENGTH_FILTER
                         filter by hash byte length.
-  -s, --smart           increase output smart level. (-s, -ss)
+  -s, --smart           increase output smart level. (-s: hashlib only, -ss: MD5, SHA1 and SHA-256 only)
   -n, --no-pager        do not use the pager.
   -q, --quiet           enable quiet mode.
 ```
@@ -5870,7 +5942,7 @@ hash memory $rsp 0x20
 ### Notes
 
 ```text
-[ 128b/ 16B] means 128 bits (16 bytes).
+[ 128b/ 16B] means 128 bits (16 bytes), and [  variable] means the length depends on the input.
 The salt for BLAKE2s and BLAKE2b is blank.
 The key for KMAC128 and KMAC256 is blank.
 The key for SipHash is "\0" * 16.
@@ -5892,13 +5964,24 @@ options:
   -f, --filter REGEX    filter by REGEX pattern. the case and separators (-, /) are also ignored.
   -l, --length-filter LENGTH_FILTER
                         filter by hash byte length.
-  -s, --smart           show only failed.
-  --extended            also check split input, repeated digests and independent instances.
+  -s, --smart           show only failed and errors. ignored with -t and -T.
+  --extended            also check a long input for tree hashes, repeated digests, split input, independent states, update after digest and interleaved updates.
   -t, --time            measure the time taken to compute the hash using large bytes of data.
   -T, --time-with-sort  measure and sort the time taken to compute the hash using large bytes of data.
-  --size SIZE           the data size of 'AAAA...' to measure the time taken to compute the hash.
+  --size SIZE           the data size of 'AAAA...' to measure the time taken to compute the hash with -t and -T.
   --no-cffi             disable CFFI accelerated hash implementations during this test.
   -n, --no-pager        do not use the pager.
+```
+
+### Notes
+
+```text
+[ 128b/ 16B] means 128 bits (16 bytes), and [  variable] means the length depends on the input.
+The salt for BLAKE2s and BLAKE2b is blank.
+The key for KMAC128 and KMAC256 is blank.
+The key for SipHash is "\0" * 16.
+The key for HalfSipHash is "\0" * 8.
+To calculate FSB hash, install `gmpy2` into the Python environment used by GEF.
 ```
 
 ## `hash value`
@@ -5919,7 +6002,7 @@ options:
   -f, --filter REGEX    filter by REGEX pattern. the case and separators (-, /) are also ignored.
   -l, --length-filter LENGTH_FILTER
                         filter by hash byte length.
-  -s, --smart           increase output smart level. (-s, -ss)
+  -s, --smart           increase output smart level. (-s: hashlib only, -ss: MD5, SHA1 and SHA-256 only)
   -n, --no-pager        do not use the pager.
   -q, --quiet           enable quiet mode.
 ```
@@ -5934,7 +6017,7 @@ hash value --hex "41 42 43 44"
 ### Notes
 
 ```text
-[ 128b/ 16B] means 128 bits (16 bytes).
+[ 128b/ 16B] means 128 bits (16 bytes), and [  variable] means the length depends on the input.
 The salt for BLAKE2s and BLAKE2b is blank.
 The key for KMAC128 and KMAC256 is blank.
 The key for SipHash is "\0" * 16.
@@ -5960,6 +6043,12 @@ options:
   --phys      treat ADDRESS as a physical address.
 ```
 
+### Examples
+
+```gdb
+is-mem-zero $rsp 0x100
+```
+
 ## `morse-decode`
 
 The base command to decode morse code.
@@ -5980,6 +6069,7 @@ command:
 
 ```text
 Uses one space between letters and three spaces between words.
+A slash (e.g., `.- / -...`) also separates words, and line breaks are kept.
 ```
 
 ## `morse-decode memory`
@@ -6009,6 +6099,7 @@ morse-decode memory $rsp 0x20
 
 ```text
 Uses one space between letters and three spaces between words.
+A slash (e.g., `.- / -...`) also separates words, and line breaks are kept.
 ```
 
 ## `morse-decode value`
@@ -6037,6 +6128,7 @@ morse-decode value -- ".- -... -.-. -.."
 
 ```text
 Uses one space between letters and three spaces between words.
+A slash (e.g., `.- / -...`) also separates words, and line breaks are kept.
 ```
 
 ## `morse-encode`
@@ -6058,7 +6150,7 @@ command:
 ### Notes
 
 ```text
-Uses one space between letters and three spaces between words.
+Uses one space between letters and three spaces between words, and keeps line breaks.
 ```
 
 ## `morse-encode memory`
@@ -6087,7 +6179,7 @@ morse-encode memory $rsp 0x20
 ### Notes
 
 ```text
-Uses one space between letters and three spaces between words.
+Uses one space between letters and three spaces between words, and keeps line breaks.
 ```
 
 ## `morse-encode value`
@@ -6115,7 +6207,7 @@ morse-encode value AAAA
 ### Notes
 
 ```text
-Uses one space between letters and three spaces between words.
+Uses one space between letters and three spaces between words, and keeps line breaks.
 ```
 
 ## `seq-length`
@@ -6136,6 +6228,13 @@ options:
   --phys      treat ADDRESS as a physical address.
 ```
 
+### Examples
+
+```gdb
+seq-length $rsp
+seq-length $rsp 8
+```
+
 ## `strlen`
 
 Detect the length of the string.
@@ -6143,14 +6242,23 @@ Detect the length of the string.
 ### Syntax
 
 ```text
-usage: strlen [-h] [--phys] ADDRESS
+usage: strlen [-h] [--phys] [--unit UNIT] ADDRESS
 
 positional arguments:
-  ADDRESS     target address for checking.
+  ADDRESS      target address for checking.
 
 options:
-  -h, --help  show this help message and exit
-  --phys      treat ADDRESS as a physical address.
+  -h, --help   show this help message and exit
+  --phys       treat ADDRESS as a physical address.
+  --unit UNIT  the size of a character (default: 1).
+```
+
+### Examples
+
+```gdb
+strlen $rdi
+strlen --unit 4 $rdi  # wchar_t of Linux
+strlen --unit 2 $rcx  # UTF-16 of Windows
 ```
 
 ## `xor`
@@ -16119,7 +16227,7 @@ Perform CRC32 reverse calculation limited to ASCII character range.
 ### Syntax
 
 ```text
-usage: crc32rev [-h] [-p POLY] [--poly-reflected] [-i INIT_VALUE] [-o XOROUT] [--refin] [--no-refin] [--refout] [--no-refout] [--preset {,base,ieee,isohdlc,adccp,v42,xz,pkzip,ether,aixm,q,autosar,base91d,d,bzip2,aal5,dectb,b,cdromedc,cksum,posix,iscsi,base91c,castagnoli,interlaken,c,nvme,jamcrc,mef,mpeg2,xfer,koopman,k}] [-l] [--prefix PREFIX] [--suffix SUFFIX] [--prefix-hex PREFIX_HEX] [--suffix-hex SUFFIX_HEX] [--charset CHARSET] [-b BRIDGE_LENGTH] [-c] [-k IDX CHAR] [-K IDX HEX_CHAR] [-n] [WANTED_CRC]
+usage: crc32rev [-h] [-p POLY] [--poly-reflected] [-i INIT_VALUE] [-o XOROUT] [--refin] [--no-refin] [--refout] [--no-refout] [--preset {,base,ieee,isohdlc,adccp,v42,xz,pkzip,ether,aixm,q,autosar,base91d,d,bzip2,aal5,dectb,b,cdromedc,cksum,posix,iscsi,base91c,castagnoli,interlaken,c,nvme,jamcrc,mef,mpeg2,xfer,koopman,k}] [-l] [--prefix PREFIX] [--suffix SUFFIX] [--prefix-hex PREFIX_HEX] [--suffix-hex SUFFIX_HEX] [--charset CHARSET] [-b BRIDGE_LENGTH] [-c] [-k IDX CHAR] [-K IDX HEX_CHAR] [WANTED_CRC]
 
 positional arguments:
   WANTED_CRC            target CRC value (hex).
@@ -16144,14 +16252,13 @@ options:
                         prefix string (HEX).
   --suffix-hex SUFFIX_HEX
                         suffix string (HEX).
-  --charset CHARSET     the character set for bruteforce (default: 0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_).
+  --charset CHARSET     the character set (ASCII) for bruteforce (default: 0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_).
   -b, --bridge-length BRIDGE_LENGTH
                         specific bridge length.
-  -c                    do not terminate midway.
-  -k, --known IDX CHAR  specified known fixed value.
+  -c                    search up to the length 10, not stopping at the length (>= 6) with bridges found.
+  -k, --known IDX CHAR  specified known fixed value at IDX (0-origin) of the bridge.
   -K, --known-hex IDX HEX_CHAR
-                        specified known fixed value.
-  -n, --no-pager        do not use the pager.
+                        specified known fixed value at IDX (0-origin) of the bridge.
 ```
 
 ### Examples
