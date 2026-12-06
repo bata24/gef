@@ -13047,13 +13047,11 @@ options:
 ### Notes
 
 ```text
-Each network namespace has its own list (net->dev_base_head). The one of init_net is shown.
-
 Simplified net_device structure:
 
                      +-net_device--------+    +-net_device--------+
                      | ... (v6.8~)       |    | ... (v6.8~)       |
-+-init_net------+    | name[]            |    | name[]            |
++-net-----------+    | name[]            |    | name[]            |
 | ...           |    | ...               |    | ...               |
 | dev_base_head |--->| dev_list          |--->| dev_list          |--->...
 | ...           |    | ...               |    | ...               |
@@ -13084,7 +13082,7 @@ options:
   -N, --name NAME       only show chains, sets, objects and flowtables with this name.
   -H, --handle HANDLE   only show the rule with this handle (implies `-k chain`).
   --net NET             only show the network namespace with this struct net address or ns inode number.
-  -v, --verbose         show object attributes, hooks and expression contents (mostly needs type information).
+  -v, --verbose         show object attributes, hooks and expression contents.
   --meta                display discovery information.
   -n, --no-pager        do not use the pager.
   -q, --quiet           show result only.
@@ -13735,7 +13733,7 @@ Walk from a file descriptor (or a raw struct sock) through socket, sock and its 
 ### Syntax
 
 ```text
-usage: ksock [-h] [-hh] [-F FD] [-T TASK_FILTER] [-f COMM_FILTER] [-l] [-d] [--meta] [-n] [-q] [SOCK_ADDR]
+usage: ksock [-h] [-hh] [-F FD] [-T TASK_FILTER] [-f FILTER] [-l] [-d] [--meta] [-n] [-q] [SOCK_ADDR]
 
 positional arguments:
   SOCK_ADDR             a raw `struct sock` address to inspect directly.
@@ -13746,8 +13744,7 @@ options:
   -F, --fd FD           filter by this file descriptor number.
   -T, --task-filter TASK_FILTER
                         filter by specific task_struct address.
-  -f, --comm-filter COMM_FILTER
-                        comm string REGEXP filter.
+  -f, --filter FILTER   comm string REGEXP filter.
   -l, --list-skb        list each skb address in the queues.
   -d, --dump            hexdump the first 64 bytes of each listed skb's linear packet data (implies --list-skb).
   --meta                display offset information.
@@ -14436,7 +14433,7 @@ options:
   -L, --skip-free-list  do not walk the free lists; use struct page metadata only. pcp free pages and zone/mtype/cpu cannot be reported in this mode.
   -Q, --skip-phys       do not show the phys column.
   --MIGRATE_PCPTYPES {3,4}
-                        use the specified value; linux: 3, android: 4 (2023~).
+                        use the specified value instead of the one from NR_PCP_LISTS; linux: 3, android: 4 (2023~).
   --meta                display offset information.
   -r, --rescan          do not use cache.
   -q, --quiet           show result only.
@@ -14475,7 +14472,7 @@ Dump the free lists of the zones of the page allocator (buddy allocator).
 ### Syntax
 
 ```text
-usage: buddy-dump [-h] [-hh] [-z {DMA,DMA32,Normal,HighMem,Movable,Device}] [-o ORDER_FILTER] [-m MTYPE_FILTER] [-p PCP_INDEX_FILTER] [-P] [-F] [--cpu CPU] [-s] [-S] [-Q] [--MIGRATE_PCPTYPES {3,4}] [--meta] [-r] [-c N] [-v] [-vv] [-n] [-q]
+usage: buddy-dump [-h] [-hh] [-z {DMA,DMA32,Normal,HighMem,Movable,Device}] [-o ORDER_FILTER] [-m MTYPE_FILTER] [-p PCP_INDEX_FILTER] [-P | -F] [--cpu CPU] [-s] [-S] [-Q] [--MIGRATE_PCPTYPES {3,4}] [--meta] [-r] [-c N] [-v] [-vv] [-n] [-q]
 
 options:
   -h, --help            show this help message and exit
@@ -14495,7 +14492,7 @@ options:
   -S, --sort-verbose    enable --sort and add used area. filtered areas are treated as used. overrides -c to 0.
   -Q, --skip-phys       do not show the phys column.
   --MIGRATE_PCPTYPES {3,4}
-                        use the specified value; linux: 3, android: 4 (2023~).
+                        use the specified value instead of the one from NR_PCP_LISTS; linux: 3, android: 4 (2023~).
   --meta                display offset information.
   -r, --rescan          do not use cache.
   -c, --count N         max entries to read per list (default: 5, 0=unlimited). -s/-S/-v/-vv override this to 0.
@@ -14583,7 +14580,7 @@ options:
 ### Notes
 
 ```text
-This command requires CONFIG_SYSFS=y.
+This command requires CONFIG_SLUB=y, CONFIG_SYSFS=y and v3.14 or later.
 CONFIG_SLUB_TINY=y is unsupported because slab sysfs is unavailable.
 ```
 
