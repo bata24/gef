@@ -2597,6 +2597,21 @@ options:
   --setup-only          set current breakpoints without continuing or automatic cleanup.
 ```
 
+### Examples
+
+```gdb
+format-string-helper                # continue until a writable format string is passed
+format-string-helper --setup-only   # keep the breakpoints, also for the libraries loaded later and the next runs
+format-string-helper -r             # remove the breakpoints set by `--setup-only`
+```
+
+### Notes
+
+```text
+It stops only if the format string is in a writable page; a read-only one (e.g., in .rodata) is not checked.
+The breakpoints are internal, so `info breakpoints` does not show them unless `-v` is used.
+```
+
 ## `onegadget`
 
 Invoke `one_gadget`.
@@ -2611,7 +2626,22 @@ options:
   -s, --apply-smart-filter
                         filter valid gadgets for the current register and memory values (x64 only).
   -o, --output-format FORMAT
-                        pass the output format to one_gadget (e.g. raw).
+                        pass the output format to one_gadget (pretty, raw or json).
+```
+
+### Examples
+
+```gdb
+onegadget           # the offsets from the libc base
+onegadget -s        # the addresses of the gadgets that the current state satisfies
+onegadget -o raw
+```
+
+### Notes
+
+```text
+`-s` evaluates the constraints with the registers where it stops, which may differ from those at the gadget
+(e.g., rsp before the ret or call to the gadget differs by 8 bytes).
 ```
 
 ## `ropper`
@@ -2699,7 +2729,8 @@ options:
 ```text
 Default: Search `ceccomp` -> `seccomp-tools`, and use the one found.
 With `-c` or `-s`: Forces GEF to use the specified one.
-The tool starts a new process with `show args`; use `-- ARGS` to replace them, or `--` for no arguments.
+Without `--`, the filters of the local process are read by ptrace if GDB has CAP_SYS_ADMIN (e.g., root).
+Otherwise, the tool starts a new process with `show args`; use `-- ARGS` to replace them, or `--` for no arguments.
 The process also uses `show environment` and `show cwd`, as `run` does.
 `ceccomp probe` emulates the syscalls with the first filter only.
 ```
@@ -6805,7 +6836,7 @@ Disable `-enable-kvm` option for qemu-system.
 
 ## `xmmset`
 
-Simply set the value to xmm, ymm or zmm register.
+Simply set the value to xmm, ymm, zmm or k (AVX-512 opmask) register.
 
 ### Syntax
 
@@ -6813,7 +6844,7 @@ Simply set the value to xmm, ymm or zmm register.
 usage: xmmset [-h] REG=VALUE
 
 positional arguments:
-  REG=VALUE   XMM/YMM/ZMM register and value to set.
+  REG=VALUE   XMM/YMM/ZMM/K register and value to set.
 
 options:
   -h, --help  show this help message and exit
@@ -6823,6 +6854,7 @@ options:
 
 ```gdb
 xmmset $ymm0=0x11223344556677889900aabbccddeeff9876543210
+xmmset $k1=0xff
 ```
 
 # 05-a. Heap - Glibc
@@ -15774,7 +15806,7 @@ Mangle a C++ name by the Itanium C++ ABI.
 usage: cpp-mangle [-h] [-t] NAME [NAME ...]
 
 positional arguments:
-  NAME        the demangled name to mangle.
+  NAME        the demangled name to mangle. the words are joined with a space into one name.
 
 options:
   -h, --help  show this help message and exit
@@ -15787,6 +15819,7 @@ options:
 cpp-mangle 'ns::Foo::bar(int, char const*) const'
 cpp-mangle 'std::vector<int, std::allocator<int> >::push_back(int const&)'
 cpp-mangle 'vtable for ns::Foo'
+cpp-mangle 'foo(int) [clone .cold]'
 cpp-mangle -t 'ns::Foo*'
 ```
 
@@ -15800,6 +15833,8 @@ An operator with one parameter in a scope is treated as a binary member operator
 Template parameter references (T_), parameter packs and internal linkage are not recovered from the demangled form,
 so function templates and such symbols may differ from the compiler output.
 Lambdas, unnamed types and expressions in template arguments are unsupported.
+A local type is unsupported as a type (e.g., `typeinfo for f()::Loc`), but supported as a name (e.g., `f()::x`).
+Thunks and construction vtables are unsupported, since their offsets are not in the demangled form.
 ```
 
 ## `u2d`

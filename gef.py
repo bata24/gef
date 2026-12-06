@@ -63245,14 +63245,13 @@ class GotAllCommand(GenericCommand, BufferingOutput):
 class FormatStringBreakpoint(gdb.Breakpoint):
     """Inspect stack for format string."""
 
-    def __init__(self, func_address, func_name, num_args, verbose=False):
+    def __init__(self, func_address, func_name, fmt_index, verbose=False):
         # A name would place the breakpoint after the prologue, where the arguments may be overwritten,
         # and also in the functions of the same name in other scopes (e.g., C++ namespaces).
         super().__init__("*{:#x}".format(func_address), type=gdb.BP_BREAKPOINT, internal=not verbose)
         self.func_address = func_address
         self.func_name = func_name
-        self.num_args = num_args
-        self.enabled = True
+        self.fmt_index = fmt_index
         return
 
     def read_format_string(self, addr):
@@ -63288,7 +63287,7 @@ class FormatStringBreakpoint(gdb.Breakpoint):
     def stop(self):
         Cache.reset_gef_caches()
         msg = []
-        ptr, addr = current_arch.get_ith_parameter(self.num_args)
+        ptr, addr = current_arch.get_ith_parameter(self.fmt_index)
         addr = ProcessMap.lookup(addr)
 
         if not addr.valid:
@@ -63311,7 +63310,7 @@ class FormatStringBreakpoint(gdb.Breakpoint):
             else:
                 name = addr.section.path
             msg.append("Reason: '{:s}()' with format-string arg #{:d} is in writable page {:s} ({:s})".format(
-                self.func_name, self.num_args, str(addr), name,
+                self.func_name, self.fmt_index, str(addr), name,
             ))
 
             ContextExtraCommand.push_context_message("warn", "\n".join(msg))
@@ -63335,6 +63334,17 @@ class FormatStringSearchCommand(GenericCommand):
                         help="set current breakpoints without continuing or automatic cleanup.")
     _syntax_ = parser.format_help()
 
+    _example_ = "\n".join([
+        "{0:s}                # continue until a writable format string is passed",
+        "{0:s} --setup-only   # keep the breakpoints, also for the libraries loaded later and the next runs",
+        "{0:s} -r             # remove the breakpoints set by `--setup-only`",
+    ]).format(_cmdline_)
+
+    _note_ = "\n".join([
+        "It stops only if the format string is in a writable page; a read-only one (e.g., in .rodata) is not checked.",
+        "The breakpoints are internal, so `info breakpoints` does not show them unless `-v` is used.",
+    ])
+
     dangerous_functions = {
         "printf": 0,          # int printf(const char *fmt, ...);
         "fprintf": 1,         # int fprintf(FILE *stream, const char *fmt, ...);
@@ -63346,11 +63356,11 @@ class FormatStringSearchCommand(GenericCommand):
         "fwprintf": 1,        # int fwprintf(FILE *stream, const wchar_t *fmt, ...);
         "swprintf": 2,        # int swprintf(wchar_t *str, size_t n, const wchar_t *fmt, ...);
         "obstack_printf": 1,  # int obstack_printf(struct obstack *obstack, const char *fmt, ...);
-        "__printf_chk": 1,    # int __printf_chk(int flag, const char *fmt);
+        "__printf_chk": 1,    # int __printf_chk(int flag, const char *fmt, ...);
         "__fprintf_chk": 2,   # int __fprintf_chk(FILE *stream, int flag, const char *fmt, ...);
-        "__dprintf_chk": 2,   # int __dprintf_chk(int d, int flags, const char *fmt, ...)
+        "__dprintf_chk": 2,   # int __dprintf_chk(int d, int flags, const char *fmt, ...);
         "__sprintf_chk": 3,   # int __sprintf_chk(char *str, int flag, size_t strlen, const char *fmt, ...);
-        "__asprintf_chk": 2,  # int __asprintf_chk(char **strp, int flag, const char *fmt, ...)
+        "__asprintf_chk": 2,  # int __asprintf_chk(char **strp, int flag, const char *fmt, ...);
         "__snprintf_chk": 4,  # int __snprintf_chk(char *str, size_t maxlen, int flag, size_t strlen, const char *fmt, ...);
         "__wprintf_chk": 1,   # int __wprintf_chk(int flag, const wchar_t *format, ...);
         "__fwprintf_chk": 2,  # int __fwprintf_chk(FILE *stream, int flag, const wchar_t *format, ...);
@@ -63408,7 +63418,8 @@ class FormatStringSearchCommand(GenericCommand):
         "verrx": 1,           # void verrx(int status, const char *fmt, va_list ap);
 
         "error": 2,           # void error(int status, int errnum, const char *fmt, ...);
-        "error_at_line": 4,   # void error_at_line(int status, int errnum, const char *file, uint line, const char *fmt, ...);
+        "error_at_line": 4,   # void error_at_line(int status, int errnum, const char *fname, unsigned int lineno,
+                              #                    const char *fmt, ...);
 
         "argp_error": 1,      # void argp_error(const struct argp_state *state, const char *fmt, ...);
         "argp_failure": 3,    # void argp_failure(const struct argp_state *s, int status, int errnum, const char *fmt, ...);
@@ -63420,28 +63431,35 @@ class FormatStringSearchCommand(GenericCommand):
         "xvasprintf": 0,      # char* xvasprintf(const char *fmt, va_list ap);
     }
     dangerous_functions.update({
-        prefix + name: num_arg
-        for name, num_arg in dangerous_functions.items() if name.endswith("scanf")
+        prefix + name: fmt_index
+        for name, fmt_index in dangerous_functions.items() if name.endswith("scanf")
         for prefix in ("__isoc99_", "__isoc23_")
     })
     # the IEEE128 long double of PPC64LE (glibc 2.32~) redirects them to __printfieee128, __printf_chkieee128, etc.
     dangerous_functions.update({
-        "__" + name.lstrip("_") + "ieee128": num_arg for name, num_arg in dangerous_functions.items()
+        "__" + name.lstrip("_") + "ieee128": fmt_index for name, fmt_index in dangerous_functions.items()
     })
 
     breakpoints = []
     verbose = False
+    msymbols = None # {name: (global addresses, local addresses)} of the objfiles scanned so far
 
-    def get_function_addresses(self):
-        functions = {name: set() for name in self.dangerous_functions}
-        local_functions = {name: set() for name in self.dangerous_functions}
+    def get_function_addresses(self, objfile_name=None):
         elfv1 = False
         if is_ppc64():
             elfv1 = PPC64.is_elfv1()
-        symbols = gdb.execute("maintenance print msymbols", to_string=True)
+        # Scanning all objfiles for each new one takes a time in proportion to the square of them (e.g., python3 loads 34),
+        # so only the new one is scanned. But all are scanned again after the exit, since the main program may be
+        # relocated by the next run, and also for PPC64 ELFv1, since .opd of a library may be relocated after loading.
+        if objfile_name is None or elfv1 or FormatStringSearchCommand.msymbols is None:
+            FormatStringSearchCommand.msymbols = {name: (set(), set()) for name in self.dangerous_functions}
+            symbols = gdb.execute("maintenance print msymbols", to_string=True)
+        else:
+            objfile_name = GefUtil.quote_gdb_argument(objfile_name)
+            symbols = gdb.execute("maintenance print msymbols -objfile {:s}".format(objfile_name), to_string=True)
         pattern = r"^\[\s*\d+\] ([TtDd]) (0x[0-9a-f]+) (\w+) section (\S+)"
         for symbol_type, address, name, section in re.findall(pattern, symbols, re.MULTILINE):
-            if name not in functions:
+            if name not in FormatStringSearchCommand.msymbols:
                 continue
             address = int(address, 16)
             if symbol_type in "Dd":
@@ -63456,15 +63474,19 @@ class FormatStringSearchCommand(GenericCommand):
                     continue
             # the callers in the same module of PPC64 ELFv2 enter the local entry, skipping the TOC setup
             address = Kernel.get_local_entry(address)
+            global_addresses, local_addresses = FormatStringSearchCommand.msymbols[name]
             if symbol_type in "TD":
-                functions[name].add(address)
+                global_addresses.add(address)
             else:
-                local_functions[name].add(address)
+                local_addresses.add(address)
         # A static function of the program (e.g., `static void warn(char *)`) is not the libc one of the same name,
         # but a static binary has the hidden functions of libc as the local ones (e.g., __sprintf_chk of MIPS).
-        for name, addresses in functions.items():
-            if not addresses:
-                addresses.update(local_functions[name])
+        functions = {}
+        for name, (global_addresses, local_addresses) in FormatStringSearchCommand.msymbols.items():
+            if global_addresses:
+                functions[name] = global_addresses
+            else:
+                functions[name] = local_addresses
         return functions
 
     def remove_breakpoints(self):
@@ -63477,36 +63499,37 @@ class FormatStringSearchCommand(GenericCommand):
         ok("Removed {:d} FormatStringBreakpoint".format(bp_count))
         return
 
-    def add_breakpoints(self, verbose=False):
-        functions = self.get_function_addresses()
+    def add_breakpoints(self, verbose=False, objfile_name=None):
+        functions = self.get_function_addresses(objfile_name)
         # the breakpoints already set keep their addresses, so add only the new ones (e.g., in a new objfile)
         addresses = {bp.func_address for bp in FormatStringSearchCommand.breakpoints}
 
         bp_count = 0
         for func_name, func_addresses in functions.items():
-            num_arg = self.dangerous_functions[func_name]
+            fmt_index = self.dangerous_functions[func_name]
             for func_address in sorted(func_addresses):
                 if func_address in addresses:
                     continue
                 if verbose:
                     # GDB prints breakpoint details when the breakpoint is visible.
                     gef_print(func_name + ": ", end="")
-                bp = FormatStringBreakpoint(func_address, func_name, num_arg, verbose=verbose)
+                bp = FormatStringBreakpoint(func_address, func_name, fmt_index, verbose=verbose)
                 FormatStringSearchCommand.breakpoints.append(bp)
                 addresses.add(func_address)
                 bp_count += 1
         return bp_count
 
     def on_new_objfile(self, event):
-        added = self.add_breakpoints(FormatStringSearchCommand.verbose)
+        added = self.add_breakpoints(FormatStringSearchCommand.verbose, event.new_objfile.filename)
         if added:
-            info("Enabled {:d} more FormatStringBreakpoint".format(added))
+            ok("Enabled {:d} more FormatStringBreakpoint".format(added))
         return
 
     def on_exit(self, event):
         # The breakpoints at the addresses in the libraries cannot be inserted at the start of the next run,
         # so remove them, and on_new_objfile sets them again (at the new addresses if randomized).
         self.remove_breakpoints()
+        FormatStringSearchCommand.msymbols = None
         return
 
     @Decorator.parse_args
@@ -63524,7 +63547,7 @@ class FormatStringSearchCommand(GenericCommand):
             bp for bp in FormatStringSearchCommand.breakpoints if bp.is_valid()
         ]
         if FormatStringSearchCommand.breakpoints:
-            err("Breakpoints have been set already")
+            err("Breakpoints have been set already (remove them by `-r`)")
             return
 
         FormatStringSearchCommand.verbose = args.verbose
@@ -65154,8 +65177,8 @@ asmlinkage long sys_poll(struct pollfd __user* ufds, unsigned int nfds, int time
 asmlinkage long sys_epoll_wait(int epfd, struct epoll_event __user* events, int maxevents, int timeout);
 asmlinkage long sys_ustat(unsigned dev, struct ustat __user* ubuf);
 asmlinkage long sys_vfork(void);
-asmlinkage long sys_recv(int, void __user*, size_t, unsigned);
-asmlinkage long sys_send(int, void __user*, size_t, unsigned);
+!asmlinkage long sys_recv(int fd, void __user* ubuf, size_t size, unsigned int flags);
+!asmlinkage long sys_send(int fd, void __user* buff, size_t len, unsigned int flags);
 asmlinkage long sys_oldumount(char __user* name);
 asmlinkage long sys_uselib(const char __user* library);
 asmlinkage long sys_sysfs(int option, unsigned long arg1, unsigned long arg2);
@@ -65304,7 +65327,7 @@ asmlinkage long compat_sys_ustat(unsigned dev, struct compat_ustat __user* u32);
 asmlinkage long compat_sys_recv(int fd, void __user* buf, compat_size_t len, unsigned flags);
 asmlinkage long compat_sys_old_readdir(unsigned int fd, struct compat_old_linux_dirent __user*, unsigned int count);
 asmlinkage long compat_sys_old_select(struct compat_sel_arg_struct __user* arg);
-asmlinkage long compat_sys_ipc(u32, int, int, u32, compat_uptr_t, u32);
+!asmlinkage long compat_sys_ipc(u32 call, int first, int second, u32 third, compat_uptr_t ptr, u32 fifth);
 asmlinkage long compat_sys_sigpending(compat_old_sigset_t __user* set);
 asmlinkage long compat_sys_sigprocmask(int how, compat_old_sigset_t __user* nset, compat_old_sigset_t __user* oset);
 asmlinkage long compat_sys_sigaction(int sig, const struct compat_old_sigaction __user* act, struct compat_old_sigaction __user* oact);
@@ -75766,6 +75789,46 @@ class SyscallArgsCommand(GenericCommand):
                         help="syscall number or name to use instead of the syscall number register.")
     _syntax_ = parser.format_help()
 
+    # SYS_* of include/uapi/linux/net.h and the number of the arguments in the array (nargs of net/socket.c)
+    socketcall_list = {
+        1:  ("socket", 3),
+        2:  ("bind", 3),
+        3:  ("connect", 3),
+        4:  ("listen", 2),
+        5:  ("accept", 3),
+        6:  ("getsockname", 3),
+        7:  ("getpeername", 3),
+        8:  ("socketpair", 4),
+        9:  ("send", 4),
+        10: ("recv", 4),
+        11: ("sendto", 6),
+        12: ("recvfrom", 6),
+        13: ("shutdown", 2),
+        14: ("setsockopt", 5),
+        15: ("getsockopt", 5),
+        16: ("sendmsg", 3),
+        17: ("recvmsg", 3),
+        18: ("accept4", 4),
+        19: ("recvmmsg", 5),
+        20: ("sendmmsg", 4),
+    }
+
+    # SEMOP to SHMCTL of include/uapi/linux/ipc.h and the arguments of ipc passed to each (ksys_ipc of ipc/syscall.c)
+    ipc_list = {
+        1:  ("semop", ["first", "ptr", "second"]),
+        2:  ("semget", ["first", "second", "third"]),
+        3:  ("semctl", ["first", "second", "third", "ptr"]),
+        4:  ("semtimedop", ["first", "ptr", "second", "fifth"]),
+        11: ("msgsnd", ["first", "ptr", "second", "third"]),
+        12: ("msgrcv", ["first", "ptr", "second", "fifth", "third"]),
+        13: ("msgget", ["first", "second"]),
+        14: ("msgctl", ["first", "second", "ptr"]),
+        21: ("shmat", ["first", "ptr", "second"]), # the attached address is written to third
+        22: ("shmdt", ["ptr"]),
+        23: ("shmget", ["first", "second", "third"]),
+        24: ("shmctl", ["first", "second", "ptr"]),
+    }
+
     @staticmethod
     def is_vsyscall_call(insn):
         """Return True if `insn` calls __kernel_vsyscall (AT_SYSINFO) of i386 (e.g., `call DWORD PTR gs:0x10`)."""
@@ -75890,6 +75953,96 @@ class SyscallArgsCommand(GenericCommand):
                 registers = registers[:1] + ["$ebp"] + registers[2:5] + ["$esp+0x0"]
 
         # syscall args
+        values = self.get_values(registers)
+        self.print_args(args, args_full, registers, values, split_64bit)
+
+        # socketcall, ipc and the indirect syscall of MIPS o32 pass the arguments of another syscall
+        if syscall_name not in ["socketcall", "ipc", "syscall"]:
+            return
+
+        # the compat ABI (e.g., int 0x80 of x86_64) passes the arrays and the structures of u32 (net/compat.c)
+        if mode == "Emulated-32":
+            size, read_ulong = 4, read_int32_from_memory
+        else:
+            size, read_ulong = current_arch.ptrsize, read_int_from_memory
+
+        if syscall_name == "socketcall":
+            # args points to the arguments of the syscall selected by call (sys_socketcall of net/socket.c)
+            if values[0] not in self.socketcall_list or values[1] is None:
+                return
+            sub_name, nargs = self.socketcall_list[values[0]]
+            sub_registers = []
+            sub_values = []
+            for i in range(nargs):
+                sub_registers.append("{:s}+{:#x}".format(registers[1], i * size))
+                sub_values.append(read_ulong(values[1] + i * size, safe=True))
+            # send and recv run sendto and recvfrom without the address, which the table has (e.g., i386 has no recv)
+            proto_name = {"send": "sendto", "recv": "recvfrom"}.get(sub_name, sub_name)
+
+        elif syscall_name == "ipc":
+            # the lower 16 bits of call select the syscall and the upper ones are the version (ksys_ipc of
+            # ipc/syscall.c), but sys_sparc_ipc and sys_s390_ipc reject the version
+            # (arch/sparc/kernel/sys_sparc_64.c, arch/s390/kernel/syscall.c)
+            if values[0] is None:
+                return
+            call = values[0] & 0xffff_ffff # unsigned int, also on 64-bit arches
+            if is_sparc64() or is_s390x():
+                version = 0
+            else:
+                call, version = call & 0xffff, call >> 16
+            if call not in self.ipc_list:
+                return
+            sub_name, arg_names = self.ipc_list[call]
+            proto_name = sub_name
+            # the 32-bit ABIs take the 32-bit time (compat_ksys_semtimedop)
+            if sub_name == "semtimedop" and (current_arch.ptrsize == 4 or mode == "Emulated-32"):
+                proto_name = "semtimedop_time32"
+            # sys_s390_ipc has no fifth and passes third instead (arch/s390/kernel/syscall.c)
+            slots = dict(zip(["call", "first", "second", "third", "ptr", "fifth"], zip(registers, values)))
+            slots.setdefault("fifth", slots["third"])
+            sub_registers = []
+            sub_values = []
+            for arg_name in arg_names:
+                register, value = slots[arg_name]
+                sub_registers.append(register)
+                sub_values.append(value)
+            # SEMCTL reads arg, and MSGRCV of version 0 reads msgp and msgtyp (struct ipc_kludge) from ptr,
+            # but sys_sparc_ipc passes them as they are
+            ptr_register, ptr = slots["ptr"]
+            if "+" in ptr_register: # MIPS o32 passes ptr on the stack
+                ptr_register = "[{:s}]".format(ptr_register)
+            if is_sparc64() or ptr is None:
+                pass
+            elif sub_name == "semctl":
+                sub_registers[3] = "{:s}+0x0".format(ptr_register)
+                sub_values[3] = read_ulong(ptr, safe=True)
+            elif sub_name == "msgrcv" and version == 0:
+                sub_registers[1] = "{:s}+0x0".format(ptr_register)
+                sub_values[1] = read_ulong(ptr, safe=True)
+                sub_registers[3] = "{:s}+{:#x}".format(ptr_register, size)
+                sub_values[3] = read_ulong(ptr + size, safe=True)
+
+        else:
+            # the indirect syscall of MIPS o32 runs the syscall of $a0 with the following arguments, except itself
+            # (sys_syscall of arch/mips/kernel/scall32-o32.S)
+            if values[0] == nr or values[0] not in syscall_table.nr_table:
+                return
+            sub_name = proto_name = syscall_table.nr_table[values[0]].name
+            sub_registers = registers[1:]
+            sub_values = values[1:]
+
+        # the table may lack the syscall (e.g., accept and semop of i386), then use the generic prototype
+        entry = syscall_table.name_table.get(proto_name)
+        if entry:
+            sub_args_full = entry.args_full[:len(sub_registers)]
+        else:
+            sub_args_full = Syscall.parse_common_syscall_defs()["sys_" + proto_name][:len(sub_registers)]
+        sub_args = [re.split(r" |\*", p)[-1] for p in sub_args_full]
+        gef_print("    " + Color.colorify("{}({})".format(sub_name, ", ".join(sub_args_full)), "bold yellow"))
+        self.print_args(sub_args, sub_args_full, sub_registers, sub_values, split_64bit)
+        return
+
+    def print_args(self, args, args_full, registers, all_values, split_64bit):
         index = 0
         for i, name in enumerate(args):
             width = 1
@@ -75898,8 +76051,8 @@ class SyscallArgsCommand(GenericCommand):
                     index += index % 2
                 width = 2
             regs = registers[index:index + width]
+            values = all_values[index:index + width]
             index += width
-            values = self.get_values(regs)
             if len(regs) == 2:
                 if Endian.is_big_endian():
                     high_reg, low_reg = regs
@@ -76620,6 +76773,14 @@ class MagicCommand(GenericCommand):
 
         return any(filt in sym for filt in self.args.filter)
 
+    def print_line(self, line):
+        # The title of a section is printed with its first line, so that the filter does not show empty sections.
+        if self.title is not None:
+            gef_print(self.title)
+            self.title = None
+        gef_print(line)
+        return
+
     def resolve_and_print(self, sym, base):
 
         def is_in_base_object(address):
@@ -76627,7 +76788,8 @@ class MagicCommand(GenericCommand):
             section = ProcessMap.lookup_file_section(address)
             if section is None:
                 return False
-            return section.path == base_section.path
+            # the region may have the TLS on x86 (e.g., `/path/to/static-musl<tls-th1>`)
+            return re.sub(r"(<[^<>]*>)+$", "", section.path) == base_section.path
 
         if not self.should_be_print(sym):
             return
@@ -76636,7 +76798,9 @@ class MagicCommand(GenericCommand):
         name = sym.lstrip("*")
         addr = Symbol.resolve_address(name)
         if addr is None:
-            gef_print("{:45s} {:>{:d}s}".format(sym, "Not found", width))
+            # the libc other than glibc does not have most of them
+            if self.is_glibc:
+                self.print_line("{:45s} {:>{:d}s}".format(sym, "Not found", width))
             return
         base_section = ProcessMap.lookup(base).section
         # gdb may resolve the name to ld.so (e.g., malloc of glibc 2.31, and munmap with the DWARF of ld.so)
@@ -76654,7 +76818,7 @@ class MagicCommand(GenericCommand):
         else:
             perm = addr.section.permission
         if base_section and not is_in_base_object(addr.value):
-            gef_print("{:45s} {!s} [{!s}] (different object)".format(sym, addr, perm))
+            self.print_line("{:45s} {!s} [{!s}] (different object)".format(sym, addr, perm))
             return
 
         # a variable narrower than a pointer needs its type (e.g., `static uint8_t global_max_fast` of glibc 2.37-2.42)
@@ -76671,7 +76835,7 @@ class MagicCommand(GenericCommand):
             val_sym = " " + val_sym
         else:
             val_sym = ""
-        gef_print("{:45s} {!s} [{!s}] ({:+#011x}) -> {:s}{:s}".format(
+        self.print_line("{:45s} {!s} [{!s}] ({:+#011x}) -> {:s}{:s}".format(
             sym, addr, perm, addr.value - base, val.long_fmt(), val_sym,
         ))
         return
@@ -76698,12 +76862,27 @@ class MagicCommand(GenericCommand):
 
     def magic(self):
         codebase = ProcessMap.get_codebase()
-        libc = ProcessMap.get_section_base_address_by_list(("libc-2.", "libc.so.6"))
+        libc_targets = "|".join([
+            r"libc-2\.\d+\.so", r"libc\.so\.6(\.1)?", # glibc (libc.so.6.1 is for Alpha)
+            r"libuClibc-[\d.]+\.so", r"libc\.so\.0", # uClibc
+            r"libc\.so", r"ld-musl-[-\w]+\.so\.1", # musl (Alpine maps only ld-musl), and bionic
+        ])
+        libc = ProcessMap.get_section_base_address_by_basename(libc_targets)
+        # the static binary (also static PIE) has the libc in itself
+        if libc is None and codebase is not None:
+            elf = Elf.get_elf(codebase)
+            if elf is not None and elf.is_valid() and elf.is_static():
+                libc = codebase
         if libc is None:
             err("Could not find the libc")
             return
         # ld.so of glibc 2.34 and later is named by its soname (e.g., ld.so.1 of MIPS, ld64.so.2 of PPC64)
         ld = LdBaseCommand.get_ld_base()
+
+        # musl, uClibc and bionic also have the common ones (e.g., system and stdin)
+        self.is_glibc = GefUtil.get_libc() == "glibc"
+        if not self.is_glibc:
+            info("The libc is not known as glibc, so the items not found are omitted")
 
         gef_print(titlify("Legend"))
         fmt = "{:45s} {:{:d}s} {:5s} (+{:10s}) -> {:{:d}s}"
@@ -76711,31 +76890,37 @@ class MagicCommand(GenericCommand):
         legend = ["Symbol", "Addr", width, "Perm", "Offset", "Value", width]
         gef_print(GefUtil.make_legend(fmt.format(*legend)))
 
-        gef_print(titlify("Heap"))
+        # the title of each section is printed by print_line()
+        self.title = titlify("Heap")
         if not self.args.smart:
             self.resolve_and_print("main_arena", libc)
             self.resolve_and_print("mp_", libc)
-        self.resolve_and_print("__malloc_hook", libc)
-        self.resolve_and_print("__free_hook", libc)
-        self.resolve_and_print("__realloc_hook", libc)
+        # the hooks are only compatibility symbols since 2.34, which glibc no longer calls
+        if self.is_glibc and get_libc_version() < (2, 34):
+            self.resolve_and_print("__malloc_hook", libc)
+            self.resolve_and_print("__free_hook", libc)
+            self.resolve_and_print("__realloc_hook", libc)
+            if not self.args.smart:
+                self.resolve_and_print("__memalign_hook", libc)
+                self.resolve_and_print("__after_morecore_hook", libc)
+                self.resolve_and_print("_dl_open_hook", libc) # removed in 2.34
         if not self.args.smart:
-            self.resolve_and_print("__memalign_hook", libc)
-            self.resolve_and_print("__after_morecore_hook", libc)
-            self.resolve_and_print("_dl_open_hook", libc)
-            self.resolve_and_print("global_max_fast", libc)
+            # removed with the fastbins in 2.43
+            if self.is_glibc and get_libc_version() < (2, 43):
+                self.resolve_and_print("global_max_fast", libc)
             self.resolve_and_print("malloc", libc)
             self.resolve_and_print("free", libc)
             self.resolve_and_print("calloc", libc)
             self.resolve_and_print("realloc", libc)
 
-        gef_print(titlify("I/O"))
+        self.title = titlify("I/O")
         self.resolve_and_print("*stdin", libc)
         self.resolve_and_print("*stdout", libc)
         self.resolve_and_print("*stderr", libc)
         self.resolve_and_print("_IO_list_all", libc)
 
-        if not self.args.smart:
-            if get_libc_version() < (2, 38):
+        if not self.args.smart and self.is_glibc:
+            if get_libc_version() < (2, 37):
                 self.resolve_and_print_fj("_IO_file_jumps", libc)
                 self.resolve_and_print_fj("_IO_file_jumps_mmap", libc)
                 self.resolve_and_print_fj("_IO_file_jumps_maybe_mmap", libc)
@@ -76755,7 +76940,27 @@ class MagicCommand(GenericCommand):
                 self.resolve_and_print_fj("_IO_old_proc_jumps", libc)
                 self.resolve_and_print_fj("_IO_helper_jumps", libc)
                 self.resolve_and_print_fj("_IO_cookie_jumps", libc)
+                self.resolve_and_print_fj("_IO_old_cookie_jumps", libc)
                 self.resolve_and_print_fj("_IO_obstack_jumps", libc)
+            elif get_libc_version() < (2, 38):
+                # the rewrite of printf in 2.37 removed helper, obstack, str_chk, strn and wstrn
+                self.resolve_and_print_fj("_IO_file_jumps", libc)
+                self.resolve_and_print_fj("_IO_file_jumps_mmap", libc)
+                self.resolve_and_print_fj("_IO_file_jumps_maybe_mmap", libc)
+                self.resolve_and_print_fj("_IO_wfile_jumps", libc)
+                self.resolve_and_print_fj("_IO_wfile_jumps_mmap", libc)
+                self.resolve_and_print_fj("_IO_wfile_jumps_maybe_mmap", libc)
+                self.resolve_and_print_fj("_IO_old_file_jumps", libc)
+                self.resolve_and_print_fj("_IO_mem_jumps", libc)
+                self.resolve_and_print_fj("_IO_wmem_jumps", libc)
+                self.resolve_and_print_fj("_IO_str_jumps", libc)
+                self.resolve_and_print_fj("_IO_wstr_jumps", libc)
+                self.resolve_and_print_fj("_IO_proc_jumps", libc)
+                self.resolve_and_print_fj("_IO_old_proc_jumps", libc)
+                self.resolve_and_print_fj("_IO_cookie_jumps", libc)
+                self.resolve_and_print_fj("_IO_old_cookie_jumps", libc)
+                self.resolve_and_print_fj("_IO_printf_buffer_as_file_jumps", libc)
+                self.resolve_and_print_fj("_IO_wprintf_buffer_as_file_jumps", libc)
             elif Symbol.resolve_address("__io_vtables[IO_FILE_JUMPS]") is None:
                 # the indexes need DWARF, but the 2 are exported by the names
                 self.resolve_and_print_fj("_IO_file_jumps", libc)
@@ -76806,7 +77011,7 @@ class MagicCommand(GenericCommand):
             self.resolve_and_print("fscanf", libc)
             self.resolve_and_print("sscanf", libc)
 
-        gef_print(titlify("Process"))
+        self.title = titlify("Process")
         self.resolve_and_print("system", libc)
         if not self.args.smart:
             self.resolve_and_print("do_system", libc)
@@ -76819,30 +77024,31 @@ class MagicCommand(GenericCommand):
             self.resolve_and_print("prctl", libc)
 
         if not self.args.smart:
-            gef_print(titlify("Memory"))
+            self.title = titlify("Memory")
             self.resolve_and_print("mmap", libc)
             self.resolve_and_print("munmap", libc)
             self.resolve_and_print("mremap", libc)
             self.resolve_and_print("mprotect", libc)
-            gef_print(titlify("Stack"))
+            self.title = titlify("Stack")
             self.resolve_and_print("__libc_argv", libc)
             self.resolve_and_print("__environ", libc)
-            gef_print(titlify("Destructor"))
-            if ld is not None:
+            self.title = titlify("Destructor")
+            # `#if !PTHREAD_IN_LIBC` since 2.34, and removed in 2.41
+            if self.is_glibc and ld is not None and get_libc_version() < (2, 34):
                 self.resolve_and_print("_rtld_global->_dl_rtld_lock_recursive", ld)
                 self.resolve_and_print("_rtld_global->_dl_rtld_unlock_recursive", ld)
             self.resolve_and_print("error_print_progname", libc)
-            gef_print(titlify("Unwind"))
+            self.title = titlify("Unwind")
             self.resolve_and_print("'DW.ref.__gxx_personality_v0'", codebase)
         return
 
     @Decorator.parse_args
     @Decorator.only_if_gdb_running
-    @Decorator.exclude_specific_gdb_mode(mode=("wine", "kgdb"))
+    @Decorator.exclude_specific_gdb_mode(mode=("wine",))
     @Decorator.exclude_specific_arch(arch=("x86_16", "ARM32M"))
     @Decorator.require_arch_set
     def do_invoke(self, args):
-        if is_qemu_system() or is_vmware():
+        if is_qemu_system() or is_vmware() or is_kgdb():
             info("Redirect to kmagic")
             gdb.execute("kmagic -- {:s}".format(" ".join(GefUtil.quote_gdb_argument(value) for value in args.filter)))
             return
@@ -77255,12 +77461,23 @@ class OneGadgetCommand(GenericCommand):
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("-s", "--apply-smart-filter", action="store_true",
                         help="filter valid gadgets for the current register and memory values (x64 only).")
-    parser.add_argument("-o", "--output-format", metavar="FORMAT",
-                        help="pass the output format to one_gadget (e.g. raw).")
+    parser.add_argument("-o", "--output-format", metavar="FORMAT", choices=["pretty", "raw", "json"],
+                        help="pass the output format to one_gadget (pretty, raw or json).")
     _syntax_ = parser.format_help()
 
+    _example_ = "\n".join([
+        "{0:s}           # the offsets from the libc base",
+        "{0:s} -s        # the addresses of the gadgets that the current state satisfies",
+        "{0:s} -o raw",
+    ]).format(_cmdline_)
+
+    _note_ = "\n".join([
+        "`-s` evaluates the constraints with the registers where it stops, which may differ from those at the gadget",
+        "(e.g., rsp before the ret or call to the gadget differs by 8 bytes).",
+    ])
+
     def parse_exp(self, exp, libc_base):
-        orig_exp = exp[::] # for debug
+        orig_exp = exp # for debug
 
         # preparation
         exp = exp.replace("$base", "{:#x}".format(libc_base)) # e.g., `(s64)[$base+0x3c3e88] <= 0x0`
@@ -77315,8 +77532,9 @@ class OneGadgetCommand(GenericCommand):
             err("after : " + exp)
         return None
 
-    def get_filtered_result(self, one_gadget_command, libc):
-        res = GefUtil.gef_execute_external([one_gadget_command, libc.path, "-l", "1"], as_list=True)
+    def get_filtered_result(self, one_gadget_command, libc, libc_path):
+        command = [one_gadget_command, libc_path, "-l", "1", "--base", "{:#x}".format(libc.page_start)]
+        res = GefUtil.gef_execute_external(command, as_list=True)
         res_groups = "\n".join(res).split("\n\n")
         gadgets = [line.split("\n") for line in res_groups]
 
@@ -77358,7 +77576,6 @@ class OneGadgetCommand(GenericCommand):
                     if "is a valid" in sub_constraints:
                         # Accurate evaluation is impossible.
                         # This condition is rarely met, so it is always considered invalid.
-                        sub_valid |= False
                         continue
 
                     if sub_constraints.startswith("readable: "):
@@ -77389,7 +77606,6 @@ class OneGadgetCommand(GenericCommand):
                     #              (u64)xmm0 == NULL
                     #              rdx == NULL
                     #              (s32)[rdx+0x4] <= 0
-                    exp = sub_constraints
                     if self.parse_exp(sub_constraints, libc.page_start):
                         sub_valid = True
                         break
@@ -77397,7 +77613,7 @@ class OneGadgetCommand(GenericCommand):
 
                 if sub_valid is False:
                     valid = False
-                    continue
+                    break
 
             if valid:
                 valid_lines.extend(g)
@@ -77406,7 +77622,6 @@ class OneGadgetCommand(GenericCommand):
 
     @Decorator.parse_args
     @Decorator.only_if_gdb_running
-    @Decorator.only_if_gdb_target_local
     @Decorator.exclude_specific_gdb_mode(mode=("qemu-system", "kgdb", "vmware", "wine"))
     def do_invoke(self, args):
         try:
@@ -77418,7 +77633,8 @@ class OneGadgetCommand(GenericCommand):
         if args.apply_smart_filter and not is_x86_64():
             err("Unsupported (x64 only)")
             return
-        if args.apply_smart_filter and args.output_format:
+        # the smart filter reads the pretty format
+        if args.apply_smart_filter and args.output_format in ("raw", "json"):
             err("Output format and smart filter cannot be combined")
             return
         # the maps of a core file have no permission (all `r--`) nor anonymous region
@@ -77431,25 +77647,44 @@ class OneGadgetCommand(GenericCommand):
             err("Could not find the libc")
             return
 
-        command = "{:s} {:s} -l 1".format(shlex.quote(one_gadget_command), shlex.quote(libc.path))
-        if args.output_format:
-            command += " -o {:s}".format(shlex.quote(args.output_format))
-        gef_print(titlify(command))
-
-        if args.apply_smart_filter:
-            condition = Color.boldify("`... is a valid ...`")
-            false = Color.boldify("false")
-            info("The condition {:s} is always assumed to be {:s}".format(condition, false))
-
-            try:
-                res = self.get_filtered_result(one_gadget_command, libc)
-            except subprocess.CalledProcessError as e:
-                # e.g., no gadget is found
-                gef_print(e.output.decode("utf-8").rstrip())
-                return
-            gef_print(res)
+        # the path in vmmap may be in the remote, the container or the sysroot of qemu-user
+        data, libc_path = GefUtil.read_mapped_file(libc)
+        if not data:
+            err("Could not read {:s}".format(libc.path))
+            return
+        if is_remote_debug():
+            # one_gadget reads a local copy, since the file of gdbserver is in the remote
+            suffix = "-" + os.path.basename(libc.path)
+            libc_file = ContextManager.temporary_file(data, prefix="onegadget", suffix=suffix)
         else:
-            GefUtil.os_system(command)
+            libc_file = contextlib.nullcontext(libc_path)
+
+        with libc_file as libc_path:
+            command = "{:s} {:s} -l 1".format(shlex.quote(one_gadget_command), shlex.quote(libc_path))
+            if args.output_format:
+                command += " -o {:s}".format(shlex.quote(args.output_format))
+            # the gadgets are checked in the current process, so show their addresses in it
+            if args.apply_smart_filter:
+                command += " --base {:#x}".format(libc.page_start)
+            gef_print(titlify(command))
+
+            if args.apply_smart_filter:
+                condition = Color.boldify("`... is a valid ...`")
+                false = Color.boldify("false")
+                info("The condition {:s} is always assumed to be {:s}".format(condition, false))
+
+                try:
+                    res = self.get_filtered_result(one_gadget_command, libc, libc_path)
+                except subprocess.CalledProcessError as e:
+                    # e.g., no gadget is found
+                    gef_print(e.output.decode("utf-8").rstrip())
+                    return
+                if not res:
+                    info("No gadget satisfies the current state")
+                    return
+                gef_print(res)
+            else:
+                GefUtil.os_system(command)
         return
 
 
@@ -77471,44 +77706,81 @@ class SeccompCommand(GenericCommand):
     _note_ = "\n".join([
         "Default: Search `ceccomp` -> `seccomp-tools`, and use the one found.",
         "With `-c` or `-s`: Forces GEF to use the specified one.",
-        "The tool starts a new process with `show args`; use `-- ARGS` to replace them, or `--` for no arguments.",
+        "Without `--`, the filters of the local process are read by ptrace if GDB has CAP_SYS_ADMIN (e.g., root).",
+        "Otherwise, the tool starts a new process with `show args`; use `-- ARGS` to replace them, or `--` for no arguments.",
         "The process also uses `show environment` and `show cwd`, as `run` does.",
         "`ceccomp probe` emulates the syscalls with the first filter only.",
     ])
 
-    def get_ceccomp_command(self, cmdline):
-        try:
-            comm = GefUtil.which("ceccomp")
-            return [f"{shlex.quote(comm)} trace --quiet {cmdline}", f"{shlex.quote(comm)} probe --quiet {cmdline}"]
-        except FileNotFoundError:
-            err("Missing `ceccomp`, install from https://github.com/dbgbgtf1/Ceccomp")
-            return None
-
-    def get_seccomp_tools_command(self, cmdline):
-        try:
-            comm = GefUtil.which("seccomp-tools")
-            # dump runs the command line via sh, and kills the process at the first filter unless the limit is negative
-            return [f"{shlex.quote(comm)} dump --limit=-1 -c {shlex.quote(cmdline)}"]
-        except FileNotFoundError:
-            err("Missing `seccomp-tools`, install with: `gem install seccomp-tools`")
-            return None
-
-    def get_either_command(self, cmdline):
-        try:
-            comm = GefUtil.which("ceccomp")
-            return [f"{shlex.quote(comm)} trace --quiet {cmdline}", f"{shlex.quote(comm)} probe --quiet {cmdline}"]
-        except FileNotFoundError:
-            try:
-                comm = GefUtil.which("seccomp-tools")
-                return [f"{shlex.quote(comm)} dump --limit=-1 -c {shlex.quote(cmdline)}"]
-            except FileNotFoundError:
-                err("Missing both `ceccomp` and `seccomp-tools`")
-                err("install with `gem install seccomp-tools` or build `ceccomp`")
-                return None
-
     @Decorator.parse_args
-    @Decorator.exclude_specific_gdb_mode(mode=("qemu-system", "kgdb", "vmware", "wine"))
+    @Decorator.exclude_specific_gdb_mode(mode=("wine",))
     def do_invoke(self, args):
+        if is_qemu_system() or is_vmware() or is_kgdb():
+            info("Redirect to `ktask -quS` (args are ignored)")
+            gdb.execute("ktask --user-process-only --print-seccomp --quiet")
+            return
+
+        # `-c` and `-s` change only the candidates
+        if args.force_ceccomp:
+            tool_names = ["ceccomp"]
+            messages = ["Missing `ceccomp`, install from https://github.com/dbgbgtf1/Ceccomp"]
+        elif args.force_seccomp_tools:
+            tool_names = ["seccomp-tools"]
+            messages = ["Missing `seccomp-tools`, install with: `gem install seccomp-tools`"]
+        else:
+            tool_names = ["ceccomp", "seccomp-tools"]
+            messages = [
+                "Missing both `ceccomp` and `seccomp-tools`",
+                "install with `gem install seccomp-tools` or build `ceccomp`",
+            ]
+        for tool_name in tool_names:
+            try:
+                tool_path = GefUtil.which(tool_name)
+                break
+            except FileNotFoundError:
+                pass
+        else:
+            for msg in messages:
+                err(msg)
+            return
+
+        # gdb itself is the tracer of a local process (gdbserver, qemu-user, Pin, rr, etc. are remote, and a core is not traced)
+        if not args.argv and is_alive() and not is_remote_debug() and not is_core_file():
+            PTRACE_SECCOMP_GET_FILTER = 0x420c
+            pid, lwpid, _ = gdb.selected_thread().ptid
+            libc = ctypes.CDLL("libc.so.6")
+            filters = []
+            while True:
+                # The index 0 is the oldest filter, and the one after the newest is ENOENT (get_nth_filter in kernel/seccomp.c).
+                # It is EACCES without CAP_SYS_ADMIN or if gdb itself has a filter (e.g., in docker),
+                # and EINVAL without filters or CONFIG_CHECKPOINT_RESTORE.
+                count = libc.ptrace(PTRACE_SECCOMP_GET_FILTER, lwpid, ctypes.c_void_p(len(filters)), None)
+                if count < 0:
+                    break
+                buf = ctypes.create_string_buffer(count * 8) # sizeof(struct sock_filter)
+                libc.ptrace(PTRACE_SECCOMP_GET_FILTER, lwpid, ctypes.c_void_p(len(filters)), buf)
+                filters.append(buf.raw)
+
+            if filters:
+                # the same tools and arguments as `ktask -S`
+                if tool_name == "ceccomp":
+                    tools_command = [tool_path, "disasm", "-c", "always"]
+                else:
+                    tools_command = [tool_path, "disasm"]
+                for i, data in enumerate(filters):
+                    gef_print(titlify("filter [{:d}/{:d}] of LWP {:d}".format(i + 1, len(filters), lwpid)))
+                    with ContextManager.temporary_file(data, prefix=self._cmdline_) as tmp_path:
+                        gef_print(GefUtil.gef_execute_external(tools_command + [tmp_path]).rstrip())
+                return
+
+            # Seccomp_filters is shown since 5.9
+            status = open("/proc/{:d}/task/{:d}/status".format(pid, lwpid), errors="backslashreplace").read()
+            r = re.search(r"^Seccomp_filters:\s+(\d+)$", status, re.MULTILINE)
+            if r and int(r.group(1)) > 0:
+                warn("LWP {:d} has {:d} filter(s), but reading them needs CAP_SYS_ADMIN; the new process may differ".format(
+                    lwpid, int(r.group(1)),
+                ))
+
         path = Path.get_filepath()
         if path is None:
             err("Could not find the target binary")
@@ -77541,8 +77813,10 @@ class SeccompCommand(GenericCommand):
         else:
             # same as `run`, which passes the arguments to a shell
             cmdline = shlex.quote(path)
-            if gdb.parameter("args"):
-                cmdline += " " + gdb.parameter("args")
+            # gdb.parameter("args") misses the arguments given by `run ARGS` on old gdb (e.g., 12.1)
+            r = re.search(r'is "(.*)"\.$', gdb.execute("show args", to_string=True).rstrip(), re.DOTALL)
+            if r and r.group(1):
+                cmdline += " " + r.group(1)
             if is_alive():
                 warn("A new process will be inspected with the arguments of `show args`")
 
@@ -77562,15 +77836,14 @@ class SeccompCommand(GenericCommand):
         else:
             cwd = None
 
-        if args.force_seccomp_tools:
-            ret = self.get_seccomp_tools_command(cmdline)
-        elif args.force_ceccomp:
-            ret = self.get_ceccomp_command(cmdline)
+        if tool_name == "ceccomp":
+            commands = [
+                f"{shlex.quote(tool_path)} trace --quiet {cmdline}",
+                f"{shlex.quote(tool_path)} probe --quiet {cmdline}",
+            ]
         else:
-            ret = self.get_either_command(cmdline)
-        if ret is None:
-            return
-        commands = ret
+            # dump runs the command line via sh, and kills the process at the first filter unless the limit is negative
+            commands = [f"{shlex.quote(tool_path)} dump --limit=-1 -c {shlex.quote(cmdline)}"]
 
         for comm in commands:
             gef_print(titlify(comm))
@@ -77636,8 +77909,11 @@ class SysregCommand(GenericCommand):
         regs = self.get_non_generic_regs()
         if regs:
             gef_print(titlify("System registers"))
+        elif self.args.filter:
+            info("No register matches FILTER")
+            return
         else:
-            gef_print("Could not find non generic regs")
+            err("Could not find non generic regs")
             return
         COLUMN = 3
         length = len(regs)
@@ -77736,12 +78012,13 @@ class MmxSetCommand(GenericCommand):
             err("Invalid register name")
             return
 
-        if not 0 <= value <= 0xffff_ffff_ffff_ffff:
-            err("Value must be between 0 and 0xffffffffffffffff")
+        # a negative value is written as the two's complement, as xmmset does
+        if not AddressUtil.fits_width(value, 64):
+            err("Value exceeds 64-bit register width")
             return
 
         # modify
-        self.execute_movq_mm(value, reg)
+        self.execute_movq_mm(value & 0xffff_ffff_ffff_ffff, reg)
         return
 
 
@@ -77780,7 +78057,7 @@ class MmxCommand(GenericCommand):
         for i in range(8):
             regname = "$st{:d}".format(i)
             try:
-                result = gdb.execute(f"info registers $st{i}", to_string=True)
+                result = gdb.execute(f"info registers {regname}", to_string=True)
             except gdb.error:
                 regs.append(None)
                 continue
@@ -77823,17 +78100,18 @@ class MmxCommand(GenericCommand):
 
 @register_command
 class XmmSetCommand(GenericCommand):
-    """Simply set the value to xmm, ymm or zmm register."""
+    """Simply set the value to xmm, ymm, zmm or k (AVX-512 opmask) register."""
 
     _cmdline_ = "xmmset"
     _category_ = "04-b. Register - Modify"
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
-    parser.add_argument("reg_and_value", metavar="REG=VALUE", help="XMM/YMM/ZMM register and value to set.")
+    parser.add_argument("reg_and_value", metavar="REG=VALUE", help="XMM/YMM/ZMM/K register and value to set.")
     _syntax_ = parser.format_help()
 
     _example_ = "\n".join([
         "{0:s} $ymm0=0x11223344556677889900aabbccddeeff9876543210",
+        "{0:s} $k1=0xff",
     ]).format(_cmdline_)
 
     @Decorator.parse_args
@@ -77845,13 +78123,13 @@ class XmmSetCommand(GenericCommand):
         try:
             reg, value = args.reg_and_value.split("=")
             value = int(value, 0)
-        except Exception:
+        except ValueError:
             self.usage()
             return
 
         # check register is valid or not
         # the whole name is matched, since the raw upper halves (e.g., $ymm0h) have no vector members
-        m = re.fullmatch(r"\$?(([xyz])mm\d+)", reg)
+        m = re.fullmatch(r"\$?(([xyz])mm\d+|k[0-7])", reg)
         if not m:
             err("Invalid register name")
             return
@@ -77869,6 +78147,8 @@ class XmmSetCommand(GenericCommand):
             width = 256
         elif kind == "z":
             width = 512
+        else:
+            width = 64 # k0-7
         if not AddressUtil.fits_width(value, width):
             err("Value exceeds {:d}-bit register width".format(width))
             return
@@ -77886,6 +78166,9 @@ class XmmSetCommand(GenericCommand):
             for i in range(8):
                 v = (value >> (64 * i)) & ((1 << 64) - 1)
                 gdb.execute(f"set {reg}.v8_int64[{i}]={v:#x}", to_string=True)
+        else:
+            v = value & ((1 << 64) - 1)
+            gdb.execute(f"set {reg}={v:#x}", to_string=True)
         return
 
 
@@ -78043,7 +78326,12 @@ class Avx512Command(GenericCommand):
 
     def print_avx512(self):
         regs = []
-        for i in range(32):
+        if is_x86_64():
+            register_count = 32
+        else:
+            # the 32-bit mode has zmm0-7 only
+            register_count = 8
+        for i in range(register_count):
             try:
                 values = gdb.parse_and_eval("$zmm{:d}".format(i))["v8_int64"]
                 reg = sum((int(values[j]) & 0xffff_ffff_ffff_ffff) << (64 * j) for j in range(8))
@@ -78088,7 +78376,7 @@ class Avx512Command(GenericCommand):
     @Decorator.parse_args
     @Decorator.only_if_gdb_running
     @Decorator.exclude_specific_gdb_mode(mode=("kgdb",))
-    @Decorator.only_if_specific_arch(arch=("x86_64",))
+    @Decorator.only_if_specific_arch(arch=("x86_32", "x86_64"))
     def do_invoke(self, args):
         self.print_avx512()
         return
@@ -79435,12 +79723,18 @@ class DistanceCommand(GenericCommand):
     _syntax_ = parser.format_help()
 
     @Decorator.parse_args
-    @Decorator.only_if_gdb_running
-    @Decorator.exclude_specific_gdb_mode(mode=("qemu-system", "kgdb", "vmware"))
     def do_invoke(self, args):
+        # it needs neither the process nor the maps (e.g., the distance between kernel symbols)
         if args.address_b is not None:
             offset = abs(args.address_a - args.address_b)
             gef_print("Offset:  {:#x}".format(offset))
+            return
+
+        if not is_alive():
+            warn("No debugging session active")
+            return
+        if is_qemu_system() or is_kgdb() or is_vmware():
+            warn("This command is not supported in this gdb mode without ADDRESS_B")
             return
 
         section = ProcessMap.lookup_file_section(args.address_a)
@@ -79730,10 +80024,14 @@ class ConvertCommand(GenericCommand, BufferingOutput):
         try:
             value = codecs.escape_decode(value)[0]
             self.out.append(titlify("tohex"))
-            hexed = binascii.hexlify(value)
-            self.out.append("tohex:          {!s}".format(hexed))
-            hexed_null = b"00".join(slicer(hexed, 2)) + b"00"
-            self.out.append("tohex w/NULL:   {!s}".format(hexed_null))
+            hexed = value.hex()
+            self.out.append("tohex:          {:s}".format(hexed))
+            hexed_null = "00".join(slicer(hexed, 2)) + "00"
+            self.out.append("tohex w/NULL:   {:s}".format(hexed_null))
+            # the wide string of a big-endian target has the NULL before each byte
+            if not Endian.is_little_endian():
+                hexed_null_be = "00" + "00".join(slicer(hexed, 2))
+                self.out.append("tohex UTF-16BE: {:s}".format(hexed_null_be))
         except (binascii.Error, ValueError):
             pass
         return
@@ -79748,6 +80046,10 @@ class ConvertCommand(GenericCommand, BufferingOutput):
             self.out.append("unhex:          {!s}".format(value))
             value_null = b"\x00".join(slicer(value, 1)) + b"\x00"
             self.out.append("unhex w/NULL:   {!s}".format(value_null))
+            # the wide string of a big-endian target has the NULL before each byte
+            if not Endian.is_little_endian():
+                value_null_be = b"\x00" + b"\x00".join(slicer(value, 1))
+                self.out.append("unhex UTF-16BE: {!s}".format(value_null_be))
         except (binascii.Error, ValueError):
             pass
         return
@@ -79755,11 +80057,13 @@ class ConvertCommand(GenericCommand, BufferingOutput):
     def byteswap(self, value):
         try:
             value = int(value, 0)
+            converted16 = byteswap(value, 2)
             converted32 = byteswap(value, 4)
             converted64 = byteswap(value, 8)
             self.out.append(titlify("byteswap"))
-            self.out.append("byteswap-64:    {:#018x}".format(converted64))
+            self.out.append("byteswap-16:    {:#06x}".format(converted16))
             self.out.append("byteswap-32:    {:#010x}".format(converted32))
+            self.out.append("byteswap-64:    {:#018x}".format(converted64))
         except ValueError:
             pass
         return
@@ -79798,21 +80102,7 @@ class ConvertCommand(GenericCommand, BufferingOutput):
             self.out.append("dec:            {:d}".format(value))
             self.out.append("oct:            {:#o}".format(value))
             self.out.append("bin:            {:#b}".format(value))
-            out = ""
-            x = abs(value)
-            while x:
-                if x & 1:
-                    out = "1" + out
-                else:
-                    out = "0" + out
-                if (len(out) + 1) % 5 == 0:
-                    out = "_" + out
-                x >>= 1
-            if value < 0:
-                splitted_value = "-0b" + (out.lstrip("_") or "0")
-            else:
-                splitted_value = "0b" + (out.lstrip("_") or "0")
-            self.out.append("bin w/sep:      {:s}".format(splitted_value))
+            self.out.append("bin w/sep:      {:#_b}".format(value))
         except ValueError:
             pass
         return
@@ -79821,17 +80111,14 @@ class ConvertCommand(GenericCommand, BufferingOutput):
         try:
             value = int(value, 0)
             self.out.append(titlify("signed"))
-            # pad the absolute value, since the sign takes a digit of the zero padding
-            signed64 = u2i(value)
-            if signed64 < 0:
-                self.out.append("u2i-64:         -{:#018x}".format(-signed64))
-            else:
-                self.out.append("u2i-64:         {:#018x}".format(signed64))
-            signed32 = u2i(value, 32)
-            if signed32 < 0:
-                self.out.append("u2i-32:         -{:#010x}".format(-signed32))
-            else:
-                self.out.append("u2i-32:         {:#010x}".format(signed32))
+            for bits in [8, 16, 32, 64]:
+                signed_value = u2i(value, bits)
+                label = "u2i-{:d}:".format(bits)
+                # pad the absolute value, since the sign takes a digit of the zero padding
+                if signed_value < 0:
+                    self.out.append("{:16s}-{:#0{:d}x}".format(label, -signed_value, bits // 4 + 2))
+                else:
+                    self.out.append("{:16s}{:#0{:d}x}".format(label, signed_value, bits // 4 + 2))
         except ValueError:
             pass
         return
@@ -79843,6 +80130,10 @@ class ConvertCommand(GenericCommand, BufferingOutput):
             self.out.append("str:            {!s}".format(value))
             value_null = b"\x00".join(slicer(value, 1)) + b"\x00"
             self.out.append("str w/NULL:     {!s}".format(value_null))
+            # the wide string of a big-endian target has the NULL before each byte
+            if not Endian.is_little_endian():
+                value_null_be = b"\x00" + b"\x00".join(slicer(value, 1))
+                self.out.append("str UTF-16BE:   {!s}".format(value_null_be))
         except ValueError:
             pass
         return
@@ -79913,7 +80204,8 @@ class ConvertCommand(GenericCommand, BufferingOutput):
             else:
                 value = binascii.unhexlify(value)
             self.out.append(titlify("unhex - ROL (for each byte)"))
-            for i in range(9):
+            # rol-08 of a byte is the same as rol-00
+            for i in range(8):
                 rored = b"".join(bytes([((x << i) | x >> (8 - i)) & 0xff]) for x in value)
                 self.out.append("rol-{:02X}:         {!s} {!s}".format(i, rored.hex(), rored))
         except (binascii.Error, ValueError):
@@ -79999,7 +80291,8 @@ class ConvertCommand(GenericCommand, BufferingOutput):
         try:
             value = codecs.escape_decode(value)[0]
             self.out.append(titlify("str - ROL (for each byte)"))
-            for i in range(9):
+            # rol-08 of a byte is the same as rol-00
+            for i in range(8):
                 rored = b"".join(bytes([((x << i) | x >> (8 - i)) & 0xff]) for x in value)
                 self.out.append("rol-{:02X}:         {!s} {!s}".format(i, rored.hex(), rored))
         except ValueError:
@@ -80193,13 +80486,15 @@ class CppMangleCommand(GenericCommand):
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("-t", "--type", action="store_true",
                         help="mangle a type (the form of RTTI names) instead of a function or variable.")
-    parser.add_argument("name", metavar="NAME", nargs="+", help="the demangled name to mangle.")
+    parser.add_argument("name", metavar="NAME", nargs="+",
+                        help="the demangled name to mangle. the words are joined with a space into one name.")
     _syntax_ = parser.format_help()
 
     _example_ = "\n".join([
         "{0:s} 'ns::Foo::bar(int, char const*) const'",
         "{0:s} 'std::vector<int, std::allocator<int> >::push_back(int const&)'",
         "{0:s} 'vtable for ns::Foo'",
+        "{0:s} 'foo(int) [clone .cold]'",
         "{0:s} -t 'ns::Foo*'",
     ]).format(_cmdline_)
 
@@ -80211,6 +80506,8 @@ class CppMangleCommand(GenericCommand):
         "Template parameter references (T_), parameter packs and internal linkage are not recovered from the demangled form,",
         "so function templates and such symbols may differ from the compiler output.",
         "Lambdas, unnamed types and expressions in template arguments are unsupported.",
+        "A local type is unsupported as a type (e.g., `typeinfo for f()::Loc`), but supported as a name (e.g., `f()::x`).",
+        "Thunks and construction vtables are unsupported, since their offsets are not in the demangled form.",
     ])
 
     OPERATORS = {
@@ -80261,6 +80558,9 @@ class CppMangleCommand(GenericCommand):
         "typeinfo for ": "TI",
         "typeinfo name for ": "TS",
         "guard variable for ": "GV",
+        "TLS init function for ": "TH",
+        "TLS wrapper function for ": "TW",
+        "transaction clone for ": "GTt",
     }
     RE_TOKEN = re.compile(
         (
@@ -80746,8 +81046,15 @@ class CppMangleCommand(GenericCommand):
             if name.startswith(special):
                 name = name[len(special):]
                 prefix = code
-                is_type = code != "GV"
+                is_type = code in ("TV", "TT", "TI", "TS")
                 break
+
+        # a clone of a function has the suffixes after the encoding (e.g., `foo(int) [clone .isra.0] [clone .cold]`)
+        suffix = ""
+        m = re.search(r"( \[clone \.[^\]]+\])+$", name)
+        if m:
+            suffix = "".join(re.findall(r"\[clone (\.[^\]]+)\]", m.group(0)))
+            name = name[:m.start()]
 
         self.tokens = []
         for token in self.RE_TOKEN.findall(name):
@@ -80769,7 +81076,7 @@ class CppMangleCommand(GenericCommand):
             raise ValueError("Unexpected token `{:s}`".format(self.peek()))
         if is_type and not prefix:
             return out
-        return "_Z" + prefix + out
+        return "_Z" + prefix + out + suffix
 
     @Decorator.parse_args
     def do_invoke(self, args):

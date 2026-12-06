@@ -1356,7 +1356,7 @@ For the supported architectures, see [docs/QEMU-USER-SUPPORTED-ARCH.md](docs/QEM
         - ![](images/edit-flags-x64.png)
         - ![](images/edit-flags-arm.png)
         - ![](images/edit-flags-arm64.png)
-- `xmmset`: sets the value to xmm/ymm/zmm register simply.
+- `xmmset`: sets the value to xmm/ymm/zmm/k register simply.
     - ![](images/xmmset.png)
 - `mmxset`: sets the value to mm register simply.
     - ![](images/mmxset.png)
