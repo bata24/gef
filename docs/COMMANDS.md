@@ -10151,30 +10151,28 @@ Dump page tables for ARM32 Cortex-A PL1 or PL2.
 ### Syntax
 
 ```text
-usage: pagewalk arm [-h] [-S | -s] [-L] [-N] [-P] [-Q] [-f REGEX] [-v VADDR] [-p PADDR] [-t VADDR] [--optee] [--ttbr0 USER_SPECIFIED_TTBR0] [--ttbcr USER_SPECIFIED_TTBCR] [-D] [-c] [-n] [-q] [TARGET_PL]
+usage: pagewalk arm [-h] [-S | -s] [-L] [-N] [-P] [-Q] [-f REGEX] [-v VADDR] [-p PADDR] [-t VADDR] [--optee] [--ttbr0 TTBR0] [--ttbcr TTBCR] [-D] [-c] [-n] [-q] [TARGET_PL]
 
 positional arguments:
   TARGET_PL             target privilege level (default: current PL)
 
 options:
   -h, --help            show this help message and exit
-  -S                    use TTBRn_ELm_S to parse start.
-  -s                    use TTBRn_ELm to parse start.
+  -S                    start the walk from TTBRn_ELm_S.
+  -s                    start the walk from TTBRn_ELm.
   -L, --print-each-level
                         show all level pagetables.
   -N, --no-merge        do not merge similar/consecutive address.
   -P, --sort-by-phys    sort by physical address.
-  -Q, --simple          merge with ignoring physical address consecutivness.
+  -Q, --simple          merge with ignoring physical address consecutiveness.
   -f, --filter REGEX    filter by REGEX pattern.
   -v, --vrange VADDR    filter by map included specified virtual address.
   -p, --prange PADDR    filter by map included specified physical address.
   -t, --trace VADDR     show all level pagetables only associated specified address.
-  --optee               show the secure world memory maps if used OP-TEE.
-  --ttbr0 USER_SPECIFIED_TTBR0
-                        use specified value as TTBR0.
-  --ttbcr USER_SPECIFIED_TTBCR
-                        use specified value as TTBCR.
-  -D, --disable-color   disable RWX colored output
+  --optee               show the secure world memory maps of OP-TEE.
+  --ttbr0 TTBR0         use specified value as TTBR0.
+  --ttbcr TTBCR         use specified value as TTBCR.
+  -D, --disable-color   disable RWX colored output.
   -c, --use-cache       use previous result.
   -n, --no-pager        do not use the pager.
   -q, --quiet           show result only.
@@ -10189,7 +10187,7 @@ Dump page tables for ARM64 Cortex-A (ARM v8.7 base).
 ### Syntax
 
 ```text
-usage: pagewalk arm64 [-h] [-L] [-N] [-P] [-Q] [-f REGEX] [-v VADDR] [-p PADDR] [-t VADDR] [--optee] [-0] [-1] [--ttbr0 USER_SPECIFIED_TTBR0] [-D] [-c] [-n] [-q] [TARGET_EL]
+usage: pagewalk arm64 [-h] [-L] [-N] [-P] [-Q] [-f REGEX] [-v VADDR] [-p PADDR] [-t VADDR] [--optee] [-0] [-1] [--ttbr0 TTBR0] [-D] [-c] [-n] [-q] [TARGET_EL]
 
 positional arguments:
   TARGET_EL             target Exception Level. (default: current EL, or EL1 (EL2 of a VHE host) for EL0)
@@ -10200,17 +10198,16 @@ options:
                         show all level pagetables.
   -N, --no-merge        do not merge similar/consecutive address.
   -P, --sort-by-phys    sort by physical address.
-  -Q, --simple          merge with ignoring physical address consecutivness.
+  -Q, --simple          merge with ignoring physical address consecutiveness.
   -f, --filter REGEX    filter by REGEX pattern.
   -v, --vrange VADDR    filter by map included specified virtual address.
   -p, --prange PADDR    filter by map included specified physical address.
   -t, --trace VADDR     show all level pagetables only associated specified address.
-  --optee               show the secure world memory maps if used OP-TEE.
-  -0, --only-TTBR0_EL1  Display only TTBR0_EL1 (if target==EL1)
+  --optee               show the secure world memory maps of OP-TEE.
+  -0, --only-TTBR0_EL1  display only TTBR0_EL1 (if target==EL1)
   -1, --only-TTBR1_EL1  display only TTBR1_EL1 (if target==EL1)
-  --ttbr0 USER_SPECIFIED_TTBR0
-                        use specified value as TTBR0_EL1.
-  -D, --disable-color   disable RWX colored output
+  --ttbr0 TTBR0         use specified value as TTBR0_EL1.
+  -D, --disable-color   disable RWX colored output.
   -c, --use-cache       use previous result.
   -n, --no-pager        do not use the pager.
   -q, --quiet           show result only.
@@ -10225,7 +10222,7 @@ Dump page tables for LoongArch 64.
 ### Syntax
 
 ```text
-usage: pagewalk loongarch [-h] [-L] [-N] [-P] [-Q] [-f REGEX] [-v VADDR] [-p PADDR] [-t VADDR] [--pgdl USER_SPECIFIED_PGDL] [-i] [-D] [-c] [-n] [-q]
+usage: pagewalk loongarch [-h] [-L] [-N] [-P] [-Q] [-f REGEX] [-v VADDR] [-p PADDR] [-t VADDR] [--pgdl PGDL] [-i] [-D] [-c] [-n] [-q]
 
 options:
   -h, --help            show this help message and exit
@@ -10233,16 +10230,15 @@ options:
                         show all level pagetables.
   -N, --no-merge        do not merge similar/consecutive address.
   -P, --sort-by-phys    sort by physical address.
-  -Q, --simple          merge with ignoring physical address consecutivness.
+  -Q, --simple          merge with ignoring physical address consecutiveness.
   -f, --filter REGEX    filter by REGEX pattern.
   -v, --vrange VADDR    filter by map included specified virtual address.
   -p, --prange PADDR    filter by map included specified physical address.
   -t, --trace VADDR     show all level pagetables only associated specified address.
-  --pgdl USER_SPECIFIED_PGDL
-                        use specified value as PGDL.
+  --pgdl PGDL           use specified value as PGDL.
   -i, --include-aliased-pages
                         include aliased pages such as KASAN shadow (heavy memory use).
-  -D, --disable-color   disable RWX colored output
+  -D, --disable-color   disable RWX colored output.
   -c, --use-cache       use previous result.
   -n, --no-pager        do not use the pager.
   -q, --quiet           show result only.
@@ -10257,7 +10253,7 @@ Dump Linux page tables for MIPS 32/64, whose layout is read from the TLB refill 
 ### Syntax
 
 ```text
-usage: pagewalk mips [-h] [-L] [-N] [-P] [-Q] [-f REGEX] [-v VADDR] [-p PADDR] [-t VADDR] [--pgd USER_SPECIFIED_PGD] [-D] [-c] [-n] [-q]
+usage: pagewalk mips [-h] [-L] [-N] [-P] [-Q] [-f REGEX] [-v VADDR] [-p PADDR] [-t VADDR] [--pgd PGD] [-D] [-c] [-n] [-q]
 
 options:
   -h, --help            show this help message and exit
@@ -10265,14 +10261,13 @@ options:
                         show all level pagetables.
   -N, --no-merge        do not merge similar/consecutive address.
   -P, --sort-by-phys    sort by physical address.
-  -Q, --simple          merge with ignoring physical address consecutivness.
+  -Q, --simple          merge with ignoring physical address consecutiveness.
   -f, --filter REGEX    filter by REGEX pattern.
   -v, --vrange VADDR    filter by map included specified virtual address.
   -p, --prange PADDR    filter by map included specified physical address.
   -t, --trace VADDR     show all level pagetables only associated specified address.
-  --pgd USER_SPECIFIED_PGD
-                        use specified physical address as PGD.
-  -D, --disable-color   disable RWX colored output
+  --pgd PGD             use specified physical address as PGD.
+  -D, --disable-color   disable RWX colored output.
   -c, --use-cache       use previous result.
   -n, --no-pager        do not use the pager.
   -q, --quiet           show result only.
@@ -10287,7 +10282,7 @@ Dump page tables for PowerPC 32/64.
 ### Syntax
 
 ```text
-usage: pagewalk ppc [-h] [-L] [-N] [-P] [-Q] [-f REGEX] [-v VADDR] [-p PADDR] [-t VADDR] [--pgd USER_SPECIFIED_PGD] [-D] [-c] [-n] [-q]
+usage: pagewalk ppc [-h] [-L] [-N] [-P] [-Q] [-f REGEX] [-v VADDR] [-p PADDR] [-t VADDR] [--pgd PGD] [-D] [-c] [-n] [-q]
 
 options:
   -h, --help            show this help message and exit
@@ -10295,14 +10290,13 @@ options:
                         show all level pagetables.
   -N, --no-merge        do not merge similar/consecutive address.
   -P, --sort-by-phys    sort by physical address.
-  -Q, --simple          merge with ignoring physical address consecutivness.
+  -Q, --simple          merge with ignoring physical address consecutiveness.
   -f, --filter REGEX    filter by REGEX pattern.
   -v, --vrange VADDR    filter by map included specified virtual address.
   -p, --prange PADDR    filter by map included specified physical address.
   -t, --trace VADDR     show all level pagetables only associated specified address.
-  --pgd USER_SPECIFIED_PGD
-                        use specified physical address as PGD of Linux (the root table of the user).
-  -D, --disable-color   disable RWX colored output
+  --pgd PGD             use specified physical address as PGD of Linux (mm->pgd - PAGE_OFFSET of the user).
+  -D, --disable-color   disable RWX colored output.
   -c, --use-cache       use previous result.
   -n, --no-pager        do not use the pager.
   -q, --quiet           show result only.
@@ -10317,7 +10311,7 @@ Dump page tables for RISC-V 32/64.
 ### Syntax
 
 ```text
-usage: pagewalk riscv [-h] [-L] [-N] [-P] [-Q] [-f REGEX] [-v VADDR] [-p PADDR] [-t VADDR] [--satp USER_SPECIFIED_SATP] [-D] [-c] [-n] [-q]
+usage: pagewalk riscv [-h] [-L] [-N] [-P] [-Q] [-f REGEX] [-v VADDR] [-p PADDR] [-t VADDR] [--satp SATP] [-D] [-c] [-n] [-q]
 
 options:
   -h, --help            show this help message and exit
@@ -10325,14 +10319,13 @@ options:
                         show all level pagetables.
   -N, --no-merge        do not merge similar/consecutive address.
   -P, --sort-by-phys    sort by physical address.
-  -Q, --simple          merge with ignoring physical address consecutivness.
+  -Q, --simple          merge with ignoring physical address consecutiveness.
   -f, --filter REGEX    filter by REGEX pattern.
   -v, --vrange VADDR    filter by map included specified virtual address.
   -p, --prange PADDR    filter by map included specified physical address.
   -t, --trace VADDR     show all level pagetables only associated specified address.
-  --satp USER_SPECIFIED_SATP
-                        use specified value as satp.
-  -D, --disable-color   disable RWX colored output
+  --satp SATP           use specified value as satp.
+  -D, --disable-color   disable RWX colored output.
   -c, --use-cache       use previous result.
   -n, --no-pager        do not use the pager.
   -q, --quiet           show result only.
@@ -10347,7 +10340,7 @@ Dump page tables for s390x.
 ### Syntax
 
 ```text
-usage: pagewalk s390x [-h] [-L] [-N] [-P] [-Q] [-f REGEX] [-v VADDR] [-p PADDR] [-t VADDR] [--asce USER_SPECIFIED_ASCE] [-D] [-c] [-n] [-q]
+usage: pagewalk s390x [-h] [-L] [-N] [-P] [-Q] [-f REGEX] [-v VADDR] [-p PADDR] [-t VADDR] [--asce ASCE] [-D] [-c] [-n] [-q]
 
 options:
   -h, --help            show this help message and exit
@@ -10355,14 +10348,13 @@ options:
                         show all level pagetables.
   -N, --no-merge        do not merge similar/consecutive address.
   -P, --sort-by-phys    sort by physical address.
-  -Q, --simple          merge with ignoring physical address consecutivness.
+  -Q, --simple          merge with ignoring physical address consecutiveness.
   -f, --filter REGEX    filter by REGEX pattern.
   -v, --vrange VADDR    filter by map included specified virtual address.
   -p, --prange PADDR    filter by map included specified physical address.
   -t, --trace VADDR     show all level pagetables only associated specified address.
-  --asce USER_SPECIFIED_ASCE
-                        walk only the specified ASCE as the user space.
-  -D, --disable-color   disable RWX colored output
+  --asce ASCE           walk only the specified ASCE as the user space.
+  -D, --disable-color   disable RWX colored output.
   -c, --use-cache       use previous result.
   -n, --no-pager        do not use the pager.
   -q, --quiet           show result only.
@@ -10377,7 +10369,7 @@ Dump page tables for SPARC 32 (SPARC Reference MMU).
 ### Syntax
 
 ```text
-usage: pagewalk sparc [-h] [-L] [-N] [-P] [-Q] [-f REGEX] [-v VADDR] [-p PADDR] [-t VADDR] [--pgd USER_SPECIFIED_PGD] [-D] [-c] [-n] [-q]
+usage: pagewalk sparc [-h] [-L] [-N] [-P] [-Q] [-f REGEX] [-v VADDR] [-p PADDR] [-t VADDR] [--pgd PGD] [-D] [-c] [-n] [-q]
 
 options:
   -h, --help            show this help message and exit
@@ -10385,14 +10377,13 @@ options:
                         show all level pagetables.
   -N, --no-merge        do not merge similar/consecutive address.
   -P, --sort-by-phys    sort by physical address.
-  -Q, --simple          merge with ignoring physical address consecutivness.
+  -Q, --simple          merge with ignoring physical address consecutiveness.
   -f, --filter REGEX    filter by REGEX pattern.
   -v, --vrange VADDR    filter by map included specified virtual address.
   -p, --prange PADDR    filter by map included specified physical address.
   -t, --trace VADDR     show all level pagetables only associated specified address.
-  --pgd USER_SPECIFIED_PGD
-                        use specified physical address as PGD (the level 3 table) instead of the current context.
-  -D, --disable-color   disable RWX colored output
+  --pgd PGD             use specified physical address as PGD (the level 3 table) instead of the current context.
+  -D, --disable-color   disable RWX colored output.
   -c, --use-cache       use previous result.
   -n, --no-pager        do not use the pager.
   -q, --quiet           show result only.
@@ -10407,7 +10398,7 @@ Dump page tables for x86/64.
 ### Syntax
 
 ```text
-usage: pagewalk x64 [-h] [-L] [-N] [-P] [-Q] [-f REGEX] [-v VADDR] [-p PADDR] [-t VADDR] [-i] [-U] [--cr3 USER_SPECIFIED_CR3] [--cr4 USER_SPECIFIED_CR4] [--ept] [--ept-levels {4,5}] [-D] [-c] [-n] [-q]
+usage: pagewalk x64 [-h] [-L] [-N] [-P] [-Q] [-f REGEX] [-v VADDR] [-p PADDR] [-t VADDR] [-i] [-U] [--cr3 CR3] [--cr4 CR4] [--ept] [--ept-levels {4,5}] [-D] [-c] [-n] [-q]
 
 options:
   -h, --help            show this help message and exit
@@ -10415,21 +10406,19 @@ options:
                         show all level pagetables.
   -N, --no-merge        do not merge similar/consecutive address.
   -P, --sort-by-phys    sort by physical address.
-  -Q, --simple          merge with ignoring physical address consecutivness.
+  -Q, --simple          merge with ignoring physical address consecutiveness.
   -f, --filter REGEX    filter by REGEX pattern.
   -v, --vrange VADDR    filter by map included specified virtual address.
   -p, --prange PADDR    filter by map included specified physical address.
   -t, --trace VADDR     show all level pagetables only associated specified address.
   -i, --include-aliased-pages
                         include aliased pages such as espfix stacks and KASAN shadow (heavy memory use; x64 only).
-  -U, --user-pt         print userland pagetables (for KPTI, x64 only, in kernel context).
-  --cr3 USER_SPECIFIED_CR3
-                        use specified value as cr3.
-  --cr4 USER_SPECIFIED_CR4
-                        use specified value as cr4.
+  -U, --user-pt         print userland pagetables (for KPTI, x64 or PAE only, in kernel context).
+  --cr3 CR3             use specified value as cr3.
+  --cr4 CR4             use specified value as cr4.
   --ept                 parse cr3 as EPT (Extended Page Table).
-  --ept-levels {4,5}    EPT walk length, independent of CR4.LA57 (default: 4).
-  -D, --disable-color   disable RWX colored output
+  --ept-levels {4,5}    EPT walk length, independent of CR4.LA57 (default: bits 5:3 of EPTP, or 4).
+  -D, --disable-color   disable RWX colored output.
   -c, --use-cache       use previous result.
   -n, --no-pager        do not use the pager.
   -q, --quiet           show result only.
@@ -10860,9 +10849,9 @@ positional arguments:
 
 options:
   -h, --help     show this help message and exit
-  -S             ARMv7: use TTBRn_ELm_S to parse start. ARMv8: heuristic search the memory of qemu-system.
-  -s             ARMv7/v8: use TTBRn_ELm to parse start.
-  -v, --verbose  verbose output and a full alias walk in KGDB.
+  -S             ARMv7: start the walk from TTBRn_ELm_S. ARMv8: heuristic search the memory of qemu-system.
+  -s             ARMv7/v8: start the walk from TTBRn_ELm.
+  -v, --verbose  verbose output, and a full alias walk in KGDB even if the linear map has one.
 ```
 
 ### Examples
@@ -10964,6 +10953,11 @@ mem_map--------------->+-struct page[]--------------+
                                     +------------------------------+
 
 * CONFIG_SPARSEMEM_EXTREME is supported on arm64.
+
+[riscv / mips / ppc / s390x / loongarch64 / sparc32]
+* The page array is assumed to be linear by PFN (CONFIG_FLATMEM or CONFIG_SPARSEMEM_VMEMMAP).
+* Its base and sizeof(struct page) are estimated from the struct pages of kmalloc slabs and their PFNs.
+* CONFIG_SPARSEMEM without VMEMMAP is unsupported, and it is warned if some slab pages are off the array.
 ```
 
 ## `page from_phys`
@@ -11158,8 +11152,8 @@ positional arguments:
 
 options:
   -h, --help  show this help message and exit
-  -S          ARMv7: use TTBRn_ELm_S to parse start. ARMv8: heuristic search the memory of qemu-system.
-  -s          ARMv7/v8: use TTBRn_ELm to parse start.
+  -S          ARMv7: start the walk from TTBRn_ELm_S. ARMv8: heuristic search the memory of qemu-system.
+  -s          ARMv7/v8: start the walk from TTBRn_ELm.
 ```
 
 ### Examples
@@ -15378,13 +15372,15 @@ Dump bget allocator of OPTEE-Trusted-App.
 ### Syntax
 
 ```text
-usage: optee-bget-dump [-h] [-hh] [-m OFFSET_malloc_ctx] [--ta-bits {32,64}] [--ta-base TA_BASE] [-n] [-v]
+usage: optee-bget-dump [-h] [-hh] [-m OFFSET_malloc_ctx | -a ADDRESS] [--ta-bits {32,64}] [--ta-base TA_BASE] [-n] [-v]
 
 options:
   -h, --help            show this help message and exit
   -hh, --help-simple    show help without ASCII diagram.
   -m, --malloc_ctx OFFSET_malloc_ctx
                         The offset of `malloc_ctx` at OPTEE-TA.
+  -a, --malloc-ctx-addr ADDRESS
+                        the address of `malloc_ctx` (e.g., `malloc_ctx` or `nex_malloc_ctx` of OPTEE-OS).
   --ta-bits {32,64}     TA ABI width (required when the TA ABI cannot be read from user execution state).
   --ta-base TA_BASE     select the executable user mapping starting at this address.
   -n, --no-pager        do not use the pager.
@@ -15395,39 +15391,35 @@ options:
 
 ```gdb
 optee-bget-dump -m 0x2a408
+optee-bget-dump -a 0x656e8148   # e.g., malloc_ctx of OPTEE-OS
 ```
 
 ### Notes
 
 ```text
+This command requires OP-TEE 3.5.0 or later.
+Stop in the TA (e.g., with optee-break-ta). For the heap of OPTEE-OS, stop in OPTEE-OS and use -a.
 TA ABI is independent of the TEE core ABI. Use --ta-bits 32 for an AArch32 TA on an AArch64 core.
-Without --ta-bits, the ABI is taken from the current user execution state; core stops require it explicitly.
+Without --ta-bits, the ABI is taken from the current user execution state; AArch64 core stops without -a require it.
 Use --ta-base to select a mapping when ldelf is absent or more than two executable mappings are present.
 
 Simplified heap structure:
 
-+-malloc_ctx-------------------+         +-freed chunk------------+
-| bufsize prevfree             |<--+ +-->| bufsize prevfree       |= 0 (if upper chunk is used)  +--> ...
-| bufsize bsize                |   | |   | bufsize bsize          |= the size of this chunk      |
-| struct bfhead *flink         |-----+   | struct bfhead *flink   |------------------------------+
-| struct bfhead *blink         |   +-----| struct bfhead *blink   |
-| (bufsize totalloc)           |         |                        |
-| (long numget)                |         |                        |
-| (long numrel)                |         |                        |
-| (long numpblk)               |         +-used chunk-------------+
-| (long numpget)               |         | bufsize prevfree       |= the size of upper chunk (if upper chunk is freed)
-| (long numprel)               |         | bufsize bsize          |= the size of this chunk (negative number)
-| (long numdget)               |         | uchar user_data[bsize] |
-| (long numdrel)               |         |                        |
-| (func_ptr compfcn)           |         |                        |
-| (func_ptr acqfcn)            |         +------------------------+
-| (func_ptr relfcn)            |
-| (bufsize exp_incr)           |
-| (bufsize pool_len)           |
-| struct malloc_pool* pool     |
-| size_t pool_len              |
-| (struct malloc_stats mstats) |
-+------------------------------+
++-malloc_ctx----------------------+         +-freed chunk------------+
+| bufsize prevfree                |<--+ +-->| bufsize prevfree       |= 0 (if upper chunk is used)  +--> ...
+| bufsize bsize                   |   | |   | bufsize bsize          |= the size of this chunk      |
+| struct bfhead *flink            |-----+   | struct bfhead *flink   |------------------------------+
+| struct bfhead *blink            |   +-----| struct bfhead *blink   |
+| (bufsize totalloc)              |         |                        |
+| (long numget)                   |         |                        |
+| (long numrel)                   |         |                        |
+| (uint64_t free2_sum)            |         +-used chunk-------------+
+| struct malloc_pool* pool        |         | bufsize prevfree       |= the size of upper chunk (if it is freed)
+| size_t pool_len                 |         | bufsize bsize          |= the size of this chunk (negative number)
+| (struct pta_stats_alloc mstats) |         | uchar user_data[bsize] |
++---------------------------------+         |                        |
+                                            |                        |
+                                            +------------------------+
 ```
 
 ## `optee-break-ta`

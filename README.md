@@ -461,6 +461,7 @@ For the usage and options of each command, see [docs/COMMANDS.md](docs/COMMANDS.
     - Supported on ARM64 and ARM.
     - ![](images/optee-shm-list.png)
 - `optee-bget-dump`: dumps bget allocator of OPTEE-Trusted-App.
+    - Supported on ARM64 and ARM.
     - ![](images/optee-bget-dump.png)
 
 </details>
