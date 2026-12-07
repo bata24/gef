@@ -3332,7 +3332,7 @@ Dump the DWARF exception handler information with the byte code itself.
 ### Syntax
 
 ```text
-usage: dwarf-exception-handler [-h] [-hh] [-f FILE] [-r] [-x] [-n]
+usage: dwarf-exception-handler [-h] [-hh] [-f FILE] [-r] [-x] [-d] [-n]
 
 options:
   -h, --help          show this help message and exit
@@ -3340,6 +3340,7 @@ options:
   -f, --file FILE     the file path to parse.
   -r, --remote        parse remote binary if download feature is available.
   -x, --hexdump       with hexdump.
+  -d, --debug-frame   parse .debug_frame (also of the separate debug file) instead of .eh_frame.
   -n, --no-pager      do not use the pager.
 ```
 
@@ -3350,6 +3351,7 @@ dwarf-exception-handler                  # parse loaded binary
 dwarf-exception-handler -r               # parse remote binary
 dwarf-exception-handler -f /usr/bin/apt  # parse specified binary
 dwarf-exception-handler -x               # with hexdump
+dwarf-exception-handler -d               # parse .debug_frame
 ```
 
 ### Notes
@@ -4560,14 +4562,15 @@ Display stack values for sigreturn syscall.
 ### Syntax
 
 ```text
-usage: sigreturn [-h] [-r] [-n] [LOCATION]
+usage: sigreturn [-h] [-r | -N] [-n] [LOCATION]
 
 positional arguments:
-  LOCATION        the address interpreted as the beginning of a sigframe, or the ucontext_t on architectures other than x86/arm/SPARC64. (default: from current_arch.sp at the handler entry or at the sigreturn syscall)
+  LOCATION        the address interpreted as the beginning of a sigframe, or the ucontext_t on architectures other than x86/arm/SPARC64 without -N. (default: from current_arch.sp at the handler entry or at the sigreturn syscall)
 
 options:
   -h, --help      show this help message and exit
   -r, --rt        interpret the frame as a realtime (SA_SIGINFO) frame on i386/ARM32/MIPS o32/PPC32/s390x/SH4/m68k/Alpha. (default: detect it at the sigreturn syscall, and at the handler entry other than i386/ARM32)
+  -N, --non-rt    interpret the frame as a non-realtime frame on the architectures of -r.
   -n, --no-pager  do not use the pager.
 ```
 
@@ -5715,16 +5718,17 @@ Calculate crc from file.
 ### Syntax
 
 ```text
-usage: crc file [-h] [-f REGEX] [-n] FILE [START_POS] [SIZE]
+usage: crc file [-h] [-f REGEX] [-r] [-n] FILE [START_POS] [SIZE]
 
 positional arguments:
-  FILE                the filepath for crc calculation on the GDB host.
+  FILE                the filepath for crc calculation on the GDB host (or on the target by -r).
   START_POS           the start position for crc calculation.
   SIZE                the size for crc calculation.
 
 options:
   -h, --help          show this help message and exit
   -f, --filter REGEX  filter by REGEX pattern. the case is ignored and the aliases also match.
+  -r, --remote        read FILE on the target (e.g., gdbserver, qemu-user and the container attached).
   -n, --no-pager      do not use the pager.
 ```
 
@@ -5733,6 +5737,7 @@ options:
 ```gdb
 crc file /bin/ls
 crc file /bin/ls 0x1000 0x20 -f crc32
+crc file -r /etc/passwd
 ```
 
 ### Notes
@@ -5841,10 +5846,10 @@ Calculate hash from file.
 ### Syntax
 
 ```text
-usage: hash file [-h] [-f REGEX] [-l LENGTH_FILTER] [-s] [-n] [-q] FILE [START_POS] [SIZE]
+usage: hash file [-h] [-f REGEX] [-l LENGTH_FILTER] [-s] [-r] [-n] [-q] FILE [START_POS] [SIZE]
 
 positional arguments:
-  FILE                  the filepath for hash calculation on the GDB host.
+  FILE                  the filepath for hash calculation on the GDB host (or on the target by -r).
   START_POS             the start position for hash calculation.
   SIZE                  the size for hash calculation.
 
@@ -5854,6 +5859,7 @@ options:
   -l, --length-filter LENGTH_FILTER
                         filter by hash byte length.
   -s, --smart           increase output smart level. (-s: hashlib only, -ss: MD5, SHA1 and SHA-256 only)
+  -r, --remote          read FILE on the target (e.g., gdbserver, qemu-user and the container attached).
   -n, --no-pager        do not use the pager.
   -q, --quiet           enable quiet mode.
 ```
@@ -5863,6 +5869,7 @@ options:
 ```gdb
 hash file /bin/ls
 hash file /bin/ls 0x1000 0x100 -s
+hash file -r /etc/passwd
 ```
 
 ### Notes
@@ -15918,7 +15925,8 @@ qemu-device-info -d net0 -A                   # Show all nm symbols
 
 ```text
 qemu-system must be running on the local host.
-Use `qemu-system-memory-region-dump` for more detailed physical memory-region information.
+Use `qemu-system-memory-region-dump` for more detailed physical memory-region information,
+from another GDB attached to the qemu-system process (not through the gdbstub).
 ```
 
 ## `uefi-ovmf-info`
@@ -16599,6 +16607,14 @@ options:
                         QEMU version when debug information is unavailable.
   -n, --no-pager        do not use the pager.
   -q, --quiet           enable quiet mode.
+```
+
+### Notes
+
+```text
+Attach GDB to the qemu-system process (e.g., `gdb -p PID`), not to the gdbstub of its guest.
+Without the debug information of QEMU, use --qemu-version for gdbserver, rr and core files.
+Each region is shown as `info mtree` of the monitor, with the host address of RAM and the ops of MMIO.
 ```
 
 # 99. GEF Maintenance Command

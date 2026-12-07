@@ -23267,6 +23267,21 @@ class LinuxSignal:
         (0x8000_0000, "SA_RESETHAND"),
     )
 
+    # no SA_RESTORER, as include/uapi/asm-generic/signal-defs.h asks new architectures (M68K also lacks it in the uapi,
+    # but has sa_restorer, which musl sets)
+    FLAGS_WITHOUT_RESTORER = (
+        (0x0000_0001, "SA_NOCLDSTOP"),
+        (0x0000_0002, "SA_NOCLDWAIT"),
+        (0x0000_0004, "SA_SIGINFO"),
+        (0x0000_0400, "SA_UNSUPPORTED"),
+        (0x0000_0800, "SA_EXPOSE_TAGBITS"),
+        (0x0800_0000, "SA_ONSTACK"),
+        (0x1000_0000, "SA_RESTART"),
+        (0x2000_0000, "SA_INTERRUPT"),
+        (0x4000_0000, "SA_NODEFER"),
+        (0x8000_0000, "SA_RESETHAND"),
+    )
+
     # the architectures defining the flags differently
     ARCH_FLAGS = {
         "MIPS": (
@@ -23277,6 +23292,7 @@ class LinuxSignal:
             (0x0001_0000, "SA_NOCLDWAIT"),
             (0x0800_0000, "SA_ONSTACK"),
             (0x1000_0000, "SA_RESTART"),
+            (0x2000_0000, "SA_INTERRUPT"), # of glibc
             (0x4000_0000, "SA_NODEFER"),
             (0x8000_0000, "SA_RESETHAND"),
         ),
@@ -23290,6 +23306,7 @@ class LinuxSignal:
             (0x0000_0040, "SA_SIGINFO"),
             (0x0000_0400, "SA_UNSUPPORTED"),
             (0x0000_0800, "SA_EXPOSE_TAGBITS"),
+            (0x2000_0000, "SA_INTERRUPT"), # of glibc
         ),
         "SPARC": (
             (0x0000_0001, "SA_ONSTACK"),
@@ -23312,20 +23329,13 @@ class LinuxSignal:
             (0x0000_0080, "SA_NOCLDWAIT"),
             (0x0000_0400, "SA_UNSUPPORTED"),
             (0x0000_0800, "SA_EXPOSE_TAGBITS"),
+            (0x2000_0000, "SA_INTERRUPT"), # of glibc
         ),
-        # no SA_RESTORER, as include/uapi/asm-generic/signal-defs.h asks new architectures
-        "RISCV": (
-            (0x0000_0001, "SA_NOCLDSTOP"),
-            (0x0000_0002, "SA_NOCLDWAIT"),
-            (0x0000_0004, "SA_SIGINFO"),
-            (0x0000_0400, "SA_UNSUPPORTED"),
-            (0x0000_0800, "SA_EXPOSE_TAGBITS"),
-            (0x0800_0000, "SA_ONSTACK"),
-            (0x1000_0000, "SA_RESTART"),
-            (0x2000_0000, "SA_INTERRUPT"),
-            (0x4000_0000, "SA_NODEFER"),
-            (0x8000_0000, "SA_RESETHAND"),
-        ),
+        "RISCV": FLAGS_WITHOUT_RESTORER,
+        "LOONGARCH": FLAGS_WITHOUT_RESTORER,
+        "CSKY": FLAGS_WITHOUT_RESTORER,
+        "OR1K": FLAGS_WITHOUT_RESTORER,
+        "MICROBLAZE": FLAGS_WITHOUT_RESTORER,
     }
 
     # the flags that only the kernel sees
@@ -47450,6 +47460,60 @@ class DwarfExceptionHandler:
         else:
             self.load_base = 0
         self.lsda_info = {} # {LSDA offset from load_base: function start offset from load_base}
+        self.extab_info = {} # {.ARM.extab entry offset from load_base: function start offset from load_base}
+
+        # The separate debug file loaded by gdb (e.g., /usr/lib/debug/.build-id/xx/yyy.debug) has .debug_frame,
+        # which is stripped from the file (e.g., of ARM, whose unwinding for exceptions uses .ARM.exidx instead)
+        self.debug_elf = None
+        build_id = elf.read_shdr(".note.gnu.build-id")
+        if build_id:
+            for objfile in gdb.objfiles():
+                if objfile.owner is None or not os.path.isfile(objfile.filename): # e.g., `target:/...`
+                    continue
+                debug_elf = Elf.get_elf(objfile.filename)
+                if debug_elf and debug_elf.is_valid() and debug_elf.read_shdr(".note.gnu.build-id") == build_id:
+                    self.debug_elf = debug_elf
+                    break
+
+        # A relocatable object (e.g., `g++ -c`) has no address, so lay out the allocated sections and the symbols
+        # without a section apart like a linker to apply the relocations (see read_section), and show the address
+        # by the section name and the offset (see format_vma)
+        self.rel_layout = [] # [(start, size, name)]
+        self.rel_bases = {} # {section index: start}
+        self.rel_symbol_values = [] # S of each symbol in .symtab
+        if elf.e_type == Elf.ET_REL:
+            start = 0x1000
+            for index, shdr in enumerate(elf.shdrs):
+                if not shdr.sh_flags & Elf.Shdr.SHF_ALLOC:
+                    continue
+                self.rel_layout.append((start, shdr.sh_size, shdr.sh_name))
+                self.rel_bases[index] = start
+                # leave a gap to tell the end of a section from the start of the next one
+                start = (start + shdr.sh_size + 0x1fff) & ~0xfff
+
+            symtab = elf.read_shdr(".symtab") or b""
+            strtab = elf.read_shdr(".strtab") or b""
+            if elf.e_endianness == Elf.LITTLE_ENDIAN:
+                endian = "<"
+            else:
+                endian = ">"
+            if elf.e_class == Elf.ELF_64_BITS:
+                # Elf64_Sym: st_name, st_info, st_other, st_shndx, st_value, st_size
+                fmt, index_shndx, index_value = "IBBHQQ", 3, 4
+            else:
+                # Elf32_Sym: st_name, st_value, st_size, st_info, st_other, st_shndx
+                fmt, index_shndx, index_value = "IIIBBH", 5, 1
+            for index, sym in enumerate(struct.iter_unpack(endian + fmt, symtab)):
+                shndx = sym[index_shndx]
+                if index == 0: # the null symbol
+                    self.rel_symbol_values.append(0)
+                elif 0 < shndx < len(elf.shdrs): # the non-allocated sections (e.g., .debug_frame) are at 0
+                    self.rel_symbol_values.append(self.rel_bases.get(shndx, 0) + sym[index_value])
+                else: # SHN_UNDEF, SHN_ABS and SHN_COMMON
+                    name = strtab[sym[0]:strtab.find(b"\0", sym[0])].decode("utf-8", errors="replace")
+                    self.rel_layout.append((start, 0, name))
+                    self.rel_symbol_values.append(start)
+                    start += 0x1000
         return
 
     class ErrorEntry:
@@ -47724,10 +47788,19 @@ class DwarfExceptionHandler:
     def format_vma(self, offset):
         if self.is_main and self.elf.is_pie():
             return "$codebase+{:#x}".format(self.load_base + offset)
+        # a relocatable object (see __init__), where the end of a range (e.g., pc_end) is also in the section
+        for start, size, name in self.rel_layout:
+            if start <= self.load_base + offset <= start + size:
+                return "{:s}+{:#x}".format(name, self.load_base + offset - start)
         return "{:#x}".format(self.load_bias + self.load_base + offset)
 
     def section_offset(self, section_name):
         shdr = self.elf.get_shdr(section_name)
+        # .debug_frame may be only in the separate debug file
+        if shdr is None and self.debug_elf:
+            shdr = self.debug_elf.get_shdr(section_name)
+        if self.elf.e_type == Elf.ET_REL:
+            return self.rel_bases.get(self.elf.shdrs.index(shdr), 0) - self.load_base
         return shdr.sh_addr - self.load_base
 
     def encoded_offset(self, encoding, value, pos_off, data_off=None, func_off=None):
@@ -47746,6 +47819,11 @@ class DwarfExceptionHandler:
         else:
             return None
         return offset & ((1 << (self.ptr_size * 8)) - 1)
+
+    def prel31_offset(self, value, pos_off):
+        # ARM EHABI points the function, .ARM.extab and the personality routine by a signed 31-bit offset from the place
+        offset = ((value & 0x7fff_ffff) ^ 0x4000_0000) - 0x4000_0000
+        return (pos_off + offset) & 0xffff_ffff
 
     def parse_eh_frame_hdr(self, eh_frame_hdr):
         data = eh_frame_hdr.data
@@ -48970,6 +49048,56 @@ class DwarfExceptionHandler:
         entries = self.parse_eh_frame(section, [cie_offset, fde_offset])
         return self.format_entry(section, entries)
 
+    def arm_unwind_info(self, runtime_pc, load_bias=0):
+        """Return the .ARM.exidx entry covering runtime_pc, with the decoded entry and its .ARM.extab entry."""
+        exidx = self.read_section(".ARM.exidx", quiet=True)
+        if exidx is None:
+            return None
+        data = exidx.data
+        sec_off = self.section_offset(".ARM.exidx")
+
+        # the table is sorted by the function start, so take the last entry not after the pc like libgcc (search_EIT_table)
+        linked_off = runtime_pc - load_bias - self.load_base
+        count = len(data) // 8
+        low = 0
+        high = count
+        while low < high:
+            mid = (low + high) // 2
+            _, fnoffset = self.read_4ubyte(data, mid * 8)
+            if self.prel31_offset(fnoffset, sec_off + mid * 8) <= linked_off:
+                low = mid + 1
+            else:
+                high = mid
+        if low == 0:
+            return None
+        pos = (low - 1) * 8
+        _, fnoffset = self.read_4ubyte(data, pos)
+        start = self.prel31_offset(fnoffset, sec_off + pos)
+        # the entry ends at the next one, and the last one at the end of the object
+        if low < count:
+            _, fnoffset = self.read_4ubyte(data, low * 8)
+            end = self.prel31_offset(fnoffset, sec_off + low * 8)
+        else:
+            end = None
+            for phdr in self.elf.phdrs:
+                if phdr.p_type != Elf.Phdr.PT_LOAD:
+                    continue
+                if phdr.p_vaddr <= self.load_base + start < phdr.p_vaddr + phdr.p_memsz:
+                    end = phdr.p_vaddr + phdr.p_memsz - self.load_base
+            if end is None:
+                return None
+
+        details = self.format_entry(exidx, self.parse_arm_exidx(exidx, [pos]))
+        extab = self.read_section(".ARM.extab", quiet=True)
+        if extab and self.extab_info:
+            details += self.format_entry(extab, self.parse_arm_extab(extab))
+        return {
+            "address": self.load_base + sec_off + pos,
+            "pc_begin": self.load_base + start,
+            "pc_end": self.load_base + end,
+            "details": details,
+        }
+
     DW_OP_addr                 = 0x03  # Constant address
     DW_OP_deref                = 0x06  #
     DW_OP_const1u              = 0x08  # Unsigned 1-byte constant
@@ -49741,9 +49869,11 @@ class DwarfExceptionHandler:
             entries.append(self.ErrorEntry("Parse Error", exc_value))
         return entries
 
-    def parse_gcc_except_table(self, gcc_except_table):
+    def parse_gcc_except_table(self, gcc_except_table, offsets=None):
         data = gcc_except_table.data
-        sec_off = self.section_offset(".gcc_except_table")
+        sec_off = self.section_offset(gcc_except_table.name)
+        # ARM EHABI puts the LSDA after the unwinding instructions in .ARM.extab
+        is_ehabi = gcc_except_table.name.startswith(".ARM.extab")
 
         entries = []
         pos = 0
@@ -49751,7 +49881,12 @@ class DwarfExceptionHandler:
 
         try:
             lsda_pos_padding = 0
-            while data[pos:]:
+            while data[pos:] or offsets:
+                # parse only the LSDAs at the offsets in order (e.g., after the unwinding instructions in .ARM.extab)
+                if offsets is not None:
+                    if not offsets:
+                        break
+                    pos = offsets.pop(0)
                 # search LSDA start address
                 if (sec_off + pos) not in self.lsda_info:
                     lsda_pos_padding += 1
@@ -49899,8 +50034,12 @@ class DwarfExceptionHandler:
                             # the exception specification of throw(...): a list of TType indices at ttype_base
                             if ttype_base is None:
                                 raise ValueError("exception specification without TType table")
-                            spec_positions.add(ttype_base - ar_filter - 1)
-                            extra_s = "exception spec: {:#x}".format(ttype_base - ar_filter - 1)
+                            spec_pos = ttype_base - ar_filter - 1
+                            # ARM EHABI has a list of the 4-byte TType pointers (see check_exception_spec of libsupc++)
+                            if is_ehabi:
+                                spec_pos = ttype_base + (-ar_filter - 1) * 4
+                            spec_positions.add(spec_pos)
+                            extra_s = "exception spec: {:#x}".format(spec_pos)
                         entries.append(self.DataEntry(
                             pos, data[pos:new_pos], "action_record_filter", ar_filter, extra_s,
                         ))
@@ -49929,6 +50068,22 @@ class DwarfExceptionHandler:
                         continue # shared by another list
                     spec_entries.append(self.SeparatorEntry(spec_pos, "Exception spec[{:#x}]".format(spec_pos)))
                     while True:
+                        if is_ehabi:
+                            new_spec_pos, ttype = self.read_4ubyte(data, spec_pos)
+                            ttype_pointer = self.encoded_offset(ttype_encoding, ttype, sec_off + spec_pos)
+                            if ttype == 0:
+                                extra_s = "list end"
+                            elif ttype_pointer is None:
+                                extra_s = "TType pointer"
+                            else:
+                                extra_s = "TType pointer vma: {:s}".format(self.format_vma(ttype_pointer))
+                            spec_entries.append(self.DataEntry(
+                                spec_pos, data[spec_pos:new_spec_pos], "ttype", ttype, extra_s,
+                            ))
+                            spec_pos = new_spec_pos
+                            if ttype == 0:
+                                break
+                            continue
                         new_spec_pos, ttype_index = self.get_uleb128(data, spec_pos)
                         if ttype_index == 0:
                             extra_s = "list end"
@@ -49986,30 +50141,340 @@ class DwarfExceptionHandler:
             entries.append(self.ErrorEntry("Parse Error", exc_value))
         return entries
 
+    def parse_arm_unwind_program(self, data, words, skip):
+        # The frame unwinding instructions of ARM EHABI (IHI 0038, 10.3) are stored from the most significant byte
+        # of each word at `words`, after `skip` bytes (e.g., the personality routine index)
+        code = b""
+        positions = []
+        for word_pos in words:
+            _, word = self.read_4ubyte(data, word_pos)
+            code += word.to_bytes(4, "big")
+            if self.endian == "little":
+                positions += [word_pos + 3, word_pos + 2, word_pos + 1, word_pos]
+            else:
+                positions += [word_pos, word_pos + 1, word_pos + 2, word_pos + 3]
+        code = code[skip:]
+        positions = positions[skip:]
+        indent = " " * 4
+
+        def reg_range(prefix, first, last):
+            if first == last:
+                return "{:s}{:d}".format(prefix, first)
+            return "{:s}{:d}-{:s}{:d}".format(prefix, first, prefix, last)
+
+        entries = []
+        entries.append(self.DataEntry(positions[0], None, "program"))
+        pos = 0
+        while pos < len(code):
+            new_pos, opcode = self.read_1ubyte(code, pos)
+            if (opcode & 0xc0) == 0x00:
+                insn = "vsp = vsp + {:#x}".format(((opcode & 0x3f) << 2) + 4)
+            elif (opcode & 0xc0) == 0x40:
+                insn = "vsp = vsp - {:#x}".format(((opcode & 0x3f) << 2) + 4)
+            elif (opcode & 0xf0) == 0x80:
+                new_pos, op1 = self.read_1ubyte(code, new_pos)
+                mask = ((opcode & 0x0f) << 8) | op1
+                if mask == 0:
+                    insn = "refuse to unwind"
+                else:
+                    regs = [self.get_register_name(4 + i) for i in range(12) if mask & (1 << i)]
+                    insn = "pop {{{:s}}}".format(", ".join(regs))
+            elif opcode in [0x9d, 0x9f]: # the prefixes for the register to register moves of ARM and Intel WMMX
+                insn = "reserved"
+            elif (opcode & 0xf0) == 0x90:
+                insn = "vsp = {:s}".format(self.get_register_name(opcode & 0x0f))
+            elif (opcode & 0xf0) == 0xa0:
+                regs = reg_range("r", 4, 4 + (opcode & 0x07))
+                if opcode & 0x08:
+                    regs += ", " + self.get_register_name(14)
+                insn = "pop {{{:s}}}".format(regs)
+            elif opcode == 0xb0:
+                insn = "finish"
+            elif opcode == 0xb1:
+                new_pos, op1 = self.read_1ubyte(code, new_pos)
+                if op1 == 0 or op1 & 0xf0:
+                    insn = "spare"
+                else:
+                    regs = [self.get_register_name(i) for i in range(4) if op1 & (1 << i)]
+                    insn = "pop {{{:s}}}".format(", ".join(regs))
+            elif opcode == 0xb2:
+                new_pos, op1 = self.get_uleb128(code, new_pos)
+                insn = "vsp = vsp + {:#x}".format(0x204 + (op1 << 2))
+            elif opcode == 0xb3: # FSTMFDX also saves a padding word
+                new_pos, op1 = self.read_1ubyte(code, new_pos)
+                insn = "pop {{{:s}}} (fstmfdx)".format(reg_range("d", op1 >> 4, (op1 >> 4) + (op1 & 0x0f)))
+            elif opcode == 0xb4:
+                insn = "pop {ra_auth_code}"
+            elif opcode == 0xb5:
+                insn = "vsp as modifier for PAC validation"
+            elif (opcode & 0xf8) == 0xb8:
+                insn = "pop {{{:s}}} (fstmfdx)".format(reg_range("d", 8, 8 + (opcode & 0x07)))
+            elif 0xc0 <= opcode <= 0xc5:
+                insn = "pop {{{:s}}}".format(reg_range("wr", 10, 10 + (opcode & 0x07)))
+            elif opcode == 0xc6:
+                new_pos, op1 = self.read_1ubyte(code, new_pos)
+                insn = "pop {{{:s}}}".format(reg_range("wr", op1 >> 4, (op1 >> 4) + (op1 & 0x0f)))
+            elif opcode == 0xc7:
+                new_pos, op1 = self.read_1ubyte(code, new_pos)
+                if op1 == 0 or op1 & 0xf0:
+                    insn = "spare"
+                else:
+                    regs = ["wcgr{:d}".format(i) for i in range(4) if op1 & (1 << i)]
+                    insn = "pop {{{:s}}}".format(", ".join(regs))
+            elif opcode == 0xc8:
+                new_pos, op1 = self.read_1ubyte(code, new_pos)
+                insn = "pop {{{:s}}}".format(reg_range("d", 16 + (op1 >> 4), 16 + (op1 >> 4) + (op1 & 0x0f)))
+            elif opcode == 0xc9:
+                new_pos, op1 = self.read_1ubyte(code, new_pos)
+                insn = "pop {{{:s}}}".format(reg_range("d", op1 >> 4, (op1 >> 4) + (op1 & 0x0f)))
+            elif (opcode & 0xf8) == 0xd0:
+                insn = "pop {{{:s}}}".format(reg_range("d", 8, 8 + (opcode & 0x07)))
+            else:
+                insn = "spare"
+            entries.append(self.DataEntry(positions[pos], code[pos:new_pos], indent + insn))
+            pos = new_pos
+        return entries
+
+    def parse_arm_exidx(self, exidx, offsets=None):
+        data = exidx.data
+        sec_off = self.section_offset(exidx.name)
+
+        entries = []
+        pos = 0
+
+        try:
+            while data[pos:] or offsets:
+                # parse only the entries at the offsets in order (e.g., the entry found by unwind-info)
+                if offsets is not None:
+                    if not offsets:
+                        break
+                    pos = offsets.pop(0)
+                entries.append(self.SeparatorEntry(pos, "Entry[{:4d}]".format(pos // 8)))
+
+                # parse fnoffset
+                new_pos, fnoffset = self.read_4ubyte(data, pos)
+                func_off = self.prel31_offset(fnoffset, sec_off + pos)
+                extra_s = "function vma: {:s}".format(self.format_vma(func_off))
+                entries.append(self.DataEntry(pos, data[pos:new_pos], "fnoffset", func_off, extra_s))
+                pos = new_pos
+
+                # parse content
+                new_pos, content = self.read_4ubyte(data, pos)
+                if content == 1:
+                    entries.append(self.DataEntry(pos, data[pos:new_pos], "content", content, "EXIDX_CANTUNWIND"))
+                elif content & 0x8000_0000:
+                    # the compact model inline: 3 bytes of the instructions for __aeabi_unwind_cpp_pr0,
+                    # or the count of the additional words (0) and 2 bytes for pr1 and pr2
+                    index = (content >> 24) & 0x7f
+                    if index > 2:
+                        raise ValueError("unsupported personality routine index: {:d}".format(index))
+                    extra_s = "compact model, personality: __aeabi_unwind_cpp_pr{:d}".format(index)
+                    entries.append(self.DataEntry(pos, data[pos:new_pos], "content", content, extra_s))
+                    if index == 0:
+                        entries += self.parse_arm_unwind_program(data, [pos], 1)
+                    else:
+                        entries += self.parse_arm_unwind_program(data, [pos], 2)
+                else:
+                    extab_off = self.prel31_offset(content, sec_off + pos)
+                    extra_s = "extab vma: {:s}".format(self.format_vma(extab_off))
+                    entries.append(self.DataEntry(pos, data[pos:new_pos], "content", extab_off, extra_s))
+                    self.extab_info[extab_off] = func_off
+                pos = new_pos
+        except (IndexError, ValueError):
+            _exc_type, exc_value, _exc_traceback = sys.exc_info()
+            entries.append(self.ErrorEntry("Parse Error", exc_value))
+        return entries
+
+    def parse_arm_extab(self, extab):
+        data = extab.data
+        sec_off = self.section_offset(extab.name)
+
+        # the personality routines of GCC defined in the file (e.g., a static binary), since a PLT entry has no symbol
+        personalities = {}
+        if self.elf.e_type != Elf.ET_REL: # the values are not laid out (see __init__)
+            names = ["__gxx_personality_v0", "__gcc_personality_v0", "__gcj_personality_v0", "__gnu_objc_personality_v0"]
+            for dynamic in [False, True]:
+                for name, value in self.elf.get_symbol_values(names, dynamic=dynamic).items():
+                    personalities[value & ~1] = name # without the Thumb bit
+
+        entries = []
+
+        try:
+            # parse only the entries referred by .ARM.exidx, which may be in other sections (e.g., of `g++ -c`)
+            for extab_off in sorted(self.extab_info):
+                pos = extab_off - sec_off
+                if pos < 0 or len(data) <= pos:
+                    continue
+                entries.append(self.SeparatorEntry(pos, "Entry"))
+
+                new_pos, header = self.read_4ubyte(data, pos)
+                is_compact = header & 0x8000_0000
+                if is_compact:
+                    # the compact model: 3 bytes of the instructions for __aeabi_unwind_cpp_pr0,
+                    # or the count of the additional words and 2 bytes for pr1 and pr2
+                    index = (header >> 24) & 0x7f
+                    if index == 0:
+                        count = 0
+                        skip = 1
+                    elif index in [1, 2]:
+                        count = (header >> 16) & 0xff
+                        skip = 2
+                    else:
+                        raise ValueError("unsupported personality routine index: {:d}".format(index))
+                    extra_s = "compact model, personality: __aeabi_unwind_cpp_pr{:d}, additional words: {:d}".format(
+                        index, count,
+                    )
+                    entries.append(self.DataEntry(pos, data[pos:new_pos], "header", header, extra_s))
+                else:
+                    # the generic model: the personality routine, and for those of GCC, the count of the additional words
+                    # and 3 bytes of the instructions (see __gnu_unwind_frame of libgcc)
+                    personality_off = self.prel31_offset(header, sec_off + pos)
+                    extra_s = "personality vma: {:s}".format(self.format_vma(personality_off))
+                    name = personalities.get((self.load_base + personality_off) & ~1)
+                    if name:
+                        extra_s += " ({:s})".format(name)
+                    entries.append(self.DataEntry(pos, data[pos:new_pos], "personality", personality_off, extra_s))
+                    pos = new_pos
+                    new_pos, header = self.read_4ubyte(data, pos)
+                    count = header >> 24
+                    skip = 1
+                    extra_s = "additional words: {:d}".format(count)
+                    entries.append(self.DataEntry(pos, data[pos:new_pos], "header", header, extra_s))
+
+                words = [pos + i * 4 for i in range(count + 1)]
+                entries += self.parse_arm_unwind_program(data, words, skip)
+                pos += (count + 1) * 4
+
+                if is_compact:
+                    # the descriptors of the compact model (e.g., of armcc) are not parsed, and gas puts only the end
+                    if pos + 4 <= len(data):
+                        new_pos, descriptor = self.read_4ubyte(data, pos)
+                        if descriptor == 0:
+                            extra_s = "list end"
+                        else:
+                            extra_s = "unsupported"
+                        entries.append(self.DataEntry(pos, data[pos:new_pos], "descriptor", descriptor, extra_s))
+                else:
+                    # the LSDA follows the instructions (see _Unwind_GetLanguageSpecificData of libgcc)
+                    if pos < len(data) and (sec_off + pos) not in self.extab_info:
+                        self.lsda_info[sec_off + pos] = self.extab_info[extab_off]
+                        entries += self.parse_gcc_except_table(extab, [pos])
+        except (IndexError, ValueError):
+            _exc_type, exc_value, _exc_traceback = sys.exc_info()
+            entries.append(self.ErrorEntry("Parse Error", exc_value))
+        return entries
+
+    # {e_machine: {type: (size, kind)}} of the relocations in .eh_frame, .gcc_except_table, .debug_frame and ARM EHABI
+    RELOCATION_TYPES = {
+        # R_X86_64_64, R_X86_64_PC32, R_X86_64_32, R_X86_64_32S, R_X86_64_PC64
+        Elf.EM_X86_64: {1: (8, "abs"), 2: (4, "pcrel"), 10: (4, "abs"), 11: (4, "abs"), 24: (8, "pcrel")},
+        # R_386_32, R_386_PC32
+        Elf.EM_386: {1: (4, "abs"), 2: (4, "pcrel")},
+        # R_AARCH64_ABS64, R_AARCH64_ABS32, R_AARCH64_PREL64, R_AARCH64_PREL32
+        Elf.EM_AARCH64: {257: (8, "abs"), 258: (4, "abs"), 260: (8, "pcrel"), 261: (4, "pcrel")},
+        # R_ARM_ABS32, R_ARM_REL32, R_ARM_TARGET2 (R_ARM_GOT_PREL on Linux, but points the symbol here), R_ARM_PREL31
+        Elf.EM_ARM: {2: (4, "abs"), 3: (4, "pcrel"), 41: (4, "pcrel"), 42: (4, "prel31")},
+    }
+
     def read_section(self, section_name, quiet=False, optional=False):
-        shdr = self.elf.get_shdr(section_name)
-        if shdr is None:
+        elf = self.elf
+        shdr = elf.get_shdr(section_name)
+        # the separate debug file (see __init__) has .debug_frame, and SHT_NOBITS in place of the allocated sections
+        if (shdr is None or shdr.sh_type == Elf.Shdr.SHT_NOBITS) and self.debug_elf:
+            elf = self.debug_elf
+            shdr = elf.get_shdr(section_name)
+        if shdr is None or shdr.sh_type == Elf.Shdr.SHT_NOBITS:
             if not quiet and not optional:
                 err("Could not find {} section".format(section_name))
             return None
 
-        data = self.elf.read_shdr(section_name)
+        data = elf.read_shdr(section_name)
         if data is None:
             if not quiet:
                 err("Could not read {} section".format(section_name))
             return None
         if not quiet:
-            info("Found {} section".format(section_name))
+            if elf is self.debug_elf:
+                info("Found {} section in {}".format(section_name, elf.filename))
+            else:
+                info("Found {} section".format(section_name))
+
+        # apply the relocations of a relocatable object to the layout of __init__
+        if elf.e_type == Elf.ET_REL:
+            index = elf.shdrs.index(shdr)
+            types = self.RELOCATION_TYPES[elf.e_machine]
+            if self.endian == "little":
+                endian = "<"
+            else:
+                endian = ">"
+            data = bytearray(data)
+            for rel_shdr in elf.shdrs:
+                if rel_shdr.sh_type not in [Elf.Shdr.SHT_REL, Elf.Shdr.SHT_RELA] or rel_shdr.sh_info != index:
+                    continue
+                # r_offset, r_info (the symbol in the upper 32 bits, or 24 bits of ELF32, and the type) and r_addend
+                if elf.e_class == Elf.ELF_64_BITS:
+                    fmt, sym_shift = "QQq", 32
+                else:
+                    fmt, sym_shift = "IIi", 8
+                if rel_shdr.sh_type == Elf.Shdr.SHT_REL:
+                    fmt = fmt[:2]
+                unsupported = set()
+                for rel in struct.iter_unpack(endian + fmt, elf.read_shdr(rel_shdr.sh_name)):
+                    r_offset, r_info = rel[:2]
+                    r_type = r_info & ((1 << sym_shift) - 1)
+                    if r_type == 0: # R_*_NONE (e.g., the dependency on __aeabi_unwind_cpp_pr0 in .ARM.exidx)
+                        continue
+                    if r_type not in types:
+                        unsupported.add(r_type)
+                        continue
+                    size, kind = types[r_type]
+                    field = data[r_offset:r_offset + size]
+                    if rel_shdr.sh_type == Elf.Shdr.SHT_RELA:
+                        addend = rel[2]
+                    elif kind == "prel31":
+                        addend = ((int.from_bytes(field, self.endian) & 0x7fff_ffff) ^ 0x4000_0000) - 0x4000_0000
+                    else:
+                        addend = int.from_bytes(field, self.endian, signed=True)
+                    value = self.rel_symbol_values[r_info >> sym_shift] + addend
+                    if kind != "abs":
+                        value -= self.rel_bases.get(index, 0) + r_offset
+                    if kind == "prel31": # bit 31 is kept
+                        value = (int.from_bytes(field, self.endian) & 0x8000_0000) | (value & 0x7fff_ffff)
+                    data[r_offset:r_offset + size] = (value & ((1 << (size * 8)) - 1)).to_bytes(size, self.endian)
+                if unsupported:
+                    types_s = ", ".join(["{:#x}".format(x) for x in sorted(unsupported)])
+                    warn("Unsupported relocation types in {:s}: {:s}".format(rel_shdr.sh_name, types_s))
+                elif not quiet:
+                    info("Applied {:s}".format(rel_shdr.sh_name))
+            data = bytes(data)
 
         dic = {"name": section_name, "offset": shdr.sh_offset, "data": data}
         return GefUtil.dict_to_namedtuple("Section", dic)
 
-    def dump(self, with_hexdump=False):
-        # e.g., arm-linux-gnueabihf-g++ makes only the terminator in .eh_frame
-        if self.elf.get_shdr(".ARM.exidx"):
-            warn("ARM EHABI (.ARM.exidx, .ARM.extab) is not supported")
-        eh_frame = self.read_section(".eh_frame")
-        if eh_frame is None:
+    def dump(self, with_hexdump=False, debug_frame=False):
+        # .debug_frame has the CFI of the code built without .eh_frame (e.g., -fno-asynchronous-unwind-tables -g),
+        # and of ARM (also in the separate debug file)
+        if debug_frame:
+            section = self.read_section(".debug_frame")
+            if section is None:
+                return None
+            entries = self.parse_eh_frame(section)
+            return self.format_entry(section, entries, with_hexdump)
+
+        # ARM EHABI has the tables in .ARM.exidx and .ARM.extab (e.g., arm-linux-gnueabihf-g++ makes only
+        # the terminator in .eh_frame), and a relocatable object has them for each section (e.g., .ARM.exidx.text.foo)
+        exidx_names = []
+        extab_names = []
+        for shdr in self.elf.shdrs:
+            if shdr.sh_type == Elf.Shdr.SHT_NOBITS: # e.g., the separate debug file
+                continue
+            if shdr.sh_name.startswith(".ARM.exidx"):
+                exidx_names.append(shdr.sh_name)
+            elif shdr.sh_name.startswith(".ARM.extab"):
+                extab_names.append(shdr.sh_name)
+
+        eh_frame = self.read_section(".eh_frame", optional=bool(exidx_names))
+        if eh_frame is None and not exidx_names:
             return None
         eh_frame_hdr = self.read_section(".eh_frame_hdr", optional=True)
         gcc_except_table = self.read_section(".gcc_except_table", optional=True)
@@ -50018,11 +50483,21 @@ class DwarfExceptionHandler:
         if eh_frame_hdr:
             entries = self.parse_eh_frame_hdr(eh_frame_hdr)
             out += self.format_entry(eh_frame_hdr, entries, with_hexdump)
-        entries = self.parse_eh_frame(eh_frame)
-        out += self.format_entry(eh_frame, entries, with_hexdump)
+        if eh_frame:
+            entries = self.parse_eh_frame(eh_frame)
+            out += self.format_entry(eh_frame, entries, with_hexdump)
         if gcc_except_table:
             entries = self.parse_gcc_except_table(gcc_except_table)
             out += self.format_entry(gcc_except_table, entries, with_hexdump)
+        # .ARM.extab is parsed after .ARM.exidx, which refers to it
+        for name in exidx_names:
+            exidx = self.read_section(name)
+            entries = self.parse_arm_exidx(exidx)
+            out += self.format_entry(exidx, entries, with_hexdump)
+        for name in extab_names:
+            extab = self.read_section(name)
+            entries = self.parse_arm_extab(extab)
+            out += self.format_entry(extab, entries, with_hexdump)
         return out
 
 
@@ -50039,6 +50514,8 @@ class DwarfExceptionHandlerInfoCommand(GenericCommand, BufferingOutput):
     parser.add_argument("-r", "--remote", action="store_true",
                         help="parse remote binary if download feature is available.")
     parser.add_argument("-x", "--hexdump", action="store_true", help="with hexdump.")
+    parser.add_argument("-d", "--debug-frame", action="store_true",
+                        help="parse .debug_frame (also of the separate debug file) instead of .eh_frame.")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     _syntax_ = parser.format_help()
 
@@ -50047,6 +50524,7 @@ class DwarfExceptionHandlerInfoCommand(GenericCommand, BufferingOutput):
         "{0:s} -r               # parse remote binary",
         "{0:s} -f /usr/bin/apt  # parse specified binary",
         "{0:s} -x               # with hexdump",
+        "{0:s} -d               # parse .debug_frame",
     ]).format(_cmdline_)
 
     _note_ = "\n".join([
@@ -50122,11 +50600,13 @@ class DwarfExceptionHandlerInfoCommand(GenericCommand, BufferingOutput):
             if elf is None or not elf.is_valid():
                 err("Failed to parse ELF")
                 return
-            # the addresses in a relocatable object (e.g., `g++ -c`) are not relocated yet
-            if elf.e_type == Elf.ET_REL:
-                warn("The relocatable object (ET_REL) is not supported")
+            # the addresses in a relocatable object (e.g., `g++ -c`) are relocated only for the supported architectures
+            # (e.g., RISC-V uses the pairs of R_RISCV_ADD32/SUB32 and R_RISCV_SET_ULEB128/SUB_ULEB128)
+            if elf.e_type == Elf.ET_REL and elf.e_machine not in DwarfExceptionHandler.RELOCATION_TYPES:
+                warn("The relocatable object (ET_REL) of this architecture is not supported")
                 return
-            self.out = DwarfExceptionHandler(elf, is_main=args.file is None).dump(with_hexdump=args.hexdump)
+            handler = DwarfExceptionHandler(elf, is_main=args.file is None)
+            self.out = handler.dump(with_hexdump=args.hexdump, debug_frame=args.debug_frame)
 
         if self.out:
             self.print_output()
@@ -50246,13 +50726,6 @@ class UnwindInfoCommand(GenericCommand):
                 err("{:#x} is not in a file mapping".format(pc))
             return None, None
 
-        # .debug_frame has the CFI of the code built without .eh_frame (e.g., -fno-asynchronous-unwind-tables -g)
-        if not elf.get_shdr(".eh_frame") and not elf.get_shdr(".debug_frame"):
-            err("Could not find .eh_frame or .debug_frame in {:s}".format(section.path))
-            if elf.get_shdr(".ARM.exidx"):
-                warn("ARM EHABI (.ARM.exidx, .ARM.extab) is not supported")
-            return None, None
-
         load_segments = [
             phdr for phdr in elf.phdrs
             if phdr.p_type == Elf.Phdr.PT_LOAD
@@ -50262,7 +50735,16 @@ class UnwindInfoCommand(GenericCommand):
             return None, None
         linked_base = min(phdr.p_vaddr - phdr.p_offset for phdr in load_segments)
         load_bias = mapped_base - linked_base
-        return DwarfExceptionHandler(elf, load_bias=load_bias), load_bias
+        handler = DwarfExceptionHandler(elf, load_bias=load_bias)
+
+        # .debug_frame has the CFI of the code built without .eh_frame (e.g., -fno-asynchronous-unwind-tables -g),
+        # also in the separate debug file, and ARM EHABI has the tables in .ARM.exidx
+        sections = [".eh_frame", ".debug_frame", ".ARM.exidx"]
+        if not any(elf.get_shdr(name) for name in sections):
+            if handler.debug_elf is None or not handler.debug_elf.get_shdr(".debug_frame"):
+                err("Could not find .eh_frame, .debug_frame or .ARM.exidx in {:s}".format(section.path))
+                return None, None
+        return handler, load_bias
 
     @Decorator.parse_args
     @Decorator.only_if_gdb_running
@@ -50294,9 +50776,22 @@ class UnwindInfoCommand(GenericCommand):
                 err("Failed to evaluate unwind information: {!s}".format(exception))
                 return
             if unwind is None:
-                err("No FDE covers {:#x}".format(lookup_pc))
-                if handler.elf.get_shdr(".ARM.exidx"):
-                    warn("ARM EHABI (.ARM.exidx, .ARM.extab) is not supported")
+                # ARM EHABI has the unwinding instructions for the body of the function (at the call sites), not each PC
+                exidx = handler.arm_unwind_info(lookup_pc, load_bias)
+                if exidx is None:
+                    err("No FDE covers {:#x}".format(lookup_pc))
+                    return
+                lines = [
+                    ("EXIDX", "{:#x} [{:#x}-{:#x})".format(
+                        exidx["address"] + load_bias, exidx["pc_begin"] + load_bias, exidx["pc_end"] + load_bias,
+                    )),
+                    ("PC", Symbol.format(pc, show_address=True)),
+                ]
+                width = max(len(label) for label, value in lines)
+                for label, value in lines:
+                    gef_print("{0:<{1:d}s} : {2:s}".format(label, width, value))
+                gef_print("")
+                gef_print("\n".join(exidx["details"]))
                 return
 
             cie = unwind["cie"]
@@ -50437,16 +50932,18 @@ class MainBreakCommand(GenericCommand):
 
     def search_main(self):
         name, libc_start_main = self.get_libc_start_main()
-        if libc_start_main is None and (is_x86() or is_riscv()):
+        if libc_start_main is None and (is_x86() or is_riscv() or is_s390x() or is_m68k() or is_sparc()):
             # _start of a stripped static binary calls the startup function of glibc and uClibc just before hlt
             # (after a call to get pc on i386), or glibc calls it just before ebreak (after a call to load_gp on RISC-V),
-            # while musl calls _start_c, which jumps to it
+            # while musl calls _start_c, which jumps to it.
+            # glibc puts an invalid instruction after it on s390x (`.word 0`, decoded with the next one as .long), m68k
+            # (illegal) and SPARC (illtrap, or unimp of old gdb, after the delay slot).
             auxv = Auxv.get_auxiliary_values() or {}
             if auxv.get("AT_ENTRY") == current_arch.pc:
                 insn = get_insn()
                 last_call = None
                 for _ in range(32):
-                    if insn.mnemonic in ["hlt", "ebreak", "c.ebreak"]:
+                    if insn.mnemonic in ["hlt", "ebreak", "c.ebreak", ".long", "illegal", "illtrap", "unimp"]:
                         if last_call is not None:
                             libc_start_main = ContextCodeCommand.get_branch_addr(last_call, use_regs=False)
                         break
@@ -50478,6 +50975,28 @@ class MainBreakCommand(GenericCommand):
                             if target != (insn.address & ~1) + len(insn.opcodes) + 4:
                                 libc_start_main = target
                         break
+                    insn = get_insn_next(insn.address)
+        elif libc_start_main is None and (is_ppc32() or is_ppc64()):
+            # _start of a stripped static glibc binary jumps to __libc_start_main just after it puts stinfo in r8
+            # (e.g., `lwzu r13, X(r8)` and `addi r8, r8, X`), while musl jumps to _start_c after it puts _DYNAMIC in r4
+            auxv = Auxv.get_auxiliary_values() or {}
+            entry = auxv.get("AT_ENTRY")
+            # e_entry of ELFv1 is the function descriptor of _start
+            if entry is not None and is_ppc64() and PPC64.is_elfv1():
+                entry = read_int_from_memory(entry)
+            if entry == current_arch.pc:
+                insn = get_insn()
+                prev_insn = None
+                for _ in range(32):
+                    if current_arch.is_jump(insn):
+                        if prev_insn is not None and any(re.search(r"\br8\b", x) for x in prev_insn.operands):
+                            # main is stinfo->main
+                            name = "__libc_start_main"
+                            libc_start_main = ContextCodeCommand.get_branch_addr(insn, use_regs=False)
+                        break
+                    if current_arch.is_ret(insn):
+                        break
+                    prev_insn = insn
                     insn = get_insn_next(insn.address)
 
         if libc_start_main == 0:
@@ -50549,7 +51068,11 @@ class MainBreakCommand(GenericCommand):
             return None
 
         # get first arg when break at __libc_start_main
-        _, val = current_arch.get_ith_parameter(0)
+        if is_sparc():
+            # the window is not saved yet at the entry, which gdb cannot tell without the symbols
+            _, val = current_arch.get_ith_parameter(0, in_func=False)
+        else:
+            _, val = current_arch.get_ith_parameter(0)
         if is_ppc32() or is_ppc64():
             # PPC glibc passes (argc, argv, ev, auxvec, rtld_fini, stinfo, stack_on_entry), and main is stinfo->main
             # (sysdeps/unix/sysv/linux/powerpc/libc-start.c). musl and uClibc pass main first like the others.
@@ -50577,6 +51100,13 @@ class MainBreakCommand(GenericCommand):
                     insn = get_insn_next(insn.address)
                 if insn.mnemonic in ["b", "j", "c.j"]:
                     val = ContextCodeCommand.get_branch_addr(insn, use_regs=False)
+        elif is_s390x():
+            # __wrap_main of s390x loads main from the GOT (`larl %r1, X; lg %r1, 0(%r1); br %r1`)
+            if name is None:
+                insn = get_insn(val)
+                next_insn = get_insn_next(insn.address)
+                if insn.mnemonic == "larl" and next_insn.mnemonic == "lg" and get_insn_next(next_insn.address).mnemonic == "br":
+                    val = read_int_from_memory(int(insn.operands[1].split()[0], 16))
         # the function pointer is a descriptor for ELFv1 of PPC64 and a plabel (bit1) of HPPA, and has bit0 for Thumb
         if is_ppc64():
             if PPC64.is_elfv1():
@@ -57976,6 +58506,86 @@ class VMMapCommand(GenericCommand, BufferingOutput):
 
         # get maps
         vmmap = ProcessMap.get_process_maps(args.outer)
+
+        # The maps of a core file come from NT_FILE, which has only the file mappings and no permissions.
+        # So use the load segments of the core, which also have the anonymous mappings (e.g., heap, stack and TLS),
+        # and name them by the file mappings. A file mapping that gcore does not dump (e.g., the code of a library)
+        # has no load segment, so it takes the flags of the segment of the file.
+        if is_core_file() and not Config.get("context.disable_vmmap"):
+            res = gdb.execute("maintenance info sections", to_string=True)
+            # gdb 9.2 puts the path on the next line
+            r = re.search(r"Core file:\s+`(.+)', file type", res)
+            if r:
+                core = Elf.get_elf(r.group(1))
+            else:
+                core = None
+            if core and core.is_valid():
+                # a load segment and a file mapping are made from the same VMA, so they start at the same address.
+                # the maps of gdb 9.2 are explored, where a region may cover the anonymous mappings around it
+                file_maps = {}
+                for section in ProcessMap.get_process_maps_from_info_proc():
+                    file_maps[section.page_start] = section
+                # the explored maps name some of the anonymous ones (e.g., [stack] by $sp)
+                named_maps = []
+                for section in vmmap:
+                    if section.path.startswith("["):
+                        named_maps.append(section)
+
+                segments = []
+                for phdr in core.phdrs:
+                    if phdr.p_type != Elf.Phdr.PT_LOAD:
+                        continue
+                    if phdr.p_memsz == 0:
+                        continue
+                    start = phdr.p_vaddr
+                    path = ""
+                    offset = 0
+                    if start in file_maps:
+                        path = file_maps[start].path
+                        offset = file_maps[start].offset
+                    else:
+                        for section in named_maps:
+                            if section.page_start <= start < section.page_end:
+                                path = section.path
+                                break
+                    section = Section(page_start=start, page_end=start + phdr.p_memsz, offset=offset, path=path)
+                    segments.append((section, phdr.p_flags))
+                segments.sort(key=lambda x: x[0].page_start)
+
+                starts = [section.page_start for section, _ in segments]
+                for section in file_maps.values():
+                    index = bisect.bisect_left(starts, section.page_end) - 1
+                    if index >= 0 and section.page_start < segments[index][0].page_end:
+                        continue
+                    # unknown if the file is not found, so keep it readable as NT_FILE
+                    flags = Elf.Phdr.PF_R
+                    if os.path.isfile(section.path):
+                        elf = Elf.get_elf(section.path)
+                        if elf and elf.is_valid():
+                            end_offset = section.offset + section.size
+                            for phdr in elf.phdrs:
+                                if phdr.p_type != Elf.Phdr.PT_LOAD:
+                                    continue
+                                if phdr.p_offset < end_offset and section.offset < phdr.p_offset + phdr.p_filesz:
+                                    flags = phdr.p_flags
+                                    break
+                    section = Section(
+                        page_start=section.page_start, page_end=section.page_end, offset=section.offset, path=section.path,
+                    )
+                    segments.append((section, flags))
+
+                vmmap = []
+                for section, flags in sorted(segments, key=lambda x: x[0].page_start):
+                    perm = Permission.NONE
+                    if flags & Elf.Phdr.PF_R:
+                        perm |= Permission.READ
+                    if flags & Elf.Phdr.PF_W:
+                        perm |= Permission.WRITE
+                    if flags & Elf.Phdr.PF_X:
+                        perm |= Permission.EXECUTE
+                    section.permission = Permission(value=perm)
+                    vmmap.append(section)
+
         if not vmmap:
             if Config.get("context.disable_vmmap"):
                 err("The maps are disabled by `context.disable_vmmap`")
@@ -58843,12 +59453,15 @@ class SigreturnCommand(GenericCommand):
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("location", metavar="LOCATION", nargs="?", type=AddressUtil.parse_address,
                         help="the address interpreted as the beginning of a sigframe, or the ucontext_t on "
-                             "architectures other than x86/arm/SPARC64. "
+                             "architectures other than x86/arm/SPARC64 without -N. "
                              "(default: from current_arch.sp at the handler entry or at the sigreturn syscall)")
-    parser.add_argument("-r", "--rt", action="store_true",
-                        help="interpret the frame as a realtime (SA_SIGINFO) frame on i386/ARM32/MIPS o32/PPC32/s390x/"
-                             "SH4/m68k/Alpha. (default: detect it at the sigreturn syscall, and at the handler entry "
-                             "other than i386/ARM32)")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("-r", "--rt", action="store_true",
+                       help="interpret the frame as a realtime (SA_SIGINFO) frame on i386/ARM32/MIPS o32/PPC32/s390x/"
+                            "SH4/m68k/Alpha. (default: detect it at the sigreturn syscall, and at the handler entry "
+                            "other than i386/ARM32)")
+    group.add_argument("-N", "--non-rt", action="store_true",
+                       help="interpret the frame as a non-realtime frame on the architectures of -r.")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     _syntax_ = parser.format_help()
 
@@ -58887,7 +59500,13 @@ class SigreturnCommand(GenericCommand):
     ))
     def do_invoke(self, args):
         explicit = args.location is not None
-        if is_x86_32() or is_arm32():
+        if args.non_rt:
+            if not (is_x86_32() or is_arm32() or is_mips32() or is_ppc32() or is_s390x() or is_sh4() or is_m68k()
+                    or is_alpha()):
+                warn("The non-RT frame is not supported on this architecture")
+                return
+            rt = False
+        elif is_x86_32() or is_arm32():
             rt = args.rt
         else:
             rt = True
@@ -58898,7 +59517,7 @@ class SigreturnCommand(GenericCommand):
             # the trampoline may move sp before the sigreturn syscall
             insn = get_insn()
             at_syscall = insn is not None and current_arch.is_syscall(insn)
-            if at_syscall and not args.rt:
+            if at_syscall and not args.rt and not args.non_rt:
                 # the number tells the frame, e.g., 119 (sigreturn) or 173 (rt_sigreturn) on i386
                 _, nr = SyscallArgsCommand.get_nr()
                 syscalls = Syscall.get_syscall_table().name_table
@@ -79141,8 +79760,8 @@ class FpuCommand(GenericCommand):
         gef_print(titlify("FPU Data Register"))
 
         # the value of gdb is up to 29 characters (e.g., -1.18973149535723176502e+4932)
-        fmt = "{:9s} : {:29s} {:24s} {:18s} {:10s}"
-        legend = ["Name", "Value", "80-bit hex(TWORD/XWORD)", "64-bit hex(QWORD)", "32-bit hex(DWORD)"]
+        fmt = "{:9s} : {:29s} {:24s} {:18s} {:17s} {:s}"
+        legend = ["Name", "Value", "80-bit hex(TWORD/XWORD)", "64-bit hex(QWORD)", "32-bit hex(DWORD)", "Tag"]
         gef_print(GefUtil.make_legend(fmt.format(*legend)))
 
         fstat = get_register("$fstat")
@@ -79174,10 +79793,12 @@ class FpuCommand(GenericCommand):
                     continue
                 u80 = int(raw.group(1), 16)
                 value = result.split(None, 1)[1].split("(raw", 1)[0].strip()
-                # the tag of st(i) is the one of R(TOP+i), and 0b11 means empty
-                if ftag is not None and (ftag >> ((top_of_stack + i) % 8 * 2)) & 0b11 == 0b11:
-                    value, u64, u32 = "<empty>", "<empty>", "<empty>"
-                elif "invalid" in value:
+                # the tag of st(i) is the one of R(TOP+i). an empty register still holds the old value, so show it as is
+                if ftag is None:
+                    tag = "N/A"
+                else:
+                    tag = ["Valid", "Zero", "Special", "Empty"][(ftag >> ((top_of_stack + i) % 8 * 2)) & 0b11]
+                if "invalid" in value:
                     u64, u32 = "<invalid>", "<invalid>"
                 else:
                     reg = float(gdb.parse_and_eval(src_regname))
@@ -79200,24 +79821,38 @@ class FpuCommand(GenericCommand):
             except gdb.error:
                 gef_print("{:4s}({:3s}) : <unavailable>".format(red(regname), regs[i]))
                 continue
-            gef_print("{:4s}({:3s}) : {:<29s} {:<24s} {:<18s} {:<10s}".format(
-                red(regname), regs[i], value, "0x{:020x}".format(u80), u64, u32,
+            gef_print("{:4s}({:3s}) : {:<29s} {:<24s} {:<18s} {:<17s} {:s}".format(
+                red(regname), regs[i], value, "0x{:020x}".format(u80), u64, u32, tag,
             ))
-        info("XWORD: Raw 80-bit register value.")
-        info("QWORD/DWORD: Converted to float64/float32 with round-to-nearest; overflow and underflow to 0 are marked.")
+        info('XWORD: Real register value; Used at "fstp xword ptr [rax]".')
+        info('QWORD: Used at "fst/fstp qword ptr [rax]".')
+        info('DWORD: Used at "fst/fstp dword ptr [rax]".')
         return True
 
     def print_fpu_generic(self):
-        # gdb.Architecture.registers is added in gdb 11
-        if GDB_VERSION < (11, 0):
-            err("This architecture requires gdb 11 or later")
-            return False
-
         # the float group of gdb has the data registers and most of the control registers
+        if is_csky():
+            # C-SKY has no float group, and puts the data registers in fpu and the control registers in fvcr
+            groups = ("fpu", "fvcr")
+        elif is_arc64():
+            # gdb-arc puts f0-f31 in the vector group
+            groups = ("vector",)
+        else:
+            groups = ("float",)
         frame = gdb.selected_frame()
         regnames = []
-        for desc in frame.architecture().registers("float"):
-            regnames.append(desc.name)
+        if GDB_VERSION < (11, 0):
+            # gdb.Architecture.registers is added in gdb 11, so use the groups joined with "," (e.g., float,all,save),
+            # which follow the type that may have a space (e.g., long long), and are missing for no group
+            res = gdb.execute("maintenance print register-groups", to_string=True)
+            for line in res.splitlines()[1:]:
+                elems = line.split()
+                if len(elems) >= 7 and set(elems[-1].split(",")) & set(groups):
+                    regnames.append(elems[0])
+        else:
+            for group in groups:
+                for desc in frame.architecture().registers(group):
+                    regnames.append(desc.name)
         if not regnames:
             err("Not found float registers")
             return False
@@ -79225,6 +79860,13 @@ class FpuCommand(GenericCommand):
         # fsr and fir of MIPS are not in the float group (unless the target description has fcsr and fir in it)
         if is_mips() and "fir" not in regnames:
             regnames += ["fsr", "fir"]
+        # nor are fsr of SPARC and fpsr of HPPA, and the control registers of ARC64 are in the general group
+        elif is_sparc() and "fsr" not in regnames:
+            regnames.append("fsr")
+        elif is_hppa32() and "fpsr" not in regnames:
+            regnames.append("fpsr")
+        elif is_arc64():
+            regnames += ["fp_ctrl", "fp_status"]
 
         regs = []
         for regname in regnames:
@@ -79875,6 +80517,7 @@ class FpuCommand(GenericCommand):
     @Decorator.only_if_specific_arch(arch=(
         "x86_32", "x86_64", "x86_16", "ARM32", "ARM32M", "ARM64", "MIPS32", "MIPS64", "MIPSN32", "PPC32", "PPC64",
         "SPARC32", "SPARC32PLUS", "SPARC64", "RISCV32", "RISCV64", "S390X", "SH4", "M68K", "ALPHA", "HPPA32", "LOONGARCH64",
+        "ARC64", "CSKY",
     ))
     def do_invoke(self, args):
         if is_x86():
@@ -79918,7 +80561,8 @@ class FpuCommand(GenericCommand):
                 self.print_fpu_alpha_other()
             elif is_hppa32():
                 self.print_fpu_hppa_other()
-        else:
+        # C-SKY and ARC64 have no table for -v (gdb decodes fp_ctrl and fp_status of ARC64)
+        elif not (is_csky() or is_arc64()):
             info("for fpu other registers' flags description, use `-v`")
         return
 
@@ -172043,7 +172687,8 @@ class HashFileCommand(HashCommand, BufferingOutput):
     _category_ = "03-e. Memory - Calculation"
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
-    parser.add_argument("filename", metavar="FILE", help="the filepath for hash calculation on the GDB host.")
+    parser.add_argument("filename", metavar="FILE",
+                        help="the filepath for hash calculation on the GDB host (or on the target by -r).")
     parser.add_argument("start", metavar="START_POS", nargs="?", default=0, type=AddressUtil.parse_address,
                         help="the start position for hash calculation.")
     parser.add_argument("size", metavar="SIZE", nargs="?", type=AddressUtil.parse_address,
@@ -172054,6 +172699,8 @@ class HashFileCommand(HashCommand, BufferingOutput):
                         help="filter by hash byte length.")
     parser.add_argument("-s", "--smart", action="count", default=0,
                         help="increase output smart level. (-s: hashlib only, -ss: MD5, SHA1 and SHA-256 only)")
+    parser.add_argument("-r", "--remote", action="store_true",
+                        help="read FILE on the target (e.g., gdbserver, qemu-user and the container attached).")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     parser.add_argument("-q", "--quiet", action="store_true", help="enable quiet mode.")
     _syntax_ = parser.format_help()
@@ -172061,6 +172708,7 @@ class HashFileCommand(HashCommand, BufferingOutput):
     _example_ = "\n".join([
         "{0:s} /bin/ls",
         "{0:s} /bin/ls 0x1000 0x100 -s",
+        "{0:s} -r /etc/passwd",
     ]).format(_cmdline_)
 
     def __init__(self):
@@ -172172,44 +172820,57 @@ class HashFileCommand(HashCommand, BufferingOutput):
         self.out = []
         # gdb completes the path with ~ left
         filename = os.path.expanduser(args.filename)
-        if not os.path.exists(filename):
-            err("File not found")
-            return
-        if not os.path.isfile(filename):
-            err("Not a regular file")
-            return
-        file_size = os.path.getsize(filename)
-        self.out.append("Path: {:s}".format(filename))
-        self.out.append("FileSize: {:#x}".format(file_size))
+        path = filename
+        with contextlib.ExitStack() as stack:
+            if args.remote and is_remote_debug() and not is_pin() and not is_wine():
+                # gdbserver and qemu-user (8.1 or later, under its -L) send the file, which is read twice below
+                data = Path.read_remote_file(args.filename)
+                if not data:
+                    err("Could not read {:s} on the target".format(args.filename))
+                    return
+                filename = stack.enter_context(ContextManager.temporary_file(data, prefix=self._cmdline_))
+                path = args.filename
+                del data
+            elif args.remote and is_container_attach():
+                filename = path = Path.append_proc_root(args.filename)
+            if not os.path.exists(filename):
+                err("File not found")
+                return
+            if not os.path.isfile(filename):
+                err("Not a regular file")
+                return
+            file_size = os.path.getsize(filename)
+            self.out.append("Path: {:s}".format(path))
+            self.out.append("FileSize: {:#x}".format(file_size))
 
-        # st_size is not the length of the content in procfs (0) and sysfs (the page size), so read it until EOF
-        # 0x400 pages of 4KB. the file is on the GDB host, so the page size of the target is not used
-        step = 0x400000
-        actual_size = 0
-        try:
-            with open(filename, "rb") as f:
-                # a position after EOF is empty, while seek() fails at 2^63 or more
-                if file_size == 0 or args.start < file_size:
-                    f.seek(args.start)
-                    while args.size is None or actual_size < args.size:
-                        if args.size is None:
-                            chunk_size = step
-                        else:
-                            chunk_size = min(step, args.size - actual_size)
-                        data = f.read(chunk_size)
-                        if not data:
-                            break
-                        actual_size += len(data)
-        except (OSError, ValueError) as e:
-            err("Cannot read file {:s}: {:s}".format(filename, str(e)))
-            return
-        actual_end = args.start + actual_size
-        self.out.append("Range: {:#x}-{:#x} ({:d} bytes)".format(args.start, actual_end, actual_size))
-        if args.size is not None and actual_size < args.size:
-            self.out.append("Requested {:d} bytes; truncated at EOF".format(args.size))
+            # st_size is not the length of the content in procfs (0) and sysfs (the page size), so read it until EOF
+            # 0x400 pages of 4KB. the file is on the GDB host, so the page size of the target is not used
+            step = 0x400000
+            actual_size = 0
+            try:
+                with open(filename, "rb") as f:
+                    # a position after EOF is empty, while seek() fails at 2^63 or more
+                    if file_size == 0 or args.start < file_size:
+                        f.seek(args.start)
+                        while args.size is None or actual_size < args.size:
+                            if args.size is None:
+                                chunk_size = step
+                            else:
+                                chunk_size = min(step, args.size - actual_size)
+                            data = f.read(chunk_size)
+                            if not data:
+                                break
+                            actual_size += len(data)
+            except (OSError, ValueError) as e:
+                err("Cannot read file {:s}: {:s}".format(path, str(e)))
+                return
+            actual_end = args.start + actual_size
+            self.out.append("Range: {:#x}-{:#x} ({:d} bytes)".format(args.start, actual_end, actual_size))
+            if args.size is not None and actual_size < args.size:
+                self.out.append("Requested {:d} bytes; truncated at EOF".format(args.size))
 
-        if not self.process(filename, args.start, actual_end):
-            return
+            if not self.process(filename, args.start, actual_end):
+                return
         self.print_output(check_terminal_size=True)
         return
 
@@ -175293,19 +175954,23 @@ class CrcFileCommand(CrcCommand):
     _category_ = "03-e. Memory - Calculation"
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
-    parser.add_argument("filename", metavar="FILE", help="the filepath for crc calculation on the GDB host.")
+    parser.add_argument("filename", metavar="FILE",
+                        help="the filepath for crc calculation on the GDB host (or on the target by -r).")
     parser.add_argument("start", metavar="START_POS", nargs="?", default=0, type=AddressUtil.parse_address,
                         help="the start position for crc calculation.")
     parser.add_argument("size", metavar="SIZE", nargs="?", type=AddressUtil.parse_address,
                         help="the size for crc calculation.")
     parser.add_argument("-f", "--filter", metavar="REGEX", type=re.compile, default=[], action="append",
                         help="filter by REGEX pattern. the case is ignored and the aliases also match.")
+    parser.add_argument("-r", "--remote", action="store_true",
+                        help="read FILE on the target (e.g., gdbserver, qemu-user and the container attached).")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     _syntax_ = parser.format_help()
 
     _example_ = "\n".join([
         "{0:s} /bin/ls",
         "{0:s} /bin/ls 0x1000 0x20 -f crc32",
+        "{0:s} -r /etc/passwd",
     ]).format(_cmdline_)
 
     def __init__(self):
@@ -175323,48 +175988,61 @@ class CrcFileCommand(CrcCommand):
         self.out = []
         # gdb completes the path with ~ left
         filename = os.path.expanduser(args.filename)
-        if not os.path.exists(filename):
-            err("File not found")
-            return
-        if not os.path.isfile(filename):
-            err("Not a regular file")
-            return
-        file_size = os.path.getsize(filename)
-        self.out.append("Path: {:s}".format(filename))
-        self.out.append("FileSize: {:#x}".format(file_size))
+        path = filename
+        with contextlib.ExitStack() as stack:
+            if args.remote and is_remote_debug() and not is_pin() and not is_wine():
+                # gdbserver and qemu-user (8.1 or later, under its -L) send the file
+                data = Path.read_remote_file(args.filename)
+                if not data:
+                    err("Could not read {:s} on the target".format(args.filename))
+                    return
+                filename = stack.enter_context(ContextManager.temporary_file(data, prefix=self._cmdline_))
+                path = args.filename
+                del data
+            elif args.remote and is_container_attach():
+                filename = path = Path.append_proc_root(args.filename)
+            if not os.path.exists(filename):
+                err("File not found")
+                return
+            if not os.path.isfile(filename):
+                err("Not a regular file")
+                return
+            file_size = os.path.getsize(filename)
+            self.out.append("Path: {:s}".format(path))
+            self.out.append("FileSize: {:#x}".format(file_size))
 
-        # When calculating the crc of a very large range,
-        # it is not practical to store the entire data in memory.
-        # It is preferable to calculate it in blocks.
+            # When calculating the crc of a very large range,
+            # it is not practical to store the entire data in memory.
+            # It is preferable to calculate it in blocks.
 
-        # st_size is not the length of the content in procfs (0) and sysfs (the page size), so read it until EOF
-        # 0x400 pages of 4KB. the file is on the GDB host, so the page size of the target is not used
-        step = 0x400000
-        actual_size = 0
-        try:
-            with open(filename, "rb") as f:
-                # a position after EOF is empty, while seek() fails at 2^63 or more
-                if file_size == 0 or args.start < file_size:
-                    f.seek(args.start)
-                    while args.size is None or actual_size < args.size:
-                        if args.size is None:
-                            chunk_size = step
-                        else:
-                            chunk_size = min(step, args.size - actual_size)
-                        data = f.read(chunk_size)
-                        if not data:
-                            break
-                        actual_size += len(data)
-                        # each block is read once for all crcs
-                        for _, cfunc in crc_funcs:
-                            cfunc.process(data)
-        except (OSError, ValueError) as e:
-            err("Cannot read file {:s}: {:s}".format(filename, str(e)))
-            return
-        actual_end = args.start + actual_size
-        self.out.append("Range: {:#x}-{:#x} ({:d} bytes)".format(args.start, actual_end, actual_size))
-        if args.size is not None and actual_size < args.size:
-            self.out.append("Requested {:d} bytes; truncated at EOF".format(args.size))
+            # st_size is not the length of the content in procfs (0) and sysfs (the page size), so read it until EOF
+            # 0x400 pages of 4KB. the file is on the GDB host, so the page size of the target is not used
+            step = 0x400000
+            actual_size = 0
+            try:
+                with open(filename, "rb") as f:
+                    # a position after EOF is empty, while seek() fails at 2^63 or more
+                    if file_size == 0 or args.start < file_size:
+                        f.seek(args.start)
+                        while args.size is None or actual_size < args.size:
+                            if args.size is None:
+                                chunk_size = step
+                            else:
+                                chunk_size = min(step, args.size - actual_size)
+                            data = f.read(chunk_size)
+                            if not data:
+                                break
+                            actual_size += len(data)
+                            # each block is read once for all crcs
+                            for _, cfunc in crc_funcs:
+                                cfunc.process(data)
+            except (OSError, ValueError) as e:
+                err("Cannot read file {:s}: {:s}".format(path, str(e)))
+                return
+            actual_end = args.start + actual_size
+            self.out.append("Range: {:#x}-{:#x} ({:d} bytes)".format(args.start, actual_end, actual_size))
+            if args.size is not None and actual_size < args.size:
+                self.out.append("Requested {:d} bytes; truncated at EOF".format(args.size))
 
         for cnames, cfunc in crc_funcs:
             line = self.make_line(cnames, cfunc, cfunc.finalhex())
@@ -195500,6 +196178,10 @@ class ZigHeapDumpCommand(GenericCommand, BufferingOutput):
                                     self.read_field(following, self.bucket_fields, "prev") != bucket["address"]:
                                 raise ValueError("Invalid bucket links")
                     frames = range(33)
+                    pairs = list(itertools.product(frames, (False, True)))
+                    if layout == "0.11":
+                        # safety does not change the buckets of 0.11, which keeps the requested sizes in small_allocations
+                        pairs = [(count, False) for count in frames]
                     if layout == "0.14" and buckets:
                         canaries = {self.read_field(bucket["address"], self.bucket_fields, "canary") for bucket in buckets}
                         if len(canaries) != 1 or not next(iter(canaries)):
@@ -195510,7 +196192,7 @@ class ZigHeapDumpCommand(GenericCommand, BufferingOutput):
                         roots = slice_unpack(read_memory(self.table, max(23 - self.bucket_count, 0) * ptr), ptr)
                         if any(read_int_from_memory(root + canary_offset, safe=True) == canary for root in roots if root):
                             continue
-                        frames = []
+                        pairs = []
                         for count, safety in itertools.product(range(65), (False, True)):
                             # every bucket header is at the end of its page, which depends on the size class
                             for bucket in buckets:
@@ -195519,10 +196201,69 @@ class ZigHeapDumpCommand(GenericCommand, BufferingOutput):
                                 if bucket["address"] != expected:
                                     break
                             else:
-                                frames.append(count)
-                        if not frames:
+                                pairs.append((count, safety))
+                        if not pairs:
                             continue
-                    config = self.infer_large_config(config, frames)
+                        frames = [count for count, _ in pairs]
+                    # The metadata of the slots read as parse_bucket: the requested sizes are in (0, size] for the used
+                    # slots and cleared for the others, and every captured trace is return addresses followed by zeros.
+                    # The candidate that explains the most of them is taken with the fewest frames (the more frames
+                    # read only zeros beyond), unless the other safety explains as many.
+                    results = []
+                    code = {}
+                    for count, safety in pairs:
+                        self.initialize(gdb.Value(address), dict(config, stack_trace_frames=count, safety=safety))
+                        score = 0
+                        traces = []
+                        trace_size = count * ptr
+                        for bucket in buckets:
+                            bits = bucket["bits"]
+                            metadata = self.parse_bucket(bucket["address"], bucket["size"].bit_length() - 1)["metadata"]
+                            if metadata["requested"] is not None:
+                                requested, width, width_bits = metadata["requested"]
+                                data = read_memory(requested, len(bits) * width, safe=True)
+                                if data is None:
+                                    break
+                                sizes = [size & ((1 << width_bits) - 1) for size in slice_unpack(data, width)]
+                                if any(bool(size) != bool(used) or size > bucket["size"] for size, used in zip(sizes, bits)):
+                                    break
+                                score += bucket["used"]
+                            if not count:
+                                continue
+                            data = read_memory(metadata["traces"], len(bits) * trace_size * 2, safe=True)
+                            if data is None:
+                                break
+                            # the free trace of an allocated slot is not captured
+                            for index, used in enumerate(bits):
+                                traces.append(data[index * trace_size * 2:(index * 2 + 1) * trace_size])
+                                if not used:
+                                    traces.append(data[(index * 2 + 1) * trace_size:(index + 1) * trace_size * 2])
+                        else:
+                            for trace in traces:
+                                words = slice_unpack(trace, ptr)
+                                addresses = tuple(word for word in words if word)
+                                if words[:len(addresses)] != addresses:
+                                    break
+                                for word in addresses:
+                                    if word not in code:
+                                        code[word] = self.is_code_address(word)
+                                if not all(code[word] for word in addresses):
+                                    break
+                                score += len(addresses)
+                            else:
+                                results.append((score, -count, safety))
+                    # the large table takes the same frames if it can
+                    large_config = None
+                    if results:
+                        score, _, safety = max(results)
+                        if all(result[2] == safety for result in results if result[0] == score):
+                            counts = sorted(-result[1] for result in results if result[0] == score)
+                            large_config = self.infer_large_config(
+                                dict(config, stack_trace_frames=counts[0], safety=safety), counts,
+                            )
+                    if large_config is None:
+                        large_config = self.infer_large_config(config, frames)
+                    config = large_config
                     if config is None:
                         continue
                     self.initialize(gdb.Value(address), config)
@@ -195657,10 +196398,11 @@ class ZigHeapDumpCommand(GenericCommand, BufferingOutput):
                 self.bucket_fields[name] = (offset, width)
                 offset += size
             self.bucket_header_size = (offset + ptr - 1) // ptr * ptr
-            # empty_buckets and safety are not inferred, so the retained buckets and the metadata of the slots are unknown
+            # empty_buckets is not inferred, so the retained buckets are unknown, and so is the metadata of the slots
+            # unless safety is inferred
             self.empty_buckets = None
             self.stack_trace_frames = frames
-            self.safety = None
+            self.safety = config.get("safety")
             self.buckets = self.address + ptr * 2
             self.table = self.buckets + self.bucket_count * ptr
             if self.layout == "0.12":
@@ -197536,12 +198278,33 @@ class MimallocHeapDumpCommand(GenericCommand, BufferingOutput):
         self.page_layout_ready = self.has_debug_layout or page_layout is not None
 
         # v1/v2 link the blocks freed by other threads into full pages to the heap, encoded with the keys of the heap.
-        # Their offsets are not found without the debug information.
         self.offset_heap_delayed_free = None
         self.offset_heap_keys = None
         if self.has_debug_layout and not self.uses_theap:
             self.offset_heap_delayed_free = GefUtil.member_offset("mi_heap_t", "thread_delayed_free")
             self.offset_heap_keys = GefUtil.member_offset("mi_heap_t", "keys")
+        elif not self.uses_theap:
+            ptr = current_arch.ptrsize
+            # thread_delayed_free follows pages[] until v1.8.2 and v2.1.2, and tld since v1.8.4 and v2.1.4.
+            # Then thread_id, arena_id (v1.8.2~, v2.0.7~), cookie, keys[2] and random follow.
+            if self.offset_pages_free_direct <= ptr:
+                delayed_free_offset = self.offset_pages + self.pages_queue_count * self.sizeof_page_queue
+                random_offsets = (delayed_free_offset + ptr * 5, delayed_free_offset + ptr * 6)
+            else:
+                delayed_free_offset = ptr
+                random_offsets = (ptr * 7,)
+            for random_offset in random_offsets:
+                # the ChaCha state of random starts with "expand 32-byte k" (not here in v3.0/v3.1, which have no list)
+                data = read_memory(heap_main + random_offset, 16, safe=True)
+                if data is None or slice_unpack(data, 4) != (0x61707865, 0x3320646e, 0x79622d32, 0x6b206574):
+                    continue
+                self.offset_heap_delayed_free = delayed_free_offset
+                self.offset_heap_keys = random_offset - ptr * 2
+                break
+        if self.offset_heap_delayed_free is not None:
+            msg = "offsetof(mi_heap_t, thread_delayed_free): {:#x}".format(self.offset_heap_delayed_free)
+            self.meta.append((self.quiet_info, msg))
+            self.meta.append((self.quiet_info, "offsetof(mi_heap_t, keys): {:#x}".format(self.offset_heap_keys)))
         return True
 
     def get_mi_heap_main(self):
@@ -233994,7 +234757,8 @@ class QemuDeviceInfoCommand(GenericCommand, BufferingOutput):
 
     _note_ = "\n".join([
         "qemu-system must be running on the local host.",
-        "Use `qemu-system-memory-region-dump` for more detailed physical memory-region information.",
+        "Use `qemu-system-memory-region-dump` for more detailed physical memory-region information,",
+        "from another GDB attached to the qemu-system process (not through the gdbstub).",
     ])
 
     def parse_device_spec(self, argument):
@@ -234617,6 +235381,12 @@ class QemuMemoryRegionDumpCommand(GenericCommand, BufferingOutput):
     parser.add_argument("-q", "--quiet", action="store_true", help="enable quiet mode.")
     _syntax_ = parser.format_help()
 
+    _note_ = "\n".join([
+        "Attach GDB to the qemu-system process (e.g., `gdb -p PID`), not to the gdbstub of its guest.",
+        "Without the debug information of QEMU, use --qemu-version for gdbserver, rr and core files.",
+        "Each region is shown as `info mtree` of the monitor, with the host address of RAM and the ops of MMIO.",
+    ])
+
     def get_rw_map(self):
         filepath = Path.get_binary_map_path()
         RW = Permission.READ | Permission.WRITE
@@ -234850,6 +235620,7 @@ class QemuMemoryRegionDumpCommand(GenericCommand, BufferingOutput):
             self.meta.append((self.quiet_info, "{:s}: {:#x}".format(field, root)))
 
         callbacks = ("read", "write", "read_with_attrs", "write_with_attrs")
+        major_minor = None
         if GefUtil.sizeof("MemoryRegionOps") is not None:
             self.callback_offsets = {
                 field: offset for field in callbacks
@@ -234975,15 +235746,16 @@ class QemuMemoryRegionDumpCommand(GenericCommand, BufferingOutput):
                 self.meta.append((self.quiet_err, "MemoryRegion layout does not match root {:#x} QTAILQ".format(root)))
                 return None
 
+        children = []
+        for root in (self.system_memory, self.system_io):
+            link = read_int_from_memory(root + self.offset_subregions, safe=True)
+            while link and link not in children:
+                children.append(link)
+                link = read_int_from_memory(link + self.offset_subregions_link, safe=True)
+
         # alias, alias_offset (hwaddr) and priority (int32_t) precede subregions, with the padding depending on the ABI
         self.offset_alias = GefUtil.offsetof("MemoryRegion", "alias")
         if self.offset_alias is None:
-            children = []
-            for root in (self.system_memory, self.system_io):
-                link = read_int_from_memory(root + self.offset_subregions, safe=True)
-                while link and link not in children:
-                    children.append(link)
-                    link = read_int_from_memory(link + self.offset_subregions_link, safe=True)
             candidates = []
             for offset in range(self.offset_subregions - 24, self.offset_subregions - 12, current_arch.ptrsize):
                 aliases = [read_int_from_memory(mr + offset, safe=True) for mr in children]
@@ -235002,7 +235774,159 @@ class QemuMemoryRegionDumpCommand(GenericCommand, BufferingOutput):
             self.meta.append((self.quiet_warn, "Could not resolve MemoryRegion.alias; aliased regions are not dumped"))
         else:
             self.meta.append((self.quiet_info, "offsetof(MemoryRegion, alias): {:#x}".format(self.offset_alias)))
+
+        # the members of `info mtree`, and ram_block for the host address of RAM
+        fields = (
+            "size", "priority", "alias_offset", "enabled", "ram", "readonly", "romd_mode", "rom_device", "ram_device",
+            "nonvolatile", "ram_block",
+        )
+        for field in fields:
+            setattr(self, "offset_" + field, GefUtil.offsetof("MemoryRegion", field))
+        self.offset_host = GefUtil.offsetof("RAMBlock", "host")
+
+        # Int128 size is followed by hwaddr addr, and system and io have UINT64_MAX + 1 and 0x10000 bytes at 0
+        if self.offset_size is not None:
+            candidates = [self.offset_size]
+        else:
+            candidates = range(self.offset_ops + current_arch.ptrsize, self.offset_subregions, current_arch.ptrsize)
+        sizes = []
+        for offset in candidates:
+            if self.get_size(self.system_memory, offset) != 1 << 64:
+                continue
+            if self.get_size(self.system_io, offset) != 0x10000:
+                continue
+            addrs = [read_int64_from_memory(root + offset + 16, safe=True) for root in (self.system_memory, self.system_io)]
+            if addrs == [0, 0]:
+                sizes.append(offset)
+        if len(sizes) == 1:
+            self.offset_size = sizes[0]
+            self.offset_addr = self.offset_size + 16
+        else:
+            self.offset_size = None
+            self.offset_addr = None
+
+        if not typed:
+            # priority (int32_t) is followed by may_overlap (bool) before QEMU 2.7, and padded to 8 bytes on 64-bit
+            if is_64bit():
+                self.offset_priority = self.offset_subregions - 8
+            elif major_minor is not None and major_minor < (2, 7):
+                self.offset_priority = self.offset_subregions - 8
+            else:
+                self.offset_priority = self.offset_subregions - 4
+            self.offset_alias_offset = self.offset_priority - 8
+
+            # RAM is a child of the roots (e.g., ARM virt) or aliased by them (e.g., pc.ram of x86)
+            regions = children[:]
+            if self.offset_alias is not None:
+                for mr in children:
+                    alias = read_int_from_memory(mr + self.offset_alias, safe=True)
+                    if alias and alias not in regions:
+                        regions.append(alias)
+
+            # RAMBlock (QEMU 2.6+) points back to the MemoryRegion after rcu_head, followed by host
+            candidates = []
+            for offset in range(0, self.offset_ops, current_arch.ptrsize):
+                blocks = [read_int_from_memory(mr + offset, safe=True) for mr in regions]
+                if None in blocks or not any(blocks):
+                    continue
+                for mr, block in zip(regions, blocks):
+                    if block and read_int_from_memory(block + current_arch.ptrsize * 2, safe=True) != mr:
+                        break
+                else:
+                    candidates.append(offset)
+            if len(candidates) == 1:
+                self.offset_ram_block = candidates[0]
+                self.offset_host = current_arch.ptrsize * 3
+
+            # ram is set for RAM and ROM, which have no callbacks unlike rom_device and ram_device,
+            # and not for the regions without RAMBlock, unlike romd_mode
+            candidates = []
+            if self.offset_ram_block is not None:
+                expected = []
+                for mr in regions:
+                    if not read_int_from_memory(mr + self.offset_ram_block, safe=True):
+                        expected.append(0)
+                        continue
+                    handlers = self.get_callbacks(read_int_from_memory(mr + self.offset_ops))
+                    if handlers is not None and not any(handlers.values()):
+                        expected.append(1)
+                    else:
+                        expected.append(None)
+                if 1 in expected:
+                    for offset in range(self.offset_ram_block):
+                        for mr, value in zip(regions, expected):
+                            if value is not None and read_int8_from_memory(mr + offset, safe=True) != value:
+                                break
+                        else:
+                            candidates.append(offset)
+            if len(candidates) == 1:
+                # romd_mode, ram, subpage and readonly lead the flags, and nonvolatile precedes rom_device since QEMU 3.1
+                self.offset_ram = candidates[0]
+                self.offset_romd_mode = self.offset_ram - 1
+                self.offset_readonly = self.offset_ram + 2
+                if major_minor is not None and major_minor < (3, 1):
+                    self.offset_rom_device = self.offset_ram + 3
+                else:
+                    self.offset_nonvolatile = self.offset_ram + 3
+                    self.offset_rom_device = self.offset_ram + 4
+
+            # enabled follows terminates and ram_device after align (QEMU 2.6+), as the only flag set in both roots there
+            candidates = []
+            if self.offset_addr is not None:
+                for offset in range(self.offset_addr + 8, self.offset_subregions):
+                    values = [read_int8_from_memory(root + offset, safe=True) for root in (self.system_memory, self.system_io)]
+                    if values == [1, 1]:
+                        candidates.append(offset)
+            if len(candidates) == 1:
+                self.offset_enabled = candidates[0]
+                # skip_dump before QEMU 2.8
+                if major_minor is None or major_minor >= (2, 8):
+                    self.offset_ram_device = self.offset_enabled - 1
+
+        for field in ("addr",) + fields:
+            offset = getattr(self, "offset_" + field)
+            if offset is None:
+                self.meta.append((self.quiet_warn, "Could not resolve MemoryRegion.{:s}".format(field)))
+            else:
+                self.meta.append((self.quiet_info, "offsetof(MemoryRegion, {:s}): {:#x}".format(field, offset)))
+        if self.offset_host is not None:
+            self.meta.append((self.quiet_info, "offsetof(RAMBlock, host): {:#x}".format(self.offset_host)))
+
+        # address_spaces_link (QTAILQ) of AddressSpace links all of `info mtree`, where I/O follows memory
+        self.address_space_memory = None
+        self.offset_address_space_root = GefUtil.offsetof("AddressSpace", "root")
+        if self.offset_address_space_root is None:
+            self.offset_address_space_root = current_arch.ptrsize * 3
+        self.offset_address_spaces_link = GefUtil.offsetof("AddressSpace", "address_spaces_link")
+        if self.offset_address_spaces_link is not None:
+            candidates = [self.offset_address_spaces_link]
+        else:
+            candidates = range(self.offset_address_space_root + current_arch.ptrsize, 0x100, current_arch.ptrsize)
+        memory = Symbol.resolve_address("address_space_memory")
+        io = Symbol.resolve_address("address_space_io")
+        links = []
+        if memory is not None and io is not None:
+            for offset in candidates:
+                if read_int_from_memory(memory + offset, safe=True) != io:
+                    continue
+                if read_int_from_memory(io + offset + current_arch.ptrsize, safe=True) == memory + offset:
+                    links.append(offset)
+        if len(links) == 1:
+            self.offset_address_spaces_link = links[0]
+            roots = [read_int_from_memory(space + self.offset_address_space_root, safe=True) for space in (memory, io)]
+            if roots == [self.system_memory, self.system_io]:
+                self.address_space_memory = memory
+        if self.address_space_memory is None:
+            self.meta.append((self.quiet_warn, "Could not resolve the AddressSpace list; only memory and I/O are dumped"))
+        else:
+            self.meta.append((self.quiet_info, "offsetof(AddressSpace, address_spaces_link): {:#x}".format(
+                self.offset_address_spaces_link,
+            )))
         return True
+
+    def get_size(self, mr, offset):
+        # Int128 is __int128 or struct {lo, hi}, which u128 reads except on a 32-bit big-endian host
+        return u128(read_memory(mr + offset, 16))
 
     def get_callbacks(self, ops):
         section = ProcessMap.lookup(ops).section
@@ -235053,7 +235977,7 @@ class QemuMemoryRegionDumpCommand(GenericCommand, BufferingOutput):
             return None
         return read_cstring_from_memory(name_ptr, safe=True)
 
-    def print_region_smart(self, name, ops, level):
+    def print_region_smart(self, mr, name, ops, start):
         if not ops or ops in self.seen:
             return
         handlers = self.get_callbacks(ops)
@@ -235062,18 +235986,81 @@ class QemuMemoryRegionDumpCommand(GenericCommand, BufferingOutput):
             return
         self.seen.add(ops)
         if any(handlers.values()):
-            self.print_region(name, ops, level, handlers)
+            # no indent, since the parents are not shown
+            self.print_region(mr, name, ops, 0, start, handlers)
         return
 
-    def print_region(self, name, ops, level, handlers=None):
+    def print_region(self, mr, name, ops, level, start, handlers=None):
         indent = "  " * level
-        self.out.append("{:s}MemoryRegion: {:s}".format(indent, Color.boldify(name)))
+        if self.offset_size is None:
+            self.out.append("{:s}MemoryRegion: {:s}".format(indent, Color.boldify(name)))
+        else:
+            # the same form as `info mtree`, where the end is the last address and hwaddr wraps around
+            last = max(self.get_size(mr, self.offset_size) - 1, 0)
+            end = (start + last) & 0xffff_ffff_ffff_ffff
+            attributes = "prio {:d}".format(read_int32_from_memory(mr + self.offset_priority, signed=True))
+            if self.offset_alias is not None:
+                alias = read_int_from_memory(mr + self.offset_alias)
+            else:
+                alias = 0
+            if self.offset_ram is not None:
+                # memory_region_type() is the type of the aliased region for an alias
+                target = mr
+                targets = {mr}
+                next_target = alias
+                while next_target and next_target not in targets:
+                    target = next_target
+                    targets.add(target)
+                    next_target = read_int_from_memory(target + self.offset_alias, safe=True)
+                flags = {}
+                for field in ("ram", "readonly", "romd_mode", "rom_device", "ram_device"):
+                    offset = getattr(self, "offset_" + field)
+                    # ram_device is not in QEMU 2.7 and earlier
+                    if offset is None:
+                        flags[field] = 0
+                    else:
+                        flags[field] = read_int8_from_memory(target + offset, safe=True)
+                # nonvolatile is the flag of the region itself (QEMU 3.1+)
+                if self.offset_nonvolatile is not None and read_int8_from_memory(mr + self.offset_nonvolatile):
+                    attributes += ", nv-"
+                else:
+                    attributes += ", "
+                if flags["ram_device"]:
+                    attributes += "ramd"
+                elif flags["rom_device"] and flags["romd_mode"]:
+                    attributes += "romd"
+                elif flags["ram"] and flags["readonly"]:
+                    attributes += "rom"
+                elif flags["ram"]:
+                    attributes += "ram"
+                else:
+                    attributes += "i/o"
+            line = "{:s}{:#018x}-{:#018x} ({:s}): ".format(indent, start, end, attributes)
+            if alias:
+                alias_name = self.get_name(alias)
+                if alias_name is None:
+                    alias_name = "<unreadable name at {:#x}>".format(alias)
+                alias_offset = read_int64_from_memory(mr + self.offset_alias_offset)
+                alias_end = (alias_offset + last) & 0xffff_ffff_ffff_ffff
+                line += "alias {:s} @{:s} {:#018x}-{:#018x}".format(Color.boldify(name), alias_name, alias_offset, alias_end)
+            else:
+                line += Color.boldify(name)
+            if self.offset_enabled is not None and read_int8_from_memory(mr + self.offset_enabled) == 0:
+                line += " [disabled]"
+            self.out.append(line)
+        if self.offset_ram_block is not None and self.offset_host is not None:
+            ram_block = read_int_from_memory(mr + self.offset_ram_block)
+            if ram_block:
+                self.out.append("{:s}  host:{:#x}".format(indent, read_int_from_memory(ram_block + self.offset_host)))
         if not ops:
             self.out.append("{:s}  ops:{:#x}".format(indent, ops))
             return
-        self.out.append("{:s}  ops:{:s}".format(indent, Symbol.format(ops, missing="NO_SYMBOL", show_address=True)))
         if handlers is None:
             handlers = self.get_callbacks(ops)
+        # RAM, aliases and containers have no callbacks (e.g., unassigned_mem_ops), unlike MMIO
+        if handlers is not None and not any(handlers.values()):
+            return
+        self.out.append("{:s}  ops:{:s}".format(indent, Symbol.format(ops, missing="NO_SYMBOL", show_address=True)))
         if handlers is None:
             self.warn_add_out("Invalid or unreadable MemoryRegionOps at {:#x} ({:s})".format(ops, name))
             return
@@ -235093,18 +236080,19 @@ class QemuMemoryRegionDumpCommand(GenericCommand, BufferingOutput):
         return
 
     def dump_region(self, mr, level):
-        pending = [(mr, level)]
+        pending = [(mr, level, 0)]
         visited = set()
         aliases = []
         while pending or aliases:
             if not pending:
                 # the aliased regions are dumped after the tree, as `info mtree` does
                 alias = aliases.pop(0)
-                if alias in visited:
+                # also skip the ones dumped with another AddressSpace
+                if alias in visited or alias in self.dumped:
                     continue
                 self.quiet_info_add_out("aliased region: {:#x}".format(alias))
-                pending.append((alias, 0))
-            mr, level = pending.pop()
+                pending.append((alias, 0, 0))
+            mr, level, base = pending.pop()
             if mr in visited:
                 self.warn_add_out("Repeated MemoryRegion at {:#x}; skipping".format(mr))
                 continue
@@ -235113,13 +236101,17 @@ class QemuMemoryRegionDumpCommand(GenericCommand, BufferingOutput):
             ops = read_int_from_memory(mr + self.offset_ops, safe=True)
             if name is None or ops is None:
                 self.warn_add_out("Unreadable MemoryRegion fields at {:#x}".format(mr))
+            start = base
             if ops is not None:
                 if name is None:
                     name = "<unreadable name at {:#x}>".format(mr)
+                # the address of a subregion is relative to its container
+                if self.offset_addr is not None:
+                    start = (base + read_int64_from_memory(mr + self.offset_addr)) & 0xffff_ffff_ffff_ffff
                 if self.args.smart:
-                    self.print_region_smart(name, ops, level)
+                    self.print_region_smart(mr, name, ops, start)
                 else:
-                    self.print_region(name, ops, level)
+                    self.print_region(mr, name, ops, level, start)
 
             if self.offset_alias is not None:
                 alias = read_int_from_memory(mr + self.offset_alias, safe=True)
@@ -235146,7 +236138,7 @@ class QemuMemoryRegionDumpCommand(GenericCommand, BufferingOutput):
                 if back != previous:
                     self.warn_add_out("Broken MemoryRegion link at {:#x}; stopping this list".format(link))
                     break
-                children.append((link, level + 1))
+                children.append((link, level + 1, start))
                 previous = link + self.offset_subregions_link
                 link = read_int_from_memory(previous, safe=True)
             else:
@@ -235155,6 +236147,7 @@ class QemuMemoryRegionDumpCommand(GenericCommand, BufferingOutput):
                 elif read_int_from_memory(head + current_arch.ptrsize, safe=True) != previous:
                     self.warn_add_out("Broken MemoryRegion tail at {:#x}".format(head))
             pending.extend(reversed(children))
+        self.dumped.update(visited)
         return
 
     @Decorator.parse_args
@@ -235173,20 +236166,48 @@ class QemuMemoryRegionDumpCommand(GenericCommand, BufferingOutput):
             for func, line in self.meta:
                 func(line)
         if not ret:
+            # the reason is not quiet, since nothing is shown without the layout
+            if args.quiet:
+                for func, line in self.meta:
+                    if func == self.quiet_err:
+                        err(line)
             return
 
         if args.meta:
             return
 
-        # dump system_memory
-        self.seen = set()
-        self.quiet_info_add_out("system_memory")
-        self.dump_region(self.system_memory, 0)
+        # the AddressSpaces with the same root are dumped together, as `info mtree` does
+        if self.address_space_memory is None:
+            spaces = {self.system_memory: ["memory"], self.system_io: ["I/O"]}
+        else:
+            spaces = {}
+            # address_spaces (the head) points to the last link, whose next is NULL, unlike the previous link
+            head = self.address_space_memory + self.offset_address_spaces_link
+            links = set()
+            while head not in links:
+                links.add(head)
+                prev = read_int_from_memory(head + current_arch.ptrsize, safe=True)
+                if not prev or read_int_from_memory(prev, safe=True) == 0:
+                    break
+                head = prev
+            space = read_int_from_memory(head, safe=True)
+            visited = set()
+            while space and space not in visited:
+                visited.add(space)
+                root = read_int_from_memory(space + self.offset_address_space_root, safe=True)
+                name_ptr = read_int_from_memory(space + self.offset_address_space_root - current_arch.ptrsize, safe=True)
+                if not root or not name_ptr:
+                    self.warn_add_out("Invalid AddressSpace at {:#x}; stopping the list".format(space))
+                    break
+                spaces.setdefault(root, []).append(read_cstring_from_memory(name_ptr, safe=True))
+                space = read_int_from_memory(space + self.offset_address_spaces_link, safe=True)
 
-        # dump system_io
-        self.seen = set()
-        self.quiet_info_add_out("system_io")
-        self.dump_region(self.system_io, 0)
+        self.dumped = set()
+        for root, names in spaces.items():
+            self.seen = set()
+            for name in names:
+                self.quiet_info_add_out("address-space: {!s}".format(name))
+            self.dump_region(root, 0)
 
         self.print_output(check_terminal_size=True)
         return
