@@ -738,6 +738,7 @@ Temporarily masks IRQ before `stepi`, then restores the original state
 unless the stepped instruction intentionally modified DAIF.I/CPSR.I or entered an exception.
 On ARM32, GDB steps by temporary breakpoints, which a pending IRQ handler may hit first.
 On ARM32, Thumb code is stepped without the mask.
+On AArch64, DAIF.D masks the step, so the step is refused where it is set.
 ```
 
 ## `stepi-for-qemu-user`
@@ -11589,6 +11590,8 @@ kmem-task -t 1337 /16 0x7ffd12345000    # like `telescope`
 
 ```text
 This command requires CONFIG_RANDSTRUCT=n unless vmlinux with debug information is loaded.
+On a 64-bit kernel, a task within 4GB is a 32-bit task (e.g., i386 or AArch32), whose pointer is 4 bytes for
+`-t` and the default unit, and `/i` disassembles it as i386 or AArch32 (an odd ADDRESS is Thumb).
 ```
 
 ## `knamespaces`
@@ -12564,6 +12567,7 @@ kio-uring --type request 0xffff888056780000 -v
 
 ```text
 Without the debug information (vmlinux or ktypes-load), only the rings are shown and `--type request` fails.
+`refs` is `-` for a request without REQ_F_REFCOUNT, whose refs is not counted (a stale value).
 
 Simplified io_uring structure:
 
@@ -13674,14 +13678,26 @@ Display the RCU callbacks waiting for a grace period. Useful for tracing delayed
 ### Syntax
 
 ```text
-usage: krcu [-h] [-hh] [--meta] [-n] [-q]
+usage: krcu [-h] [-hh] [--cpu CPU] [--meta] [-n] [-q] [ADDRESS]
+
+positional arguments:
+  ADDRESS             show only the entries of the object that contains ADDRESS.
 
 options:
   -h, --help          show this help message and exit
   -hh, --help-simple  show help without ASCII diagram.
+  --cpu CPU           filter by specific cpu.
   --meta              display offset information.
   -n, --no-pager      do not use the pager.
   -q, --quiet         enable quiet mode.
+```
+
+### Examples
+
+```gdb
+krcu                     # display all the queues
+krcu 0xffff888003a1c000  # display the entries of the object that contains the address
+krcu --cpu 1             # display the queues of cpu1
 ```
 
 ### Notes
@@ -13692,10 +13708,14 @@ state (GP: grace period):
   wait                : waiting for the current GP.
   next-ready          : waiting for the next GP.
   next                : no GP is assigned yet.
-  bypass, nocb        : queued for an offloaded cpu (rcu_nocbs=).
+  bypass              : queued for an offloaded cpu (rcu_nocbs=).
   queue, check0/1     : the batches of SRCU before Tree SRCU, which are processed in this order.
   batch               : kvfree_rcu() has not requested a GP yet.
 object: the slab object that contains rcu_head, or the pointer that kfree_rcu() and kvfree_rcu() free.
+gp_seq: the GP that wait and next-ready wait for, which ends when gp_seq of rcu_state reaches it.
+
+The lists are searched in the first per-cpu chunk and .data/.bss of vmlinux, so the srcu_struct of the
+modules and the dynamic ones (e.g. kvm->srcu) are not displayed.
 
 Simplified callback list (rcu_data, srcu_data and rcu_tasks_percpu are per-cpu):
 

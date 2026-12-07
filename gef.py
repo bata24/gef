@@ -21666,6 +21666,7 @@ class StepiForKGDBCommand(GenericCommand):
         "unless the stepped instruction intentionally modified DAIF.I/CPSR.I or entered an exception.",
         "On ARM32, GDB steps by temporary breakpoints, which a pending IRQ handler may hit first.",
         "On ARM32, Thumb code is stepped without the mask.",
+        "On AArch64, DAIF.D masks the step, so the step is refused where it is set.",
     ])
 
     @staticmethod
@@ -21964,6 +21965,10 @@ class StepiForKGDBCommand(GenericCommand):
         if is_arm64():
             # Older ARM64 KGDB stubs only set PSTATE.SS on the first step.
             step_mask |= 1 << 21
+        # PSTATE.D masks the step exception, so the step does not stop until the kernel clears it
+        # (e.g., after `msr daifset, #0xf` before returning to the user space, it stopped at el0_interrupt)
+        if is_arm64() and cpsr & 0x200:
+            raise gdb.GdbError("DAIF.D masks the step here; set a breakpoint and continue instead")
         if (cpsr & step_mask) == step_mask:
             gdb.execute("stepi", from_tty=True)
             return
@@ -22074,6 +22079,8 @@ class StepiForKGDBCommand(GenericCommand):
             if events and isinstance(events[0][0], gdb.BreakpointEvent):
                 breakpoints = events[0][0].breakpoints
             assignment = r"\$cpsr\s*(?:[-+*/%&|^]|<<|>>)?=(?!=)" # e.g., `set $cpsr = ...`, `p $cpsr |= 0x80`
+            # a temporary breakpoint has been deleted at the stop
+            breakpoints = [bp for bp in breakpoints if bp.is_valid()]
             if len(events) > 1 or any(re.search(assignment, bp.commands or "") for bp in breakpoints):
                 if not state["cpsr"] & self.irq_mask_bit:
                     warn("The commands of the breakpoint ran after `stepi`; {:s} was not restored".format(self.irq_mask_name))
@@ -84485,9 +84492,11 @@ class KernelAddressHeuristicFinderUtil:
         return int(m.group(1), 16), m.group(2), ops
 
     @staticmethod
-    def mips_lui_use(res, skip=0, skip_msb_check=False, read_valid=False, access=None):
+    def mips_lui_use(res, skip=0, skip_msb_check=False, read_valid=False, follow_addi=False, access=None):
         """Yield the addresses built from `lui rd, hi16` and the following `(d)addiu rX, rd, lo16` or
         a pointer-sized load/store such as `lw rX, lo16(rd)` (`ld`/`sd` on 64-bit).
+        `follow_addi` also yields the addresses built from the result of `(d)addiu`, as GCC loads the members of an
+        array from its address, such as `lw s0, 388(s3)` after `addiu s3, s3, lo16`.
         `access` replaces the pointer-sized load/store (e.g., `("lw",)` for an int on 64-bit).
         A 64-bit kernel in CKSEG0 is built with `-msym32`, so the same pair builds a sign-extended address."""
 
@@ -84511,7 +84520,11 @@ class KernelAddressHeuristicFinderUtil:
                         bases[ops[0]] = u2i((int(ops[1], 0) & 0xffff) << 16, 32)
                         continue
                     if mnemonic in ("addiu", "daddiu") and len(ops) == 3 and ops[1] in bases:
-                        yield bases[ops[1]] + int(ops[2], 0)
+                        address = bases[ops[1]] + int(ops[2], 0)
+                        yield address
+                        if follow_addi:
+                            bases[ops[0]] = address
+                            continue
                     elif mnemonic in pointer_access:
                         m = re.fullmatch(r"(-?\d+)\((\w+)\)", ops[-1])
                         if m and m.group(2) in bases:
@@ -84673,9 +84686,11 @@ class KernelAddressHeuristicFinderUtil:
         return KernelAddressHeuristicFinderUtil.filter_addr_gen(gen(), skip, skip_msb_check, read_valid)
 
     @staticmethod
-    def sparc32_sethi_use(res, skip=0, skip_msb_check=False, read_valid=False, access=None):
+    def sparc32_sethi_use(res, skip=0, skip_msb_check=False, read_valid=False, follow_or=False, access=None):
         """Yield the addresses built from `sethi %hi(addr), rd` and the following `or rd, lo10, rX`
         (`add` too) or a word-sized load/store such as `ld [ rd + lo10 ], rX`.
+        `follow_or` also yields the addresses built from the result of `or` (`add` too), as GCC loads the members
+        of an array from its address, such as `ld [ %i3 + 0x184 ], %i5` after `or %i3, lo10, %i3`.
         `access` replaces the word-sized load/store (e.g., `("ldub",)` for a bool)."""
 
         def gen():
@@ -84699,7 +84714,11 @@ class KernelAddressHeuristicFinderUtil:
                         bases[ops[1]] = bases[ops[0]]
                         continue
                     if mnemonic in ("or", "add") and len(ops) == 3 and ops[0] in bases:
-                        yield bases[ops[0]] + int(ops[1], 0)
+                        address = bases[ops[0]] + int(ops[1], 0)
+                        yield address
+                        if follow_or:
+                            bases[ops[2]] = address
+                            continue
                     elif mnemonic in pointer_access:
                         m = re.search(r"\[\s*(%\w+)\s*(?:([+-])\s*(\w+)\s*)?\]", ",".join(ops))
                         if m and m.group(1) in bases:
@@ -88245,15 +88264,15 @@ class KernelAddressHeuristicFinder:
         #   add r2, r2, #228, 24 @ 0xe400
         #   str r1, [r2, #64]    @ 0x40
         # The store of the stack canary before it uses the literal pool, so it is not taken.
-        # Neither are the literal of a linker without the group relocations (LLD 13 or earlier)
-        # and the out-of-line store that an SMP kernel for ARMv6 patches in on UP.
+        # Neither is the literal of a linker without the group relocations (LLD 13 or earlier).
         if kversion and "5.18" <= kversion:
             addr = Ksym.get_addr("__switch_to")
             if addr:
                 res = KernelAddressHeuristicFinderUtil.disassemble_until_next_symbol(addr, 40)
+                lines = res.splitlines()
                 bases = {}
                 found = None
-                for line in res.splitlines():
+                for line in lines:
                     m = re.search(r"^\s*(?:=>\s*)?(0x[0-9a-f]+)(?:\s+<[^>]*>)?:\s*(\S+)\s*(.*)", line)
                     if not m:
                         continue
@@ -88275,6 +88294,12 @@ class KernelAddressHeuristicFinder:
                     m = re.match(r"\w+,\s*\[(\w+)(?:,\s*#(-?\d+))?\]", operands)
                     if mnemonic == "str" and m and m.group(1) in bases:
                         found = AddressUtil.normalize_address(bases[m.group(1)] + int(m.group(2) or 0))
+                        continue
+                    # An SMP kernel for ARMv6 patches the mcr of set_current on UP into the branch to the store
+                    # in `.subsection 1` after the function (ALT_UP_B), whose branch back is not followed.
+                    m = re.match(r"(0x[0-9a-f]+)", operands)
+                    if mnemonic == "b" and m and int(m.group(1), 16) > pos:
+                        lines += gdb.execute("x/4i {:s}".format(m.group(1)), to_string=True).splitlines()
                         continue
                     KernelAddressHeuristicFinderUtil.drop_clobbered_regs(line, bases)
                 # set_current is the last store
@@ -89876,7 +89901,12 @@ class KernelAddressHeuristicFinder:
                 elif is_arm64():
                     g = KernelAddressHeuristicFinderUtil.aarch64_adrp_add(res)
                 elif is_arm32():
-                    g = KernelAddressHeuristicFinderUtil.arm32_movw_movt(res)
+                    # ARMv6 has no movw/movt, so the address is loaded from the literal pool
+                    # (e.g., `ldr r2, [pc, #16]` of an SMP kernel for ARMv6)
+                    g = itertools.chain(
+                        KernelAddressHeuristicFinderUtil.arm32_movw_movt(res),
+                        KernelAddressHeuristicFinderUtil.arm32_ldr_pc_relative(res),
+                    )
                 elif is_riscv():
                     g = KernelAddressHeuristicFinderUtil.riscv_auipc_addi(res, include_lui=True)
                 elif is_mips():
@@ -95729,6 +95759,9 @@ class KernelAddressHeuristicFinder:
                     percpu = Kernel.per_cpu()
                     for x in itertools.chain(g, g2):
                         addr_cpu0 = percpu.addr_of(x, 0)
+                        # the unit of cpu0 is unknown if `__per_cpu_offset` of an SMP kernel is not found
+                        if addr_cpu0 is None:
+                            continue
                         anchor = KernelAddressHeuristicFinder.find_clock_base_anchor(addr_cpu0)
                         if anchor:
                             return AddressUtil.normalize_address(x - (addr_cpu0 - anchor[2]))
@@ -110749,6 +110782,7 @@ class KernelSysctl:
             struct ctl_table_root *root;
             struct ctl_table_set *set;
             struct ctl_dir *parent;
+            struct ctl_node *node;            // the ctl_node of each entry of ctl_table
             ...
         } header;
         struct rb_root root;
@@ -110861,6 +110895,7 @@ class KernelSysctl:
         self.offset_ctl_table = None
         self.offset_rb_node = None
         self.offset_parent = None
+        self.offset_node = None
         self.offset_node_header = None
         self.offset_procname = None
         self.offset_data = None
@@ -111110,6 +111145,7 @@ class KernelSysctl:
         self.offset_root = offsetof("ctl_dir", "header.root")
         self.offset_set = offsetof("ctl_dir", "header.set")
         self.offset_parent = offsetof("ctl_dir", "header.parent")
+        self.offset_node = offsetof("ctl_dir", "header.node")
         self.offset_rb_node = offsetof("ctl_dir", "root.rb_node")
         self.offset_node_header = offsetof("ctl_node", "header")
         self.offset_procname = offsetof("ctl_table", "procname")
@@ -111120,7 +111156,7 @@ class KernelSysctl:
         self.sizeof_ctl_table = GefUtil.sizeof("ctl_table")
         if None in [
             self.offset_default_set, self.offset_set_dir, self.offset_root, self.offset_ctl_table,
-            self.offset_set, self.offset_parent, self.offset_rb_node, self.offset_node_header,
+            self.offset_set, self.offset_parent, self.offset_node, self.offset_rb_node, self.offset_node_header,
             self.offset_procname, self.offset_data, self.offset_maxlen, self.offset_mode,
             self.offset_handler, self.sizeof_ctl_table,
         ]:
@@ -111225,6 +111261,7 @@ class KernelSysctl:
             self.offset_ctl_table_size = current_arch.ptrsize
         self.offset_set = self.offset_parent - current_arch.ptrsize
         self.offset_root = self.offset_set - current_arch.ptrsize
+        self.offset_node = self.offset_parent + current_arch.ptrsize
         return
 
     def resolve_legacy_layout(self, kversion):
@@ -111454,8 +111491,21 @@ class KernelSysctl:
             return None
         return ctl_table + self.sizeof_ctl_table * num_entries
 
-    def get_symlink_root(self, ctl_table, skip_symlink):
-        """Return the RB root of the set that a symlink leads to."""
+    def get_node_entry(self, rb_node):
+        """Return (header, ctl_table) of the entry of the ctl_node `rb_node`, or None if it is out of the table.
+        header->node[i] is the ctl_node of header->ctl_table[i] (init_header())."""
+        header = read_int_from_memory(rb_node + self.offset_node_header)
+        index = (rb_node - read_int_from_memory(header + self.offset_node)) // (current_arch.ptrsize * 4)
+        ctl_table = read_int_from_memory(header + self.offset_ctl_table)
+        ctl_table_end = self.get_table_end(header, ctl_table)
+        ctl_table += self.sizeof_ctl_table * index
+        if index < 0 or (ctl_table_end is not None and ctl_table >= ctl_table_end):
+            return None
+        return header, ctl_table
+
+    def get_symlink_target(self, ctl_dir, ctl_table, skip_symlink):
+        """Return (header, ctl_table) of the entry that a symlink leads to. It has the same path in the set of the
+        namespace, so it is looked up by name like xlate_dir() and find_entry() (fs/proc/proc_sysctl.c)."""
         if skip_symlink:
             return None
         root = read_int_from_memory(ctl_table + self.offset_data)
@@ -111464,42 +111514,75 @@ class KernelSysctl:
             # e.g., init_net is not found; the caller of walk() tells it once
             self.unresolved_roots.add(root)
             return None
-        if ctset in self.seen_ctset:
-            return None
-        self.seen_ctset.add(ctset)
-        return read_int_from_memory(ctset + self.offset_set_dir + self.offset_rb_node)
 
-    def walk_table(self, ctl_dir, skip_symlink, progress):
-        """Yield data entries in one ctl_table array and follow its symlinks."""
-        ctl_table = read_int_from_memory(ctl_dir + self.offset_ctl_table)
-        ctl_table_end = self.get_table_end(ctl_dir, ctl_table)
-        while ctl_table not in self.seen_ctl_table:
-            if ctl_table_end is not None and ctl_table >= ctl_table_end:
+        # the names from the symlink up to the top directory, whose parent is the root directory without a parent
+        names = []
+        while True:
+            procname = read_int_from_memory(ctl_table + self.offset_procname)
+            names.append(read_cstring_from_memory(procname, max_length=0x100, allow_non_ascii=True))
+            ctl_dir = read_int_from_memory(ctl_dir + self.offset_parent)
+            if not read_int_from_memory(ctl_dir + self.offset_parent):
                 break
-            self.seen_ctl_table.add(ctl_table)
-            param_path = self.get_param_path(ctl_dir, ctl_table)
-            if param_path is None:
-                break
+            ctl_table = read_int_from_memory(ctl_dir + self.offset_ctl_table)
 
-            # umode_t is an unsigned short
-            mode = read_int16_from_memory(ctl_table + self.offset_mode)
-            if (mode & 0o0120000) == 0o0120000:
-                symlink_root = self.get_symlink_root(ctl_table, skip_symlink)
-                if symlink_root is not None:
-                    yield from self.walk_node(symlink_root, skip_symlink, progress)
-            elif (mode & 0o0040000) == 0o0040000:
-                pass
-            elif mode > 0o777:
-                break
+        # the names from the root directory of the set down to the target, where the header of a directory entry
+        # is the directory itself
+        header = ctset + self.offset_set_dir
+        for name in reversed(names):
+            rb_node = read_int_from_memory(header + self.offset_rb_node)
+            while rb_node:
+                entry = self.get_node_entry(rb_node)
+                if entry is None:
+                    return None
+                header, ctl_table = entry
+                procname = read_int_from_memory(ctl_table + self.offset_procname)
+                procname_str = read_cstring_from_memory(procname, max_length=0x100, allow_non_ascii=True)
+                # namecmp() compares the bytes, which is the order of the code points
+                if name < procname_str:
+                    rb_node = read_int_from_memory(rb_node + current_arch.ptrsize * 2)
+                elif name > procname_str:
+                    rb_node = read_int_from_memory(rb_node + current_arch.ptrsize)
+                else:
+                    break
             else:
-                yield self.Entry(ctl_dir, ctl_table, param_path, mode)
-            ctl_table += self.sizeof_ctl_table
+                return None
+        return header, ctl_table
+
+    def walk_entry(self, ctl_dir, ctl_table, skip_symlink, progress):
+        """Yield the ctl_table entry if it has data, or walk the directory or the target of the symlink that it is."""
+        if ctl_table in self.seen_ctl_table:
+            return
+        self.seen_ctl_table.add(ctl_table)
+        param_path = self.get_param_path(ctl_dir, ctl_table)
+        if param_path is None:
+            return
+
+        # umode_t is an unsigned short
+        mode = read_int16_from_memory(ctl_table + self.offset_mode)
+        if (mode & 0o0120000) == 0o0120000:
+            # each symlink is walked at its place, so that the entries of the namespace go in order with the others
+            target = self.get_symlink_target(ctl_dir, ctl_table, skip_symlink)
+            if target is not None:
+                header, target_table = target
+                # the directory of the target has the path of the directory of the symlink
+                parent_path = self.parent_paths.get(read_int_from_memory(ctl_dir + self.offset_parent), "")
+                self.parent_paths[read_int_from_memory(header + self.offset_parent)] = parent_path
+                yield from self.walk_entry(header, target_table, skip_symlink, progress)
+        elif (mode & 0o0040000) == 0o0040000:
+            # Only a directory made by new_dir() is a directory entry, whose table is the directory itself,
+            # and it has the rbtree of its entries there.
+            if ctl_dir not in self.seen_ctl_dir:
+                self.seen_ctl_dir.add(ctl_dir)
+                child = read_int_from_memory(ctl_dir + self.offset_rb_node) & ~1
+                yield from self.walk_node(child, skip_symlink, progress)
+        elif mode <= 0o777:
+            yield self.Entry(ctl_dir, ctl_table, param_path, mode)
         return
 
     def walk_node(self, rb_node, skip_symlink, progress):
-        """Walk the left nodes, one ctl_node and its child directory, then the right nodes.
+        """Walk the left nodes, the entry of one ctl_node, then the right nodes.
         The rbtree puts a smaller name on the left (fs/proc/proc_sysctl.c insert_entry()), so the names
-        go in order like /proc/sys, except that the entries registered by one header go together."""
+        go in order like /proc/sys."""
         if not rb_node:
             return
 
@@ -111508,17 +111591,10 @@ class KernelSysctl:
 
         if progress is not None:
             progress.update(1)
-        ctl_dir = read_int_from_memory(rb_node + self.offset_node_header)
-        if ctl_dir not in self.seen_ctl_dir:
-            self.seen_ctl_dir.add(ctl_dir)
-            yield from self.walk_table(ctl_dir, skip_symlink, progress)
-            # Only a directory made by new_dir() has the rbtree of its entries there, and its table is
-            # the directory itself. A header registering files has its ctl_node array there instead.
-            ctl_table = read_int_from_memory(ctl_dir + self.offset_ctl_table)
-            mode = read_int16_from_memory(ctl_table + self.offset_mode, safe=True)
-            if mode is not None and (mode & 0o0170000) == 0o0040000:
-                child = read_int_from_memory(ctl_dir + self.offset_rb_node) & ~1
-                yield from self.walk_node(child, skip_symlink, progress)
+        entry = self.get_node_entry(rb_node)
+        if entry is not None:
+            ctl_dir, ctl_table = entry
+            yield from self.walk_entry(ctl_dir, ctl_table, skip_symlink, progress)
 
         right = read_int_from_memory(rb_node + current_arch.ptrsize) & ~1
         yield from self.walk_node(right, skip_symlink, progress)
@@ -119516,6 +119592,8 @@ class KmemTaskCommand(GenericCommand, BufferingOutput):
 
     _note_ = "\n".join([
         "This command requires CONFIG_RANDSTRUCT=n unless vmlinux with debug information is loaded.",
+        "On a 64-bit kernel, a task within 4GB is a 32-bit task (e.g., i386 or AArch32), whose pointer is 4 bytes for",
+        "`-t` and the default unit, and `/i` disassembles it as i386 or AArch32 (an odd ADDRESS is Thumb).",
     ])
 
     @staticmethod
@@ -119527,7 +119605,7 @@ class KmemTaskCommand(GenericCommand, BufferingOutput):
         return value
 
     def format_value(self, value):
-        text = AddressUtil.format_address(value, long_fmt=True)
+        text = AddressUtil.format_address(value, self.ptrsize, long_fmt=True)
         entry = AddrMap.find_virtual(self.untag(value), maps=self.maps)
         if entry is None:
             return text
@@ -119548,8 +119626,8 @@ class KmemTaskCommand(GenericCommand, BufferingOutput):
     def dereference_to_string(self, value):
         """Return the dereference chain from `value` in the memory of the task, like telescope."""
         string_color = Config.get("theme.dereference_string")
-        ptrsize = current_arch.ptrsize
-        unpack = GefUtil.get_unpack()
+        ptrsize = self.ptrsize
+        unpack = GefUtil.get_unpack(ptrsize)
 
         chain = [value]
         error = None
@@ -119578,7 +119656,7 @@ class KmemTaskCommand(GenericCommand, BufferingOutput):
                 ustr = None
                 if len(text) == ptrsize and len(chain) >= 2:
                     ustr = KernelMM.read_task_cstring(self.maps, self.untag(chain[-2]))
-                fa = AddressUtil.format_address(chain[-1], long_fmt=True)
+                fa = AddressUtil.format_address(chain[-1], ptrsize, long_fmt=True)
                 if ustr:
                     last = "{:s} {:s}".format(fa, Color.colorify(repr(ustr), string_color))
                 else:
@@ -119594,12 +119672,12 @@ class KmemTaskCommand(GenericCommand, BufferingOutput):
 
     def make_telescope_out(self, address, data):
         base_address_color = Config.get("theme.dereference_base_address")
-        unpack = GefUtil.get_unpack()
-        ptrsize = current_arch.ptrsize
+        ptrsize = self.ptrsize
+        unpack = GefUtil.get_unpack(ptrsize)
         for idx in range(len(data) // ptrsize):
             offset = idx * ptrsize
             value = unpack(data[offset:offset + ptrsize])
-            addr_colored = Color.colorify(AddressUtil.format_address(address + offset), base_address_color)
+            addr_colored = Color.colorify(AddressUtil.format_address(address + offset, ptrsize), base_address_color)
             self.out.append("{:s}|{:+#07x}|{:+04d}: {:s}".format(
                 addr_colored, offset, idx, self.dereference_to_string(value),
             ))
@@ -119635,15 +119713,6 @@ class KmemTaskCommand(GenericCommand, BufferingOutput):
         # nothing to dump, like `x/0xg`
         if dump_count == 0:
             return
-        location = self.untag(args.location)
-        if args.telescope_like:
-            dump_size = dump_count * current_arch.ptrsize
-            target = location
-        else:
-            ret = XphysAddrCommand.fix_size_and_target(dump_type, dump_unit, dump_count, location)
-            if ret is None:
-                return
-            dump_size, target = ret
 
         self.quiet_info("Wait for memory scan")
         task = None
@@ -119695,6 +119764,7 @@ class KmemTaskCommand(GenericCommand, BufferingOutput):
             return
 
         # pgd detection without DWARF validates a candidate by walking it to the task's own VMAs
+        vmas = []
         if offset_pgd is None:
             kmm = Kernel.mm()
             task_addrs = KernelTask.get_task_list(task_command.init_task, task_command.offset_tasks)
@@ -119704,7 +119774,6 @@ class KmemTaskCommand(GenericCommand, BufferingOutput):
                     func(line)
                 err("Could not resolve the VMA layout to locate mm->pgd")
                 return
-            vmas = []
             for vma in kmm.iter_vmas(mm):
                 vm_start = read_int_from_memory(vma + kmm.offset_vm_start)
                 vm_end = read_int_from_memory(vma + kmm.offset_vm_end)
@@ -119722,6 +119791,34 @@ class KmemTaskCommand(GenericCommand, BufferingOutput):
             return
         self.quiet_info("offsetof(mm_struct, pgd): {:#x}".format(offset_pgd))
         self.quiet_info("{:s} task: {:#x}, mm: {:#x}, pgd: {:#x} (phys: {:#x})".format(label, task, mm, pgd, pgd_phys))
+
+        # A 32-bit task on a 64-bit kernel has its address space within 4GB, above which the stack of a 64-bit task is
+        # (an x32 task of x86_64 is also within 4GB, so it is disassembled as i386)
+        compat = False
+        if current_arch.ptrsize == 8:
+            offset_task_size = GefUtil.offsetof("mm_struct", "task_size")
+            if offset_task_size is not None:
+                compat = read_int_from_memory(mm + offset_task_size) <= 1 << 32
+            elif vmas:
+                compat = max(vm_end for _, vm_end in vmas) <= 1 << 32
+        if compat:
+            self.quiet_info("{:s} is a 32-bit task".format(label))
+            self.ptrsize = 4
+        else:
+            self.ptrsize = current_arch.ptrsize
+
+        location = self.untag(args.location)
+        if args.telescope_like:
+            dump_size = dump_count * self.ptrsize
+            target = location
+        else:
+            # the default unit is the pointer size of the task
+            if compat and dump_unit == 8 and "g" not in args.format:
+                dump_unit = 4
+            ret = XphysAddrCommand.fix_size_and_target(dump_type, dump_unit, dump_count, location, compat=compat)
+            if ret is None:
+                return
+            dump_size, target = ret
 
         # KGDB walks only the pages of the dump, since it is slow. -t walks all, since it follows the pointers anywhere.
         addresses = ()
@@ -119750,7 +119847,7 @@ class KmemTaskCommand(GenericCommand, BufferingOutput):
         elif dump_type == "x" and data:
             self.out.append(hexdump(data, show_symbol=False, base=target, unit=dump_unit))
         elif dump_type == "i" and data:
-            self.out.append(XphysAddrCommand.print_fmt_i(location, data, dump_count))
+            self.out.append(XphysAddrCommand.print_fmt_i(location, data, dump_count, compat=compat))
         # the size for `i` is an upper bound
         if not data or (dump_type == "x" and len(data) < dump_size):
             self.err_add_out("Memory read error at {:#x} (not mapped in the page table of {:s})".format(
@@ -120402,6 +120499,8 @@ class KernelModuleLoadCommand(GenericCommand):
 
     def __init__(self):
         super().__init__(complete=gdb.COMPLETE_FILENAME)
+        # the convenience variables set by the last load
+        self.convenience_names = set()
         return
 
     def get_module_kallsyms(self, module):
@@ -120602,8 +120701,13 @@ class KernelModuleLoadCommand(GenericCommand):
         gdb.execute(command, to_string=True)
 
         # unneeded, but for convenience
-        for name, addr in loaded:
-            gdb.set_convenience_variable(name.replace(".", "").replace("-", ""), addr)
+        names = {name.replace(".", "").replace("-", ""): addr for name, addr in loaded}
+        # those of the last load are cleared unless set again (e.g., $inittext freed after init, or another module's)
+        for name in self.convenience_names - set(names):
+            gdb.set_convenience_variable(name, None)
+        for name, addr in names.items():
+            gdb.set_convenience_variable(name, addr)
+        self.convenience_names = set(names)
         return
 
     @Decorator.parse_args
@@ -128083,6 +128187,13 @@ class KernelWorkqueue:
                     if pool_id < 0x10_0000 or pool_id == (1 << min(bits - shift, 31)) - 1:
                         break
                 else:
+                    continue
+                # The data of pool 0 is 0, so a sequence across the variables also passes (e.g., the 0 after the owner of
+                # an unlocked mutex, its empty wait_list, and the function pointer at the head of the next variable).
+                # A static work has its symbol only at its head, so a symbol up to func tells it with the data symbols
+                # (CONFIG_KALLSYMS_ALL=y or the loaded vmlinux).
+                next_symbol = Ksym.get_next_addr(work)
+                if next_symbol is not None and next_symbol <= work + self.offset_work_func:
                     continue
 
             timer = None
@@ -187342,7 +187453,12 @@ class KobjCommand(GenericCommand):
 
         in_buddy, refcount, ptype, flags = page_state
 
-        self.emit("Allocator", "buddy (page allocator)")
+        # the pages that memblock reserved are not given to buddy and keep PG_reserved,
+        # but a driver may also set it on the pages from buddy (e.g. for remap_pfn_range of the old drivers)
+        if not in_buddy and KernelPage.has_flag(flags, "PG_reserved"):
+            self.emit("Allocator", "memblock or driver (PG_reserved)")
+        else:
+            self.emit("Allocator", "buddy (page allocator)")
         # Only the head page of a free buddy block has PG_buddy and the order, and the other pages have refcount 0.
         # `buddy-contains -L` resolves them as a part of the block.
         if in_buddy or not refcount:
@@ -219220,7 +219336,8 @@ class XphysAddrCommand(GenericCommand):
 
     @staticmethod
     @ModuleLoader.load_capstone
-    def print_fmt_i(target, data, count):
+    def print_fmt_i(target, data, count, compat=None):
+        """`compat` tells whether the code is of a 32-bit task on a 64-bit kernel, instead of the mode of the CPU."""
         if count <= 0 or not data:
             return ""
         # e.g., LoongArch needs capstone v6.x~
@@ -219230,13 +219347,13 @@ class XphysAddrCommand(GenericCommand):
 
         kwargs = {}
         kwargs["code"] = data.hex()
-        if is_x86_32():
+        if is_x86_32() or (is_x86_64() and compat):
             kwargs["arch"] = "X86"
             kwargs["mode"] = "32"
         elif is_x86_64():
             kwargs["arch"] = "X86"
             kwargs["mode"] = "64"
-        elif is_arm32():
+        elif is_arm32() or (is_arm64() and compat):
             kwargs["arch"] = "ARM"
             if target & 1:
                 kwargs["mode"] = "THUMB"
@@ -219246,7 +219363,7 @@ class XphysAddrCommand(GenericCommand):
         elif is_arm64():
             kwargs["arch"] = "ARM64"
             kwargs["mode"] = "ARM"
-        if is_x86() and is_qemu_system():
+        if is_x86() and is_qemu_system() and compat is None:
             # The gdbstub of qemu-system-x86_64 sends the x86-64 tdesc in any mode, so CS decides the code size.
             segments = QemuMonitor.get_x86_segments()
             cs = segments.get("CS")
@@ -219298,7 +219415,7 @@ class XphysAddrCommand(GenericCommand):
         return dump_type, dump_unit, dump_count
 
     @staticmethod
-    def fix_size_and_target(dump_type, dump_unit, dump_count, target):
+    def fix_size_and_target(dump_type, dump_unit, dump_count, target, compat=False):
         if dump_type == "x":
             dump_size = dump_count * dump_unit
             return dump_size, target
@@ -219309,7 +219426,7 @@ class XphysAddrCommand(GenericCommand):
                 return dump_size, target
 
             if target & 1: # fix thumb2
-                if is_arm32():
+                if is_arm32() or (is_arm64() and compat):
                     target -= 1
                 else:
                     err("Unsupported odd address: {:#x}".format(target))
@@ -230079,8 +230196,14 @@ class PageTableArm32(PageTable):
 
             elif SCR is not None and SCR_S is not None:
                 # gdb reads the memory with the translation of the current security state (e.g., stopped in OP-TEE),
-                # and Monitor mode is secure even if SCR.NS=1
-                if is_support_secure_world() and not is_in_secure():
+                # and Monitor mode is secure even if SCR.NS=1. Without the secure world, SCR.NS tells it too
+                # (e.g., the kernel of raspi0 runs in the non-secure state of ARM1176, whose secure bank has no MMU)
+                if is_support_secure_world():
+                    secure = is_in_secure()
+                else:
+                    cpsr = get_register("$cpsr")
+                    secure = (SCR & 0x1) == 0 or (cpsr is not None and cpsr & 0x1f == 0x16)
+                if not secure:
                     # do not use "_S"
                     self.SECURE = (SCR & 0x1) == 0 # NS bit
                     self.suffix = ""
@@ -247204,7 +247327,7 @@ class KernelLsm:
                 KernelAddressHeuristicFinderUtil.riscv_auipc_addi(res, include_lui=is_riscv32()),
             )
         elif is_mips():
-            g = KernelAddressHeuristicFinderUtil.mips_lui_use(res)
+            g = KernelAddressHeuristicFinderUtil.mips_lui_use(res, follow_addi=True)
         elif is_ppc():
             g = KernelAddressHeuristicFinderUtil.ppc_addis_use(res, follow_addi=True)
         elif is_s390x():
@@ -247212,7 +247335,7 @@ class KernelLsm:
         elif is_loongarch64():
             g = KernelAddressHeuristicFinderUtil.loongarch_pcalau12i_use(res, follow_addi=True)
         elif is_sparc32():
-            g = KernelAddressHeuristicFinderUtil.sparc32_sethi_use(res)
+            g = KernelAddressHeuristicFinderUtil.sparc32_sethi_use(res, follow_or=True)
         else:
             return []
         # `get_kernel_image_range()` stops at the RW range gef could detect, and the array
@@ -247716,6 +247839,15 @@ class KernelLsm:
         "bpf_map_alloc": "bpf_map_alloc_security", "bpf_prog_alloc": "bpf_prog_alloc_security",
     }
 
+    def hook_name_of_dispatcher(self, hook):
+        """Return the name of the hook point that the dispatcher `security_<hook>` calls."""
+        # v6.9 renamed bpf_map_free_security and bpf_prog_free_security after their dispatchers
+        if hook in ("bpf_map_free", "bpf_prog_free"):
+            kversion = Kernel.version()
+            if kversion and kversion < "6.9":
+                return hook + "_security"
+        return self.DISPATCHER_HOOK_NAMES.get(hook, hook)
+
     def collect_static_call_dispatchers(self):
         """Return {hook name: [(slot, key address, callback), ...]} built from the keys the dispatchers load.
         Without CONFIG_HAVE_STATIC_CALL, a static call loads `key.func` and calls it, so a dispatcher calls
@@ -247729,7 +247861,7 @@ class KernelLsm:
         refs = {}
         table_refs = {}
         for hook, res in self.iter_dispatchers(count=400):
-            hook = self.DISPATCHER_HOOK_NAMES.get(hook, hook)
+            hook = self.hook_name_of_dispatcher(hook)
             called, materialized = self.trace_dispatcher_refs(res)
             keys = []
             for addr in called:
@@ -247932,7 +248064,7 @@ class KernelLsm:
         for hook, res in self.iter_dispatchers():
             candidates = self.extract_data_refs(res)
             if candidates:
-                refs[self.DISPATCHER_HOOK_NAMES.get(hook, hook)] = candidates
+                refs[self.hook_name_of_dispatcher(hook)] = candidates
         return refs
 
     def find_head_anchors(self, refs, offsets):
@@ -248209,7 +248341,7 @@ class KernelLsm:
             for addr in self.extract_data_refs(res):
                 candidates.append(addr)
                 if disp is not None:
-                    members.setdefault(self.DISPATCHER_HOOK_NAMES.get(hook, hook), (addr, disp))
+                    members.setdefault(self.hook_name_of_dispatcher(hook), (addr, disp))
                 break
 
         addr = Ksym.get_addr("security_ops")
@@ -250134,6 +250266,11 @@ class KernelIoUring(KernelTaskFileScanner):
         self.task_command = False
         self.kpath = False
         self.warnings = []
+        # REQ_F_REFCOUNT_BIT (v5.15~) is a constant of an anonymous enum, whose value differs by version
+        try:
+            self.refcount_bit = int(gdb.parse_and_eval("REQ_F_REFCOUNT_BIT"))
+        except gdb.error:
+            self.refcount_bit = None
         return True
 
     def eval_value(self, type_name, address, member):
@@ -250532,7 +250669,7 @@ class KernelIoUring(KernelTaskFileScanner):
                             size = min(count - (block_index << 9), 512)
                             words = []
                             if block:
-                                words = self.read_words(block, size * current_arch.ptrsize) or []
+                                words = list(self.read_words(block, size * current_arch.ptrsize) or [])
                             slots += words + [0] * (size - len(words))
                     else:
                         slots = self.read_words(base, count * current_arch.ptrsize) or []
@@ -250574,7 +250711,9 @@ class KernelIoUring(KernelTaskFileScanner):
             base = self.eval_unsigned("struct io_ring_ctx", ctx, "user_bufs")
             if total is not None and base is not None:
                 source = "user_bufs={:#x}".format(base)
-                pointer_array = self.kversion >= "5.13"
+                # the table has the pointers since v5.13, and since v5.10.162 that imports the io_uring of v5.15
+                table_type = self.eval_value("struct io_ring_ctx", ctx, "user_bufs").type.strip_typedefs()
+                pointer_array = table_type.target().strip_typedefs().code == gdb.TYPE_CODE_PTR
                 element_size = GefUtil.type_size("struct io_mapped_ubuf")
                 count = min(total, self.MAX_RESOURCES)
                 if pointer_array:
@@ -250638,19 +250777,42 @@ class KernelIoUring(KernelTaskFileScanner):
                     groups.append((bgid, bl, count, None))
             return source, groups
 
-        # io_buffers (5.15.18) has the groups, each of which is the list of io_buffer from the first buffer
-        offset = GefUtil.offsetof("struct io_ring_ctx", "io_buffers.xa_head")
+        # io_buffers (5.15.18) has the groups, each of which is the list of io_buffer from the first buffer.
+        # io_buffer_idr (v5.7~v5.12, and 5.10.y before v5.10.51) is the idr of them, whose tree is an xarray
         list_offset = GefUtil.offsetof("struct io_buffer", "list")
-        if offset is None or list_offset is None:
+        for source, member in [("io_buffers", "io_buffers.xa_head"), ("io_buffer_idr", "io_buffer_idr.idr_rt.xa_head")]:
+            offset = GefUtil.offsetof("struct io_ring_ctx", member)
+            if offset is None or list_offset is None:
+                continue
+            for bgid, head in KernelXArray(ctx, offset).parse_indexed():
+                count = 1
+                for _ in KernelListHead(head + list_offset).iter_entries():
+                    count += 1
+                    if count >= self.MAX_RESOURCES:
+                        break
+                groups.append((bgid, head, count, None))
+            return source, groups
+
+        # io_buffers (v5.18) is the hash table of io_buffer_list, which has 32 lists (IO_BUFFERS_HASH_BITS is 5)
+        buckets = self.eval_unsigned("struct io_ring_ctx", ctx, "io_buffers")
+        bl_offset = GefUtil.offsetof("struct io_buffer_list", "list")
+        list_offset = GefUtil.offsetof("struct io_buffer_list", "buf_list")
+        if buckets is None or bl_offset is None or list_offset is None:
             return None, groups
-        for bgid, head in KernelXArray(ctx, offset).parse_indexed():
-            count = 1
-            for _ in KernelListHead(head + list_offset).iter_entries():
-                count += 1
-                if count >= self.MAX_RESOURCES:
-                    break
-            groups.append((bgid, head, count, None))
-        return "io_buffers", groups
+        for index in range(32):
+            for bl in KernelListHead(buckets + current_arch.ptrsize * 2 * index, bl_offset).iter_entries():
+                bgid = self.eval_unsigned("struct io_buffer_list", bl, "bgid")
+                if bgid is None:
+                    continue
+                count = 0
+                for _ in KernelListHead(bl + list_offset).iter_entries():
+                    count += 1
+                    if count >= self.MAX_RESOURCES:
+                        break
+                # a group is kept after its buffers are used up
+                if count:
+                    groups.append((bgid, bl, count, None))
+        return "io_buffers hash", groups
 
     def get_flags(self, ctx):
         """Return (ctx->flags, ctx->int_flags), each None if unavailable."""
@@ -250857,6 +251019,10 @@ class KernelIoUring(KernelTaskFileScanner):
         buffer, buffer_member = self.eval_first("struct io_kiocb", request, ["imu", "kbuf", "buf_node"])
         refs = self.eval_unsigned("struct io_kiocb", request, "refs")
         flags = self.eval_unsigned("struct io_kiocb", request, "flags")
+        # v5.15~ counts refs only with REQ_F_REFCOUNT, and the other requests keep the value of the previous use
+        refcounted = True
+        if self.refcount_bit is not None and flags is not None:
+            refcounted = bool(flags & (1 << self.refcount_bit))
         user_data, user_member = self.eval_first(
             "struct io_kiocb", request, ["cqe.user_data", "user_data", "submit.sqe.user_data"],
         )
@@ -250869,7 +251035,7 @@ class KernelIoUring(KernelTaskFileScanner):
             callback_text = Symbol.format(callback, show_address=True, nocolor=True)
         return {
             "address": request, "state": state, "opcode": opcode, "file": file,
-            "buffer": buffer, "buffer_member": buffer_member, "refs": refs,
+            "buffer": buffer, "buffer_member": buffer_member, "refs": refs, "refcounted": refcounted,
             "flags": flags, "user_data": user_data,
             "user_member": user_member, "opcode_member": opcode_member,
             "callback": callback_text, "callback_member": callback_member,
@@ -250907,6 +251073,7 @@ class KernelIoUringCommand(GenericCommand, BufferingOutput):
 
     _note_ = "\n".join([
         "Without the debug information (vmlinux or ktypes-load), only the rings are shown and `--type request` fails.",
+        "`refs` is `-` for a request without REQ_F_REFCOUNT, whose refs is not counted (a stale value).",
         "",
         "Simplified io_uring structure:",
         "",
@@ -251046,7 +251213,9 @@ class KernelIoUringCommand(GenericCommand, BufferingOutput):
                 opcode = "?"
             file_text = self.format_optional(info["file"])
             buffer_text = self.format_optional(info["buffer"])
-            if info["refs"] is None:
+            if not info["refcounted"]:
+                refs_text = "-"
+            elif info["refs"] is None:
                 refs_text = "?"
             else:
                 refs_text = str(info["refs"])
@@ -251170,7 +251339,7 @@ class KernelIoUringCommand(GenericCommand, BufferingOutput):
             else:
                 self.out.append("  provided bufs    : {:d} ({:s})".format(len(groups), source))
             for bgid, address, count, ring in groups:
-                if source == "io_buffers":
+                if source in ["io_buffers", "io_buffer_idr"]:
                     group_text = "io_buffer={:#x}".format(address)
                 else:
                     group_text = "io_buffer_list={:#x}".format(address)
@@ -251196,6 +251365,44 @@ class KernelIoUringCommand(GenericCommand, BufferingOutput):
         if self.kio.is_anon_inode_path(self.kio.path_for_file(address), "io_uring"):
             return "file"
         return None
+
+    def resolve_address(self, address, address_type):
+        """Return (the io_ring_ctx of ADDRESS, its owners, the type of ADDRESS), or (None, None, None) after adding
+        the error."""
+        if address_type == "auto":
+            address_type = self.detect_address_type(address)
+
+        if address_type == "request":
+            ctx = self.kio.request_context(address)
+            if not self.kio.has_request_layout():
+                self.err_add_out("struct io_kiocb requires debug information; load vmlinux or ktypes-load")
+                return None, None, None
+            if not self.kio.context_score(ctx):
+                self.err_add_out("Could not validate request->ctx for {:#x}".format(address))
+                return None, None, None
+            return ctx, [], address_type
+
+        if address_type == "file":
+            path = self.kio.path_for_file(address)
+            ctx, source = self.kio.context_from_file(address)
+            if self.kio.kpath is None:
+                for func, line in Kernel.export_meta(self, self.kio.meta):
+                    func(line)
+                self.err_add_out("An io_uring file cannot be verified without the VFS object layout")
+                return None, None, None
+            if not self.kio.is_anon_inode_path(path, "io_uring") or ctx is None:
+                self.err_add_out("Could not interpret {:#x} as an io_uring file".format(address))
+                return None, None, None
+            return ctx, [{"file": address, "path": path, "ctx_source": source}], address_type
+
+        if address_type == "ctx":
+            if not self.kio.context_score(address):
+                self.err_add_out("Could not validate io_ring_ctx at {:#x}".format(address))
+                return None, None, None
+            return address, [], address_type
+
+        self.err_add_out("Could not identify {:#x} as io_ring_ctx, io_kiocb or io_uring file".format(address))
+        return None, None, None
 
     def print_meta(self):
         self.quiet_info("kernel version: {!s}".format(self.kio.kversion))
@@ -251243,6 +251450,9 @@ class KernelIoUringCommand(GenericCommand, BufferingOutput):
             err("FD must not be negative")
             return
         self.quiet_info("Wait for memory scan")
+        # -f is given only with -p
+        if args.address is not None and args.pid is not None:
+            warn("-p and -f are ignored with ADDRESS")
         self.kio = Kernel.io_uring()
         if not self.kio.initialize():
             for func, line in Kernel.export_meta(self, self.kio.meta):
@@ -251253,10 +251463,25 @@ class KernelIoUringCommand(GenericCommand, BufferingOutput):
             self.quiet_warn("This kernel predates io_uring, which first appeared in mainline v5.1")
             return
         if args.meta:
-            fd_scan = self.kio.get_task_command() is not None and self.kio.get_kpath() is not None
+            if args.address is not None:
+                # ADDRESS does not need the fd scan unless it is an io_uring file
+                self.out = []
+                ctx, owners, address_type = self.resolve_address(args.address, args.type)
+                if ctx is None:
+                    self.print_output()
+                    return
+            else:
+                fd_scan = self.kio.get_task_command() is not None and self.kio.get_kpath() is not None
             for func, line in Kernel.export_meta(self, self.kio.meta):
                 func(line)
             self.print_meta()
+            if args.address is not None:
+                self.quiet_info("type of ADDRESS: {:s}".format(address_type))
+                self.quiet_info("io_ring_ctx: {:#x}".format(ctx))
+                # how private_data was resolved for an io_uring file
+                for owner in owners:
+                    self.quiet_info("file->private_data: {:s}".format(owner["ctx_source"]))
+                return
             if fd_scan:
                 self.quiet_info("ring discovery from fds: {:s}".format("available"))
             else:
@@ -251265,37 +251490,11 @@ class KernelIoUringCommand(GenericCommand, BufferingOutput):
 
         self.out = []
         if args.address is not None:
-            if args.type != "auto":
-                address_type = args.type
-            else:
-                address_type = self.detect_address_type(args.address)
+            ctx, owners, address_type = self.resolve_address(args.address, args.type)
+            if ctx is not None:
+                self.dump_context(ctx, owners)
             if address_type == "request":
-                ctx = self.kio.request_context(args.address)
-                if not self.kio.has_request_layout():
-                    self.err_add_out("struct io_kiocb requires debug information; load vmlinux or ktypes-load")
-                elif not self.kio.context_score(ctx):
-                    self.err_add_out("Could not validate request->ctx for {:#x}".format(args.address))
-                else:
-                    self.dump_context(ctx, [])
-                    self.dump_requests([(args.address, "selected")], "selected request")
-            elif address_type == "file":
-                path = self.kio.path_for_file(args.address)
-                ctx, source = self.kio.context_from_file(args.address)
-                if self.kio.kpath is None:
-                    for func, line in Kernel.export_meta(self, self.kio.meta):
-                        func(line)
-                    self.err_add_out("An io_uring file cannot be verified without the VFS object layout")
-                elif not self.kio.is_anon_inode_path(path, "io_uring") or ctx is None:
-                    self.err_add_out("Could not interpret {:#x} as an io_uring file".format(args.address))
-                else:
-                    self.dump_context(ctx, [{"file": args.address, "path": path, "ctx_source": source}])
-            elif address_type == "ctx":
-                if not self.kio.context_score(args.address):
-                    self.err_add_out("Could not validate io_ring_ctx at {:#x}".format(args.address))
-                else:
-                    self.dump_context(args.address, [])
-            else:
-                self.err_add_out("Could not identify {:#x} as io_ring_ctx, io_kiocb or io_uring file".format(args.address))
+                self.dump_requests([(args.address, "selected")], "selected request")
             self.print_output(check_terminal_size=True)
             return
 
@@ -251789,6 +251988,34 @@ class KernelUserfaultfdCommand(GenericCommand, BufferingOutput):
             return "ctx"
         return None
 
+    def resolve_address(self, address, address_type):
+        """Return (the userfaultfd_ctx of ADDRESS, its owners, how file->private_data was resolved), or (None, None, None)
+        after adding the error."""
+        if address_type == "auto":
+            address_type = self.detect_address_type(address)
+
+        if address_type == "file":
+            path = self.kuffd.path_for_file(address)
+            ctx, source = self.kuffd.context_from_file(address)
+            if self.kuffd.get_kpath() is None:
+                for func, line in Kernel.export_meta(self, self.kuffd.meta):
+                    func(line)
+                self.err_add_out("A userfaultfd file cannot be verified without the VFS object layout")
+                return None, None, None
+            if not self.kuffd.is_anon_inode_path(path, "userfaultfd") or ctx is None:
+                self.err_add_out("Could not interpret {:#x} as a userfaultfd file".format(address))
+                return None, None, None
+            return ctx, [{"file": address}], source
+
+        if address_type == "ctx":
+            if not self.kuffd.context_score(address):
+                self.err_add_out("Could not validate userfaultfd_ctx at {:#x}".format(address))
+                return None, None, None
+            return address, [], None
+
+        self.err_add_out("Could not identify {:#x} as userfaultfd_ctx or userfaultfd file".format(address))
+        return None, None, None
+
     def print_meta(self):
         self.quiet_info("kernel version: {!s}".format(self.kuffd.kversion))
         for type_name in ["userfaultfd_ctx", "userfaultfd_wait_queue", "uffd_msg"]:
@@ -251839,9 +252066,22 @@ class KernelUserfaultfdCommand(GenericCommand, BufferingOutput):
             return
 
         if args.meta:
+            if args.address is not None:
+                # ADDRESS does not need the fd scan unless it is a userfaultfd file
+                self.out = []
+                ctx, _, source = self.resolve_address(args.address, args.type)
+                if ctx is None:
+                    self.print_output()
+                    return
             for func, line in Kernel.export_meta(self, self.kuffd.meta):
                 func(line)
             self.print_meta()
+            if args.address is not None:
+                self.quiet_info("userfaultfd_ctx: {:#x}".format(ctx))
+                # how private_data was resolved for a userfaultfd file
+                if source is not None:
+                    self.quiet_info("file->private_data: {:s}".format(source))
+                return
             if self.kuffd.get_kpath() is None:
                 self.quiet_info("ctx discovery from fds: unavailable")
                 return
@@ -251856,28 +252096,9 @@ class KernelUserfaultfdCommand(GenericCommand, BufferingOutput):
 
         self.out = []
         if args.address is not None:
-            if args.type != "auto":
-                address_type = args.type
-            else:
-                address_type = self.detect_address_type(args.address)
-            if address_type == "file":
-                path = self.kuffd.path_for_file(args.address)
-                ctx, _ = self.kuffd.context_from_file(args.address)
-                if self.kuffd.get_kpath() is None:
-                    for func, line in Kernel.export_meta(self, self.kuffd.meta):
-                        func(line)
-                    self.err_add_out("A userfaultfd file cannot be verified without the VFS object layout")
-                elif not self.kuffd.is_anon_inode_path(path, "userfaultfd") or ctx is None:
-                    self.err_add_out("Could not interpret {:#x} as a userfaultfd file".format(args.address))
-                else:
-                    self.dump_context(ctx, [{"file": args.address}])
-            elif address_type == "ctx":
-                if not self.kuffd.context_score(args.address):
-                    self.err_add_out("Could not validate userfaultfd_ctx at {:#x}".format(args.address))
-                else:
-                    self.dump_context(args.address, [])
-            else:
-                self.err_add_out("Could not identify {:#x} as userfaultfd_ctx or userfaultfd file".format(args.address))
+            ctx, owners, _ = self.resolve_address(args.address, args.type)
+            if ctx is not None:
+                self.dump_context(ctx, owners)
             self.print_output(check_terminal_size=True)
             return
 
@@ -258742,6 +258963,7 @@ class KernelRcu(KernelLayoutReader):
         self.meta = []
         self.incomplete = []
         self.queues = []
+        self.gp = None
         self.kversion = Kernel.version()
         self.text = KernelText(Kernel.layout())
         self.percpu = Kernel.per_cpu()
@@ -258759,6 +258981,7 @@ class KernelRcu(KernelLayoutReader):
         self.find_classic_srcu(region)
         self.find_rcu_free_sheaves()
         self.expand_sheaves()
+        self.find_rcu_state()
         return bool(self.queues)
 
     def read_scan_region(self, data_bss=False):
@@ -258997,7 +259220,11 @@ class KernelRcu(KernelLayoutReader):
             name = self.get_list_name(address, self.KIND_TYPES[kind], lists, (end - i) * ptrsize)
             self.meta.append(("info", "{:s}: {:#x} (cpu0)".format(name, address)))
             for cpu, list_head, entries in lists:
-                self.queues.append({"kind": kind, "name": name, "cpu": cpu, "address": list_head, "entries": entries})
+                queue = {"kind": kind, "name": name, "cpu": cpu, "address": list_head, "entries": entries}
+                # rcu_segcblist (v4.12~) has gp_seq[] after the tails, which are the GPs that the segments wait for
+                if self.kversion >= "4.12":
+                    queue["gp_seq"] = self.read_words(list_head + ptrsize * 5, ptrsize * 4)
+                self.queues.append(queue)
             if kind == "rcu":
                 self.find_nocb_lists(address, ptrsize * 5, (end - i) * ptrsize, name)
 
@@ -259145,12 +259372,14 @@ class KernelRcu(KernelLayoutReader):
         ptrsize = current_arch.ptrsize
         if not Ksym.get_addrs("rcu_nocb_cb_kthread") and not Ksym.get_addrs("rcu_nocb_kthread"):
             return
+        # before v5.4, the kthreads wait for the GP by themselves (linux-4.14 kernel/rcu/tree.h): nocb_head waits for the
+        # kthread (no GP yet), nocb_follower_head waits for the invocation, and nocb_gp_head waits for the GP
         if self.kversion >= "5.4":
-            state, members = "bypass", ["nocb_bypass"]
+            states, members = ["bypass"], ["nocb_bypass"]
         elif self.kversion >= "3.17":
-            state, members = "nocb", ["nocb_head", "nocb_follower_head", "nocb_gp_head"]
+            states, members = ["next", "done", "wait"], ["nocb_head", "nocb_follower_head", "nocb_gp_head"]
         else:
-            state, members = "nocb", ["nocb_head"]
+            states, members = ["next"], ["nocb_head"]
         offset_cblist = GefUtil.offsetof("rcu_data", "cblist")
         if offset_cblist is None:
             offset_cblist = GefUtil.offsetof("rcu_data", "nxtlist")
@@ -259171,7 +259400,7 @@ class KernelRcu(KernelLayoutReader):
                     positions.add(begin + i * ptrsize)
             # the window may reach the next per-cpu variable, which has such a pair too (e.g. softnet_data.output_queue)
             positions = sorted(positions)[:len(members)]
-        for position in positions:
+        for position, state in zip(positions, states):
             lists = self.read_percpu_lists(address + position, 1, [state])
             if lists is None:
                 continue
@@ -259255,8 +259484,17 @@ class KernelRcu(KernelLayoutReader):
         waiting for the grace period, which `krcp_offsets` (the offsets of krw_arr[].krcp) tell."""
         ptrsize = current_arch.ptrsize
         # the version tells the layout first, but a merge-window build keeps the previous version
-        # (e.g. 6.2.0-13219 with bulk_head[] of v6.3), so bulk_head[0], which is a list_head of v6.3~, is checked
-        if self.kversion < "6.3":
+        # (e.g. 6.2.0-13219 with bulk_head[] of v6.3), so the members are checked
+        if GefUtil.offsetof("kfree_rcu_cpu_work", "head_free_gp_snap") is not None:
+            layout = "v6.5"
+        elif GefUtil.offsetof("kfree_rcu_cpu_work", "bulk_head_free") is not None:
+            layout = "v6.3"
+        elif GefUtil.offsetof("kfree_rcu_cpu_work", "bkvhead_free") is not None:
+            layout = "v5.9"
+        elif GefUtil.offsetof("kfree_rcu_cpu_work", "bhead_free") is not None:
+            layout = "v5.7"
+        elif self.kversion < "6.3":
+            # bulk_head[0] is a list_head of v6.3~
             bulk_head = krc + ptrsize * 3
             try:
                 is_list = is_double_link_list(bulk_head)
@@ -259268,10 +259506,25 @@ class KernelRcu(KernelLayoutReader):
                     layout = "v5.7"
             else:
                 layout = "v6.3"
-        elif self.kversion < "6.5":
-            layout = "v6.3"
         else:
-            layout = "v6.5"
+            # rcu_work.rcu.func is rcu_work_rcufn once krw_arr[] is queued, and the next word (rcu_work.wq) is just
+            # before head_free, which is followed by head_free_gp_snap (2 words) of v6.5~
+            rcufns = set(self.get_function_pointers("rcu_work_rcufn"))
+            layout = None
+            for offset in krcp_offsets:
+                func = read_int_from_memory(krc + offset - ptrsize * 9, safe=True)
+                if func in rcufns:
+                    layout = "v6.5"
+                    break
+                func = read_int_from_memory(krc + offset - ptrsize * 7, safe=True)
+                if func in rcufns:
+                    layout = "v6.3"
+                    break
+            # never queued
+            if layout is None:
+                layout = "v6.3"
+                if self.kversion >= "6.5":
+                    layout = "v6.5"
 
         # the members around krw_arr[].krcp, and kvfree_rcu_bulk_data (nr_records and records[])
         if layout == "v5.7":
@@ -259304,12 +259557,19 @@ class KernelRcu(KernelLayoutReader):
             offsets_bulk_free = [-ptrsize * 4, -ptrsize * 2]
             offset_nr, offset_records, offset_next = ptrsize * 4, ptrsize * 5, None
 
+        # v7.3~ links kvfree_rcu_head, which has only `next`
+        if GefUtil.offsetof("kvfree_rcu_head", "next") is not None:
+            has_func = False
+        else:
+            has_func = self.kversion < "7.3"
+
         sources = [(krc, 0, offsets_bulk, "batch")]
         for offset in krcp_offsets:
             sources.append((krc + offset, head_free, offsets_bulk_free, "wait"))
         entries = []
         for base, offset_head, offsets_channel, state in sources:
-            entries.extend(self.read_kvfree_head(read_int_from_memory(base + offset_head, safe=True), state))
+            head = read_int_from_memory(base + offset_head, safe=True)
+            entries.extend(self.read_kvfree_head(head, state, has_func))
             for offset in offsets_channel:
                 if channels == "list":
                     bnodes = self.read_list(base + offset)
@@ -259339,9 +259599,9 @@ class KernelRcu(KernelLayoutReader):
                         entries.append({"rcu_head": None, "func": None, "state": state, "object": pointer})
         return entries
 
-    def read_kvfree_head(self, head, state):
+    def read_kvfree_head(self, head, state, has_func):
         """Return the entries of the objects linked by rcu_head from `head`, which kvfree_rcu() could not batch into
-        kvfree_rcu_bulk_data."""
+        kvfree_rcu_bulk_data. Without `has_func`, they are kvfree_rcu_head that has only `next`."""
         ptrsize = current_arch.ptrsize
         entries = []
         seen = set()
@@ -259357,7 +259617,7 @@ class KernelRcu(KernelLayoutReader):
             seen.add(node)
             # rcu_head.func has the offset of rcu_head before v6.3, then the object itself.
             # v7.3~ has only `next` (kvfree_rcu_head), so the object is the slab object that contains it.
-            if self.kversion >= "7.3":
+            if not has_func:
                 pointer = None
             elif func < self.KFREE_OFFSET_MAX:
                 pointer = node - func
@@ -259471,6 +259731,35 @@ class KernelRcu(KernelLayoutReader):
             self.queues.append({"kind": "tasks", "name": name, "cpu": None, "address": cbs_head, "entries": entries})
         return
 
+    def find_rcu_state(self):
+        """Set `gp` to {"gp_seq", "gp_state", "qsmask"} of rcu_state (Tree RCU of v4.20~) with the debug information.
+        `qsmask` of the root rcu_node has the children (or the cpus) that the current GP still waits for."""
+        # rcu_sched_state and the other flavors before v4.20 count the GPs by gpnum and completed
+        if self.kversion < "4.20":
+            return
+        address = Symbol.resolve_address("rcu_state")
+        if address is None:
+            return
+        value = GefUtil.typed_struct(address, "struct rcu_state")
+        gp_seq = GefUtil.field_int(value, "gp_seq")
+        if gp_seq is None:
+            return
+        self.meta.append(("info", "rcu_state: {:#x}".format(address)))
+        self.gp = {"gp_seq": gp_seq, "gp_state": None, "qsmask": GefUtil.field_int(value, "node", 0, "qsmask")}
+        gp_state = GefUtil.field_int(value, "gp_state")
+        if gp_state is None:
+            return
+        self.gp["gp_state"] = str(gp_state)
+        # the names of the kernel itself (gp_state_names[] of tree_stall.h), not a table of gef
+        try:
+            names = gdb.parse_and_eval("gp_state_names")
+            _, last = names.type.strip_typedefs().range()
+            if 0 <= gp_state <= last:
+                self.gp["gp_state"] = names[gp_state].string()
+        except (gdb.error, gdb.MemoryError):
+            pass
+        return
+
     def get_slub(self):
         """Return the SLUB resolver for the sheaves, or None."""
         if self.kslub is None:
@@ -259570,10 +259859,19 @@ class KernelRcuCommand(GenericCommand, BufferingOutput):
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("-hh", "--help-simple", action="store_true", help="show help without ASCII diagram.")
+    parser.add_argument("address", metavar="ADDRESS", nargs="?", type=AddressUtil.parse_address,
+                        help="show only the entries of the object that contains ADDRESS.")
+    parser.add_argument("--cpu", type=int, help="filter by specific cpu.")
     parser.add_argument("--meta", action="store_true", help="display offset information.")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     parser.add_argument("-q", "--quiet", action="store_true", help="enable quiet mode.")
     _syntax_ = parser.format_help()
+
+    _example_ = "\n".join([
+        "{0:s}                     # display all the queues",
+        "{0:s} 0xffff888003a1c000  # display the entries of the object that contains the address",
+        "{0:s} --cpu 1             # display the queues of cpu1",
+    ]).format(_cmdline_)
 
     _note_ = "\n".join([
         "state (GP: grace period):",
@@ -259581,10 +259879,14 @@ class KernelRcuCommand(GenericCommand, BufferingOutput):
         "  wait                : waiting for the current GP.",
         "  next-ready          : waiting for the next GP.",
         "  next                : no GP is assigned yet.",
-        "  bypass, nocb        : queued for an offloaded cpu (rcu_nocbs=).",
+        "  bypass              : queued for an offloaded cpu (rcu_nocbs=).",
         "  queue, check0/1     : the batches of SRCU before Tree SRCU, which are processed in this order.",
         "  batch               : kvfree_rcu() has not requested a GP yet.",
         "object: the slab object that contains rcu_head, or the pointer that kfree_rcu() and kvfree_rcu() free.",
+        "gp_seq: the GP that wait and next-ready wait for, which ends when gp_seq of rcu_state reaches it.",
+        "",
+        "The lists are searched in the first per-cpu chunk and .data/.bss of vmlinux, so the srcu_struct of the",
+        "modules and the dynamic ones (e.g. kvm->srcu) are not displayed.",
         "",
         "Simplified callback list (rcu_data, srcu_data and rcu_tasks_percpu are per-cpu):",
         "",
@@ -259635,6 +259937,19 @@ class KernelRcuCommand(GenericCommand, BufferingOutput):
         return obj["object_base"], obj["name"]
 
     def dump_queue(self, queue):
+        """Display the entries of `queue`, which are only of the object of ADDRESS if it is given, and return the number
+        of the lines."""
+
+        def is_target(*addresses):
+            if self.args.address is None:
+                return True
+            if self.args.address in addresses:
+                return True
+            # ADDRESS in the middle of a slab object
+            if self.target is None:
+                return False
+            return self.target in addresses
+
         width = AddressUtil.get_format_address_width()
         rows = []
         for entry in queue["entries"]:
@@ -259648,6 +259963,7 @@ class KernelRcuCommand(GenericCommand, BufferingOutput):
                 obj = entry["object"]
             else:
                 obj, cache = self.resolve_object(entry["rcu_head"])
+            matched = is_target(entry["rcu_head"], obj)
             if cache is None:
                 cache = "-"
             if obj is None:
@@ -259664,19 +259980,38 @@ class KernelRcuCommand(GenericCommand, BufferingOutput):
                 callback = "kfree_rcu (rcu_head at +{:#x})".format(entry["func"])
             else:
                 callback = Symbol.format(entry["func"], missing="NO_SYMBOL", ksym="prefer", show_address=True, nocolor=True)
-            rows.append([rcu_head, entry["state"], obj, cache, callback])
 
             # the objects of kfree_rcu() in a full sheaf wait with it
-            if "sheaf_objects" in entry:
-                for pointer in entry["sheaf_objects"]:
-                    obj = "{:#0{w}x}".format(pointer, w=width)
-                    rows.append(["-", entry["state"], obj, entry["sheaf_cache"], "kfree_rcu (in the sheaf)"])
+            sheaf_rows = []
+            for pointer in entry.get("sheaf_objects", []):
+                if not is_target(pointer):
+                    continue
+                pointer = "{:#0{w}x}".format(pointer, w=width)
+                sheaf_rows.append(["-", entry["state"], pointer, entry["sheaf_cache"], "kfree_rcu (in the sheaf)"])
+            # the sheaf is shown with its objects of ADDRESS
+            if matched or sheaf_rows:
+                rows.append([rcu_head, entry["state"], obj, cache, callback])
+            rows.extend(sheaf_rows)
 
+        if not rows:
+            return 0
         if queue["cpu"] is None:
             title = "{:s}: {:#x}".format(queue["name"], queue["address"])
         else:
             title = "cpu{:d} {:s}: {:#x}".format(queue["cpu"], queue["name"], queue["address"])
-        self.out.append(titlify("{:s} (entries: {:d})".format(title, len(queue["entries"]))))
+        # the GPs of the segments that have callbacks
+        gp_seqs = []
+        gp_seq = queue.get("gp_seq") or []
+        if len(gp_seq) == 4:
+            states = {entry["state"] for entry in queue["entries"]}
+            for index in [1, 2]:
+                if KernelRcu.SEGMENTS[index] in states:
+                    gp_seqs.append("{:s} {:#x}".format(KernelRcu.SEGMENTS[index], gp_seq[index]))
+        if gp_seqs:
+            title += " (entries: {:d}, gp_seq: {:s})".format(len(rows), ", ".join(gp_seqs))
+        else:
+            title += " (entries: {:d})".format(len(rows))
+        self.out.append(titlify(title))
         cache_width = max([20] + [len(row[3]) for row in rows])
         fmt = "{:<{w}s} {:<10s} {:<{w}s} {:<{cw}s} {:s}"
         if not self.args.quiet:
@@ -259684,7 +260019,7 @@ class KernelRcuCommand(GenericCommand, BufferingOutput):
             self.out.append(GefUtil.make_legend(fmt.format(*legend, w=width, cw=cache_width)))
         for row in rows:
             self.out.append(fmt.format(*row, w=width, cw=cache_width).rstrip())
-        return
+        return len(rows)
 
     @Decorator.parse_args
     @Decorator.only_if_gdb_running
@@ -259732,14 +260067,30 @@ class KernelRcuCommand(GenericCommand, BufferingOutput):
                 cpu = queue["cpu"]
             return self.KIND_ORDER[queue["kind"]], queue["name"], cpu
 
+        # the object that contains ADDRESS
+        self.target = None
+        if args.address is not None:
+            self.target, _ = self.resolve_object(args.address)
+
         self.out = []
+        if krcu.gp is not None:
+            line = "rcu_state: gp_seq {:#x}".format(krcu.gp["gp_seq"])
+            if krcu.gp["gp_state"] is not None:
+                line += " ({:s})".format(krcu.gp["gp_state"])
+            if krcu.gp["qsmask"] is not None:
+                line += ", qsmask of the root rcu_node {:#x}".format(krcu.gp["qsmask"])
+            self.out.append(line)
         total = 0
+        queues = []
         for queue in sorted(krcu.queues, key=sort_key):
+            # a queue not of a cpu is out of --cpu
+            if args.cpu is not None and queue["cpu"] != args.cpu:
+                continue
+            queues.append(queue)
             if not queue["entries"]:
                 continue
-            self.dump_queue(queue)
-            total += len(queue["entries"])
-        self.quiet_info_add_out("{:d} entries in {:d} queues".format(total, len(krcu.queues)))
+            total += self.dump_queue(queue)
+        self.quiet_info_add_out("{:d} entries in {:d} queues".format(total, len(queues)))
         # a queue that is not found (e.g. `krc: Not found`) is not in the count
         for level, line in krcu.meta:
             if level != "info":
