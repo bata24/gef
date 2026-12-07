@@ -11842,6 +11842,7 @@ kbinder --pid 1337
 
 ```text
 This command requires CONFIG_RANDSTRUCT=n unless vmlinux with debug information is loaded.
+The buffers of binder_alloc are displayed only when vmlinux with debug information is loaded.
 The binder written in Rust (CONFIG_ANDROID_BINDER_IPC_RUST=y) is not supported.
 
 Simplified binder structure:
@@ -12024,7 +12025,7 @@ positional arguments:
 options:
   -h, --help          show this help message and exit
   -hh, --help-simple  show help without ASCII diagram.
-  -H, --hash HASH     list the functions carrying this 32-bit type hash instead (seeded per boot with CONFIG_FINEIBT).
+  -H, --hash HASH     list the functions carrying this hex type hash instead (seeded per boot with CONFIG_FINEIBT).
   -l, --limit LIMIT   stop after this many matching functions. 0 means unlimited. (default: 64)
   -n, --no-pager      do not use the pager.
   -q, --quiet         show result only.
@@ -12041,16 +12042,16 @@ kcfi-hash -H 0xe039e52a         # list every function carrying this hash
 ### Notes
 
 ```text
-This command requires CONFIG_CFI_CLANG=y.
+This command requires CONFIG_CFI=y (formerly CONFIG_CFI_CLANG=y).
 
 Simplified preamble structure:
 
-  kCFI                        FineIBT
-  +-__cfi_func-------+        +-__cfi_func-------+
-  | movl $hash, %eax |--hash  | endbr64          |
-  | nop * 11         |        | sub  $hash, reg  |--hash
-  +------------------+        | jne  func+N      |
-  | func: ...        |        +------------------+
+  kCFI (x86-64)               FineIBT (x86-64)            kCFI (ARM64)
+  +-__cfi_func-------+        +-__cfi_func-------+        +------------------+
+  | movl $hash, %eax |--hash  | endbr64          |        | .word hash       |--hash
+  | nop * 11         |        | sub  $hash, reg  |--hash  +------------------+
+  +------------------+        | jne  func+N      |        | func: ...        |
+  | func: ...        |        +------------------+        +------------------+
   +------------------+        | func: ...        |
                               +------------------+
 ```
@@ -12062,11 +12063,12 @@ Display the cgroup hierarchies, the cgroups of each task and the settings of the
 ### Syntax
 
 ```text
-usage: kcgroup [-h] [-hh] [--meta] [-n] [-q]
+usage: kcgroup [-h] [-hh] [-t] [--meta] [-n] [-q]
 
 options:
   -h, --help          show this help message and exit
   -hh, --help-simple  show help without ASCII diagram.
+  -t, --print-thread  display by thread (LWP), not by process.
   --meta              display offset information.
   -n, --no-pager      do not use the pager.
   -q, --quiet         show result only.
@@ -12415,6 +12417,7 @@ kepitem --type epitem 0xffff888012340000
 
 ```text
 `ready` means that the epitem is on the ready list (rdllist), which epoll_wait() reports from.
+`ovf` means that it got ready while rdllist is scanned (`ovflist` is not `-`), so it waits on ovflist instead.
 `expires` is the absolute time on the clock of clockid, and it is kept after the timer stops.
 
 Simplified epoll structure:
@@ -12430,7 +12433,7 @@ Simplified epoll structure:
 |  +-eventpoll---+     +->+-epitem----------------+
 +->| mtx         |     |  | rbn                   |--->epitem (the children, sorted by ffd)
    | wq          |     |  | rdllink               |--->eventpoll.rdllist (while ready)
-   | poll_wait   |     |  | next                  |
+   | poll_wait   |     |  | next                  |--->epitem (the next one on ovflist)
    | rdllist     |     |  | ffd                   |
    | lock        |     |  |   file                |--->file (the watched one)
    | rbr         |-----+  |   fd                  |
@@ -12528,13 +12531,14 @@ Display the kernel-side io_uring object graph.
 ### Syntax
 
 ```text
-usage: kio-uring [-h] [-t {auto,ctx,request,file}] [-p PID] [-f FD] [--no-requests] [--meta] [-n] [-v] [-q] [ADDRESS]
+usage: kio-uring [-h] [-hh] [-t {auto,ctx,request,file}] [-p PID] [-f FD] [--no-requests] [--meta] [-n] [-v] [-q] [ADDRESS]
 
 positional arguments:
   ADDRESS               the address of struct io_ring_ctx, io_kiocb or file.
 
 options:
   -h, --help            show this help message and exit
+  -hh, --help-simple    show help without ASCII diagram.
   -t, --type {auto,ctx,request,file}
                         the type of ADDRESS. (default: auto)
   -p, --pid PID         select rings owned by this pid.
@@ -12558,25 +12562,39 @@ kio-uring --type request 0xffff888056780000 -v
 ### Notes
 
 ```text
-Kernel object graph:
+Without the debug information (vmlinux or ktypes-load), only the rings are shown and `--type request` fails.
 
-task_struct
-  +-- files -> fdtable[fd] -> file (anon_inode:[io_uring])
-  |                             +-- private_data -> io_ring_ctx
-  +-- io_uring -> io_uring_task
-                    +-- last ---------------------> io_ring_ctx
-                    +-- registered_rings[] -------> file
-                    +-- io_wq --------------------> io-wq workers
+Simplified io_uring structure:
 
-io_ring_ctx
-  +-- rings ----------------------> io_rings (SQ / CQ)
-  +-- file table -----------------> file / io_rsrc_node
-  +-- buffer table ---------------> io_mapped_ubuf / io_rsrc_node
-  +-- iopoll/timeout/defer lists -> io_kiocb
-  |                                   +-- opcode / state / refs
-  |                                   +-- file / buffer node
-  |                                   +-- callback / linked request
-  +-- submitter / sq thread ------> task_struct
++-task_struct-+  +->+-files_struct-+  +->+-fdtable---+  +->+-files*[]----+  +->+-file---------+
+| ...         |  |  | ...          |  |  | max_fds   |  |  | [0]         |--+  | ...          |
+| files       |--+  | fdt          |--+  | fd        |--+  | ...         |     | private_data |--+
+| ...         |     | ...          |     | ...       |     | [max_fds-1] |     | ...          |  |
+| io_uring    |--+  +--------------+     +-----------+     +-------------+     +--------------+  |
+| ...         |  |                                                                               |
++-------------+  |  +-io_uring_task--------+                                                     |
+                 +->| last                 |---------------------------------------------------->+
+                    | io_wq                |--->io-wq workers                                    |
+                    | registered_rings[16] |--->file (anon_inode:[io_uring])--->private_data---->+
+                    | xa                   |--->io_tctx_node--->ctx----------------------------->+
+                    +----------------------+                                                     |
+                                                                                                 |
++------------------------------------------------------------------------------------------------+
+|
+|  +-io_ring_ctx--------------------+
++->| flags (IORING_SETUP_*)         |
+   | rings                          |--->io_rings (SQ/CQ head and tail, cqes[], sq_array[])
+   | sq_array                       |--->sq_array[] in io_rings (none with NO_SQARRAY)
+   | sq_sqes                        |--->io_uring_sqe[] (0x40 bytes each, 0x80 with SQE128)
+   | file_table                     |--->io_rsrc_node--->file
+   | buf_table                      |--->io_rsrc_node--->io_mapped_ubuf
+   | io_bl_xa (io_buffers)          |--->io_buffer_list (provided buffers)--->buf_ring
+   | cancel_table (cancel_hash)     |--->io_kiocb (POLL_ADD or armed poll)
+   | futex_list, waitid_list, ...   |--->io_kiocb (v6.7~)
+   | iopoll_list, defer_list, ...   |--->io_kiocb--->link--->io_kiocb
+   | submitter_task                 |--->task_struct
+   | sq_data                        |--->io_sq_data--->thread (SQPOLL)
+   +--------------------------------+
 ```
 
 ## `kipcs`
@@ -12846,7 +12864,7 @@ Display mutex/rwsem owners and the locks held by each task. Useful for investiga
 ### Syntax
 
 ```text
-usage: klocks [-h] [-hh] [-p PID] [-T TASK_FILTER] [-f FILTER] [-n] [-q]
+usage: klocks [-h] [-hh] [-p PID] [-T TASK_FILTER] [-f FILTER] [-F] [--meta] [-n] [-q]
 
 options:
   -h, --help            show this help message and exit
@@ -12855,6 +12873,8 @@ options:
   -T, --task-filter TASK_FILTER
                         select the held locks of this task_struct address.
   -f, --filter FILTER   comm string REGEXP filter.
+  -F, --file-locks      display the file locks (POSIX, OFD, flock and lease) on the open files like /proc/locks.
+  --meta                display offset information.
   -n, --no-pager        do not use the pager.
   -q, --quiet           show result only.
 ```
@@ -12865,13 +12885,15 @@ options:
 klocks                              # list task->held_locks
 klocks --pid 1337
 klocks -f getty
+klocks --file-locks                 # list the file locks
 ```
 
 ### Notes
 
 ```text
-This command requires CONFIG_LOCKDEP=y.
+This command requires CONFIG_LOCKDEP=y, or vmlinux with debug information for --file-locks.
 State: held=holding the lock, waiting=waiting to acquire it, ?=unknown.
+The file locks are shown like /proc/locks, where `->` marks a request blocked by the lock above.
 
 Simplified lock structures:
 
@@ -12885,6 +12907,17 @@ Simplified lock structures:
                                     |   | read, trylock        |  |
                                     |   +----------------------+  |
                                     +-----------------------------+
+
+Simplified file lock structures:
+
++-inode---+     +-file_lock_context-+     +-file_lock------------+
+| i_flctx |---->| flc_flock         |---->| fl_list              |
+| ...     |     | flc_posix         |     | fl_blocked_requests  |---->file_lock (blocked request)
++---------+     | flc_lease         |     | fl_flags, fl_type    |
+                +-------------------+     | fl_pid               |
+                                          | fl_file              |
+                                          | fl_start, fl_end     |
+                                          +----------------------+
 ```
 
 ## `klsm`
@@ -12904,10 +12937,10 @@ options:
   -hh, --help-simple    show help without ASCII diagram.
   -a, --all             also show the hook points that have no callback.
   --task                show the LSM security blobs of each task instead of the hooks.
-  -p, --pid PID         with --task, filter by task pid.
+  -p, --pid PID         with --task, filter by task pid (implies -v).
   -T, --task-filter TASK_FILTER
-                        with --task, filter by specific task_struct address.
-  -f, --filter FILTER   with --task, comm string REGEXP filter.
+                        with --task, filter by specific task_struct address (implies -v).
+  -f, --filter FILTER   with --task, comm string REGEXP filter (implies -v).
   -v, --verbose         with --task, decode the blobs of the open files of each task too.
   --meta                display offset information.
   -n, --no-pager        do not use the pager.
@@ -12927,7 +12960,7 @@ klsm --task -p 1337    # decode the blobs of the task, its cred and its open fil
 ### Notes
 
 ```text
-`--task` requires CONFIG_RANDSTRUCT=n unless vmlinux with debug information is loaded.
+This command requires CONFIG_RANDSTRUCT=n unless vmlinux with debug information is loaded.
 
 Simplified LSM structure:
 
@@ -13273,32 +13306,39 @@ kpacket --pid 1337
 
 ```text
 This command requires CONFIG_RANDSTRUCT=n unless vmlinux with debug information is loaded.
+The fanout of packet_sock is shown only with the debug information.
+The head of the rx_ring of TPACKET_V3 is the current block (`blk N`), since V3 does not use `head`.
 
 Simplified AF_PACKET structure:
 
-+-packet_sock--------+     +-pgv[]--+     +-block (2^pg_vec_order pages)-+
-| sk                 |  +->| buffer |---->| frame (frame_size)           |
-| ...                |  |  | buffer |--+  | frame                        |
-| rx_ring            |  |  | ...    |  |  | ...                          |
-|   pg_vec           |--+  +--------+  |  +------------------------------+
-|   head             |                 +->+-block------------------------+
-|   frames_per_block |                    | ...                          |
-|   frame_size       |                    +------------------------------+
-|   frame_max        |
-|   pg_vec_order     |
-|   pg_vec_pages     |
-|   pg_vec_len       |
-|   ...              |
-| tx_ring            |
-|   ...              |
-| ...                |
-| tp_version         |
-| ...                |
-| prot_hook          |
-|   func             |--->packet_rcv, tpacket_rcv (while rx_ring is set up) or packet_rcv_spkt
-|   af_packet_priv   |--->packet_sock
-|   ...              |
-+--------------------+
++-packet_sock---------+
+| sk                  |
+| fanout              |--->packet_fanout (id, type, flags, num_members)
+| ...                 |     +-pgv[]--+     +-block (2^pg_vec_order pages)-+
+| rx_ring             |  +->| buffer |---->| frame (frame_size)           |
+|   pg_vec            |--+  | buffer |--+  | frame                        |
+|   head              |     | ...    |  |  | ...                          |
+|   frames_per_block  |     +--------+  |  +------------------------------+
+|   frame_size        |                 +->+-block------------------------+
+|   frame_max         |                    | ...                          |
+|   pg_vec_order      |                    +------------------------------+
+|   pg_vec_pages      |
+|   pg_vec_len        |
+|   ...               |
+|   prb_bdqc          |
+|     ...             |
+|     kactive_blk_num |  (the current block of TPACKET_V3)
+|     ...             |
+| tx_ring             |
+|   ...               |
+| ...                 |
+| tp_version          |
+| ...                 |
+| prot_hook           |
+|   func              |--->packet_rcv, tpacket_rcv (while rx_ring is set up) or packet_rcv_spkt
+|   af_packet_priv    |--->packet_sock
+|   ...               |
++---------------------+
 
 Simplified AF_NETLINK structure:
 
@@ -13707,7 +13747,7 @@ positional arguments:
 options:
   -h, --help            show this help message and exit
   -d, --data            scan the static data of the kernel image. (default if no area is given)
-  -p, --percpu          scan the per-cpu areas.
+  -p, --percpu          scan the per-cpu units of the first chunk. (not the chunks added later)
   -c, --cache CACHE     scan the slab pages of this kmem_cache.
   -o, --object OBJECT   scan the slab object that contains this address. (e.g., a task_struct)
   -r, --range RANGE     scan this address range. (START-END or START+SIZE)
@@ -13737,7 +13777,11 @@ krefs -t 0x100 0xffff888012345600               # also catch the interior pointe
 ```text
 - Full-memory scans are too slow over a gdb stub, so the default search is limited to kernel static data,
   where global object references commonly live.
+- If ADDRESS is outside the kernel image, only `.data..ro_after_init` of .rodata is scanned,
+  since the rest is never written at runtime.
 - Only pointer-size-aligned raw pointers are found; encoded, tagged, XORed, mangled, or unaligned pointers are missed.
+  On ARM64, the tag (KASAN) and the PAC above VA_BITS are ignored.
+- `-M` skips the I/O regions of QEMU, since a read of a device may change it. VMware and KGDB read them.
 - Use `kobj ADDRESS` to identify the referenced object.
 ```
 
@@ -15294,6 +15338,7 @@ kpage-watch 0xffff888012345600 0xffff888012346000        # watch several pages a
 kpage-watch -p 0xffffea000048d140 -p 0xffffea000048d180  # watch by struct page address
 kpage-watch --pfn 0x12345 --pfn 0x12346                  # watch by PFN
 kpage-watch 0xffff888012345600 -s                        # stop at the first reuse
+timeout 60 kpage-watch 0xffff888012345600                # stop after 60 seconds
 ```
 
 ### Notes
@@ -15302,6 +15347,7 @@ kpage-watch 0xffff888012345600 -s                        # stop at the first reu
 Disable `-enable-kvm` option for qemu-system (#PF may occur).
 Append `tsc=unstable` option for kernel cmdline.
 This command requires CONFIG_RANDSTRUCT=n.
+Ctrl-C may be lost while the hooks are hit one after another; use `timeout` to stop it.
 ```
 
 ## `ktrace`
@@ -15311,20 +15357,26 @@ Trace arguments and returns of the specified kernel functions.
 ### Syntax
 
 ```text
-usage: ktrace [-h] [--asmlinkage] FUNCTION [FUNCTION ...]
+usage: ktrace [-h] [--asmlinkage] [-T TASK_NAME] [-m MAX_COUNT] FUNCTION [FUNCTION ...]
 
 positional arguments:
-  FUNCTION      exact kernel function names.
+  FUNCTION              exact kernel function names.
 
 options:
-  -h, --help    show this help message and exit
-  --asmlinkage  use the i386 stack ABI for selected functions.
+  -h, --help            show this help message and exit
+  --asmlinkage          use the i386 stack ABI for selected functions.
+  -T, --task-name TASK_NAME
+                        filter specified task name (e.g., sh)
+  -m, --max-count MAX_COUNT
+                        stop at the entry of the N-th traced call (0: unlimited).
 ```
 
 ### Examples
 
 ```gdb
 ktrace commit_creds prepare_kernel_cred
+ktrace -T sh -m 10 do_sys_openat2   # trace the first 10 calls by `sh`
+timeout 30 ktrace do_sys_openat2    # stop after 30 seconds
 ```
 
 ### Notes
@@ -15332,6 +15384,7 @@ ktrace commit_creds prepare_kernel_cred
 ```text
 Arguments are six guessed machine words; function prototypes and pt_regs syscall arguments are not decoded.
 Tracing continues until interrupted or stopped by another breakpoint; tracing breakpoints are then removed.
+Ctrl-C may be lost while the hooks are hit one after another; use `timeout` or `-m` to stop it.
 ```
 
 ## `kuaf-watch`

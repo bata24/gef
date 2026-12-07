@@ -42264,7 +42264,12 @@ class RegistersCommand(GenericCommand):
         # so another thread (e.g., stopped by a breakpoint) and an outer frame (e.g., after `up`) have nothing to compare
         self.old_registers = {}
         if gdb.selected_thread() == ContextRegistersCommand.old_registers_thread:
-            if gdb.selected_frame() == gdb.newest_frame():
+            # the frame id cannot be computed if the stack is not unwound (e.g., at a kernel function of ARM32)
+            try:
+                is_newest = gdb.selected_frame() == gdb.newest_frame()
+            except gdb.error:
+                is_newest = False
+            if is_newest:
                 self.old_registers = ContextRegistersCommand.old_registers
 
         if args.registers:
@@ -243611,6 +243616,9 @@ class KpageWatchAllocBreakpoint(KernelWatchBreakpoint):
         return
 
     def stop(self):
+        # Ctrl-C is lost while the hooks are hit one after another, so `timeout` ends the watch here
+        if TimeoutCommand.expired:
+            return True
         Cache.reset_gef_caches()
         task_addr, task_name = KernelAllocTracer.get_task()
         # the bulk allocator falls back to this one; its return records the page instead
@@ -243659,6 +243667,8 @@ class KpageWatchAllocBulkBreakpoint(KernelWatchBreakpoint):
         return
 
     def stop(self):
+        if TimeoutCommand.expired:
+            return True
         Cache.reset_gef_caches()
         task_addr, task_name = KernelAllocTracer.get_task()
         # (gfp, preferred_nid, nodemask, int nr_pages, struct list_head *page_list (~v6.13), struct page **page_array)
@@ -243714,6 +243724,8 @@ class KpageWatchFreeBreakpoint(KernelWatchBreakpoint):
         return
 
     def stop(self):
+        if TimeoutCommand.expired:
+            return True
         Cache.reset_gef_caches()
         page = Kernel.get_ith_parameter(self.index_of_page_arg)[1]
         if self.index_of_order_arg is not None:
@@ -243738,6 +243750,8 @@ class KpageWatchBatchFreeBreakpoint(KernelWatchBreakpoint):
         return
 
     def stop(self):
+        if TimeoutCommand.expired:
+            return True
         Cache.reset_gef_caches()
         arg0 = Kernel.get_ith_parameter(0)[1]
         caller_pc = Kernel.get_return_address()
@@ -243770,6 +243784,8 @@ class KpageWatchSlabBreakpoint(KernelWatchBreakpoint):
         return
 
     def stop(self):
+        if TimeoutCommand.expired:
+            return True
         Cache.reset_gef_caches()
         task_addr, task_name = KernelAllocTracer.get_task()
         if GefUtil.is_nested_call(self.watcher, ["KpageWatchSlabRetBreakpoint"], task_addr):
@@ -243808,6 +243824,8 @@ class KpageWatchSlabFreeBreakpoint(KernelWatchBreakpoint):
         return
 
     def stop(self):
+        if TimeoutCommand.expired:
+            return True
         Cache.reset_gef_caches()
         kmem_cache = Kernel.get_ith_parameter(0)[1]
         page = KernelAllocTracer.get_slab_hook_page(Kernel.get_ith_parameter(1)[1], self.page_kind)
@@ -243840,12 +243858,14 @@ class KpageWatchCommand(GenericCommand):
         "{0:s} -p 0xffffea000048d140 -p 0xffffea000048d180  # watch by struct page address",
         "{0:s} --pfn 0x12345 --pfn 0x12346                  # watch by PFN",
         "{0:s} 0xffff888012345600 -s                        # stop at the first reuse",
+        "timeout 60 {0:s} 0xffff888012345600                # stop after 60 seconds",
     ]).format(_cmdline_)
 
     _note_ = "\n".join([
         "Disable `-enable-kvm` option for qemu-system (#PF may occur).",
         "Append `tsc=unstable` option for kernel cmdline.",
         "This command requires CONFIG_RANDSTRUCT=n.",
+        "Ctrl-C may be lost while the hooks are hit one after another; use `timeout` to stop it.",
     ])
 
     def slab_matched_pfns(self, page):
@@ -244057,17 +244077,23 @@ class KpageWatchCommand(GenericCommand):
         self.freed = set()
         self.blocks = {}
 
-        if self.name_offset is None:
+        # SLOB takes its pages by alloc_pages() directly and has no slab hooks, so they appear as ALLOC/FREE
+        if allocator == "SLOB":
+            info("SLOB has no slab hooks; its pages are observed as ALLOC/FREE")
+        elif self.name_offset is None:
             warn("Slab cache names are unavailable (offset not resolved); slab events show no cache")
 
         # set breakpoints
         breakpoints = []
+        missing = []
         try:
             for sym, index_of_order_arg in KernelAllocTracer.get_page_alloc_syms(kversion):
                 func_addr = Ksym.get_addr(sym)
                 if func_addr:
                     gef_print(sym + ": ", end="")
                     breakpoints.append(KpageWatchAllocBreakpoint(func_addr, sym, index_of_order_arg, self))
+                else:
+                    missing.append(sym)
             bulk_sym, has_page_list = KernelAllocTracer.get_page_bulk_alloc_syms(kversion)
             if bulk_sym:
                 func_addr = Ksym.get_addr(bulk_sym)
@@ -244076,23 +244102,32 @@ class KpageWatchCommand(GenericCommand):
             if func_addr:
                 gef_print(bulk_sym + ": ", end="")
                 breakpoints.append(KpageWatchAllocBulkBreakpoint(func_addr, bulk_sym, has_page_list, self))
+            elif bulk_sym:
+                missing.append(bulk_sym)
             for sym, index_of_page_arg, index_of_order_arg in KernelAllocTracer.get_page_free_syms(kversion):
                 # e.g., __free_pages_ok.part.66 of v3.13
                 _, func_addr = KernelAllocTracer.first_resolvable([sym], match="split")
                 if func_addr:
                     gef_print(sym + ": ", end="")
                     breakpoints.append(KpageWatchFreeBreakpoint(func_addr, sym, index_of_page_arg, index_of_order_arg, self))
-            slab_assign_syms, slab_free_syms = KernelAllocTracer.get_slab_page_syms(allocator, kversion)
-            # SLAB may have no slab-assign hook, since its helpers are inlined
-            sym, func_addr = KernelAllocTracer.first_resolvable(slab_assign_syms)
-            if func_addr:
-                gef_print(sym + ": ", end="")
-                breakpoints.append(KpageWatchSlabBreakpoint(func_addr, sym, slab_assign_syms[sym], self))
-            # e.g., __free_slab.constprop.0
-            sym, func_addr = KernelAllocTracer.first_resolvable(slab_free_syms, match="split")
-            if func_addr:
-                gef_print(sym + ": ", end="")
-                breakpoints.append(KpageWatchSlabFreeBreakpoint(func_addr, sym, slab_free_syms[sym], self))
+                else:
+                    missing.append(sym)
+            if allocator != "SLOB":
+                slab_assign_syms, slab_free_syms = KernelAllocTracer.get_slab_page_syms(allocator, kversion)
+                # SLAB may have no slab-assign hook, since its helpers are inlined
+                sym, func_addr = KernelAllocTracer.first_resolvable(slab_assign_syms)
+                if func_addr:
+                    gef_print(sym + ": ", end="")
+                    breakpoints.append(KpageWatchSlabBreakpoint(func_addr, sym, slab_assign_syms[sym], self))
+                else:
+                    missing.append("/".join(slab_assign_syms))
+                # e.g., __free_slab.constprop.0
+                sym, func_addr = KernelAllocTracer.first_resolvable(slab_free_syms, match="split")
+                if func_addr:
+                    gef_print(sym + ": ", end="")
+                    breakpoints.append(KpageWatchSlabFreeBreakpoint(func_addr, sym, slab_free_syms[sym], self))
+                else:
+                    missing.append("/".join(slab_free_syms))
             batch_sym, batch_mode = KernelAllocTracer.get_page_batch_free_syms(kversion)
             if batch_sym:
                 func_addr = Ksym.get_addr(batch_sym)
@@ -244101,6 +244136,10 @@ class KpageWatchCommand(GenericCommand):
             if func_addr:
                 gef_print(batch_sym + ": ", end="")
                 breakpoints.append(KpageWatchBatchFreeBreakpoint(func_addr, batch_sym, batch_mode, self))
+            elif batch_sym:
+                missing.append(batch_sym)
+            if missing:
+                warn("Unresolved hooks: {:s}".format(", ".join(missing)))
             if not breakpoints:
                 warn("No page hooks resolved; nothing will be observed")
                 return
@@ -244127,10 +244166,15 @@ class KtraceBreakpoint(gdb.Breakpoint):
         return
 
     def stop(self):
+        # Ctrl-C is lost while the hooks are hit one after another, so `timeout` ends the trace here
+        if TimeoutCommand.expired:
+            return True
         Cache.reset_gef_caches()
         KernelAllocTracer.clear_disabled_breakpoints("KtraceRetBreakpoint", owner=self.owner)
 
         task_addr, task_name = KernelAllocTracer.get_task()
+        if self.owner.task_names and task_name not in self.owner.task_names:
+            return False
 
         # get args
         arg_key_color = Config.get("theme.registers_register_name")
@@ -244161,6 +244205,10 @@ class KtraceBreakpoint(gdb.Breakpoint):
             KtraceRetBreakpoint(ret_addr, self.loc, self.sym, task_addr, call_id, self.owner)
         except gdb.error as e:
             warn("call_id:{:#x}: return is not observed: {:s}".format(call_id, str(e)))
+
+        if self.owner.max_count and call_id >= self.owner.max_count:
+            info("Reached the max count ({:d})".format(self.owner.max_count))
+            return True
         return False
 
 
@@ -244207,15 +244255,21 @@ class KernelTraceCommand(GenericCommand):
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("function", metavar="FUNCTION", nargs="+", help="exact kernel function names.")
     parser.add_argument("--asmlinkage", action="store_true", help="use the i386 stack ABI for selected functions.")
+    parser.add_argument("-T", "--task-name", action="append", default=[], help="filter specified task name (e.g., sh)")
+    parser.add_argument("-m", "--max-count", type=AddressUtil.parse_address, default=0,
+                        help="stop at the entry of the N-th traced call (0: unlimited).")
     _syntax_ = parser.format_help()
 
     _example_ = "\n".join([
         "{0:s} commit_creds prepare_kernel_cred",
+        "{0:s} -T sh -m 10 do_sys_openat2   # trace the first 10 calls by `sh`",
+        "timeout 30 {0:s} do_sys_openat2    # stop after 30 seconds",
     ]).format(_cmdline_)
 
     _note_ = "\n".join([
         "Arguments are six guessed machine words; function prototypes and pt_regs syscall arguments are not decoded.",
         "Tracing continues until interrupted or stopped by another breakpoint; tracing breakpoints are then removed.",
+        "Ctrl-C may be lost while the hooks are hit one after another; use `timeout` or `-m` to stop it.",
     ])
 
     @Decorator.parse_args
@@ -244232,19 +244286,45 @@ class KernelTraceCommand(GenericCommand):
         if ret is None:
             err("Could not resolve kernel symbols")
             return
+        kallsyms, kallsyms_map = ret
         requested = set(args.function)
         functions = collections.defaultdict(list)
-        for addr, name, typ in ret[0]:
-            if name in requested and typ.lower() in ("t", "w"):
+        clones = collections.defaultdict(list)
+        lto_functions = set()
+        for addr, name, typ in kallsyms:
+            if typ.lower() not in ("t", "w"):
+                continue
+            # PPC64 ELFv1 names the entry `.foo`, and `foo` is the function descriptor in .opd
+            if is_ppc64() and name.startswith("."):
+                name = name[1:]
+            if name in requested:
                 functions[name].append(addr)
+                continue
+            # e.g., foo.isra.0, foo.constprop.0, foo.cold
+            base, sep, suffix = name.partition(".")
+            if not sep or base not in requested:
+                continue
+            if suffix.startswith("llvm."):
+                lto_functions.add(addr)
+            # the static functions of the same name in different files are listed once
+            if name not in clones[base]:
+                clones[base].append(name)
         targets = {}
         for name in dict.fromkeys(args.function):
             if not functions[name]:
-                err("Could not find kernel function: {:s}".format(name))
+                # clang LTO leaves only `foo.llvm.<hash>`, which Ksym.get_kallsyms also maps to `foo`
+                functions[name] = [addr for addr in kallsyms_map.get(name, []) if addr in lto_functions]
+            if not functions[name]:
+                if clones[name]:
+                    err("Could not find kernel function: {:s} (candidates: {:s})".format(name, ", ".join(clones[name])))
+                else:
+                    err("Could not find kernel function: {:s}".format(name))
                 return
             for addr in functions[name]:
                 targets.setdefault(addr, name)
         self.call_ids = itertools.count(1)
+        self.task_names = args.task_name
+        self.max_count = args.max_count
         if is_x86_32():
             if args.asmlinkage:
                 info("Argument ABI: {:s}".format("asmlinkage (stack)"))
@@ -246210,7 +246290,8 @@ class KernelRefsCommand(GenericCommand, BufferingOutput):
                         help="the address which the found pointers refer to.")
     parser.add_argument("-d", "--data", action="store_true",
                         help="scan the static data of the kernel image. (default if no area is given)")
-    parser.add_argument("-p", "--percpu", action="store_true", help="scan the per-cpu areas.")
+    parser.add_argument("-p", "--percpu", action="store_true",
+                        help="scan the per-cpu units of the first chunk. (not the chunks added later)")
     parser.add_argument("-c", "--cache", action="append", default=[], help="scan the slab pages of this kmem_cache.")
     parser.add_argument("-o", "--object", action="append", type=AddressUtil.parse_address, default=[],
                         help="scan the slab object that contains this address. (e.g., a task_struct)")
@@ -246239,7 +246320,11 @@ class KernelRefsCommand(GenericCommand, BufferingOutput):
     _note_ = "\n".join([
         "- Full-memory scans are too slow over a gdb stub, so the default search is limited to kernel static data,",
         "  where global object references commonly live.",
+        "- If ADDRESS is outside the kernel image, only `.data..ro_after_init` of .rodata is scanned,",
+        "  since the rest is never written at runtime.",
         "- Only pointer-size-aligned raw pointers are found; encoded, tagged, XORed, mangled, or unaligned pointers are missed.",
+        "  On ARM64, the tag (KASAN) and the PAC above VA_BITS are ignored.",
+        "- `-M` skips the I/O regions of QEMU, since a read of a device may change it. VMware and KGDB read them.",
         "- Use `kobj ADDRESS` to identify the referenced object.",
     ])
 
@@ -246339,6 +246424,15 @@ class KernelRefsCommand(GenericCommand, BufferingOutput):
         if not klayout.maps:
             self.err_add_out("Could not resolve the kernel memory map")
             return []
+        # a read of a device may change it (e.g., a read-to-clear register), so the I/O regions of QEMU are not read
+        io_ranges = []
+        if is_qemu_system():
+            devices = []
+            for start, end, attr, _ in QemuMonitor.get_mtree_regions("memory"):
+                if attr.endswith("i/o"):
+                    devices.append((start, end))
+            # the merged maps of the layout have no physical address
+            io_ranges = sorted(AddrMap.p2v_ranges(devices, AddrMap.get_maps()))
         ranges = []
         rams = None
         for entry in klayout.maps:
@@ -246366,7 +246460,15 @@ class KernelRefsCommand(GenericCommand, BufferingOutput):
                     if vstart < vend:
                         ranges.append((vstart, vend - vstart, "mapped"))
                 continue
-            ranges.append((entry.vstart, entry.vsize, "mapped"))
+            start = entry.vstart
+            for io_start, io_end in io_ranges:
+                if io_end <= start or entry.vend <= io_start:
+                    continue
+                if start < io_start:
+                    ranges.append((start, io_start - start, "mapped"))
+                start = io_end
+            if start < entry.vend:
+                ranges.append((start, entry.vend - start, "mapped"))
         return ranges
 
     def collect_ranges(self):
@@ -246377,7 +246479,20 @@ class KernelRefsCommand(GenericCommand, BufferingOutput):
         if args.data or not (args.percpu or args.cache or args.object or args.range or args.physmap):
             klayout = Kernel.layout()
             if klayout.ro_base and klayout.ro_size:
-                ranges.append((klayout.ro_base, klayout.ro_size, "kernel .rodata"))
+                # A pointer to an object outside the image (e.g., in a slab) is written at runtime, so it is only in
+                # `.data..ro_after_init` (v4.6~) of .rodata; the rest is MBs of BTF, kallsyms and strings.
+                image = KernelAddressHeuristicFinderUtil.get_kernel_image_range()
+                ro_after_init_start = Ksym.get_addr("__start_ro_after_init")
+                ro_after_init_end = Ksym.get_addr("__end_ro_after_init")
+                if not image or ro_after_init_start is None or ro_after_init_end is None:
+                    ranges.append((klayout.ro_base, klayout.ro_size, "kernel .rodata"))
+                elif image[0] <= self.hi and self.lo < image[1]:
+                    ranges.append((klayout.ro_base, klayout.ro_size, "kernel .rodata"))
+                else:
+                    start = max(klayout.ro_base, ro_after_init_start)
+                    end = min(klayout.ro_base + klayout.ro_size, ro_after_init_end)
+                    if start < end:
+                        ranges.append((start, end - start, "kernel ro_after_init"))
             else:
                 self.err_add_out("Could not resolve the kernel .rodata")
             # .data/.bss of an RWX layout (e.g., PPC and SPARC32) is resolved apart from .rodata, so it may fail alone
@@ -246387,16 +246502,21 @@ class KernelRefsCommand(GenericCommand, BufferingOutput):
                 self.err_add_out("Could not resolve the kernel .data/.bss")
 
         if args.percpu:
-            units = Kernel.per_cpu().unit_ranges()
+            pc = Kernel.per_cpu()
+            units = pc.unit_ranges()
             for cpu, (start, end) in enumerate(units):
                 ranges.append((start, end - start, "per-cpu cpu{:d}".format(cpu)))
-            if not units:
+            if pc.is_up:
+                self.info_add_out("CONFIG_SMP=n has no per-cpu area; its per-cpu variables are in .data, which `-d` scans")
+            elif not units:
                 self.err_add_out("Could not resolve the per-cpu areas")
 
         for name in args.cache:
             ranges += self.collect_cache_ranges(name)
 
         for addr in args.object:
+            if (addr >> 55) & 1:
+                addr |= self.tag_mask
             ranges += self.collect_object_range(addr)
 
         for start, size in args.range:
@@ -246405,32 +246525,39 @@ class KernelRefsCommand(GenericCommand, BufferingOutput):
         if args.physmap:
             ranges += self.collect_physmap_ranges()
 
+        # An earlier range keeps the overlapped part. The scanned parts are kept as the sorted disjoint intervals,
+        # since `-c` and `-M` give thousands of ranges.
+        starts = []
+        ends = []
         unique_ranges = []
         for start, size, label in ranges:
-            fragments = [(start, start + size)]
-            for previous_range in unique_ranges:
-                previous = previous_range[0]
-                previous_end = previous + previous_range[1]
-                remaining = []
-                for first, last in fragments:
-                    if last <= previous or previous_end <= first:
-                        remaining.append((first, last))
-                    else:
-                        if first < previous:
-                            remaining.append((first, previous))
-                        if previous_end < last:
-                            remaining.append((previous_end, last))
-                fragments = remaining
-                if not fragments:
-                    break
-            unique_ranges.extend((first, last - first, label) for first, last in fragments)
+            end = start + size
+            # the scanned intervals that overlap or touch [start, end)
+            i = bisect.bisect_left(ends, start)
+            j = bisect.bisect_right(starts, end)
+            pos = start
+            for k in range(i, j):
+                if pos < starts[k]:
+                    unique_ranges.append((pos, starts[k] - pos, label))
+                pos = max(pos, ends[k])
+            if pos < end:
+                unique_ranges.append((pos, end - pos, label))
+            if i < j:
+                start = min(start, starts[i])
+                end = max(end, ends[j - 1])
+            starts[i:j] = [start]
+            ends[i:j] = [end]
         return unique_ranges
 
     def scan_block(self, addr, data, label):
         """Yield the pointers inside `data` that hit the target."""
         ptrsize = current_arch.ptrsize
+        tag_mask = self.tag_mask
         for i, value in enumerate(slice_unpack(data, ptrsize)):
-            if self.lo <= value <= self.hi:
+            key = value
+            if tag_mask and (value >> 55) & 1:
+                key = value | tag_mask
+            if self.lo <= key <= self.hi:
                 yield addr + i * ptrsize, value, label
         return
 
@@ -246516,8 +246643,14 @@ class KernelRefsCommand(GenericCommand, BufferingOutput):
             return
 
         self.image_symbols = None
+        # the tag of KASAN (bit 56~) and the PAC (bit VA_BITS~) of an ARM64 kernel pointer are made the copies of bit 55
+        self.tag_mask = 0
+        if is_arm64():
+            self.tag_mask = 0xffff_ffff_ffff_ffff & ~((1 << AddressUtil.get_arm64_va_bits()) - 1)
         self.lo = args.address
-        self.hi = args.address + args.tolerance
+        if (self.lo >> 55) & 1:
+            self.lo |= self.tag_mask
+        self.hi = self.lo + args.tolerance
         self.out = []
         # resolving the kernel version and the scan areas already takes a while
         self.quiet_info("Wait for memory scan")
@@ -246533,11 +246666,23 @@ class KernelRefsCommand(GenericCommand, BufferingOutput):
 
         total = sum(size for _start, size, _label in ranges)
         if args.tolerance:
-            self.quiet_info_add_out("Target: {:#x}{:s}".format(args.address, "-{:#x}".format(self.hi)))
+            self.quiet_info_add_out("Target: {:#x}{:s}".format(self.lo, "-{:#x}".format(self.hi)))
         else:
-            self.quiet_info_add_out("Target: {:#x}{:s}".format(args.address, ""))
+            self.quiet_info_add_out("Target: {:#x}{:s}".format(self.lo, ""))
+        areas = collections.defaultdict(list)
         for start, size, label in ranges:
-            self.quiet_info_add_out("Scan area: {:<18s} {:#x}-{:#x}".format(label, start, start + size))
+            areas[label].append((start, size))
+        for label, parts in areas.items():
+            if len(parts) == 1:
+                start, size = parts[0]
+                self.quiet_info_add_out("Scan area: {:<18s} {:#x}-{:#x}".format(label, start, start + size))
+                continue
+            # thousands of slab pages and vmalloc areas are summed up
+            first = min(start for start, _size in parts)
+            last = max(start + size for start, size in parts)
+            size = sum(size for _start, size in parts)
+            fmt = "Scan area: {:<18s} {:#x}-{:#x} ({:d} ranges, {:#x} bytes)"
+            self.quiet_info_add_out(fmt.format(label, first, last, len(parts), size))
 
         hits = []
         truncated = False
@@ -246641,10 +246786,11 @@ class KernelLsm:
         return True
 
     def initialize_tasks(self, files=False):
-        """Resolve the task_struct layout, with the open files if `files`. Its meta lines are kept in `self.meta`."""
+        """Resolve the task_struct layout with the threads, and with the open files if `files`.
+        Its meta lines are kept in `self.meta`."""
         self.meta = []
         task_command = Kernel.task()
-        task_ready = task_command.initialize(files=files)
+        task_ready = task_command.initialize(files=files, threads=True)
         self.meta.extend(task_command.meta)
         if not task_ready:
             return None
@@ -246861,11 +247007,13 @@ class KernelLsm:
 
     def collect_static_call_trampolines(self):
         """Return {hook name: [(slot, trampoline address, callback), ...]} decoded from the trampolines.
-        CONFIG_HAVE_STATIC_CALL (x86 and PPC32) generates a text symbol `__SCT__lsm_static_call_<hook>_<N>` for each
-        slot, which remains even if CONFIG_KALLSYMS_ALL=n. static_call_update() rewrites it into `jmp callback`,
-        or `ret` (or a jump to the return thunk) for an empty slot. PPC32 has `b callback`, `blr`, or `nop` that
-        lets the trampoline load the callback from the data at +28 (PPC_SCT_DATA). `b .+20` returns 0."""
-        if is_x86() or is_ppc32():
+        CONFIG_HAVE_STATIC_CALL (x86, PPC32 and ARM64 with CONFIG_CFI) generates a text symbol
+        `__SCT__lsm_static_call_<hook>_<N>` for each slot, which remains even if CONFIG_KALLSYMS_ALL=n.
+        static_call_update() rewrites it into `jmp callback`, or `ret` (or a jump to the return thunk) for an empty
+        slot. PPC32 has `b callback`, `blr`, or `nop` that lets the trampoline load the callback from the data at +28
+        (PPC_SCT_DATA). `b .+20` returns 0. ARM64 has `bti c; adrp x16, literal; ldr x16, [x16, #lo12]; br x16`, and
+        the literal in .rodata holds the callback, or `__static_call_return0` for an empty slot."""
+        if is_x86() or is_ppc32() or is_arm64():
             pass
         else:
             return {}
@@ -246873,6 +247021,7 @@ class KernelLsm:
         if ret is None:
             return {}
         kallsyms, _kallsyms_map = ret
+        return0 = Ksym.get_addr("__static_call_return0")
         hooks = {}
         for addr, name, _typ in kallsyms:
             if not name.startswith(self.SCT_PREFIX):
@@ -246880,7 +247029,8 @@ class KernelLsm:
             hook, _sep, slot = name[len(self.SCT_PREFIX):].rpartition("_")
             if not hook or not slot.isdigit():
                 continue
-            code = read_memory(addr, 5, safe=True)
+            # ARM64 needs the adrp and the ldr after `bti c`
+            code = read_memory(addr, 12, safe=True)
             if code is None:
                 continue
             func = 0
@@ -246899,6 +247049,23 @@ class KernelLsm:
                         func = target
                 elif insn == 0x6000_0000: # nop
                     func = read_int32_from_memory(addr + 28, safe=True) or 0
+            elif is_arm64():
+                # arch_static_call_transform() also decodes the instructions at +4 and +8 to write the literal
+                adrp, ldr = struct.unpack("<II", code[4:12])
+                if adrp & 0x9f00_001f != 0x9000_0010: # adrp x16
+                    continue
+                if ldr & 0xffc0_03ff != 0xf940_0210: # ldr x16, [x16, #imm12 * 8]
+                    continue
+                # immhi:immlo is the signed distance in pages
+                imm = (((adrp >> 5) & 0x7_ffff) << 2) | ((adrp >> 29) & 0x3)
+                if imm & 0x10_0000:
+                    imm -= 0x20_0000
+                literal = AddressUtil.normalize_address(((addr + 4) & ~0xfff) + (imm << 12) + ((ldr >> 10) & 0xfff) * 8)
+                target = read_int_from_memory(literal, safe=True)
+                if target is None:
+                    continue
+                if target != return0 and self.is_kernel_text(target):
+                    func = target
             hooks.setdefault(hook, []).append((int(slot), addr, func))
         for entries in hooks.values():
             entries.sort()
@@ -247207,7 +247374,8 @@ class KernelLsm:
         keys.sort(key=lambda x: (x not in first_branch, first_branch.get(x, 0)))
         return keys, list(dict.fromkeys(materialized))
 
-    # the hook points whose dispatcher has another name, which the static call keys are named after
+    # the hook points whose dispatcher has another name, which the members of security_operations and
+    # security_hook_heads and the static call keys are named after
     DISPATCHER_HOOK_NAMES = {
         "bprm_check": "bprm_check_security",
         "file_alloc": "file_alloc_security", "file_free": "file_free_security",
@@ -247218,13 +247386,16 @@ class KernelLsm:
         "shm_alloc": "shm_alloc_security", "shm_free": "shm_free_security",
         "sem_alloc": "sem_alloc_security", "sem_free": "sem_free_security",
         "sk_alloc": "sk_alloc_security", "sk_free": "sk_free_security", "sk_clone": "sk_clone_security",
-        "sock_rcv_skb": "socket_sock_rcv_skb",
+        "sock_rcv_skb": "socket_sock_rcv_skb", "sk_classify_flow": "sk_getsecid",
         "prepare_creds": "cred_prepare", "transfer_creds": "cred_transfer",
         "settime64": "settime", "free_mnt_opts": "sb_free_mnt_opts", "create_user_ns": "userns_create",
-        "vm_enough_memory_mm": "vm_enough_memory",
+        "add_mnt_opt": "sb_add_mnt_opt", "vm_enough_memory_mm": "vm_enough_memory",
         "xfrm_policy_alloc": "xfrm_policy_alloc_security", "xfrm_policy_free": "xfrm_policy_free_security",
+        "xfrm_policy_clone": "xfrm_policy_clone_security",
         "xfrm_policy_delete": "xfrm_policy_delete_security", "xfrm_state_free": "xfrm_state_free_security",
         "xfrm_state_delete": "xfrm_state_delete_security",
+        "bdev_alloc": "bdev_alloc_security", "bdev_free": "bdev_free_security",
+        "bpf_map_alloc": "bpf_map_alloc_security", "bpf_prog_alloc": "bpf_prog_alloc_security",
     }
 
     def collect_static_call_dispatchers(self):
@@ -247382,10 +247553,11 @@ class KernelLsm:
     # v4.2 - v6.11: security_hook_heads, an array of the lists of struct security_hook_list
     #
 
-    def walk_head(self, head, is_list_head, off_head):
+    def walk_head(self, head, is_list_head, off_head, off_hook):
         """Return the `struct security_hook_list`s linked from the head, or None if it is not a valid list.
         Every node must link back to the previous link and to the head, and hold a kernel text callback,
-        so that a neighboring variable or a kmem_cache is never taken as a hook list."""
+        so that a neighboring variable or a kmem_cache is never taken as a hook list.
+        A node is the address of its `list`, and `off_head` and `off_hook` are the offsets from it in pointers."""
         ptrsize = current_arch.ptrsize
         first = read_int_from_memory(head, safe=True)
         if first is None:
@@ -247405,7 +247577,7 @@ class KernelLsm:
             # `list.prev` of list_head, or `list.pprev` of hlist_node that is the address of the previous `next`
             back = read_int_from_memory(current + ptrsize, safe=True)
             owner = read_int_from_memory(current + off_head * ptrsize, safe=True)
-            func = read_int_from_memory(current + (off_head + 1) * ptrsize, safe=True)
+            func = read_int_from_memory(current + off_hook * ptrsize, safe=True)
             if back != prev or owner != head or not self.is_kernel_text(func):
                 return None
             nodes.append(current)
@@ -247442,11 +247614,12 @@ class KernelLsm:
         for hook, res in self.iter_dispatchers():
             candidates = self.extract_data_refs(res)
             if candidates:
-                refs[hook] = candidates
+                refs[self.DISPATCHER_HOOK_NAMES.get(hook, hook)] = candidates
         return refs
 
-    def find_head_anchors(self, refs):
-        """Return [(head, node), ...] of the candidates that really hold a security_hook_list."""
+    def find_head_anchors(self, refs, offsets):
+        """Return [(head, node), ...] of the candidates that really hold a security_hook_list.
+        `offsets` is [(the offset of `head`, that of `hook`), ...] from `list` in pointers to try."""
         ptrsize = current_arch.ptrsize
         anchors = []
         for candidates in refs.values():
@@ -247458,11 +247631,11 @@ class KernelLsm:
                     continue
                 if not node or node == head or not is_valid_addr(node):
                     continue
-                for off in range(1, 7):
+                for off_head, off_hook in offsets:
                     try:
-                        if read_int_from_memory(node + off * ptrsize) != head:
+                        if read_int_from_memory(node + off_head * ptrsize) != head:
                             continue
-                        if not self.is_kernel_text(read_int_from_memory(node + (off + 1) * ptrsize)):
+                        if not self.is_kernel_text(read_int_from_memory(node + off_hook * ptrsize)):
                             continue
                     except gdb.MemoryError:
                         break
@@ -247560,9 +247733,29 @@ class KernelLsm:
         `rows` is [(index, head, hook name or None, broken list, [(node, callback, callback name, lsm), ...]), ...]."""
         ptrsize = current_arch.ptrsize
         refs = self.collect_hook_head_refs()
-        anchors = self.find_head_anchors(refs)
-        # both `struct list_head list` and `struct hlist_node list` take two pointers
-        off_head = self.find_node_offsets(anchors) or 2
+        # struct security_hook_list is __randomize_layout (v4.14~), so the layout is taken from the debug type if loaded.
+        # A node is the address of `list`, and the members are at the offsets from it in pointers.
+        # `char *lsm` (v4.12~) became `struct lsm_id *lsmid` (v6.8~).
+        offsets = [GefUtil.offsetof("security_hook_list", x) for x in ("list", "head", "hook", "lsm")]
+        if offsets[3] is None:
+            offsets[3] = GefUtil.offsetof("security_hook_list", "lsmid")
+        if None in offsets[:3]:
+            anchors = self.find_head_anchors(refs, [(x, x + 1) for x in range(1, 7)])
+            # both `struct list_head list` and `struct hlist_node list` take two pointers
+            off_list = 0
+            off_head = self.find_node_offsets(anchors) or 2
+            off_hook = off_head + 1
+            off_lsm = off_head + 2
+        else:
+            off_list = offsets[0] // ptrsize
+            off_head = offsets[1] // ptrsize - off_list
+            off_hook = offsets[2] // ptrsize - off_list
+            # before v4.12, the slot after `hook` is probed as without the debug type
+            if offsets[3] is None:
+                off_lsm = off_hook + 1
+            else:
+                off_lsm = offsets[3] // ptrsize - off_list
+            anchors = self.find_head_anchors(refs, [(off_head, off_hook)])
 
         # v4.17 turned each head from a `struct list_head` into a `struct hlist_head`, which halves the stride.
         # The distance between the confirmed heads shows it directly, so trust that when there are enough of them.
@@ -247584,7 +247777,7 @@ class KernelLsm:
 
         def walk(head):
             if head not in walked:
-                walked[head] = self.walk_head(head, is_list_head, off_head)
+                walked[head] = self.walk_head(head, is_list_head, off_head, off_hook)
             return walked[head]
 
         sizeof, member_names = self.get_hook_heads_type()
@@ -247648,7 +247841,10 @@ class KernelLsm:
             if b > a:
                 gaps.append(b - a)
         node_size = min(gaps, default=None)
-        has_lsm = node_size is not None and node_size >= (off_head + 3) * ptrsize
+        if None in offsets[:3]:
+            has_lsm = node_size is not None and node_size >= (off_head + 3) * ptrsize
+        else:
+            has_lsm = offsets[3] is not None
 
         rows = []
         lsms = set()
@@ -247656,11 +247852,11 @@ class KernelLsm:
             callbacks = []
             for node in nodes or []:
                 try:
-                    func = read_int_from_memory(node + (off_head + 1) * ptrsize)
+                    func = read_int_from_memory(node + off_hook * ptrsize)
                     # Probe the owner slot even when neighboring-node distances could not prove that the member exists
                     # (for example, a list with only one callback).
                     # Old layouts simply fail the strict string/lsm_id validation in read_lsm_name().
-                    lsm = self.read_lsm_name(read_int_from_memory(node + (off_head + 2) * ptrsize))
+                    lsm = self.read_lsm_name(read_int_from_memory(node + off_lsm * ptrsize))
                 except gdb.MemoryError:
                     continue
                 if not re.fullmatch(r"[a-z][a-z0-9_]{1,15}", lsm):
@@ -247670,7 +247866,7 @@ class KernelLsm:
                     lsm = self.lsm_of_callback(name) or ""
                 if lsm:
                     lsms.add(lsm)
-                callbacks.append((node, func, name, lsm))
+                callbacks.append((node - off_list * ptrsize, func, name, lsm))
             name = name_by_head.get(head)
             if name is None:
                 if callbacks:
@@ -247679,7 +247875,7 @@ class KernelLsm:
                         name += " (guessed)"
             rows.append((i, head, name, nodes is None, callbacks))
         return self.HookHeads(
-            start, end, len(name_by_head), off_head, stride, is_list_head, node_size, has_lsm, rows, lsms,
+            start, end, len(name_by_head), off_list + off_head, stride, is_list_head, node_size, has_lsm, rows, lsms,
         )
 
     #
@@ -247695,7 +247891,7 @@ class KernelLsm:
             for addr in self.extract_data_refs(res):
                 candidates.append(addr)
                 if disp is not None:
-                    members.setdefault(hook, (addr, disp))
+                    members.setdefault(self.DISPATCHER_HOOK_NAMES.get(hook, hook), (addr, disp))
                 break
 
         addr = Ksym.get_addr("security_ops")
@@ -248034,7 +248230,16 @@ class KernelLsm:
         aliases = {arg: 0} # register -> the argument plus this delta
         consts = {} # register -> value (zero, or the upper part of an offset)
         stores, loads = [], []
-        for line in res.splitlines():
+        lines = res.splitlines()
+        if is_mips():
+            # the delay slot runs before the callee (e.g. `jal f; move s0,a0`), so it is traced before the call
+            index = 0
+            while index < len(lines) - 1:
+                if re.search(r":\s*(?:jal|jalr|bal)\s", lines[index]):
+                    lines[index], lines[index + 1] = lines[index + 1], lines[index]
+                    index += 1
+                index += 1
+        for line in lines:
             m = re.match(r"\s*(?:=>\s*)?0x[0-9a-f]+(?:\s+<[^>]*>)?:\s*(.*)", line)
             if not m:
                 continue
@@ -248201,9 +248406,15 @@ class KernelLsm:
         Without the symbol, the only user owns the head of the blob, and otherwise the offset where the part decodes
         on most samples is taken (guessed)."""
         kversion = Kernel.version()
+        # the parts are allocated in the order the LSMs were initialized, if the kernel tells it
+        order = self.get_lsm_order()
+        if order:
+            lsms = [lsm for lsm in order if lsm in lsms]
+        else:
+            lsms = sorted(lsms)
         layout = {}
         for kind, values in samples.items():
-            users = [lsm for lsm in sorted(lsms) if self.is_blob_user(lsm, kind)]
+            users = [lsm for lsm in lsms if self.is_blob_user(lsm, kind)]
             nr_values = 0
             for blob, _ in values:
                 if blob:
@@ -248302,7 +248513,9 @@ class KernelLsm:
             if len(unknown) == 1:
                 if len(entries) == len(users):
                     if all(offset != base for _lsm, offset, _how in entries):
-                        entries[unknown[0]] = (entries[unknown[0]][0], base, "guessed")
+                        # the users are in the order of initialization if the kernel tells it
+                        if not order or unknown[0] == 0:
+                            entries[unknown[0]] = (entries[unknown[0]][0], base, "guessed")
             layout[kind] = entries
         return layout
 
@@ -248546,28 +248759,17 @@ class KernelLsm:
 
     def get_task_files(self, task, limit=0x400):
         """Return [(fd, file), ...] of the task."""
-        task_command = self.task_command
-        ptrsize = current_arch.ptrsize
-        files = read_int_from_memory(task + task_command.offset_files, safe=True)
-        if not files or not is_valid_addr(files):
-            return []
-        fdt = read_int_from_memory(files + task_command.offset_fdt, safe=True)
-        if not fdt or not is_valid_addr(fdt):
-            return []
-        max_fds = read_int32_from_memory(fdt, safe=True)
-        array = read_int_from_memory(fdt + ptrsize, safe=True)
-        if not max_fds or not array or not is_valid_addr(array):
+        # the fd array is read in bulk at the slots set in `open_fds`
+        try:
+            entries, _ = self.task_command.get_open_files(task)
+        except (gdb.MemoryError, OverflowError):
             return []
         ret = []
-        for fd in range(min(max_fds, 0x1_0000)):
-            file = read_int_from_memory(array + fd * ptrsize, safe=True)
-            if file is None:
-                break
-            if file:
-                if is_valid_addr(file):
-                    ret.append((fd, file))
-                    if len(ret) >= limit:
-                        break
+        for fd, file, _ in entries:
+            if is_valid_addr(file):
+                ret.append((fd, file))
+                if len(ret) >= limit:
+                    break
         return ret
 
     def get_file_inode(self, file):
@@ -248608,8 +248810,37 @@ class KernelLsm:
                     count += 1
         return count >= 16
 
+    def get_lsm_order(self):
+        """Return the names of the active LSMs in the order they were initialized, which the hooks are called in and the
+        parts of the blobs are allocated in, or None if the kernel does not tell it (e.g., CONFIG_KALLSYMS_ALL=n)."""
+        # const struct lsm_id *lsm_idlist[] and the number of the active LSMs (v6.8~)
+        idlist = Ksym.get_addr("lsm_idlist")
+        count_addr = Ksym.get_addr("lsm_active_cnt")
+        if idlist is not None and count_addr is not None:
+            count = read_int32_from_memory(count_addr, safe=True)
+            names = []
+            if count is not None:
+                for i in range(min(count, 0x40)):
+                    names.append(self.read_lsm_name(read_int_from_memory(idlist + i * current_arch.ptrsize, safe=True)))
+            if names and all(names):
+                return names
+        # the comma-separated names in `char *lsm_names` (v4.14~)
+        addr = Ksym.get_addr("lsm_names")
+        if addr is None:
+            return None
+        lsm_names = read_int_from_memory(addr, safe=True)
+        if not lsm_names or not is_valid_addr(lsm_names):
+            return None
+        names = read_cstring_from_memory(lsm_names, 0x100, safe=True)
+        if not names or not re.fullmatch(r"[a-z][a-z0-9_]*(?:,[a-z][a-z0-9_]*)*", names):
+            return None
+        return names.split(",")
+
     def detect_lsms(self, kversion):
-        """Return the set of the active LSMs, recovered from the registered hooks."""
+        """Return the set of the active LSMs, recovered from the registered hooks if the kernel does not tell them."""
+        order = self.get_lsm_order()
+        if order:
+            return set(order)
         kind = self.get_hook_kind(kversion)
         if kind == "static_calls":
             return set(self.get_static_calls().lsms)
@@ -248625,31 +248856,44 @@ class KernelLsm:
             return {security_ops.lsm}
         return set()
 
-    def collect_task_blobs(self, kversion, detail=False):
-        """Return (the active LSMs, [(task, pid, comm, cred, cred->security, task->security), ...]) of every task.
-        The offsets of the security members are resolved into `self.security_offsets`, and the part each LSM owns in
-        each blob into `self.blob_layout`. With `detail`, the open files and their inodes are sampled too, which
-        needs `initialize_tasks(files=True)`. The list is None if cred->security is not found."""
+    def collect_task_blobs(self, kversion, detail=False, pid=None, task_filter=None, comm_filter=None):
+        """Return (the active LSMs, [(task, pid, comm, cred, cred->security, task->security), ...]) of every task and
+        thread. The offsets of the security members are resolved into `self.security_offsets`, and the part each LSM
+        owns in each blob into `self.blob_layout`. With `detail`, the open files and their inodes are sampled too, from
+        the tasks that match the filters first, which needs `initialize_tasks(files=True)`. The list is None if
+        cred->security is not found."""
         task_command = self.task_command
         self.task_addrs = KernelTask.get_task_list(task_command.init_task, task_command.offset_tasks)
+        # cred and task->security are per thread (e.g. landlock_restrict_self() and change_hat of AppArmor)
+        if task_command.enabled["threads"]:
+            self.task_addrs = task_command.add_lwp_task(self.task_addrs)
         lsms = self.detect_lsms(kversion)
 
         tasks = []
         for task in self.task_addrs:
-            pid = read_int32_from_memory(task + task_command.offset_pid, safe=True)
+            task_pid = read_int32_from_memory(task + task_command.offset_pid, safe=True)
             comm = read_cstring_from_memory(task + task_command.offset_comm, safe=True, allow_non_ascii=True)
             cred = read_int_from_memory(task + task_command.offset_cred, safe=True)
-            if pid is not None:
+            if task_pid is not None:
                 if comm is not None:
                     if cred:
                         if is_valid_addr(cred):
-                            tasks.append((task, pid, comm, cred))
+                            tasks.append((task, task_pid, comm, cred))
         files = []
         if detail:
             if getattr(task_command, "kpath", None) is not None:
-                for task in tasks:
+                # the tasks to be shown are sampled first, and the threads share the files of their process
+                selected = KernelTask.filter_task_entries(tasks, pid=pid, task_filter=task_filter, comm_filter=comm_filter)
+                scanned = set()
+                for task in dict.fromkeys(selected + tasks):
+                    files_struct = read_int_from_memory(task[0] + task_command.offset_files, safe=True)
+                    if files_struct in scanned:
+                        continue
+                    scanned.add(files_struct)
                     for _, file in self.get_task_files(task[0]):
                         files.append(file)
+                    if len(files) >= 0x400:
+                        break
                 files = files[:0x400]
         self.security_offsets = offsets = self.resolve_security_offsets(lsms, [x[3] for x in tasks], files)
         if "cred" not in offsets:
@@ -248686,11 +248930,11 @@ class KernelLsmCommand(GenericCommand, BufferingOutput):
     parser.add_argument("-hh", "--help-simple", action="store_true", help="show help without ASCII diagram.")
     parser.add_argument("-a", "--all", action="store_true", help="also show the hook points that have no callback.")
     parser.add_argument("--task", action="store_true", help="show the LSM security blobs of each task instead of the hooks.")
-    parser.add_argument("-p", "--pid", type=lambda x: int(x, 0), help="with --task, filter by task pid.")
+    parser.add_argument("-p", "--pid", type=lambda x: int(x, 0), help="with --task, filter by task pid (implies -v).")
     parser.add_argument("-T", "--task-filter", action="append", type=AddressUtil.parse_address, default=[],
-                        help="with --task, filter by specific task_struct address.")
+                        help="with --task, filter by specific task_struct address (implies -v).")
     parser.add_argument("-f", "--filter", action="append", type=re.compile, default=[],
-                        help="with --task, comm string REGEXP filter.")
+                        help="with --task, comm string REGEXP filter (implies -v).")
     parser.add_argument("-v", "--verbose", action="store_true",
                         help="with --task, decode the blobs of the open files of each task too.")
     parser.add_argument("--meta", action="store_true", help="display offset information.")
@@ -248707,7 +248951,7 @@ class KernelLsmCommand(GenericCommand, BufferingOutput):
     ]).format(_cmdline_)
 
     _note_ = "\n".join([
-        "`--task` requires CONFIG_RANDSTRUCT=n unless vmlinux with debug information is loaded.",
+        "This command requires CONFIG_RANDSTRUCT=n unless vmlinux with debug information is loaded.",
         "",
         "Simplified LSM structure:",
         "",
@@ -248977,7 +249221,9 @@ class KernelLsmCommand(GenericCommand, BufferingOutput):
                     if level == "err":
                         err(line)
             return
-        lsms, entries = self.klsm.collect_task_blobs(kversion, detail)
+        lsms, entries = self.klsm.collect_task_blobs(
+            kversion, detail, pid=args.pid, task_filter=args.task_filter, comm_filter=args.filter,
+        )
         if entries is None:
             self.err_add_out("Could not find cred->security; this kernel may be CONFIG_SECURITY=n")
             return
@@ -249006,13 +249252,7 @@ class KernelLsmCommand(GenericCommand, BufferingOutput):
                 layout = ", ".join(labels)
                 self.quiet_info_add_out("The {:s} blob: {:s}".format(kind, layout))
 
-        selected = [
-            e
-            for e in entries
-            if (args.pid is None or e[1] == args.pid)
-            and (not args.task_filter or e[0] in args.task_filter)
-            and GefUtil.matches_regex(e[2], args.filter)
-        ]
+        selected = KernelTask.filter_task_entries(entries, pid=args.pid, task_filter=args.task_filter, comm_filter=args.filter)
         if not selected:
             self.err_add_out("No task matched")
             return
@@ -249024,7 +249264,10 @@ class KernelLsmCommand(GenericCommand, BufferingOutput):
         return
 
     def dump_lsm_list(self, lsms):
-        if lsms:
+        order = self.klsm.get_lsm_order()
+        if order:
+            self.quiet_info_add_out("LSMs in the order of initialization: {:s}".format(", ".join(order)))
+        elif lsms:
             self.quiet_info_add_out("LSMs detected or inferred from hooks: {:s}".format(", ".join(sorted(lsms))))
         return
 
@@ -249059,6 +249302,12 @@ class KernelLsmCommand(GenericCommand, BufferingOutput):
         # so tell the user before anything starts
         self.out = []
         self.quiet_info("Wait for memory scan")
+        if args.task:
+            if args.hook or args.all:
+                warn("HOOK and -a are ignored with --task")
+        else:
+            if args.pid is not None or args.task_filter or args.filter or args.verbose:
+                warn("-p, -T, -f and -v are ignored without --task")
 
         kversion = Kernel.version()
         if kversion is None:
@@ -249078,9 +249327,10 @@ class KernelLsmCommand(GenericCommand, BufferingOutput):
 
 
 class KernelCfi:
-    """Read the kCFI (CONFIG_CFI_CLANG) type hash placed in the `__cfi_<func>` preamble before every address-taken
-    function, in either the plain kCFI form (`movl $hash, %eax`) or the FineIBT form installed by boot-time patching
-    (`endbr64; sub $hash, reg`), and find the functions that share a hash. x86-64 only."""
+    """Read the kCFI (CONFIG_CFI, formerly CONFIG_CFI_CLANG) type hash placed in the `__cfi_<func>` preamble before every
+    address-taken function, in either the plain kCFI form (`movl $hash, %eax`) or the FineIBT form installed by boot-time
+    patching (`endbr64; sub $hash, reg`), and find the functions that share a hash. On ARM64, the hash is the 32-bit word
+    just before the function, with no symbol."""
 
     @classmethod
     @Cache.cache_this_session(per_inferior=True, until_new_objfile=True)
@@ -249107,6 +249357,27 @@ class KernelCfi:
         if h == 0:
             return None, "sealed"
         return h, mode
+
+    @staticmethod
+    def decode_word(b, func, klayout):
+        """Return (hash, mode) from the 32-bit word just before the function `func` of ARM64, or (None, reason).
+        Nothing marks the functions that have it, so the last instruction of the previous function is told apart."""
+        if b is None or len(b) < 4:
+            return None, "unreadable"
+        h = u32(b)
+        # ret, retaa and retab
+        if (h & 0xfffffc1f) == 0xd65f0000 or h in (0xd65f0bff, 0xd65f0fff):
+            return None, "no-preamble"
+        # brk (e.g., BUG()), nop and udf (the padding)
+        if (h & 0xffe0001f) == 0xd4200000 or h == 0xd503201f or (h & 0xffff0000) == 0:
+            return None, "no-preamble"
+        # b and bl: a tail call, a noreturn call or a jump back in the previous function lands in the text, while a hash
+        # read as a branch lands anywhere within +-128MB. A few hashes land in it by chance (0.2% of Android 14 GKI).
+        if (h & 0x7c000000) == 0x14000000 and klayout.text_base is not None:
+            target = func - 4 + (u2i((h & 0x3ffffff) << 6, 32) >> 4)
+            if klayout.text_base <= target < klayout.text_end:
+                return None, "no-preamble"
+        return h, "kcfi"
 
     @staticmethod
     def decode_prefix(b):
@@ -249173,21 +249444,33 @@ class KernelCfi:
         if ret is None:
             return {}, None, None
         kallsyms, _kmap = ret
-        cfi = [(addr, name[len("__cfi_"):]) for addr, name, _typ in kallsyms if name.startswith("__cfi_")]
+        func_types = ("t", "T", "w", "W")
+        if is_x86_64():
+            cfi = [(addr, name[len("__cfi_"):]) for addr, name, _typ in kallsyms if name.startswith("__cfi_")]
+        elif is_arm64():
+            # the word just before every function, and no symbol marks it
+            cfi = [(addr - prefix, name) for addr, name, typ in kallsyms if typ in func_types]
         # the functions of the modules (e.g., file_operations of a driver) can share a hash
         kmod = Kernel.modules()
         if kmod.initialize():
             module_addrs, _ = kmod.get_addrs()
             if module_addrs and kmod.initialize_kallsyms(module_addrs):
                 for module in module_addrs:
-                    for addr, _typ, name in kmod.parse_kallsyms(module):
-                        if name.startswith("__cfi_"):
+                    for addr, typ, name in kmod.parse_kallsyms(module):
+                        if is_x86_64() and name.startswith("__cfi_"):
                             cfi.append((addr, name[len("__cfi_"):]))
+                        elif is_arm64() and typ in func_types:
+                            cfi.append((addr - prefix, name))
         bufs = self.read_preambles([addr for addr, _name in cfi], size=prefix)
+        klayout = Kernel.layout()
         entries = []
         boot_mode = boot_offset = None
         for addr, name in cfi:
-            h, mode, offset = self.decode_prefix(bufs.get(addr))
+            if is_arm64():
+                h, mode = self.decode_word(bufs.get(addr), addr + prefix, klayout)
+                offset = prefix
+            else:
+                h, mode, offset = self.decode_prefix(bufs.get(addr))
             if h is None:
                 continue
             # the function is identified by the address, since static functions may share a name
@@ -249206,6 +249489,14 @@ class KernelCfi:
 
     def hash_of_func(self, func_addr, prefix):
         """Return (hash, mode, cfi_get_offset()) for the function entry `func_addr`, or (None, reason, None)."""
+        if is_arm64():
+            # nothing marks the hash of ARM64, so the word before an address inside a function is an instruction
+            if Ksym.get_name(func_addr) is None:
+                return None, "not a symbol", None
+            h, mode = self.decode_word(read_memory(func_addr - prefix, prefix, safe=True), func_addr, Kernel.layout())
+            if h is None:
+                return None, mode, None
+            return h, mode, prefix
         return self.decode_prefix(read_memory(func_addr - prefix, prefix, safe=True))
 
     def resolve_location(self, text):
@@ -249227,8 +249518,8 @@ class KernelCfiHashCommand(GenericCommand, BufferingOutput):
     parser.add_argument("location", metavar="LOCATION", nargs="?",
                         help="the call target (function pointer) address or kallsyms name.")
     parser.add_argument("-hh", "--help-simple", action="store_true", help="show help without ASCII diagram.")
-    parser.add_argument("-H", "--hash", type=lambda x: int(x, 16) & 0xffffffff, default=None,
-                        help="list the functions carrying this 32-bit type hash instead (seeded per boot with CONFIG_FINEIBT).")
+    parser.add_argument("-H", "--hash", type=lambda x: int(x, 16), default=None,
+                        help="list the functions carrying this hex type hash instead (seeded per boot with CONFIG_FINEIBT).")
     parser.add_argument("-l", "--limit", type=lambda x: int(x, 0), default=0x40,
                         help="stop after this many matching functions. 0 means unlimited. (default: %(default)s)")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
@@ -249242,16 +249533,16 @@ class KernelCfiHashCommand(GenericCommand, BufferingOutput):
     ]).format(_cmdline_)
 
     _note_ = "\n".join([
-        "This command requires CONFIG_CFI_CLANG=y.",
+        "This command requires CONFIG_CFI=y (formerly CONFIG_CFI_CLANG=y).",
         "",
         "Simplified preamble structure:",
         "",
-        "  kCFI                        FineIBT",
-        "  +-__cfi_func-------+        +-__cfi_func-------+",
-        "  | movl $hash, %eax |--hash  | endbr64          |",
-        "  | nop * 11         |        | sub  $hash, reg  |--hash",
-        "  +------------------+        | jne  func+N      |",
-        "  | func: ...        |        +------------------+",
+        "  kCFI (x86-64)               FineIBT (x86-64)            kCFI (ARM64)",
+        "  +-__cfi_func-------+        +-__cfi_func-------+        +------------------+",
+        "  | movl $hash, %eax |--hash  | endbr64          |        | .word hash       |--hash",
+        "  | nop * 11         |        | sub  $hash, reg  |--hash  +------------------+",
+        "  +------------------+        | jne  func+N      |        | func: ...        |",
+        "  | func: ...        |        +------------------+        +------------------+",
         "  +------------------+        | func: ...        |",
         "                              +------------------+",
     ])
@@ -249259,24 +249550,54 @@ class KernelCfiHashCommand(GenericCommand, BufferingOutput):
     @Decorator.parse_args
     @Decorator.only_if_gdb_running
     @Decorator.only_if_specific_gdb_mode(mode=("qemu-system", "vmware", "kgdb"))
-    @Decorator.only_if_specific_arch(arch=("x86_64",))
+    @Decorator.only_if_specific_arch(arch=("x86_64", "ARM64"))
     @Decorator.only_if_in_kernel_or_kpti_disabled
     def do_invoke(self, args):
         self.out = []
         if args.location is None and args.hash is None:
             err("Specify a function (LOCATION) or --hash")
             return
+        if args.location is not None and args.hash is not None:
+            err("LOCATION and --hash cannot be used together")
+            return
+        if args.hash is not None and not 0 <= args.hash <= 0xffffffff:
+            err("Invalid hash: {:#x}".format(args.hash))
+            return
+        if args.limit < 0:
+            err("Invalid limit: {:d}".format(args.limit))
+            return
 
         self.quiet_info("Wait for memory scan")
-        if Kernel.version() is None:
+        kversion = Kernel.version()
+        if kversion is None:
             err("Could not find Linux kernel")
             return
 
         self.kcfi = Kernel.cfi()
-        prefix = self.kcfi.prefix_size()
-        if prefix is None:
-            err("No `__cfi_` symbols; the kernel lacks CONFIG_CFI_CLANG or CONFIG_KALLSYMS_ALL")
-            return
+        if is_x86_64():
+            prefix = self.kcfi.prefix_size()
+            # `__cfi_` is a text symbol, so it is kept without CONFIG_KALLSYMS_ALL
+            if prefix is None:
+                err("No `__cfi_` symbols; the kernel lacks CONFIG_CFI (formerly CONFIG_CFI_CLANG)")
+                return
+            # cfi=off (v6.2~) removes the checks of the callers, but leaves the preambles in the kCFI form
+            cfi_mode = Ksym.get_addr("cfi_mode") # CONFIG_FINEIBT and CONFIG_KALLSYMS_ALL
+            if cfi_mode is not None:
+                # enum cfi_mode { CFI_AUTO (CFI_DEFAULT), CFI_OFF, CFI_KCFI, CFI_FINEIBT }
+                if read_int32_from_memory(cfi_mode) == 1:
+                    self.warn_add_out("CFI is disabled at boot (cfi=off), so the callers do not check the hash")
+            elif kversion >= "6.2":
+                self.quiet_info_add_out("The boot mode (cfi=) is unknown; see the `CFI:` line of kdmesg")
+        elif is_arm64():
+            # v5.13~v6.0 (e.g., Android 5.10 and 5.15 GKI) uses the jump tables (`foo.cfi_jt`) instead of the hash
+            if Ksym.get_addr("__cfi_slowpath_diag") or Ksym.get_addr("__cfi_slowpath"):
+                err("The old CFI of the jump tables (v5.13~v6.0) is unsupported")
+                return
+            if Ksym.get_addr("report_cfi_failure") is None:
+                err("The kernel lacks CONFIG_CFI (formerly CONFIG_CFI_CLANG)")
+                return
+            # cfi_get_offset() is 4, since CONFIG_CFI disables the prefix of ftrace (DYNAMIC_FTRACE_WITH_CALL_OPS)
+            prefix = 4
 
         if args.hash is not None:
             # CONFIG_FINEIBT re-hashes each type with a per-boot seed even in a kCFI boot. So the hash computed from the type
@@ -249416,7 +249737,8 @@ class KernelTaskFileScanner(KernelLayoutReader):
 
     def context_score(self, ctx):
         """Return how well `ctx` is validated as the context (0 if it is not)."""
-        if not is_valid_addr(ctx) or ctx & (current_arch.ptrsize - 1):
+        # the alignment is checked first, since is_valid_addr() reads the memory
+        if ctx is None or ctx & (current_arch.ptrsize - 1) or not is_valid_addr(ctx):
             return 0
         return self.validate_context(ctx)
 
@@ -249455,11 +249777,12 @@ class KernelIoUring(KernelTaskFileScanner):
     """Resolve the io_uring contexts (io_ring_ctx) of the open files, and read their rings, registered resources,
     pending requests and workers."""
 
-    MAX_FDS = 0x10000
     MAX_RESOURCES = 0x10000
     MAX_REQUESTS = 0x10000
     # the threads keep the files of their process after the leader exits alone (pthread_exit)
     TASK_OPTIONS = {"files": True, "threads": True}
+    # IO_RINGFD_REG_MAX
+    MAX_REGISTERED_RINGS = 16
 
     OPCODES = [
         "NOP", "READV", "WRITEV", "FSYNC", "READ_FIXED", "WRITE_FIXED", "POLL_ADD",
@@ -249492,25 +249815,16 @@ class KernelIoUring(KernelTaskFileScanner):
         # the task list and the VFS are needed only to find the rings from the fds
         self.task_command = False
         self.kpath = False
+        self.warnings = []
         return True
 
     def eval_value(self, type_name, address, member):
-        try:
-            return gdb.parse_and_eval("(({:s} *){:#x})->{:s}".format(type_name, address, member))
-        except (gdb.error, RuntimeError):
-            return None
+        # the path follows the pointers, e.g. "sq_data.thread" for sq_data->thread
+        return GefUtil.field(GefUtil.typed_struct(address, type_name), *re.split(r"->|\.", member))
 
     def eval_unsigned(self, type_name, address, member):
-        value = self.eval_value(type_name, address, member)
-        if value is None:
-            return None
-        try:
-            value_type = value.type.strip_typedefs()
-            if value_type.code in (gdb.TYPE_CODE_PTR, gdb.TYPE_CODE_ARRAY):
-                return to_unsigned_long(value)
-            return int(value) & ((1 << (value_type.sizeof * 8)) - 1)
-        except (gdb.error, RuntimeError, TypeError):
-            return None
+        # atomic_t and refcount_t are unwrapped
+        return GefUtil.field_int(GefUtil.typed_struct(address, type_name), *re.split(r"->|\.", member))
 
     def eval_first(self, type_name, address, members):
         for member in members:
@@ -249529,8 +249843,11 @@ class KernelIoUring(KernelTaskFileScanner):
     RING_STRIDES = (1, 8, 16, 32, 64)
 
     def read_ring_words(self, ring):
-        # the rings are mapped to the userland, so they start at a page boundary
-        if not is_valid_addr(ring) or ring & 0xfff:
+        # the rings are mapped to the userland, so they start at a page boundary.
+        # It is checked first, since is_valid_addr() reads the memory for each word of the window.
+        if ring & 0xfff:
+            return None
+        if not is_valid_addr(ring):
             return None
         # the masks and the entries follow the 4 cachelines of head/tail, and 8 words after them are read
         data = read_memory(ring, (max(self.RING_STRIDES) * 4 + 8) * 4, safe=True)
@@ -249615,6 +249932,9 @@ class KernelIoUring(KernelTaskFileScanner):
             return None
         singles = []
         for pointer in pointers:
+            # the rings are kernel memory, while a user page that is mapped when stopped can look like them
+            if not KernelAddressHeuristicFinderUtil.is_kernel_space(pointer):
+                continue
             layout = self.ring_memory_layout(pointer)
             if layout is not None:
                 return layout
@@ -249700,25 +250020,9 @@ class KernelIoUring(KernelTaskFileScanner):
             return None, "???"
         return pid, comm
 
-    def iter_task_files(self, task):
-        command = self.get_task_command()
-        try:
-            files = read_int_from_memory(task + command.offset_files)
-            fdt = read_int_from_memory(files + command.offset_fdt)
-            max_fds = read_int32_from_memory(fdt)
-            array = read_int_from_memory(fdt + current_arch.ptrsize)
-        except (gdb.MemoryError, OverflowError):
-            return
-        if not is_valid_addr(array) or max_fds <= 0:
-            return
-        for fd in range(min(max_fds, self.MAX_FDS)):
-            file = read_int_from_memory(array + current_arch.ptrsize * fd, safe=True)
-            if file:
-                yield fd, file
-        return
-
     def find_ring_files(self, pid=None, fd=None):
-        """Return the io_uring files of the tasks (only `pid` and `fd` if given), or None without the fd scan."""
+        """Return the io_uring files of the tasks (only `pid` and `fd` if given), or None without the fd scan.
+        The rings of task->io_uring of each thread are added unless `fd` is given."""
         command = self.get_task_command()
         kpath = self.get_kpath()
         if command is None or kpath is None:
@@ -249728,14 +250032,10 @@ class KernelIoUring(KernelTaskFileScanner):
             tasks = command.add_lwp_task(tasks)
         rings = []
         scanned = set()
+        selected = []
         for task in tasks:
             task_pid, comm = self.task_info(task)
             if task_pid is None:
-                continue
-            # threads share the files of their process, which the leader that exited alone (pthread_exit) has dropped,
-            # so the first task that has them is scanned
-            files_struct = read_int_from_memory(task + command.offset_files, safe=True)
-            if not files_struct or files_struct in scanned:
                 continue
             if pid is not None and task_pid != pid:
                 # a thread is selected by the pid of its process too
@@ -249747,8 +250047,17 @@ class KernelIoUring(KernelTaskFileScanner):
                 leader_pid, _ = self.task_info(leader)
                 if leader_pid != pid:
                     continue
+            selected.append((task, task_pid, comm))
+            # threads share the files of their process, which the leader that exited alone (pthread_exit) has dropped,
+            # so the first task that has them is scanned
+            files_struct = read_int_from_memory(task + command.offset_files, safe=True)
+            if not files_struct or files_struct in scanned:
+                continue
             scanned.add(files_struct)
-            for task_fd, file in self.iter_task_files(task):
+            entries, warnings = command.get_open_files(task)
+            for warning in warnings:
+                self.warnings.append("{:s}[{:d}]: {:s}".format(comm, task_pid, warning))
+            for task_fd, file, _ in entries:
                 if fd is not None and task_fd != fd:
                     continue
                 try:
@@ -249762,6 +250071,34 @@ class KernelIoUring(KernelTaskFileScanner):
                     "task": task, "pid": task_pid, "comm": comm, "fd": task_fd, "file": file,
                     "path": path, "ctx": ctx, "ctx_source": source,
                 })
+        if fd is not None:
+            return rings
+
+        # io_uring_task is per thread. registered_rings[] keeps a ring whose fd is closed (or never installed with
+        # IORING_SETUP_REGISTERED_FD_ONLY of v6.5~), and xa has the rings that the thread has used.
+        known = {(ring["task"], ring["ctx"]) for ring in rings}
+        for task, task_pid, comm in selected:
+            tctx = self.get_task_context(task)
+            if tctx is None:
+                continue
+            found = []
+            for index, ring_file in tctx["registered_rings"]:
+                ctx, source = self.context_from_file(ring_file)
+                path = self.path_for_file(ring_file)
+                found.append((ctx, "registered_rings[{:d}]".format(index), ring_file, path, source))
+            for ctx in tctx["contexts"]:
+                if self.context_score(ctx):
+                    found.append((ctx, "xa", None, "", None))
+            for ctx, member, ring_file, path, source in found:
+                if ctx is None:
+                    continue
+                if (task, ctx) in known:
+                    continue
+                known.add((task, ctx))
+                rings.append({
+                    "task": task, "pid": task_pid, "comm": comm, "fd": None, "file": ring_file,
+                    "path": path, "ctx": ctx, "ctx_source": source, "member": member,
+                })
         return rings
 
     def ring_stats(self, ctx):
@@ -249769,28 +250106,42 @@ class KernelIoUring(KernelTaskFileScanner):
         if rings is not None and is_valid_addr(rings):
             names = [
                 "sq.head", "sq.tail", "cq.head", "cq.tail", "sq_ring_mask", "cq_ring_mask",
-                "sq_ring_entries", "cq_ring_entries", "sq_dropped", "sq_flags.counter",
-                "sq_flags", "cq_flags", "cq_overflow"
+                "sq_ring_entries", "cq_ring_entries", "sq_dropped", "sq_flags", "cq_flags", "cq_overflow"
             ]
             values = {}
             for name in names:
                 value = self.eval_unsigned("struct io_rings", rings, name)
                 if value is not None:
                     values[name] = value
-            sq_flags = values.get("sq_flags.counter", values.get("sq_flags"))
+            # the CQEs follow io_rings, and sq_array follows the CQEs (none with IORING_SETUP_NO_SQARRAY of v6.6~)
+            cqes_offset = GefUtil.offsetof("struct io_rings", "cqes")
+            if cqes_offset is None:
+                cqes = None
+            else:
+                cqes = rings + cqes_offset
             return {
                 "address": rings,
                 "sq_head": values.get("sq.head"), "sq_tail": values.get("sq.tail"),
                 "cq_head": values.get("cq.head"), "cq_tail": values.get("cq.tail"),
                 "sq_mask": values.get("sq_ring_mask"), "cq_mask": values.get("cq_ring_mask"),
                 "sq_entries": values.get("sq_ring_entries"), "cq_entries": values.get("cq_ring_entries"),
-                "dropped": values.get("sq_dropped"), "sq_flags": sq_flags,
+                "dropped": values.get("sq_dropped"), "sq_flags": values.get("sq_flags"),
                 "cq_flags": values.get("cq_flags"), "overflow": values.get("cq_overflow"),
+                "sqes": self.eval_unsigned("struct io_ring_ctx", ctx, "sq_sqes"),
+                "sq_array": self.eval_unsigned("struct io_ring_ctx", ctx, "sq_array"), "cqes": cqes,
             }
 
         sq = self.eval_unsigned("struct io_ring_ctx", ctx, "sq_ring")
         cq = self.eval_unsigned("struct io_ring_ctx", ctx, "cq_ring")
         if is_valid_addr(sq) and is_valid_addr(cq):
+            # io_sq_ring ends with the array, and io_cq_ring with the CQEs
+            array_offset = GefUtil.offsetof("struct io_sq_ring", "array")
+            cqes_offset = GefUtil.offsetof("struct io_cq_ring", "cqes")
+            sq_array, cqes = None, None
+            if array_offset is not None:
+                sq_array = sq + array_offset
+            if cqes_offset is not None:
+                cqes = cq + cqes_offset
             return {
                 "address": sq,
                 "sq_head": self.eval_unsigned("struct io_sq_ring", sq, "r.head"),
@@ -249804,7 +250155,8 @@ class KernelIoUring(KernelTaskFileScanner):
                 "dropped": self.eval_unsigned("struct io_sq_ring", sq, "dropped"),
                 "sq_flags": self.eval_unsigned("struct io_sq_ring", sq, "flags"),
                 "cq_flags": None, "overflow": self.eval_unsigned("struct io_cq_ring", cq, "overflow"),
-                "cq_address": cq,
+                "cq_address": cq, "sqes": self.eval_unsigned("struct io_ring_ctx", ctx, "sq_sqes"),
+                "sq_array": sq_array, "cqes": cqes,
             }
 
         return self.find_rings_heuristic(ctx)
@@ -249814,10 +250166,8 @@ class KernelIoUring(KernelTaskFileScanner):
         nodes = self.eval_unsigned("struct io_ring_ctx", ctx, table + ".nodes")
         if nr is None or nodes is None:
             return None
-        result = []
-        for index in range(min(nr, self.MAX_RESOURCES)):
-            node = read_int_from_memory(nodes + index * current_arch.ptrsize, safe=True)
-            result.append(node or 0)
+        # the table is read at once, since a sparse one has many empty slots (up to 1 << 16)
+        result = self.read_words(nodes, min(nr, self.MAX_RESOURCES) * current_arch.ptrsize) or []
         return nr, nodes, result
 
     def get_registered_files(self, ctx):
@@ -249840,53 +250190,36 @@ class KernelIoUring(KernelTaskFileScanner):
         else:
             total, _count_member = self.eval_first("struct io_ring_ctx", ctx, ["nr_user_files", "file_table.data.nr"])
             if total is not None:
-                candidates = [
-                    ("file_table.files", "struct io_fixed_file", "file_ptr"),
-                    ("file_data->table", None, None),
-                    ("user_files", None, None),
-                ]
-                for member, element_type, element_member in candidates:
+                for member in ["file_table.files", "file_data->table", "user_files"]:
                     base = self.eval_unsigned("struct io_ring_ctx", ctx, member)
                     if base is None:
                         continue
                     source = member + "={:#x}".format(base)
                     if not base:
                         break
-                    two_level = False
-                    if element_type:
+                    # file_data->table[] has the blocks of 512 files (fixed_rsrc_table has the files only)
+                    two_level = member == "file_data->table"
+                    mask = -1
+                    if member == "file_table.files":
+                        # io_fixed_file has file_ptr only, whose low bits are the FFS_* flags
                         table_type = self.eval_value("struct io_ring_ctx", ctx, member).type.strip_typedefs()
                         two_level = table_type.target().strip_typedefs().code == gdb.TYPE_CODE_PTR
-                    for index in range(min(total, self.MAX_RESOURCES)):
-                        if element_type:
-                            if two_level:
-                                block = read_int_from_memory(base + (index >> 9) * current_arch.ptrsize, safe=True)
-                                if block:
-                                    slot = block + (index & 511) * current_arch.ptrsize
-                                else:
-                                    slot = 0
-                            else:
-                                slot = base + index * current_arch.ptrsize
-                            if slot:
-                                file = self.eval_unsigned(element_type, slot, element_member)
-                            else:
-                                file = 0
-                            mask = ~(current_arch.ptrsize - 1)
-                        else:
-                            if member != "user_files":
-                                block_member = "file_data->table[{:d}].files".format(index >> 9)
-                                block = self.eval_unsigned("struct io_ring_ctx", ctx, block_member)
-                                if block:
-                                    slot = block + (index & 511) * current_arch.ptrsize
-                                else:
-                                    slot = 0
-                            else:
-                                slot = base + index * current_arch.ptrsize
-                            if slot:
-                                file = read_int_from_memory(slot, safe=True)
-                            else:
-                                file = 0
-                            mask = -1
-                        files.append((index, (file or 0) & mask, None))
+                        mask = ~(current_arch.ptrsize - 1)
+                    # the table (or each block of it) is read at once
+                    count = min(total, self.MAX_RESOURCES)
+                    if two_level:
+                        slots = []
+                        for block_index in range((count + 511) >> 9):
+                            block = read_int_from_memory(base + block_index * current_arch.ptrsize, safe=True)
+                            size = min(count - (block_index << 9), 512)
+                            words = []
+                            if block:
+                                words = self.read_words(block, size * current_arch.ptrsize) or []
+                            slots += words + [0] * (size - len(words))
+                    else:
+                        slots = self.read_words(base, count * current_arch.ptrsize) or []
+                    for index, file in enumerate(slots):
+                        files.append((index, file & mask, None))
                     break
 
         return total, source, files
@@ -249925,16 +250258,81 @@ class KernelIoUring(KernelTaskFileScanner):
                 source = "user_bufs={:#x}".format(base)
                 pointer_array = self.kversion >= "5.13"
                 element_size = GefUtil.type_size("struct io_mapped_ubuf")
-                for index in range(min(total, self.MAX_RESOURCES)):
-                    if pointer_array:
-                        buffer = read_int_from_memory(base + index * current_arch.ptrsize, safe=True)
-                    elif element_size is not None:
-                        buffer = base + index * element_size
-                    else:
-                        buffer = 0
-                    buffers.append((index, buffer or 0, None))
+                count = min(total, self.MAX_RESOURCES)
+                if pointer_array:
+                    # the table is read at once
+                    for index, buffer in enumerate(self.read_words(base, count * current_arch.ptrsize) or []):
+                        buffers.append((index, buffer, None))
+                else:
+                    for index in range(count):
+                        if element_size is not None:
+                            buffer = base + index * element_size
+                        else:
+                            buffer = 0
+                        buffers.append((index, buffer, None))
 
         return total, source, buffers
+
+    def get_provided_buffers(self, ctx):
+        """Return (the table, [(bgid, io_buffer_list or the first io_buffer, the number of the buffers, buf_ring), ...]).
+        Either the number or buf_ring is None, and the table is None without the layout."""
+        groups = []
+        offset = GefUtil.offsetof("struct io_ring_ctx", "io_bl_xa.xa_head")
+        if offset is not None:
+            source = "io_bl_xa"
+            lists = KernelXArray(ctx, offset).parse()
+            # v6.1 keeps the groups below 64 (BGID_ARRAY) in io_bl, whose unused groups are empty
+            io_bl = self.eval_unsigned("struct io_ring_ctx", ctx, "io_bl")
+            size = GefUtil.type_size("struct io_buffer_list")
+            if io_bl and size:
+                source = "io_bl, io_bl_xa"
+                lists = [io_bl + size * bgid for bgid in range(64)] + lists
+            list_offset = GefUtil.offsetof("struct io_buffer_list", "buf_list")
+            tail_offset = GefUtil.offsetof("struct io_uring_buf_ring", "tail")
+            for bl in lists:
+                bgid = self.eval_unsigned("struct io_buffer_list", bl, "bgid")
+                if bgid is None:
+                    continue
+                # a buf_ring is IOBL_BUF_RING of flags, is_mapped or buf_nr_pages, which depends on the version
+                value, member = self.eval_first("struct io_buffer_list", bl, ["flags", "is_mapped", "buf_nr_pages"])
+                if member == "flags":
+                    value &= 1
+                if value:
+                    buf_ring = self.eval_unsigned("struct io_buffer_list", bl, "buf_ring")
+                    tail = None
+                    if buf_ring and tail_offset is not None:
+                        # the tail is written by the userland
+                        tail = read_int16_from_memory(buf_ring + tail_offset, safe=True)
+                    ring = {
+                        "buf_ring": buf_ring, "head": self.eval_unsigned("struct io_buffer_list", bl, "head"),
+                        "tail": tail, "mask": self.eval_unsigned("struct io_buffer_list", bl, "mask"),
+                    }
+                    groups.append((bgid, bl, None, ring))
+                    continue
+                if list_offset is None:
+                    continue
+                count = 0
+                for _ in KernelListHead(bl + list_offset).iter_entries():
+                    count += 1
+                    if count >= self.MAX_RESOURCES:
+                        break
+                if count:
+                    groups.append((bgid, bl, count, None))
+            return source, groups
+
+        # io_buffers (5.15.18) has the groups, each of which is the list of io_buffer from the first buffer
+        offset = GefUtil.offsetof("struct io_ring_ctx", "io_buffers.xa_head")
+        list_offset = GefUtil.offsetof("struct io_buffer", "list")
+        if offset is None or list_offset is None:
+            return None, groups
+        for bgid, head in KernelXArray(ctx, offset).parse_indexed():
+            count = 1
+            for _ in KernelListHead(head + list_offset).iter_entries():
+                count += 1
+                if count >= self.MAX_RESOURCES:
+                    break
+            groups.append((bgid, head, count, None))
+        return "io_buffers", groups
 
     def get_flags(self, ctx):
         """Return (ctx->flags, ctx->int_flags), each None if unavailable."""
@@ -249962,11 +250360,23 @@ class KernelIoUring(KernelTaskFileScanner):
         task_wq = self.eval_unsigned("struct io_uring_task", tctx, "io_wq")
         last = self.eval_unsigned("struct io_uring_task", tctx, "last")
         registered_rings = []
-        for index in range(16):
-            ring_file = self.eval_unsigned("struct io_uring_task", tctx, "registered_rings[{:d}]".format(index))
-            if ring_file:
-                registered_rings.append((index, ring_file))
-        return {"address": tctx, "io_wq": task_wq, "last": last, "registered_rings": registered_rings}
+        offset = GefUtil.offsetof("struct io_uring_task", "registered_rings")
+        if offset is not None:
+            words = self.read_words(tctx + offset, self.MAX_REGISTERED_RINGS * current_arch.ptrsize) or []
+            for index, ring_file in enumerate(words):
+                if ring_file:
+                    registered_rings.append((index, ring_file))
+        # xa maps each ctx that the task has used to its io_tctx_node
+        contexts = []
+        offset = GefUtil.offsetof("struct io_uring_task", "xa.xa_head")
+        if offset is not None:
+            for node in KernelXArray(tctx, offset).parse():
+                ctx = self.eval_unsigned("struct io_tctx_node", node, "ctx")
+                if ctx:
+                    contexts.append(ctx)
+        return {
+            "address": tctx, "io_wq": task_wq, "last": last, "registered_rings": registered_rings, "contexts": contexts,
+        }
 
     def request_context(self, request):
         return self.eval_unsigned("struct io_kiocb", request, "ctx")
@@ -250055,6 +250465,48 @@ class KernelIoUring(KernelTaskFileScanner):
             for field, state in [("timeout_list", "timeout"), ("ltimeout_list", "linked-timeout")]:
                 found += self.walk_request_container_list(ctx, field, "struct io_timeout", "list", None, state)
 
+        if self.kversion >= "5.5":
+            # POLL_ADD and the requests armed for poll are hashed by user_data with io_kiocb->hash_node, in the array of
+            # hlist_head of cancel_hash (~v5.19) or io_hash_table of cancel_table (v6.0~), and cancel_table_locked has
+            # those of the ring lock (REQ_F_HASH_LOCKED)
+            req_offset = GefUtil.offsetof("struct io_kiocb", "hash_node")
+            for field in ["cancel_hash", "cancel_table", "cancel_table_locked"]:
+                if field == "cancel_hash":
+                    buckets = self.eval_unsigned("struct io_ring_ctx", ctx, "cancel_hash")
+                    hash_bits = self.eval_unsigned("struct io_ring_ctx", ctx, "cancel_hash_bits")
+                    bucket_size, list_offset = current_arch.ptrsize, 0
+                else:
+                    buckets = self.eval_unsigned("struct io_ring_ctx", ctx, field + ".hbs")
+                    hash_bits = self.eval_unsigned("struct io_ring_ctx", ctx, field + ".hash_bits")
+                    # io_hash_bucket is cacheline aligned, and may have a spinlock before the list
+                    bucket_size = GefUtil.type_size("struct io_hash_bucket")
+                    list_offset = GefUtil.offsetof("struct io_hash_bucket", "list")
+                if req_offset is None or bucket_size is None or list_offset is None:
+                    continue
+                # hash_bits is ilog2(cq_entries) - 5, which is up to 11 (and clamped to 8 on v6.0~)
+                if not buckets or hash_bits is None or hash_bits > 16:
+                    continue
+                # the buckets are read at once
+                heads = self.read_words(buckets, bucket_size << hash_bits) or []
+                for index in range(1 << hash_bits):
+                    position = (bucket_size * index + list_offset) // current_arch.ptrsize
+                    if position >= len(heads):
+                        break
+                    visited = set()
+                    node = heads[position]
+                    while node and node not in visited and len(found) < self.MAX_REQUESTS:
+                        visited.add(node)
+                        request = node - req_offset
+                        if self.request_context(request) != ctx:
+                            break
+                        found.append((request, "poll"))
+                        node = read_int_from_memory(node, safe=True)
+        if self.kversion >= "6.7":
+            for field, state in [
+                ("futex_list", "futex"), ("waitid_list", "waitid"), ("cancelable_uring_cmd", "uring-cmd"),
+            ]:
+                found += self.walk_request_slist(ctx, field, "hash_node", state)
+
         requests = []
         seen = set()
         for request, state in found:
@@ -250085,7 +250537,7 @@ class KernelIoUring(KernelTaskFileScanner):
         )
         file = self.eval_unsigned("struct io_kiocb", request, "file")
         buffer, buffer_member = self.eval_first("struct io_kiocb", request, ["imu", "kbuf", "buf_node"])
-        refs, refs_member = self.eval_first("struct io_kiocb", request, ["refs.counter", "refs.refs.counter", "refs"])
+        refs = self.eval_unsigned("struct io_kiocb", request, "refs")
         flags = self.eval_unsigned("struct io_kiocb", request, "flags")
         user_data, user_member = self.eval_first(
             "struct io_kiocb", request, ["cqe.user_data", "user_data", "submit.sqe.user_data"],
@@ -250100,7 +250552,7 @@ class KernelIoUring(KernelTaskFileScanner):
         return {
             "address": request, "state": state, "opcode": opcode, "file": file,
             "buffer": buffer, "buffer_member": buffer_member, "refs": refs,
-            "refs_member": refs_member, "flags": flags, "user_data": user_data,
+            "flags": flags, "user_data": user_data,
             "user_member": user_member, "opcode_member": opcode_member,
             "callback": callback_text, "callback_member": callback_member,
         }
@@ -250114,6 +250566,7 @@ class KernelIoUringCommand(GenericCommand, BufferingOutput):
     _category_ = "06-g. Qemu-system/KGDB Cooperation - Linux Advanced"
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
+    parser.add_argument("-hh", "--help-simple", action="store_true", help="show help without ASCII diagram.")
     parser.add_argument("address", nargs="?", metavar="ADDRESS", type=AddressUtil.parse_address,
                         help="the address of struct io_ring_ctx, io_kiocb or file.")
     parser.add_argument("-t", "--type", choices=["auto", "ctx", "request", "file"], default="auto",
@@ -250135,26 +250588,65 @@ class KernelIoUringCommand(GenericCommand, BufferingOutput):
     ]).format(_cmdline_)
 
     _note_ = "\n".join([
-        "Kernel object graph:",
+        "Without the debug information (vmlinux or ktypes-load), only the rings are shown and `--type request` fails.",
         "",
-        "task_struct",
-        "  +-- files -> fdtable[fd] -> file (anon_inode:[io_uring])",
-        "  |                             +-- private_data -> io_ring_ctx",
-        "  +-- io_uring -> io_uring_task",
-        "                    +-- last ---------------------> io_ring_ctx",
-        "                    +-- registered_rings[] -------> file",
-        "                    +-- io_wq --------------------> io-wq workers",
+        "Simplified io_uring structure:",
         "",
-        "io_ring_ctx",
-        "  +-- rings ----------------------> io_rings (SQ / CQ)",
-        "  +-- file table -----------------> file / io_rsrc_node",
-        "  +-- buffer table ---------------> io_mapped_ubuf / io_rsrc_node",
-        "  +-- iopoll/timeout/defer lists -> io_kiocb",
-        "  |                                   +-- opcode / state / refs",
-        "  |                                   +-- file / buffer node",
-        "  |                                   +-- callback / linked request",
-        "  +-- submitter / sq thread ------> task_struct",
+        "+-task_struct-+  +->+-files_struct-+  +->+-fdtable---+  +->+-files*[]----+  +->+-file---------+",
+        "| ...         |  |  | ...          |  |  | max_fds   |  |  | [0]         |--+  | ...          |",
+        "| files       |--+  | fdt          |--+  | fd        |--+  | ...         |     | private_data |--+",
+        "| ...         |     | ...          |     | ...       |     | [max_fds-1] |     | ...          |  |",
+        "| io_uring    |--+  +--------------+     +-----------+     +-------------+     +--------------+  |",
+        "| ...         |  |                                                                               |",
+        "+-------------+  |  +-io_uring_task--------+                                                     |",
+        "                 +->| last                 |---------------------------------------------------->+",
+        "                    | io_wq                |--->io-wq workers                                    |",
+        "                    | registered_rings[16] |--->file (anon_inode:[io_uring])--->private_data---->+",
+        "                    | xa                   |--->io_tctx_node--->ctx----------------------------->+",
+        "                    +----------------------+                                                     |",
+        "                                                                                                 |",
+        "+------------------------------------------------------------------------------------------------+",
+        "|",
+        "|  +-io_ring_ctx--------------------+",
+        "+->| flags (IORING_SETUP_*)         |",
+        "   | rings                          |--->io_rings (SQ/CQ head and tail, cqes[], sq_array[])",
+        "   | sq_array                       |--->sq_array[] in io_rings (none with NO_SQARRAY)",
+        "   | sq_sqes                        |--->io_uring_sqe[] (0x40 bytes each, 0x80 with SQE128)",
+        "   | file_table                     |--->io_rsrc_node--->file",
+        "   | buf_table                      |--->io_rsrc_node--->io_mapped_ubuf",
+        "   | io_bl_xa (io_buffers)          |--->io_buffer_list (provided buffers)--->buf_ring",
+        "   | cancel_table (cancel_hash)     |--->io_kiocb (POLL_ADD or armed poll)",
+        "   | futex_list, waitid_list, ...   |--->io_kiocb (v6.7~)",
+        "   | iopoll_list, defer_list, ...   |--->io_kiocb--->link--->io_kiocb",
+        "   | submitter_task                 |--->task_struct",
+        "   | sq_data                        |--->io_sq_data--->thread (SQPOLL)",
+        "   +--------------------------------+",
     ])
+
+    # IORING_SETUP_* of io_ring_ctx->flags
+    SETUP_FLAGS = {
+        0x00001: "IOPOLL",
+        0x00002: "SQPOLL",
+        0x00004: "SQ_AFF",
+        0x00008: "CQSIZE",
+        0x00010: "CLAMP",
+        0x00020: "ATTACH_WQ",
+        0x00040: "R_DISABLED",
+        0x00080: "SUBMIT_ALL",
+        0x00100: "COOP_TASKRUN",
+        0x00200: "TASKRUN_FLAG",
+        0x00400: "SQE128",
+        0x00800: "CQE32",
+        0x01000: "SINGLE_ISSUER",
+        0x02000: "DEFER_TASKRUN",
+        0x04000: "NO_MMAP",
+        0x08000: "REGISTERED_FD_ONLY",
+        0x10000: "NO_SQARRAY",
+        0x20000: "HYBRID_IOPOLL",
+        0x40000: "CQE_MIXED",
+        0x80000: "SQE_MIXED",
+        0x100000: "SQ_REWIND",
+    }
 
     def format_optional(self, value):
         if value is None:
@@ -250222,8 +250714,8 @@ class KernelIoUringCommand(GenericCommand, BufferingOutput):
             self.warn_add_out("Registered buffer table truncated at {:d} entries".format(self.kio.MAX_RESOURCES))
         return
 
-    def dump_requests(self, requests):
-        self.out.append("  requests         : {:d}".format(len(requests)))
+    def dump_requests(self, requests, label="requests"):
+        self.out.append("  {:17s}: {:d}".format(label, len(requests)))
         if not requests:
             return
         fmt = "    {:18s} {:14s} {:20s} {:18s} {:18s} {:7s} {:s}"
@@ -250283,6 +250775,15 @@ class KernelIoUringCommand(GenericCommand, BufferingOutput):
             if owner.get("file") and owner.get("task") is None:
                 # the file given by ADDRESS; its owner task is not searched
                 self.out.append("  file             : {:#x} {:s}".format(owner["file"], owner.get("path", "")).rstrip())
+            elif owner.get("member"):
+                # found in task->io_uring, whose xa has no file
+                if owner.get("file"):
+                    file_text = " file={:#x} {:s}".format(owner["file"], owner.get("path", ""))
+                else:
+                    file_text = ""
+                self.out.append("  owner            : {:s}[{:d}] task={:#x} io_uring->{:s}{:s}".format(
+                    owner["comm"], owner["pid"], owner["task"], owner["member"], file_text,
+                ).rstrip())
             elif owner.get("file"):
                 self.out.append("  owner            : {:s}[{:d}] task={:#x} fd={:d} file={:#x} {:s}".format(
                     owner.get("comm", "???"), owner.get("pid", -1), owner.get("task", 0), owner.get("fd", -1),
@@ -250293,6 +250794,11 @@ class KernelIoUringCommand(GenericCommand, BufferingOutput):
 
         flags, int_flags = self.kio.get_flags(ctx)
         flags_text = self.format_optional(flags)
+        if flags:
+            names, unknown = GefUtil.flags_to_names(flags, self.SETUP_FLAGS)
+            if unknown:
+                names.append("{:#x}".format(unknown))
+            flags_text += " ({:s})".format("|".join(names))
         if int_flags is not None:
             int_flags_text = " int_flags={:s}".format(self.format_optional(int_flags))
         else:
@@ -250322,10 +250828,41 @@ class KernelIoUringCommand(GenericCommand, BufferingOutput):
                 self.format_optional(stats.get("cq_mask")), self.format_optional(stats.get("cq_entries")),
                 self.format_optional(stats.get("overflow")), self.format_optional(stats.get("cq_flags")),
             ))
+            # the arrays are found with the debug information only
+            if stats.get("sqes") is not None:
+                # IORING_SETUP_SQE128 and IORING_SETUP_CQE32 double the entries
+                sqe_size, cqe_size = 0x40, 0x10
+                if (flags or 0) & 0x400:
+                    sqe_size = 0x80
+                if (flags or 0) & 0x800:
+                    cqe_size = 0x20
+                self.out.append("    SQEs={:#x} size={:#x} sq_array={:s}".format(
+                    stats["sqes"], sqe_size, self.format_optional(stats["sq_array"]),
+                ))
+                self.out.append("    CQEs={:s} size={:#x}".format(self.format_optional(stats["cqes"]), cqe_size))
 
         self.dump_workers(ctx, owners)
         self.dump_registered_files(ctx)
         self.dump_registered_buffers(ctx)
+        # the provided buffers first appeared in v5.7
+        if self.kio.kversion >= "5.7":
+            source, groups = self.kio.get_provided_buffers(ctx)
+            if source is None:
+                self.out.append("  provided bufs    : unavailable (layout information is required)")
+            else:
+                self.out.append("  provided bufs    : {:d} ({:s})".format(len(groups), source))
+            for bgid, address, count, ring in groups:
+                if source == "io_buffers":
+                    group_text = "io_buffer={:#x}".format(address)
+                else:
+                    group_text = "io_buffer_list={:#x}".format(address)
+                if ring is None:
+                    self.out.append("    [{:<4d}] {:s} bufs={:d}".format(bgid, group_text, count))
+                    continue
+                self.out.append("    [{:<4d}] {:s} buf_ring={:s} head={:s} tail={:s} mask={:s}".format(
+                    bgid, group_text, self.format_optional(ring["buf_ring"]), self.format_optional(ring["head"]),
+                    self.format_optional(ring["tail"]), self.format_optional(ring["mask"]),
+                ))
         if not self.args.no_requests:
             if not self.kio.has_request_layout():
                 self.out.append("  requests         : unavailable (layout information is required)")
@@ -250416,11 +250953,13 @@ class KernelIoUringCommand(GenericCommand, BufferingOutput):
                 address_type = self.detect_address_type(args.address)
             if address_type == "request":
                 ctx = self.kio.request_context(args.address)
-                if not self.kio.context_score(ctx):
+                if not self.kio.has_request_layout():
+                    self.err_add_out("struct io_kiocb requires debug information; load vmlinux or ktypes-load")
+                elif not self.kio.context_score(ctx):
                     self.err_add_out("Could not validate request->ctx for {:#x}".format(args.address))
                 else:
                     self.dump_context(ctx, [])
-                    self.dump_requests([(args.address, "selected")])
+                    self.dump_requests([(args.address, "selected")], "selected request")
             elif address_type == "file":
                 path = self.kio.path_for_file(args.address)
                 ctx, source = self.kio.context_from_file(args.address)
@@ -250461,6 +251000,8 @@ class KernelIoUringCommand(GenericCommand, BufferingOutput):
             self.warn_add_out("Found {:s}[{:d}] fd={:d} file={:#x}, but file->private_data could not be resolved".format(
                 owner["comm"], owner["pid"], owner["fd"], owner["file"],
             ))
+        for warning in self.kio.warnings:
+            self.warn_add_out(warning)
         if not ring_files:
             self.warn_add_out("No open io_uring file descriptors found")
         self.print_output(check_terminal_size=True)
@@ -250494,6 +251035,7 @@ class KernelUserfaultfd(KernelTaskFileScanner):
         self.task_infos = {}
         self.mm_to_task = {}
         self.task_mms = set()
+        self.warnings = []
         # userfaultfd first appeared in v4.3, so older kernels are not scanned
         if self.kversion >= "4.3":
             self.build_task_tables()
@@ -250537,7 +251079,9 @@ class KernelUserfaultfd(KernelTaskFileScanner):
                 if leader not in self.task_infos or self.task_infos[leader]["pid"] != pid:
                     continue
             scanned.add(files_struct)
-            files, _ = command.get_file_details(task)
+            files, warnings = command.get_file_details(task)
+            for warning in warnings:
+                self.warnings.append("{:s}[{:d}]: {:s}".format(info["comm"], info["pid"], warning))
             for entry in files:
                 if not self.is_anon_inode_path(entry["path"], "userfaultfd"):
                     continue
@@ -250593,8 +251137,8 @@ class KernelUserfaultfd(KernelTaskFileScanner):
             first = read_int_from_memory(ctx + offset, safe=True)
             return first == ctx + offset or self.waiter_ctx(first) == ctx
 
-        offset = GefUtil.offsetof("userfaultfd_ctx", "fault_pending_wqh.head")
-        offset_fault = GefUtil.offsetof("userfaultfd_ctx", "fault_wqh.head")
+        offset = self.offsetof_head("fault_pending_wqh")
+        offset_fault = self.offsetof_head("fault_wqh")
         if offset is not None and offset_fault is not None:
             # the debug information does not tell whether `ctx` is one (e.g., a file), so both heads are checked
             if is_waiter_list(offset) and is_waiter_list(offset_fault):
@@ -250608,9 +251152,18 @@ class KernelUserfaultfd(KernelTaskFileScanner):
                 return offset
         return None
 
+    @staticmethod
+    def offsetof_head(member):
+        """Return offsetof(userfaultfd_ctx, `member`.head) via DWARF, or None."""
+        offset = GefUtil.offsetof("userfaultfd_ctx", member + ".head")
+        if offset is None:
+            # the list of wait_queue_head is `task_list` before v4.13
+            offset = GefUtil.offsetof("userfaultfd_ctx", member + ".task_list")
+        return offset
+
     def collect_waiters(self, ctx, offset_head):
         """Return the pending (unread) and fault (read but unresolved) waiters of `ctx`."""
-        offset_fault = GefUtil.offsetof("userfaultfd_ctx", "fault_wqh.head")
+        offset_fault = self.offsetof_head("fault_wqh")
         if offset_fault is None:
             # wait_queue_head_t is spinlock_t lock + struct list_head head, so head ends the struct
             offset_fault = offset_head * 2 + current_arch.ptrsize * 2
@@ -250748,6 +251301,27 @@ class KernelUserfaultfdCommand(GenericCommand, BufferingOutput):
         0x2: "WP",
         0x4: "MINOR",
     }
+    # userfaultfd_ctx->features (v4.11~), the UFFD_FEATURE_* of uapi and the INITIALIZED of the kernel
+    UFFD_FEATURES = {
+        0x1: "PAGEFAULT_FLAG_WP",
+        0x2: "EVENT_FORK",
+        0x4: "EVENT_REMAP",
+        0x8: "EVENT_REMOVE",
+        0x10: "MISSING_HUGETLBFS",
+        0x20: "MISSING_SHMEM",
+        0x40: "EVENT_UNMAP",
+        0x80: "SIGBUS",
+        0x100: "THREAD_ID",
+        0x200: "MINOR_HUGETLBFS",
+        0x400: "MINOR_SHMEM",
+        0x800: "EXACT_ADDRESS",
+        0x1000: "WP_HUGETLBFS_SHMEM",
+        0x2000: "WP_UNPOPULATED",
+        0x4000: "POISON",
+        0x8000: "WP_ASYNC",
+        0x10000: "MOVE",
+        0x80000000: "INITIALIZED",
+    }
     # vm_area_struct->vm_flags bits (stable across v4.x~v6.x); MINOR varies, so it is inferred.
     VM_UFFD_FLAGS = {
         0x0200: "MISSING",
@@ -250795,6 +251369,32 @@ class KernelUserfaultfdCommand(GenericCommand, BufferingOutput):
             else:
                 row_mm_text = ""
             self.out.append(fmt.format(task_text, pid_text, comm_text, fd_text, file_text, row_mm_text).rstrip())
+
+        # the members after the wait queues move with the size of the lock, so they are read only with DWARF
+        ctx_value = GefUtil.typed_struct(ctx, "struct userfaultfd_ctx")
+        # O_NONBLOCK and O_CLOEXEC of MIPS and SPARC differ from the generic ones
+        if is_mips():
+            ctx_flags = {0x1: "USER_MODE_ONLY", 0x80: "O_NONBLOCK", 0x80000: "O_CLOEXEC"}
+        elif is_sparc32():
+            ctx_flags = {0x1: "USER_MODE_ONLY", 0x4000: "O_NONBLOCK", 0x400000: "O_CLOEXEC"}
+        else:
+            ctx_flags = {0x1: "USER_MODE_ONLY", 0x800: "O_NONBLOCK", 0x80000: "O_CLOEXEC"}
+        attrs = []
+        for member, table in [("features", self.UFFD_FEATURES), ("flags", ctx_flags)]:
+            value = GefUtil.field_int(ctx_value, member)
+            if value is None:
+                continue
+            names, unknown = GefUtil.flags_to_names(value, table)
+            if unknown:
+                names.append("{:#x}".format(unknown))
+            attrs.append("{:s}: {:s}".format(member, "|".join(names) or "-"))
+        # mmap_changing (v4.18~) is a bool or an atomic_t
+        for member in ["released", "mmap_changing"]:
+            value = GefUtil.field_int(ctx_value, member)
+            if value is not None:
+                attrs.append("{:s}: {:d}".format(member, value))
+        if attrs:
+            self.out.append("  ".join(attrs))
 
         offset_head = self.kuffd.find_pending_head(ctx)
         if offset_head is None:
@@ -250881,9 +251481,12 @@ class KernelUserfaultfdCommand(GenericCommand, BufferingOutput):
                 size_text = "{:#x}".format(size)
             self.quiet_info("sizeof({:s}): {:s}".format(type_name, size_text))
         for type_name, member in [
-            ("file", "private_data"), ("userfaultfd_ctx", "fault_pending_wqh.head"), ("userfaultfd_ctx", "mm"),
-            ("vm_area_struct", "vm_userfaultfd_ctx"),
+            ("file", "private_data"), ("userfaultfd_ctx", "fault_pending_wqh.head"), ("userfaultfd_ctx", "features"),
+            ("userfaultfd_ctx", "flags"), ("userfaultfd_ctx", "mm"), ("vm_area_struct", "vm_userfaultfd_ctx"),
         ]:
+            # the list of wait_queue_head is `task_list` before v4.13
+            if member == "fault_pending_wqh.head" and self.kuffd.kversion < "4.13":
+                member = "fault_pending_wqh.task_list"
             offset = GefUtil.offsetof(type_name, member)
             if offset is None:
                 offset_text = "unavailable"
@@ -250901,6 +251504,11 @@ class KernelUserfaultfdCommand(GenericCommand, BufferingOutput):
     ))
     @Decorator.only_if_in_kernel_or_kpti_disabled
     def do_invoke(self, args):
+        # the owners of ADDRESS are not resolved, so they cannot be selected by pid
+        if args.address is not None and args.pid is not None:
+            err("ADDRESS and --pid cannot be used together")
+            return
+
         self.quiet_info("Wait for memory scan")
         self.kuffd = Kernel.userfaultfd()
         if not self.kuffd.initialize():
@@ -250977,6 +251585,8 @@ class KernelUserfaultfdCommand(GenericCommand, BufferingOutput):
         for owner in unresolved:
             self.warn_add_out("Found {:s} (task: {:#x}, fd: {:d}, file: {:#x}), but private_data is unresolved".format(
                 self.task_name(owner["task"]), owner["task"], owner["fd"], owner["file"]))
+        for warning in self.kuffd.warnings:
+            self.warn_add_out(warning)
         if not uffd_files:
             self.warn_add_out("No open userfaultfd file descriptors found")
         self.print_output(check_terminal_size=True)
@@ -251011,6 +251621,13 @@ class KernelEpoll(KernelTaskFileScanner):
         self.task_command = False
         self.offset_private_data = None
         self.private_data_source = None
+        # the debug information may be for another build, so it is dropped if it fails (see resolve_private_data())
+        self.offset_private_data_debug = GefUtil.offsetof("file", "private_data")
+        # an eventpoll is validated again and again (e.g., for each word of the window of each epoll file)
+        self.scores = {}
+        self.layouts = {}
+        # the fd scan of each process may be truncated
+        self.warnings = []
         return True
 
     def find_epoll_files(self, pid=None, task_filter=(), comm_filter=()):
@@ -251021,6 +251638,7 @@ class KernelEpoll(KernelTaskFileScanner):
             return None
         result = []
         others = []
+        truncated = []
         scanned = set()
         for info in command.get_tasks(threads=command.enabled["threads"], user_only=True):
             # threads share the files of their process, which the leader that exited alone (pthread_exit) has dropped,
@@ -251035,7 +251653,13 @@ class KernelEpoll(KernelTaskFileScanner):
                 leader = read_int_from_memory(info["task"] + command.offset_group_leader, safe=True)
                 if leader:
                     process_pid = read_int32_from_memory(leader + command.offset_pid, safe=True)
-            files, _ = command.get_file_details(info["task"])
+            files, warnings = command.get_file_details(info["task"])
+            # the fd scan of the process is truncated, which is warned if it is selected
+            for warning in warnings:
+                truncated.append({
+                    "task": info["task"], "pid": info["pid"], "comm": info["comm"], "process_pid": process_pid,
+                    "warning": warning,
+                })
             for entry in files:
                 if not self.is_anon_inode_path(entry["path"], "eventpoll"):
                     others.append(entry["file"])
@@ -251052,7 +251676,7 @@ class KernelEpoll(KernelTaskFileScanner):
         self.resolve_private_data(files, others)
 
         entries = []
-        for entry in result:
+        for entry in result + truncated:
             # a thread is selected by its own pid too
             entry_pid = entry["process_pid"]
             if entry["pid"] == pid:
@@ -251061,6 +251685,9 @@ class KernelEpoll(KernelTaskFileScanner):
         entries = KernelTask.filter_task_entries(entries, pid=pid, task_filter=task_filter, comm_filter=comm_filter)
         selected = []
         for _, _, _, entry in entries:
+            if "warning" in entry:
+                self.warnings.append("{:s}[{:d}]: {:s}".format(entry["comm"], entry["pid"], entry["warning"]))
+                continue
             selected.append(entry)
             ep = self.file_private_data(entry["file"])
             if not ep:
@@ -251072,15 +251699,22 @@ class KernelEpoll(KernelTaskFileScanner):
         return selected
 
     def resolve_private_data(self, files, others):
-        """Resolve the offset of file->private_data from the epoll files `files`, unless it is in the debug information.
+        """Resolve the offset of file->private_data from the epoll files `files`. The one in the debug information is
+        taken if it is validated in a file, since the debug information may be for another build.
         The window of each file can reach the next objects, but private_data is at the same offset in every file, and
         it is not shared with the other files (`others` are the non-epoll ones). So the offset whose word is validated
         as eventpoll in the most files is taken (the smallest one if they tie)."""
-        if GefUtil.offsetof("file", "private_data") is not None:
-            self.private_data_source = "debug information"
-            return
         if self.offset_private_data is not None:
             return
+        offset_debug = self.offset_private_data_debug
+        if offset_debug is not None:
+            for file in set(files):
+                if self.context_score(self.file_private_data(file)):
+                    self.offset_private_data = offset_debug
+                    self.private_data_source = "debug information"
+                    return
+            # is_ep_file() searches the window of each file instead
+            self.offset_private_data_debug = None
         ptr = current_arch.ptrsize
         kpath = self.get_kpath()
         # f_path is skipped, since the dentry can be next to the eventpoll (SLOB), whose file is in the window of it
@@ -251111,7 +251745,13 @@ class KernelEpoll(KernelTaskFileScanner):
                     del votes[offset]
                     break
         if not votes:
+            # nothing is validated (e.g., only the empty eventpolls before v3.3), so the debug information is kept
+            if offset_debug is not None:
+                self.offset_private_data_debug = offset_debug
+                self.private_data_source = "debug information"
             return
+        if offset_debug is not None:
+            self.meta.append(("warn", "The debug information of struct file does not match the memory"))
         best = max(votes.values())
         candidates = [offset for offset in votes if votes[offset] == best]
         top = max(scores[offset] for offset in candidates)
@@ -251122,15 +251762,19 @@ class KernelEpoll(KernelTaskFileScanner):
         return
 
     def file_private_data(self, file):
-        """Return file->private_data from the debug information, or at the offset resolved from the epoll files."""
-        private_data = GefUtil.field_int(GefUtil.typed_struct(file, "struct file"), "private_data")
-        if private_data is not None:
-            return private_data
-        if self.offset_private_data is None:
+        """Return file->private_data at the offset resolved from the epoll files, or in the debug information."""
+        offset = self.offset_private_data
+        if offset is None:
+            offset = self.offset_private_data_debug
+        if offset is None:
             return None
-        return read_int_from_memory(file + self.offset_private_data, safe=True)
+        return read_int_from_memory(file + offset, safe=True)
 
     def validate_context(self, ep):
+        # the score depends on how private_data is read (see is_ep_file())
+        key = (ep, self.offset_private_data, self.offset_private_data_debug)
+        if key in self.scores:
+            return self.scores[key]
         score = 0
         if self.find_ep_file(ep) is not None:
             score += 10
@@ -251138,6 +251782,7 @@ class KernelEpoll(KernelTaskFileScanner):
         # It also tells the eventpoll from the object in front of it (SLOB), whose window reaches ep->file.
         if self.find_layout(ep) is not None:
             score += 10
+        self.scores[key] = score
         return score
 
     def find_ep_file(self, ep):
@@ -251230,7 +251875,8 @@ class KernelEpoll(KernelTaskFileScanner):
         None if the root is not found without DWARF (e.g., the tree is empty)."""
         offsetof = GefUtil.offsetof
         layout = {
-            "rbr": offsetof("eventpoll", "rbr"), "rdllink": offsetof("epitem", "rdllink"),
+            "rbr": offsetof("eventpoll", "rbr"), "ovflist": offsetof("eventpoll", "ovflist"),
+            "rdllink": offsetof("epitem", "rdllink"), "next": offsetof("epitem", "next"),
             "file": offsetof("epitem", "ffd.file"), "fd": offsetof("epitem", "ffd.fd"),
             "pwqlist": offsetof("epitem", "pwqlist"), "ep": offsetof("epitem", "ep"),
             "events": offsetof("epitem", "event.events"), "data": offsetof("epitem", "event.data"),
@@ -251240,6 +251886,9 @@ class KernelEpoll(KernelTaskFileScanner):
         # wait_queue_t (~v4.12) names the list node task_list
         if layout["entry"] is None:
             layout["entry"] = offsetof("eppoll_entry", "wait.task_list")
+        # epitem->next is renamed in v7.2
+        if layout["next"] is None:
+            layout["next"] = offsetof("epitem", "ovflist_next")
         if None in layout.values():
             return self.find_layout(ep)
         root = read_int_from_memory(ep + layout["rbr"], safe=True)
@@ -251259,7 +251908,7 @@ class KernelEpoll(KernelTaskFileScanner):
         struct epitem {
             union { struct rb_node rbn; struct rcu_head rcu; }; // struct rb_node rbn (~v3.10)
             struct list_head rdllink;
-            struct epitem *next;
+            struct epitem *next; // struct epitem *ovflist_next (v7.2~)
             struct epoll_filefd ffd; // { struct file *file; int fd; } __packed
             int nwait; // ~v5.10
             struct list_head pwqlist; // struct eppoll_entry *pwqlist (v5.11~)
@@ -251276,6 +251925,8 @@ class KernelEpoll(KernelTaskFileScanner):
             wait_queue_head_t *whead;
         };
         """
+        if ep in self.layouts:
+            return self.layouts[ep]
         ptr = current_arch.ptrsize
         # ovflist follows rbr, which is rb_root_cached (v4.14~) or rb_root
         if self.kversion >= "4.14":
@@ -251307,8 +251958,9 @@ class KernelEpoll(KernelTaskFileScanner):
             # e.g., fllink links the epitems watching the same file
             if self.is_list_link(root + offset_ep, ep):
                 continue
-            # ffd.file is the watched file
-            if self.get_kpath() is not None and not self.path_for_file(words[6]):
+            # ffd.file is the watched file, whose f_path has a vfsmount and a dentry
+            kpath = self.get_kpath()
+            if kpath is not None and not kpath.is_file(words[6]):
                 continue
             # each child points back to the root
             is_root = True
@@ -251357,9 +252009,9 @@ class KernelEpoll(KernelTaskFileScanner):
                     break
 
             layout = {
-                "rbr": index * ptr, "rdllink": ptr * 3, "file": ptr * 6, "fd": ptr * 7, "pwqlist": offset_pwqlist,
-                "ep": offset_ep, "events": offset_events, "data": None, "pwq_list": pwq_list, "base": offset_base,
-                "entry": None, "whead": None, "source": "heuristic",
+                "rbr": index * ptr, "ovflist": (index + gap) * ptr, "rdllink": ptr * 3, "next": ptr * 5, "file": ptr * 6,
+                "fd": ptr * 7, "pwqlist": offset_pwqlist, "ep": offset_ep, "events": offset_events, "data": None,
+                "pwq_list": pwq_list, "base": offset_base, "entry": None, "whead": None, "source": "heuristic",
             }
             if offset_events is not None:
                 if is_x86():
@@ -251370,20 +252022,32 @@ class KernelEpoll(KernelTaskFileScanner):
             if offset_base is not None:
                 layout["entry"] = offset_base + ptr * 4
                 layout["whead"] = offset_base + ptr * 6
+            self.layouts[ep] = layout
             return layout
+        self.layouts[ep] = None
         return None
 
     def read_epitems(self, ep, layout):
-        """Return the epitems of `ep` sorted by fd. The ones that do not point back to `ep` are skipped."""
+        """Return (the epitems of `ep` sorted by fd, [the reason why they are incomplete, ...]).
+        The ones that do not point back to `ep` are skipped."""
         items = []
+        incomplete = []
+        tree = KernelRBTree(ep + layout["rbr"])
+        epis = tree.parse()
+        for node, reason in tree.broken.items():
+            incomplete.append("rbr is {:s} at {:#x}".format(reason, node))
+        if len(epis) > self.MAX_ITEMS:
+            incomplete.append("only {:d} of {:d} epitems are read".format(self.MAX_ITEMS, len(epis)))
+        skipped = 0
         # rbn is the first member, so each rb_node is the epitem itself
-        for epi in KernelRBTree(ep + layout["rbr"]).parse()[:self.MAX_ITEMS]:
+        for epi in epis[:self.MAX_ITEMS]:
             if read_int_from_memory(epi + layout["ep"], safe=True) != ep:
+                skipped += 1
                 continue
             file = read_int_from_memory(epi + layout["file"], safe=True)
             item = {
                 "epitem": epi, "file": file, "fd": read_int32_from_memory(epi + layout["fd"], safe=True),
-                "path": self.path_for_file(file), "ready": None, "events": None, "data": None,
+                "path": self.path_for_file(file), "ready": None, "ovflist": None, "events": None, "data": None,
                 "pwqs": None, "watched": None,
             }
             # rdllink is linked while the epitem is on the ready list (or on the list being scanned)
@@ -251391,6 +252055,11 @@ class KernelEpoll(KernelTaskFileScanner):
             next_link = read_int_from_memory(rdllink, safe=True)
             if next_link is not None:
                 item["ready"] = next_link != rdllink
+            # next is EP_UNACTIVE_PTR, unless the epitem gets ready while the ready list is scanned and it is queued on
+            # ep->ovflist (NULL at the tail) instead
+            next_epi = read_int_from_memory(epi + layout["next"], safe=True)
+            if next_epi is not None:
+                item["ovflist"] = next_epi != (1 << (current_arch.ptrsize * 8)) - 1
             if layout["events"] is not None:
                 item["events"] = read_int32_from_memory(epi + layout["events"], safe=True)
                 item["data"] = read_int64_from_memory(epi + layout["data"], safe=True)
@@ -251399,16 +252068,25 @@ class KernelEpoll(KernelTaskFileScanner):
             if layout["pwqlist"] is not None:
                 head = epi + layout["pwqlist"]
                 if layout["pwq_list"]:
-                    pwqs = list(itertools.islice(KernelListHead(head).iter_entries(), self.MAX_ITEMS))
+                    lh = KernelListHead(head)
+                    pwqs = list(itertools.islice(lh.iter_entries(), self.MAX_ITEMS))
+                    if lh.broken:
+                        incomplete.append("pwqlist of epitem {:#x} is {:s} at {:#x}".format(
+                            epi, lh.broken_reason, lh.broken_at,
+                        ))
                 else:
                     pwqs = []
                     pwq = read_int_from_memory(head, safe=True)
                     while pwq and pwq not in pwqs and len(pwqs) < self.MAX_ITEMS:
                         pwqs.append(pwq)
                         pwq = read_int_from_memory(pwq, safe=True)
+                    # NULL ends the list
+                    if pwq is None or pwq in pwqs:
+                        incomplete.append("pwqlist of epitem {:#x} is broken".format(epi))
                 item["pwqs"] = []
                 for pwq in pwqs:
                     if read_int_from_memory(pwq + layout["base"], safe=True) != epi:
+                        incomplete.append("eppoll_entry {:#x} does not point back to epitem {:#x}".format(pwq, epi))
                         break
                     whead = read_int_from_memory(pwq + layout["whead"], safe=True)
                     item["pwqs"].append({"pwq": pwq, "whead": whead, "entry": pwq + layout["entry"]})
@@ -251424,7 +252102,9 @@ class KernelEpoll(KernelTaskFileScanner):
                 elif self.is_anon_inode_path(item["path"], "timerfd"):
                     item["watched"] = self.read_timerfd(pwq["whead"], pwq["entry"])
             items.append(item)
-        return sorted(items, key=lambda x: (x["fd"] or 0, x["file"] or 0))
+        if skipped:
+            incomplete.append("{:d} epitems do not point back to the eventpoll".format(skipped))
+        return sorted(items, key=lambda x: (x["fd"] or 0, x["file"] or 0)), incomplete
 
     def find_counter(self, whead, entry, type_name, member):
         """Return the address of the u64 `member` right after wqh in `type_name` (eventfd_ctx.count and
@@ -251547,6 +252227,7 @@ class KernelEpitemCommand(GenericCommand, BufferingOutput):
 
     _note_ = "\n".join([
         "`ready` means that the epitem is on the ready list (rdllist), which epoll_wait() reports from.",
+        "`ovf` means that it got ready while rdllist is scanned (`ovflist` is not `-`), so it waits on ovflist instead.",
         "`expires` is the absolute time on the clock of clockid, and it is kept after the timer stops.",
         "",
         "Simplified epoll structure:",
@@ -251562,7 +252243,7 @@ class KernelEpitemCommand(GenericCommand, BufferingOutput):
         "|  +-eventpoll---+     +->+-epitem----------------+",
         "+->| mtx         |     |  | rbn                   |--->epitem (the children, sorted by ffd)",
         "   | wq          |     |  | rdllink               |--->eventpoll.rdllist (while ready)",
-        "   | poll_wait   |     |  | next                  |",
+        "   | poll_wait   |     |  | next                  |--->epitem (the next one on ovflist)",
         "   | rdllist     |     |  | ffd                   |",
         "   | lock        |     |  |   file                |--->file (the watched one)",
         "   | rbr         |-----+  |   fd                  |",
@@ -251647,14 +252328,16 @@ class KernelEpitemCommand(GenericCommand, BufferingOutput):
                 texts.append("{:s}={:d}.{:09d}s".format(name, value // 1_000_000_000, value % 1_000_000_000))
         return "timerfd: " + ", ".join(texts)
 
-    def dump_epitems(self, ep):
-        layout = self.kepoll.get_layout(ep)
+    def dump_epitems(self, ep, layout):
         if layout is None:
-            self.out.append(titlify("epitem: none"))
+            # without DWARF, the layout is found from the root epitem, so an empty tree is not told from a broken one
+            self.out.append(titlify("epitem: unavailable (no root epitem is validated)"))
             return
-        items = self.kepoll.read_epitems(ep, layout)
+        items, incomplete = self.kepoll.read_epitems(ep, layout)
         if not items:
             self.out.append(titlify("epitem: none"))
+            for reason in incomplete:
+                self.warn_add_out("Incomplete: {:s}".format(reason))
             return
 
         fmt = "{:18s} {:4s} {:18s} {:5s} {:18s} {:20s} {:s}"
@@ -251673,17 +252356,25 @@ class KernelEpitemCommand(GenericCommand, BufferingOutput):
                 file_text = "?"
             else:
                 file_text = "{:#018x}".format(item["file"])
-            if item["ready"] is None:
+            if item["ovflist"]:
+                ready_text = "ovf"
+            elif item["ready"] is None:
                 ready_text = "?"
             elif item["ready"]:
                 ready_text = "yes"
             else:
                 ready_text = "no"
-            if item["events"] is None:
-                data_text, events_text = "?", "?"
+            if item["data"] is None:
+                data_text = "?"
             else:
-                data_text = "{:#018x}".format(item["data"] or 0)
-                names, _ = GefUtil.flags_to_names(item["events"], self.EPOLL_EVENTS)
+                data_text = "{:#018x}".format(item["data"])
+            if item["events"] is None:
+                events_text = "?"
+            else:
+                # do_epoll_ctl() keeps the unknown bits too
+                names, unknown = GefUtil.flags_to_names(item["events"], self.EPOLL_EVENTS)
+                if unknown:
+                    names.append("{:#x}".format(unknown))
                 events_text = "|".join(names) or "-"
             self.out.append(fmt.format(
                 epitem_text, fd_text, file_text, ready_text, data_text, events_text, item["path"] or "?",
@@ -251701,7 +252392,10 @@ class KernelEpitemCommand(GenericCommand, BufferingOutput):
                     watched_text = self.format_watched(item["watched"])
                 else:
                     watched_text = ""
-                whead_text = "{:#018x}".format(pwq["whead"] or 0)
+                if pwq["whead"] is None:
+                    whead_text = "?"
+                else:
+                    whead_text = "{:#018x}".format(pwq["whead"])
                 waits.append(wait_fmt.format(
                     epitem_text, fd_text, "{:#018x}".format(pwq["pwq"]), whead_text, watched_text,
                 ).rstrip())
@@ -251710,19 +252404,30 @@ class KernelEpitemCommand(GenericCommand, BufferingOutput):
         legend = ["epitem", "fd", "eppoll_entry", "whead", "watched"]
         self.out.append(GefUtil.make_legend(wait_fmt.format(*legend)))
         self.out.extend(waits)
+        for reason in incomplete:
+            self.warn_add_out("Incomplete: {:s}".format(reason))
         return
 
     def dump_eventpoll(self, ep, owners):
         # each eventpoll gets a bold title like kuffd, and its epitems and their wait queues get plain ones
         self.out.append(titlify("eventpoll {:#x}".format(ep), color="bold", msg_color="bold"))
-        fmt = "{:18s} {:7s} {:16s} {:4s} {:s}"
-        legend = ["owner task", "pid", "task->comm", "fd", "file"]
+        layout = self.kepoll.get_layout(ep)
+        # ovflist is EP_UNACTIVE_PTR unless the ready list is being scanned (e.g., in ep_send_events())
+        ovflist_text = "?"
+        if layout is not None:
+            ovflist = read_int_from_memory(ep + layout["ovflist"], safe=True)
+            if ovflist == (1 << (current_arch.ptrsize * 8)) - 1:
+                ovflist_text = "-"
+            elif ovflist is not None:
+                ovflist_text = "{:#018x}".format(ovflist)
+        fmt = "{:18s} {:7s} {:16s} {:4s} {:18s} {:s}"
+        legend = ["owner task", "pid", "task->comm", "fd", "file", "ovflist"]
         self.out.append(GefUtil.make_legend(fmt.format(*legend)))
         # without the fd scan, ep->file is shown instead
         if not owners:
             owners = [{"file": self.kepoll.find_ep_file(ep)}]
         # an extra owner of the same eventpoll (a passed or inherited fd) gets its own row
-        for owner in owners:
+        for index, owner in enumerate(owners):
             if owner.get("task") is None:
                 task_text, pid_text, comm_text, fd_text = "-", "-", "-", "-"
             else:
@@ -251732,8 +252437,12 @@ class KernelEpitemCommand(GenericCommand, BufferingOutput):
                 file_text = "-"
             else:
                 file_text = "{:#018x}".format(owner["file"])
-            self.out.append(fmt.format(task_text, pid_text, comm_text, fd_text, file_text))
-        self.dump_epitems(ep)
+            if index == 0:
+                row_ovflist_text = ovflist_text
+            else:
+                row_ovflist_text = ""
+            self.out.append(fmt.format(task_text, pid_text, comm_text, fd_text, file_text, row_ovflist_text).rstrip())
+        self.dump_epitems(ep, layout)
         return
 
     def resolve_address(self, address, address_type):
@@ -251771,17 +252480,29 @@ class KernelEpitemCommand(GenericCommand, BufferingOutput):
             self.err_add_out("Could not interpret {:#x} as an epoll file".format(address))
             return None, None
         # private_data is resolved with the files of the processes, and only with ADDRESS if they have no epoll file
-        self.kepoll.find_epoll_files()
+        epoll_files = self.kepoll.find_epoll_files()
         self.kepoll.resolve_private_data([address], [])
         ep = self.kepoll.file_private_data(address)
         if not ep or not self.kepoll.context_score(ep):
             self.err_add_out("Could not find the eventpoll of the epoll file {:#x}".format(address))
             return None, None
-        return ep, [{"file": address}]
+        # the tasks that have the file in the fd scan
+        owners = [owner for owner in epoll_files if owner["file"] == address]
+        if not owners:
+            owners = [{"file": address}]
+        return ep, owners
 
     def print_meta(self, args):
-        # the fd scan resolves the task and VFS layouts, whose meta lines tell why it is unavailable
-        epoll_files = self.kepoll.find_epoll_files(args.pid, args.task_filter, args.filter)
+        if args.address is None:
+            # the fd scan resolves the task and VFS layouts, whose meta lines tell why it is unavailable
+            epoll_files = self.kepoll.find_epoll_files(args.pid, args.task_filter, args.filter)
+        else:
+            # ADDRESS resolves them too, and it does not need the fd scan unless it is an epoll file
+            self.out = []
+            ep, _ = self.resolve_address(args.address, args.type)
+            if ep is None:
+                self.print_output()
+                return
         for func, line in Kernel.export_meta(self, self.kepoll.meta):
             func(line)
         self.quiet_info("kernel version: {!s}".format(self.kepoll.kversion))
@@ -251793,35 +252514,47 @@ class KernelEpitemCommand(GenericCommand, BufferingOutput):
                 size_text = "{:#x}".format(size)
             self.quiet_info("sizeof({:s}): {:s}".format(type_name, size_text))
 
-        if epoll_files is None:
-            self.quiet_info("eventpoll discovery from fds: unavailable")
-            return
-        self.quiet_info("eventpoll discovery from fds: available")
-        # how private_data was resolved, shown for the first epoll file whose eventpoll is found
-        for owner in epoll_files:
-            if owner["ep"] is None:
-                continue
-            self.quiet_info("file->private_data: {:s} (fd {:d} of {:s}[{:d}])".format(
-                owner["ep_source"], owner["fd"], owner["comm"], owner["pid"]))
-            break
-        # how the layout was resolved, shown for the first epoll instance that has an epitem
-        for owner in epoll_files:
-            if owner["ep"] is None:
-                continue
-            layout = self.kepoll.get_layout(owner["ep"])
+        if args.address is not None:
+            self.quiet_info("eventpoll: {:#x}".format(ep))
+            # how private_data was resolved for an epoll file
+            if self.kepoll.private_data_source is not None:
+                self.quiet_info("file->private_data: {:s}".format(self.kepoll.private_data_source))
+            layout = self.kepoll.get_layout(ep)
             if layout is None:
-                continue
-            for key, type_name, member in [
-                ("rbr", "eventpoll", "rbr"), ("ep", "epitem", "ep"), ("pwqlist", "epitem", "pwqlist"),
-                ("events", "epitem", "event"), ("whead", "eppoll_entry", "whead"),
-            ]:
-                if layout[key] is None:
-                    offset_text = "unavailable"
-                else:
-                    offset_text = "{:#x} ({:s})".format(layout[key], layout["source"])
-                self.quiet_info("offsetof({:s}, {:s}): {:s}".format(type_name, member, offset_text))
-            return
-        self.quiet_info("layout: unavailable (no epoll instance has an epitem)")
+                self.quiet_info("layout: unavailable (no root epitem is validated)")
+                return
+        else:
+            if epoll_files is None:
+                self.quiet_info("eventpoll discovery from fds: unavailable")
+                return
+            self.quiet_info("eventpoll discovery from fds: available")
+            # how private_data was resolved, shown for the first epoll file whose eventpoll is found
+            for owner in epoll_files:
+                if owner["ep"] is None:
+                    continue
+                self.quiet_info("file->private_data: {:s} (fd {:d} of {:s}[{:d}])".format(
+                    owner["ep_source"], owner["fd"], owner["comm"], owner["pid"]))
+                break
+            # how the layout was resolved, shown for the first epoll instance that has an epitem
+            layout = None
+            for owner in epoll_files:
+                if owner["ep"] is None:
+                    continue
+                layout = self.kepoll.get_layout(owner["ep"])
+                if layout is not None:
+                    break
+            if layout is None:
+                self.quiet_info("layout: unavailable (no epoll instance has an epitem)")
+                return
+        for key, type_name, member in [
+            ("rbr", "eventpoll", "rbr"), ("ovflist", "eventpoll", "ovflist"), ("ep", "epitem", "ep"),
+            ("pwqlist", "epitem", "pwqlist"), ("events", "epitem", "event"), ("whead", "eppoll_entry", "whead"),
+        ]:
+            if layout[key] is None:
+                offset_text = "unavailable"
+            else:
+                offset_text = "{:#x} ({:s})".format(layout[key], layout["source"])
+            self.quiet_info("offsetof({:s}, {:s}): {:s}".format(type_name, member, offset_text))
         return
 
     @Decorator.parse_args
@@ -251834,6 +252567,8 @@ class KernelEpitemCommand(GenericCommand, BufferingOutput):
     @Decorator.only_if_in_kernel_or_kpti_disabled
     def do_invoke(self, args):
         self.quiet_info("Wait for memory scan")
+        if args.address is not None and (args.pid is not None or args.task_filter or args.filter):
+            warn("-p, -T and -f are ignored with ADDRESS")
         self.kepoll = Kernel.epoll()
         if not self.kepoll.initialize():
             for func, line in Kernel.export_meta(self, self.kepoll.meta):
@@ -251850,6 +252585,9 @@ class KernelEpitemCommand(GenericCommand, BufferingOutput):
             ep, owners = self.resolve_address(args.address, args.type)
             if ep is not None:
                 self.dump_eventpoll(ep, owners)
+            # the owners of an epoll file are searched in the fd scan
+            for warning in self.kepoll.warnings:
+                self.warn_add_out(warning)
             self.print_output(check_terminal_size=True)
             return
 
@@ -251871,6 +252609,8 @@ class KernelEpitemCommand(GenericCommand, BufferingOutput):
         for owner in unresolved:
             self.warn_add_out("Found {:s}[{:d}] fd={:d} file={:#x}, but private_data is unresolved".format(
                 owner["comm"], owner["pid"], owner["fd"], owner["file"]))
+        for warning in self.kepoll.warnings:
+            self.warn_add_out(warning)
         if not epoll_files:
             self.warn_add_out("No open epoll file descriptors found")
         self.print_output(check_terminal_size=True)
@@ -251910,6 +252650,7 @@ class KernelKvm(KernelTaskFileScanner):
         self.page_offset_end = consts.PAGE_OFFSET_END
         self.task_command = False
         self.task_mms = set()
+        self.warnings = []
         return True
 
     def find_kvm_files(self, pid=None):
@@ -251931,7 +252672,9 @@ class KernelKvm(KernelTaskFileScanner):
         for info in tasks:
             if pid is not None and info["pid"] != pid:
                 continue
-            files, _ = command.get_file_details(info["task"])
+            files, warnings = command.get_file_details(info["task"])
+            for warning in warnings:
+                self.warnings.append("{:s}[{:d}]: {:s}".format(info["comm"], info["pid"], warning))
             for entry in files:
                 # "anon_inode:kvm-vm" and "anon_inode:kvm-vcpu:N" ("anon_inode:kvm-vcpu" until v4.x), not the stats fds
                 name = re.sub(r"^anon_inode:", "", entry["path"]).strip("[]")
@@ -252452,6 +253195,8 @@ class KernelKvmCommand(GenericCommand, BufferingOutput):
                 vcpus[owner["vcpu"]] = info
         for kvm, (owners, vcpus) in vms.items():
             self.dump_vm(kvm, owners, list(vcpus.values()))
+        for warning in self.kkvm.warnings:
+            self.warn_add_out(warning)
         if not vm_files and not vcpu_files:
             self.warn_add_out("No open KVM file descriptors found")
         self.print_output(check_terminal_size=True)
@@ -253485,13 +254230,23 @@ class KernelCgroup(KernelLayoutReader):
             return {index * bits + bit for index, value in enumerate(values) for bit in range(bits) if (value >> bit) & 1}
 
         def is_cpus(cpus):
-            return cpus and (possible is None or cpus <= possible)
+            if not cpus:
+                return False
+            if possible is None:
+                return True
+            return cpus <= possible
 
         def is_mems(mems):
-            return mems and (nr_node_ids is None or max(mems) < nr_node_ids)
+            if not mems:
+                return False
+            if nr_node_ids is None:
+                return True
+            return max(mems) < nr_node_ids
 
         def is_mask_pointer(value):
-            return KernelAddressHeuristicFinderUtil.is_kernel_space(value) and is_cpus(self.read_bits(value, min_words))
+            if not KernelAddressHeuristicFinderUtil.is_kernel_space(value):
+                return False
+            return is_cpus(self.read_bits(value, min_words))
 
         # the number of the cpumasks before mems_allowed (cpus_allowed, and cpus_requested of AOSP)
         for cpu_masks in [1, 2]:
@@ -253654,7 +254409,7 @@ class KernelCgroup(KernelLayoutReader):
                 return {"usage": usage, "max": maximum, "res_counter": False, "unlimited": page_counter_max}
         return None
 
-    def resolve_pids(self, _css_size):
+    def resolve_pids(self, css_size):
         """Return the layout of struct pids_cgroup (v4.3~): counter and limit."""
         root = self.root_css("pids")
         if not root:
@@ -253674,7 +254429,11 @@ class KernelCgroup(KernelLayoutReader):
     def is_device_item(self, item):
         major, minor = read_int32_from_memory(item, safe=True), read_int32_from_memory(item + 4, safe=True)
         device_type, access = read_int16_from_memory(item + 8, safe=True), read_int16_from_memory(item + 10, safe=True)
-        return None not in (major, minor) and device_type in self.DEVICE_TYPES and access in range(1, 8)
+        if None in (major, minor):
+            return False
+        if device_type not in self.DEVICE_TYPES:
+            return False
+        return access in range(1, 8)
 
     def resolve_devices(self, css_size):
         """Return the layout of struct dev_cgroup: exceptions and behavior (v3.7~), or whitelist (~v3.6).
@@ -253853,7 +254612,7 @@ class KernelCgroup(KernelLayoutReader):
             )
         return
 
-    def initialize(self):
+    def initialize(self, threads=False):
         self.meta = []
         self.warnings = []
         self.kversion = Kernel.version()
@@ -253865,11 +254624,12 @@ class KernelCgroup(KernelLayoutReader):
             return None
 
         self.task_command = Kernel.task()
-        task_ready = self.task_command.initialize()
+        task_ready = self.task_command.initialize(threads=threads)
         self.meta.extend(self.task_command.meta)
         if not task_ready:
             return None
-        self.tasks = self.task_command.get_tasks()
+        # a thread can be in another cgroup than its leader (cgroup v1, or a threaded cgroup of v2)
+        self.tasks = self.task_command.get_tasks(threads=self.task_command.enabled["threads"])
         if not self.tasks:
             self.meta.append(("err", "Could not list the tasks"))
             return None
@@ -254011,6 +254771,7 @@ class KernelCgroupCommand(GenericCommand, BufferingOutput):
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("-hh", "--help-simple", action="store_true", help="show help without ASCII diagram.")
+    parser.add_argument("-t", "--print-thread", action="store_true", help="display by thread (LWP), not by process.")
     parser.add_argument("--meta", action="store_true", help="display offset information.")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     parser.add_argument("-q", "--quiet", action="store_true", help="show result only.")
@@ -254051,8 +254812,12 @@ class KernelCgroupCommand(GenericCommand, BufferingOutput):
         self.out.append(titlify("{:s}: (root: {:#x})".format(hierarchy["label"], base)))
         width = max(len(entry["label"]) for entry in hierarchy["cgroups"])
         fmt = "{:18s} {:>5s} {:" + str(max(width, 16)) + "s} {:s}"
+        # the leaders are counted as the processes (cgroup.procs), and the threads as the tasks (the tasks file of v1)
+        count_name = "procs"
+        if self.kcg.task_command.enabled["threads"]:
+            count_name = "tasks"
         if not self.args.quiet:
-            self.out.append(GefUtil.make_legend(fmt.format("cgroup", "tasks", "name", "controllers")))
+            self.out.append(GefUtil.make_legend(fmt.format("cgroup", count_name, "name", "controllers")))
         for entry in hierarchy["cgroups"]:
             names = []
             for index in range(self.kcg.layout["nr_subsys"]):
@@ -254120,7 +254885,7 @@ class KernelCgroupCommand(GenericCommand, BufferingOutput):
         self.args = args
         self.quiet_info("Wait for memory scan")
         self.kcg = Kernel.cgroup()
-        ret = self.kcg.initialize()
+        ret = self.kcg.initialize(threads=args.print_thread)
         if args.meta or not ret:
             for func, line in Kernel.export_meta(self, self.kcg.meta):
                 func(line)
@@ -254129,6 +254894,9 @@ class KernelCgroupCommand(GenericCommand, BufferingOutput):
 
         self.memberships = self.kcg.get_memberships()
         self.out = []
+        if "threads" in self.kcg.task_command.disabled:
+            reason = self.kcg.task_command.disabled["threads"]
+            self.warn_add_out("Disabled --print-thread: {:s} (see `kcgroup --print-thread --meta`)".format(reason))
         for message in self.kcg.warnings:
             self.warn_add_out(message)
         for hierarchy in self.kcg.hierarchies:
@@ -254202,9 +254970,20 @@ class KernelBinder(KernelLayoutReader):
         ("buffer_target_node", "binder_buffer", ["target_node"]),
         ("buffer_data_size", "binder_buffer", ["data_size"]),
         ("buffer_offsets_size", "binder_buffer", ["offsets_size"]),
+        ("buffer_extra_size", "binder_buffer", ["extra_buffers_size"]),
+        ("buffer_rb", "binder_buffer", ["rb_node"]),
+        ("buffer_data", "binder_buffer", ["user_data", "data"]),
+        ("alloc_mm", "binder_proc", ["alloc.mm", "alloc.vma_vm_mm", "vma_vm_mm"]),
+        ("alloc_start", "binder_proc", ["alloc.vm_start", "alloc.buffer", "buffer"]),
+        ("alloc_size", "binder_proc", ["alloc.buffer_size", "buffer_size"]),
+        ("alloc_allocated", "binder_proc", ["alloc.allocated_buffers", "allocated_buffers"]),
     ]
-    # context is v4.11~, and from_pid and from_tid are v6.5~
-    OPTIONAL_MEMBERS = ["proc_context", "context_mgr_node", "context_name", "t_from_pid", "t_from_tid"]
+    # context is v4.11~, and from_pid and from_tid are v6.5~. The members of binder_alloc (binder_proc itself until v4.13)
+    # and the rest of binder_buffer are used with the debug information only, where extra_buffers_size is v4.11~.
+    OPTIONAL_MEMBERS = [
+        "proc_context", "context_mgr_node", "context_name", "t_from_pid", "t_from_tid", "buffer_extra_size", "buffer_rb",
+        "buffer_data", "alloc_mm", "alloc_start", "alloc_size", "alloc_allocated",
+    ]
 
     @classmethod
     @Cache.cache_this_session(per_inferior=True, until_new_objfile=True)
@@ -254351,7 +255130,9 @@ class KernelBinder(KernelLayoutReader):
         procs = []
         if head is not None:
             prev, node = head, read_int_from_memory(head, safe=True)
-            while node and len(procs) < self.MAX_ITEMS and node - offset not in procs:
+            while node:
+                if len(procs) >= self.MAX_ITEMS or node - offset in procs:
+                    break
                 if read_int_from_memory(node + ptrsize, safe=True) != prev:
                     self.warnings.append("binder_procs is broken at {:#x}".format(node - offset))
                     break
@@ -254590,6 +255371,12 @@ class KernelBinder(KernelLayoutReader):
         # binder_ref_data (v4.14~)
         layout["fine_grained"] = GefUtil.offsetof("binder_ref", "data") is not None
         layout["node_rb_source"] = "debug info"
+        # the buffers of binder_alloc, where debug_id of binder_buffer is a bit-field after the flags
+        keys = ["buffer_rb", "buffer_data", "alloc_start", "alloc_size", "alloc_allocated"]
+        if None not in [layout[key] for key in keys]:
+            layout["buffer_id_bits"] = GefUtil.member_bitfield("struct binder_buffer", "debug_id")
+            # binder_buffer->data is the array in the mapped area until v4.13
+            layout["buffer_data_inline"] = GefUtil.member_type_code("struct binder_buffer", "data") == gdb.TYPE_CODE_ARRAY
         return layout
 
     def get_work_names(self):
@@ -254628,6 +255415,20 @@ class KernelBinder(KernelLayoutReader):
             name = read_int_from_memory((context or 0) + layout["context_name"], safe=True)
             info["context"] = read_cstring_from_memory(name or 0, 0x40, safe=True)
             info["context_mgr_node"] = read_int_from_memory((context or 0) + layout["context_mgr_node"], safe=True)
+        if layout.get("buffer_id_bits") is not None:
+            info["alloc"] = {
+                "mm": None, "start": read_int_from_memory(proc + layout["alloc_start"], safe=True) or 0,
+                "size": read_int_from_memory(proc + layout["alloc_size"], safe=True) or 0,
+            }
+            # binder_proc has no mm in old kernels (e.g. v3.3)
+            if layout["alloc_mm"] is not None:
+                info["alloc"]["mm"] = read_int_from_memory(proc + layout["alloc_mm"], safe=True) or 0
+            # allocated_buffers is sorted by the address of the data
+            root = proc + layout["alloc_allocated"]
+            tree = KernelRBTree(root)
+            info["buffers"] = [node - layout["buffer_rb"] for node in tree.parse(inorder=True)]
+            if tree.broken:
+                self.warnings.append("The rb-tree at {:#x} is broken".format(root))
         return info
 
     def initialize_heuristic(self, procs, owners):
@@ -254677,6 +255478,8 @@ class KernelBinder(KernelLayoutReader):
             self.meta.append(("info", "binder_proc->todo: unknown (no proc has a pending work)"))
         if "t_to_proc" not in layout:
             self.meta.append(("info", "binder_transaction: unknown (no transaction)"))
+        # the buffers are not listed, since the layout of binder_alloc varies by version and configuration
+        self.meta.append(("info", "binder_alloc: unknown (needs the debug information)"))
         return True
 
     def initialize(self):
@@ -254785,6 +255588,11 @@ class KernelBinder(KernelLayoutReader):
             member = members[0]
             if not self.layout["fine_grained"]:
                 member = members[-1]
+            # the name found in the debug information, which varies by version (e.g. alloc.vma_vm_mm or alloc.mm)
+            for name in members:
+                if GefUtil.offsetof(type_name, name) is not None:
+                    member = name
+                    break
             value = self.layout[key]
             if value is None:
                 value_text = "unavailable"
@@ -254821,8 +255629,12 @@ class KernelBinder(KernelLayoutReader):
         from the thread is followed by from_parent, and the one to the thread by to_parent."""
         layout = self.layout
         result = []
+        seen = set()
         t = read_int_from_memory(thread + layout["thread_stack"], safe=True)
-        while t and len(result) < self.MAX_ITEMS and t not in [x for x, _ in result]:
+        while t:
+            if len(result) >= self.MAX_ITEMS or t in seen:
+                break
+            seen.add(t)
             if read_int_from_memory(t + layout["t_from"], safe=True) == thread:
                 result.append((t, "outgoing"))
                 t = read_int_from_memory(t + layout["t_from_parent"], safe=True)
@@ -254942,11 +255754,35 @@ class KernelBinder(KernelLayoutReader):
             "death": read_int_from_memory(ref + layout["ref_death"], safe=True) or 0,
         }
 
+    def read_buffer(self, buffer):
+        """Return the members of binder_buffer `buffer`. The size is data_size:offsets_size(:extra_buffers_size), and
+        the state is active while a transaction owns it, like /sys/kernel/debug/binder/state."""
+        layout = self.layout
+        bitpos, bitsize = layout["buffer_id_bits"]
+        flags = read_int32_from_memory(buffer + bitpos // 32 * 4, safe=True) or 0
+        if layout["buffer_data_inline"]:
+            data = buffer + layout["buffer_data"]
+        else:
+            data = read_int_from_memory(buffer + layout["buffer_data"], safe=True) or 0
+        keys = ["buffer_data_size", "buffer_offsets_size"]
+        if layout["buffer_extra_size"] is not None:
+            keys.append("buffer_extra_size")
+        sizes = [read_int_from_memory(buffer + layout[key], safe=True) or 0 for key in keys]
+        state = "delivered"
+        if read_int_from_memory(buffer + layout["buffer_transaction"], safe=True):
+            state = "active"
+        return {
+            "buffer": buffer, "id": GefUtil.extract_bitfield(flags, 32, bitpos % 32, bitsize), "data": data,
+            "size": ":".join(str(x) for x in sizes), "state": state,
+        }
+
     def read_hlist(self, head):
         """Return the hlist_nodes linked from the hlist_head at `head`."""
         nodes = []
         node = read_int_from_memory(head, safe=True)
-        while node and len(nodes) < self.MAX_ITEMS and node not in nodes:
+        while node:
+            if len(nodes) >= self.MAX_ITEMS or node in nodes:
+                break
             nodes.append(node)
             node = read_int_from_memory(node, safe=True)
         return nodes
@@ -254974,6 +255810,7 @@ class KernelBinderCommand(GenericCommand, BufferingOutput):
 
     _note_ = "\n".join([
         "This command requires CONFIG_RANDSTRUCT=n unless vmlinux with debug information is loaded.",
+        "The buffers of binder_alloc are displayed only when vmlinux with debug information is loaded.",
         "The binder written in Rust (CONFIG_ANDROID_BINDER_IPC_RUST=y) is not supported.",
         "",
         "Simplified binder structure:",
@@ -255091,6 +255928,27 @@ class KernelBinderCommand(GenericCommand, BufferingOutput):
         if not refs:
             self.out.append("none")
 
+        # the mapped area and the allocated buffers (with the debug information only)
+        if "buffers" in info:
+            alloc = info["alloc"]
+            items = []
+            if alloc["mm"] is not None:
+                items.append("mm: {:#x}".format(alloc["mm"]))
+            items.append("start: {:#x}".format(alloc["start"]))
+            items.append("size: {:#x}".format(alloc["size"]))
+            self.out.append(titlify("buffers ({:s})".format(", ".join(items))))
+            buffers = [self.kbinder.read_buffer(buffer) for buffer in info["buffers"]]
+            fmt = "{:18s} {:>6s} {:18s} {:14s} {:s}"
+            if not quiet and buffers:
+                self.out.append(GefUtil.make_legend(fmt.format("binder_buffer", "id", "data", "size", "state")))
+            for entry in buffers:
+                self.out.append(fmt.format(
+                    "{:#018x}".format(entry["buffer"]), str(entry["id"]), "{:#018x}".format(entry["data"]), entry["size"],
+                    entry["state"]
+                ))
+            if not buffers:
+                self.out.append("none")
+
         self.out.append(titlify("transactions"))
         transactions, others = self.kbinder.collect_works(proc, info, threads)
         # the layout of binder_transaction is unknown without any transaction, but the other works are still listed
@@ -255160,6 +256018,7 @@ class KernelLocks(KernelLayoutReader):
     def __init__(self):
         self.layouts = {}
         self.held = None
+        self.meta = []
         return
 
     @functools.cached_property
@@ -255200,21 +256059,25 @@ class KernelLocks(KernelLayoutReader):
             layout = self.mutex_layout()
         else:
             owner = GefUtil.offsetof(type_name, "owner")
+            source = "DWARF"
             if owner is None:
                 stores, _, _ = self.code_accesses(("up_write", "__up_write"))
                 owner = next((offset for offset in stores if ptr <= offset < 0x100), None)
+                source = "heuristic"
             size = ptr
             if self.config.get("CONFIG_RWSEM_GENERIC_SPINLOCK") == "y":
                 size = 4
-            layout = {"owner": owner, "count": 0, "count_size": size, "rt": False, "has_count": True}
+            layout = {"owner": owner, "count": 0, "count_size": size, "rt": False, "has_count": True, "source": source}
         self.layouts[kind] = layout
         return layout
 
     def mutex_layout(self):
         owner = GefUtil.offsetof("mutex", "owner")
         count = GefUtil.offsetof("mutex", "count")
+        source = "DWARF"
         if owner is None:
             if count is None:
+                source = "heuristic"
                 stores, _, _ = self.code_accesses(("mutex_init_generic", "__mutex_init"))
                 modern = 0 in stores or Kernel.version() >= "4.10"
                 if modern:
@@ -255226,7 +256089,9 @@ class KernelLocks(KernelLayoutReader):
                     owner = next((offset for offset in stores if minimum <= offset < 0x100), None)
                     if owner is None:
                         owner = self.legacy_mutex_owner()
-        return {"owner": owner, "count": count, "count_size": 4, "rt": False, "has_count": count is not None}
+        return {
+            "owner": owner, "count": count, "count_size": 4, "rt": False, "has_count": count is not None, "source": source,
+        }
 
     def legacy_mutex_owner(self):
         tracking = self.config.get("CONFIG_DEBUG_MUTEXES") == "y"
@@ -255260,7 +256125,9 @@ class KernelLocks(KernelLayoutReader):
 
     def rt_layout(self, kind, type_name, path):
         owner = GefUtil.offsetof(type_name, path)
+        source = "DWARF"
         if owner is None:
+            source = "heuristic"
             stores, _, _ = self.code_accesses(("rt_mutex_base_init", "__rt_mutex_init"))
             offsets = [offset for offset in stores if 2 * current_arch.ptrsize <= offset < 0x100]
             if offsets:
@@ -255271,7 +256138,7 @@ class KernelLocks(KernelLayoutReader):
         count = None
         if kind == "rwsem":
             count = 0
-        return {"owner": owner, "count": count, "count_size": 4, "rt": True, "has_count": False}
+        return {"owner": owner, "count": count, "count_size": 4, "rt": True, "has_count": False, "source": source}
 
     def read_lock(self, address, kind):
         layout = self.lock_layout(kind)
@@ -255527,10 +256394,13 @@ class KernelLocks(KernelLayoutReader):
         return None
 
     def held_layout(self, tasks):
+        self.meta = []
         depth = GefUtil.offsetof("task_struct", "lockdep_depth")
+        source = "DWARF"
         names = ("lockdep_print_held_locks", "debug_show_held_locks")
         _, loads, _ = self.code_accesses(names, all_sizes=True)
         if depth is None:
+            source = "heuristic"
             stores, _, _ = self.code_accesses(("lockdep_init_task",), all_sizes=True)
             offsets = []
             for offset in loads:
@@ -255544,17 +256414,26 @@ class KernelLocks(KernelLayoutReader):
                 offsets = [offset for offset in loads if 0 < offset < 0x1_0000]
                 depth = next((offset for offset in offsets if self.valid_depth(offset, tasks)), None)
         if depth is None:
+            self.meta.append(("err", "Could not find task_struct->lockdep_depth"))
             return None
+        self.meta.append(("info", "offsetof(task_struct, lockdep_depth): {:#x} ({:s})".format(depth, source)))
         base = GefUtil.offsetof("task_struct", "held_locks")
+        source = "DWARF"
         if base is None:
             # These members form the lockdep block: depth, recursion, then the embedded array.
             base = depth + 8
-        flags = self.held_flags_offset()
-        sizes = self.held_sizes(base, flags)
+            source = "heuristic"
+        self.meta.append(("info", "offsetof(task_struct, held_locks): {:#x} ({:s})".format(base, source)))
+        flags, source = self.held_flags_offset()
+        self.meta.append(("info", "offsetof(held_lock, class_idx): {:#x} ({:s})".format(flags, source)))
+        sizes, source = self.held_sizes(base, flags)
         for size in sizes:
             if self.valid_held_layout(tasks, depth, base, size):
                 self.held = {"depth": depth, "base": base, "size": size, "flags": flags}
+                self.meta.append(("info", "sizeof(held_lock): {:#x} ({:s})".format(size, source)))
                 return self.held
+        sizes = ", ".join("{:#x}".format(size) for size in sizes)
+        self.meta.append(("err", "No sizeof(held_lock) ({:s}, {:s}) fits the held_locks of the tasks".format(sizes, source)))
         return None
 
     @staticmethod
@@ -255566,15 +256445,15 @@ class KernelLocks(KernelLayoutReader):
         bitfield = GefUtil.member_bitfield("struct held_lock", "class_idx")
         if bitfield is not None:
             position, _ = bitfield
-            return position // 8
+            return position // 8, "DWARF"
         minimum = 8 + 3 * current_arch.ptrsize
         _, loads, _ = self.code_accesses(("print_lock",), all_sizes=True)
-        return next((offset for offset in loads if minimum <= offset <= minimum + 24), minimum)
+        return next((offset for offset in loads if minimum <= offset <= minimum + 24), minimum), "heuristic"
 
     def held_sizes(self, base, flags):
         size = GefUtil.sizeof("struct held_lock")
         if size is not None:
-            return [size]
+            return [size], "DWARF"
         names = ("lockdep_print_held_locks", "debug_show_held_locks")
         _, addresses, code = self.code_accesses(names, include_addresses=True)
         sizes = []
@@ -255582,7 +256461,7 @@ class KernelLocks(KernelLayoutReader):
             if flags + 4 <= offset - base <= flags + 16:
                 sizes.append(offset - base)
         if sizes:
-            return list(dict.fromkeys(sizes))
+            return list(dict.fromkeys(sizes)), "heuristic"
         regex = r"\badd(?:i|s)?(?:\.w)?\s+(\w+),\s*(?:\1,\s*)?#?(0x[0-9a-f]+|\d+)"
         for match in re.finditer(regex, code):
             increment = int(match[2], 0)
@@ -255590,7 +256469,7 @@ class KernelLocks(KernelLayoutReader):
                 sizes.append(increment)
         # u64 gives at least pointer alignment; pin_count fits in the old 64-bit tail padding.
         sizes += [align(flags + 4, current_arch.ptrsize), align(flags + 8, current_arch.ptrsize)]
-        return list(dict.fromkeys(sizes))
+        return list(dict.fromkeys(sizes)), "heuristic"
 
     def valid_held_layout(self, tasks, depth_offset, base, size):
         for task, _, _ in tasks:
@@ -255638,6 +256517,101 @@ class KernelLocks(KernelLayoutReader):
             "irq_context": GefUtil.extract_bitfield(flags, 32, 13, 2),
         }
 
+    def file_lock_layout(self):
+        """Return the offsets that link the file locks from the debug information, or None."""
+        self.meta = []
+        if GefUtil.sizeof("struct file_lock") is None:
+            self.meta.append(("err", "Could not find struct file_lock (the file locks need the debug information)"))
+            return None
+        # struct file_lock_core is split out since v6.9 (6.6.162 also has it in a union with the old names)
+        layout = {"core": GefUtil.offsetof("file_lock", "c.flc_flags") is not None}
+        # (key, struct, members), where the first member found in the debug information is used
+        members = [
+            ("blocked_requests", "file_lock", ["c.flc_blocked_requests", "fl_blocked_requests", "fl_block"]),
+            ("blocked_member", "file_lock", ["c.flc_blocked_member", "fl_blocked_member", "fl_block"]),
+        ]
+        # v4.0~ links the locks of each kind into file_lock_context, and the older one chains all of them from i_flock
+        if GefUtil.offsetof("inode", "i_flctx") is None:
+            members += [("i_flock", "inode", ["i_flock"]), ("fl_next", "file_lock", ["fl_next"])]
+        else:
+            members += [
+                ("i_flctx", "inode", ["i_flctx"]),
+                ("flc_flock", "file_lock_context", ["flc_flock"]),
+                ("flc_posix", "file_lock_context", ["flc_posix"]),
+                ("flc_lease", "file_lock_context", ["flc_lease"]),
+                ("list", "file_lock", ["c.flc_list", "fl_list"]),
+            ]
+        for key, type_name, names in members:
+            for name in names:
+                layout[key] = GefUtil.offsetof(type_name, name)
+                if layout[key] is not None:
+                    break
+            if layout[key] is None:
+                self.meta.append(("err", "Could not find {:s}->{:s}".format(type_name, names[0])))
+                return None
+            # fl_block (~v4.18) is both the list of the blocked requests and the node in it
+            line = ("info", "offsetof({:s}, {:s}): {:#x} (DWARF)".format(type_name, name, layout[key]))
+            if line not in self.meta:
+                self.meta.append(line)
+        return layout
+
+    def inode_file_locks(self, inode, layout):
+        """Return [(level, file_lock), ...] of `inode`, where each lock is followed by the requests that it blocks
+        (level 1~) like /proc/locks, or None if a list is broken."""
+        locks = []
+        if "i_flctx" in layout:
+            ctx = read_int_from_memory(inode + layout["i_flctx"], safe=True)
+            # file_lock_context is allocated with the first lock of the inode
+            if not ctx:
+                return []
+            for key in ["flc_flock", "flc_posix", "flc_lease"]:
+                entries = KernelListHead(ctx + layout[key], layout["list"]).parse()
+                if entries is None:
+                    return None
+                locks.extend(entries)
+        else:
+            lock = read_int_from_memory(inode + layout["i_flock"], safe=True)
+            while lock:
+                if lock in locks or len(locks) >= 0x1000:
+                    return None
+                locks.append(lock)
+                lock = read_int_from_memory(lock + layout["fl_next"], safe=True)
+            if lock is None:
+                return None
+
+        rows = []
+        stack = [(0, lock) for lock in reversed(locks)]
+        while stack:
+            level, lock = stack.pop()
+            if len(rows) >= 0x1000:
+                return None
+            rows.append((level, lock))
+            # a blocked request also blocks others since v4.19, but fl_block of an older one links it to the blocker
+            if level and layout["blocked_requests"] == layout["blocked_member"]:
+                continue
+            waiters = KernelListHead(lock + layout["blocked_requests"], layout["blocked_member"]).parse()
+            if waiters is None:
+                return None
+            for waiter in reversed(waiters):
+                stack.append((level + 1, waiter))
+        return rows
+
+    def read_file_lock(self, lock, layout):
+        """Return the members of struct file_lock (or file_lease, v6.9~) at `lock`, or None if it is not readable."""
+        value = GefUtil.typed_struct(lock, "struct file_lock")
+        core, prefix = value, "fl_"
+        if layout["core"]:
+            core, prefix = GefUtil.field(value, "c"), "flc_"
+        entry = {}
+        for name in ["flags", "type", "pid", "file"]:
+            entry[name] = GefUtil.field_int(core, prefix + name)
+            if entry[name] is None:
+                return None
+        # the range is only of a POSIX lock, which is struct file_lock
+        entry["start"] = GefUtil.field_int(value, "fl_start")
+        entry["end"] = GefUtil.field_int(value, "fl_end")
+        return entry
+
 
 @register_command
 class KernelLocksCommand(GenericCommand, BufferingOutput):
@@ -255652,6 +256626,9 @@ class KernelLocksCommand(GenericCommand, BufferingOutput):
     parser.add_argument("-T", "--task-filter", action="append", type=AddressUtil.parse_address, default=[],
                         help="select the held locks of this task_struct address.")
     parser.add_argument("-f", "--filter", action="append", type=re.compile, default=[], help="comm string REGEXP filter.")
+    parser.add_argument("-F", "--file-locks", action="store_true",
+                        help="display the file locks (POSIX, OFD, flock and lease) on the open files like /proc/locks.")
+    parser.add_argument("--meta", action="store_true", help="display offset information.")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     parser.add_argument("-q", "--quiet", action="store_true", help="show result only.")
     _syntax_ = parser.format_help()
@@ -255660,11 +256637,13 @@ class KernelLocksCommand(GenericCommand, BufferingOutput):
         "{0:s}                              # list task->held_locks",
         "{0:s} --pid 1337",
         "{0:s} -f getty",
+        "{0:s} --file-locks                 # list the file locks",
     ]).format(_cmdline_)
 
     _note_ = "\n".join([
-        "This command requires CONFIG_LOCKDEP=y.",
+        "This command requires CONFIG_LOCKDEP=y, or vmlinux with debug information for --file-locks.",
         "State: held=holding the lock, waiting=waiting to acquire it, ?=unknown.",
+        "The file locks are shown like /proc/locks, where `->` marks a request blocked by the lock above.",
         "",
         "Simplified lock structures:",
         "",
@@ -255678,6 +256657,17 @@ class KernelLocksCommand(GenericCommand, BufferingOutput):
         "                                    |   | read, trylock        |  |",
         "                                    |   +----------------------+  |",
         "                                    +-----------------------------+",
+        "",
+        "Simplified file lock structures:",
+        "",
+        "+-inode---+     +-file_lock_context-+     +-file_lock------------+",
+        "| i_flctx |---->| flc_flock         |---->| fl_list              |",
+        "| ...     |     | flc_posix         |     | fl_blocked_requests  |---->file_lock (blocked request)",
+        "+---------+     | flc_lease         |     | fl_flags, fl_type    |",
+        "                +-------------------+     | fl_pid               |",
+        "                                          | fl_file              |",
+        "                                          | fl_start, fl_end     |",
+        "                                          +----------------------+",
     ])
 
     def add_wrapped(self, text):
@@ -255708,8 +256698,37 @@ class KernelLocksCommand(GenericCommand, BufferingOutput):
         entries = self.get_task_entries()
         if entries is None:
             return
-        if resolver.held_layout(entries) is None:
+        held = resolver.held_layout(entries)
+        if self.args.meta or held is None:
+            for func, line in Kernel.export_meta(self, resolver.meta):
+                func(line)
+        if held is None:
             self.err_add_out("Could not resolve the lockdep layout")
+            return
+        if self.args.meta:
+            for kind, type_name in [("mutex", "mutex"), ("rwsem", "rw_semaphore")]:
+                layout = resolver.lock_layout(kind)
+                source = layout["source"]
+                if layout["rt"]:
+                    source += ", PREEMPT_RT"
+                value = "unknown"
+                if layout["owner"] is not None:
+                    value = "{:#x} ({:s})".format(layout["owner"], source)
+                self.quiet_info("offsetof({:s}, owner): {:s}".format(type_name, value))
+                # the count is the head of the lock if any (the mutex has none since v4.10)
+                if layout["count"] is not None:
+                    source = "fixed"
+                    if GefUtil.offsetof(type_name, "count") is not None:
+                        source = "DWARF"
+                    self.quiet_info("offsetof({:s}, count): {:#x} ({:s})".format(type_name, layout["count"], source))
+                offset = resolver.dep_map_offset(kind)
+                if offset is None:
+                    self.quiet_info("offsetof({:s}, dep_map): unknown".format(type_name))
+                    continue
+                source = "heuristic"
+                if GefUtil.offsetof(type_name, "dep_map") is not None:
+                    source = "DWARF"
+                self.quiet_info("offsetof({:s}, dep_map): {:#x} ({:s})".format(type_name, offset, source))
             return
         # lockdep turns itself off (debug_locks_off()) when it reports a problem, then held_locks is no longer updated
         debug_locks = Ksym.get_addr("debug_locks")
@@ -255732,6 +256751,7 @@ class KernelLocksCommand(GenericCommand, BufferingOutput):
             entries = selected
         if not entries:
             self.err_add_out("No task matched")
+            return
         total = 0
         for task, pid, comm in entries:
             total += self.dump_task_locks(task, pid, comm)
@@ -255797,6 +256817,115 @@ class KernelLocksCommand(GenericCommand, BufferingOutput):
         self.out.append(self.fmt.format(*cells, trylock, context, owner, acquire_ip))
         return
 
+    def dump_file_locks(self):
+        resolver = Kernel.locks()
+        layout = resolver.file_lock_layout()
+        if self.args.meta or layout is None:
+            for func, line in Kernel.export_meta(self, resolver.meta):
+                func(line)
+        if layout is None or self.args.meta:
+            return
+        files, error = KernelTask.get_user_files(comm_filter=self.args.filter, task_filter=self.args.task_filter)
+        if files is None:
+            self.err_add_out(error)
+            return
+        if self.args.pid is not None:
+            files = [(info, file) for info, file in files if info["pid"] == self.args.pid]
+        if not files:
+            self.err_add_out("No task matched")
+            return
+        comms = {info["pid"]: info["comm"] for info, _ in files}
+        # SPARC, PA-RISC and Alpha define F_RDLCK, F_WRLCK and F_UNLCK (and F_INPROGRESS of ~v3.0) in their own values
+        F_RDLCK, F_WRLCK, F_UNLCK, F_INPROGRESS = 0, 1, 2, 16
+        if is_sparc() or is_hppa32():
+            F_RDLCK, F_WRLCK, F_UNLCK = 1, 2, 3
+        elif is_alpha():
+            F_RDLCK, F_WRLCK, F_UNLCK, F_INPROGRESS = 1, 2, 8, 64
+        accesses = {F_RDLCK: "READ", F_WRLCK: "WRITE", F_UNLCK: "UNLCK"}
+        width = max(9, AddressUtil.get_format_address_width())
+        fmt = "{:>3s} {:%ds} {:12s} {:9s} {:6s} {:20s} {:16s} {:>10s} {:>10s} {:s}" % width
+        if not self.args.quiet:
+            legend = ["#", "file_lock", "type", "mode", "access", "pid", "dev:inode", "start", "end", "path"]
+            self.out.append(GefUtil.make_legend(fmt.format(*legend)))
+        seen = set()
+        number, total = 0, 0
+        for _, file in files:
+            # the fds of the same inode share its locks
+            if file["inode"] in seen:
+                continue
+            seen.add(file["inode"])
+            rows = resolver.inode_file_locks(file["inode"], layout)
+            if rows is None:
+                self.warn_add_out("Could not walk the file locks of inode {:#x}".format(file["inode"]))
+                continue
+            if not rows:
+                continue
+            inode = GefUtil.typed_struct(file["inode"], "struct inode")
+            ino = GefUtil.field_int(inode, "i_ino")
+            dev = GefUtil.field_int(inode, "i_sb", "s_dev")
+            device = "?"
+            if ino is not None and dev is not None:
+                device = "{:02x}:{:02x}:{:d}".format(dev >> 20, dev & 0xfffff, ino)
+            # the mandatory locking (~v5.14) is on a filesystem mounted with SB_MANDLOCK, where S_ISGID is set without S_IXGRP
+            mandatory = False
+            if (GefUtil.field_int(inode, "i_sb", "s_flags") or 0) & 0x40:
+                mandatory = ((GefUtil.field_int(inode, "i_mode") or 0) & 0o2010) == 0o2000
+            for level, lock in rows:
+                if level == 0:
+                    number += 1
+                entry = resolver.read_file_lock(lock, layout)
+                if entry is None:
+                    self.warn_add_out("Could not read the file lock {:#x}".format(lock))
+                    continue
+                total += 1
+                flags = entry["flags"]
+                access = entry["type"]
+                owner = entry["pid"]
+                start, end = "0", "EOF"
+                if flags & 0x1: # FL_POSIX
+                    kind, mode = "POSIX", "ADVISORY"
+                    if flags & 0x8: # FL_ACCESS
+                        kind = "ACCESS"
+                    elif flags & 0x400: # FL_OFDLCK
+                        kind, owner = "OFDLCK", -1
+                    if mandatory:
+                        mode = "MANDATORY"
+                    start = str(entry["start"])
+                    # OFFSET_MAX
+                    if entry["end"] != 0x7fff_ffff_ffff_ffff:
+                        end = str(entry["end"])
+                elif flags & 0x2: # FL_FLOCK
+                    kind, mode = "FLOCK", "ADVISORY"
+                elif flags & 0x824: # FL_LEASE, FL_DELEG and FL_LAYOUT
+                    kind, mode = "LEASE", "BREAKER"
+                    if flags & 0x4: # FL_DELEG
+                        kind = "DELEG"
+                    # ~v3.0 marks the break by F_INPROGRESS in fl_type, whose other bits are the type that it is broken to
+                    if access & F_INPROGRESS:
+                        mode, access = "BREAKING", access & ~F_INPROGRESS
+                    elif flags & 0x300: # FL_UNLOCK_PENDING and FL_DOWNGRADE_PENDING
+                        mode = "BREAKING"
+                    elif entry["file"]:
+                        mode = "ACTIVE"
+                    # the type that the lease is broken to
+                    if flags & 0x200: # FL_UNLOCK_PENDING
+                        access = F_UNLCK
+                    elif flags & 0x100: # FL_DOWNGRADE_PENDING
+                        access = F_RDLCK
+                else:
+                    kind, mode = "UNKNOWN", "UNKNOWN"
+                if level:
+                    kind = " " * (level - 1) + "-> " + kind
+                pid = str(owner)
+                if owner in comms:
+                    pid += "/" + comms[owner]
+                self.out.append(fmt.format(
+                    str(number), AddressUtil.format_address(lock), kind, mode, accesses.get(access, "?"), pid, device,
+                    start, end, file["path"],
+                ))
+        self.quiet_info_add_out("Number of file locks: {:d}".format(total))
+        return
+
     @Decorator.parse_args
     @Decorator.only_if_gdb_running
     @Decorator.only_if_specific_gdb_mode(mode=("qemu-system", "vmware", "kgdb"))
@@ -255816,7 +256945,10 @@ class KernelLocksCommand(GenericCommand, BufferingOutput):
                 err("Could not find Linux kernel")
                 return
         self.out = []
-        self.dump_tasks()
+        if args.file_locks:
+            self.dump_file_locks()
+        else:
+            self.dump_tasks()
         self.print_output(check_terminal_size=True)
         return
 
@@ -255829,6 +256961,9 @@ class KernelPacket(KernelLayoutReader):
     AF_PACKET = 17
     MAX_ITEMS = 0x1000
     TPACKET_VERSIONS = {0: "TPACKET_V1", 1: "TPACKET_V2", 2: "TPACKET_V3"}
+    FANOUT_TYPES = {0: "HASH", 1: "LB", 2: "CPU", 3: "ROLLOVER", 4: "RND", 5: "QM", 6: "CBPF", 7: "EBPF"}
+    # packet_fanout->flags is PACKET_FANOUT_FLAG_* >> 8
+    FANOUT_FLAGS = {0x10: "ROLLOVER", 0x20: "UNIQUEID", 0x40: "IGNORE_OUTGOING", 0x80: "DEFRAG"}
     # tp_hdrlen that packet_set_ring() sets for each tp_version
     TPACKET_HDRLENS = {0: 0x34, 1: 0x34, 2: 0x44}
     # prot_hook.func, where tpacket_rcv is used only while rx_ring is set up
@@ -256009,8 +257144,8 @@ class KernelPacket(KernelLayoutReader):
         # kallsyms has no symbol of af_packet with CONFIG_PACKET=m, unless the symbols of the module are loaded
         receivers = {}
         for name in self.RECEIVERS:
-            address = Ksym.get_addr(name)
-            if address is not None:
+            # CONFIG_CFI_CLANG of v5.13~v6.0 (e.g., Android 5.10 and 5.15 GKI) stores the jump table `foo.cfi_jt` instead
+            for address in Ksym.get_addrs(name, match="split"):
                 receivers[address] = name
         if not receivers:
             self.meta.append(("err", "Could not find packet_rcv (CONFIG_PACKET=m needs the symbols of af_packet)"))
@@ -256273,8 +257408,9 @@ class KernelPacket(KernelLayoutReader):
 
     def read_packet(self, sk):
         """Return the tp_version and the rings of packet_sock `sk`."""
+        ptrsize = current_arch.ptrsize
         layout = self.packet_layout
-        info = {"version": None, "rings": []}
+        info = {"version": None, "rings": [], "fanout": None}
         if layout["tp_version"] is not None:
             info["version"] = read_int32_from_memory(sk + layout["tp_version"], safe=True)
         for name in ["rx_ring", "tx_ring"]:
@@ -256283,9 +257419,35 @@ class KernelPacket(KernelLayoutReader):
                 ring = self.read_ring(sk + layout[name])
             if ring is not None:
                 ring["blocks"] = None
+                ring["active_block"] = None
                 if ring["pg_vec"]:
                     ring["blocks"] = self.read_blocks(ring)
+            # TPACKET_V3 fills the rx_ring by the block, and `head` stays 0
+            if ring and ring["pg_vec"] and name == "rx_ring" and info["version"] == 2:
+                offset = None
+                if layout["source"] == "DWARF":
+                    offset = GefUtil.offsetof("packet_ring_buffer", "prb_bdqc.kactive_blk_num")
+                else:
+                    # prb_bdqc.pkbdq is pg_vec, after `pending` (atomic_t, ~v3.13) or `pending_refcnt` (v3.14~)
+                    start = ptrsize + 4 * len(self.RING_MEMBERS)
+                    for pkbdq in range(align(start, ptrsize), start + ptrsize * 3, ptrsize):
+                        if read_int_from_memory(sk + layout[name] + pkbdq, safe=True) == ring["pg_vec"]:
+                            # feature_req_word, hdrlen and the u8 reset_pending_on_curr_blk (+ u8 delete_blk_timer ~v6.x)
+                            offset = pkbdq + ptrsize + 4 * 2 + 2
+                            break
+                if offset is not None:
+                    active_block = read_int16_from_memory(sk + layout[name] + offset, safe=True)
+                    if active_block is not None and active_block < ring["pg_vec_len"]:
+                        ring["active_block"] = active_block
             info["rings"].append((name, ring))
+        # nothing in packet_sock tells the fanout apart from the members around it without the debug information
+        if layout["source"] == "DWARF":
+            fanout = GefUtil.field_int(GefUtil.typed_struct(sk, "struct packet_sock"), "fanout")
+            if fanout:
+                value = GefUtil.typed_struct(fanout, "struct packet_fanout")
+                info["fanout"] = {"address": fanout}
+                for key in ["id", "type", "flags", "num_members"]:
+                    info["fanout"][key] = GefUtil.field_int(value, key)
         return info
 
     def read_netlink(self, sk):
@@ -256330,32 +257492,39 @@ class KernelPacketCommand(GenericCommand, BufferingOutput):
 
     _note_ = "\n".join([
         "This command requires CONFIG_RANDSTRUCT=n unless vmlinux with debug information is loaded.",
+        "The fanout of packet_sock is shown only with the debug information.",
+        "The head of the rx_ring of TPACKET_V3 is the current block (`blk N`), since V3 does not use `head`.",
         "",
         "Simplified AF_PACKET structure:",
         "",
-        "+-packet_sock--------+     +-pgv[]--+     +-block (2^pg_vec_order pages)-+",
-        "| sk                 |  +->| buffer |---->| frame (frame_size)           |",
-        "| ...                |  |  | buffer |--+  | frame                        |",
-        "| rx_ring            |  |  | ...    |  |  | ...                          |",
-        "|   pg_vec           |--+  +--------+  |  +------------------------------+",
-        "|   head             |                 +->+-block------------------------+",
-        "|   frames_per_block |                    | ...                          |",
-        "|   frame_size       |                    +------------------------------+",
-        "|   frame_max        |",
-        "|   pg_vec_order     |",
-        "|   pg_vec_pages     |",
-        "|   pg_vec_len       |",
-        "|   ...              |",
-        "| tx_ring            |",
-        "|   ...              |",
-        "| ...                |",
-        "| tp_version         |",
-        "| ...                |",
-        "| prot_hook          |",
-        "|   func             |--->packet_rcv, tpacket_rcv (while rx_ring is set up) or packet_rcv_spkt",
-        "|   af_packet_priv   |--->packet_sock",
-        "|   ...              |",
-        "+--------------------+",
+        "+-packet_sock---------+",
+        "| sk                  |",
+        "| fanout              |--->packet_fanout (id, type, flags, num_members)",
+        "| ...                 |     +-pgv[]--+     +-block (2^pg_vec_order pages)-+",
+        "| rx_ring             |  +->| buffer |---->| frame (frame_size)           |",
+        "|   pg_vec            |--+  | buffer |--+  | frame                        |",
+        "|   head              |     | ...    |  |  | ...                          |",
+        "|   frames_per_block  |     +--------+  |  +------------------------------+",
+        "|   frame_size        |                 +->+-block------------------------+",
+        "|   frame_max         |                    | ...                          |",
+        "|   pg_vec_order      |                    +------------------------------+",
+        "|   pg_vec_pages      |",
+        "|   pg_vec_len        |",
+        "|   ...               |",
+        "|   prb_bdqc          |",
+        "|     ...             |",
+        "|     kactive_blk_num |  (the current block of TPACKET_V3)",
+        "|     ...             |",
+        "| tx_ring             |",
+        "|   ...               |",
+        "| ...                 |",
+        "| tp_version          |",
+        "| ...                 |",
+        "| prot_hook           |",
+        "|   func              |--->packet_rcv, tpacket_rcv (while rx_ring is set up) or packet_rcv_spkt",
+        "|   af_packet_priv    |--->packet_sock",
+        "|   ...               |",
+        "+---------------------+",
         "",
         "Simplified AF_NETLINK structure:",
         "",
@@ -256388,6 +257557,21 @@ class KernelPacketCommand(GenericCommand, BufferingOutput):
             title += ", {:s}".format(self.kpacket.TPACKET_VERSIONS.get(info["version"], str(info["version"])))
         self.out.append(titlify(title, color="bold", msg_color="bold"))
 
+        fanout = info["fanout"]
+        if fanout is not None:
+            fanout_type = "?"
+            if fanout["type"] is not None:
+                fanout_type = self.kpacket.FANOUT_TYPES.get(fanout["type"], str(fanout["type"]))
+            fanout_flags = "?"
+            if fanout["flags"] is not None:
+                names, unknown = GefUtil.flags_to_names(fanout["flags"], self.kpacket.FANOUT_FLAGS)
+                if unknown:
+                    names.append("{:#x}".format(unknown))
+                fanout_flags = "|".join(names) or "-"
+            self.out.append("fanout: {:#x} (id: {!s}, type: {:s}, flags: {:s}, members: {!s})".format(
+                fanout["address"], fanout["id"], fanout_type, fanout_flags, fanout["num_members"],
+            ))
+
         PAGE_SIZE = KernelAddressHeuristicFinder.consts().PAGE_SIZE
         fmt = "{:7s} {:18s} {:>6s} {:>10s} {:>5s} {:>10s} {:>8s} {:>9s} {:>8s}"
         if not self.args.quiet:
@@ -256397,11 +257581,16 @@ class KernelPacketCommand(GenericCommand, BufferingOutput):
             if ring is None or not ring["pg_vec"]:
                 self.out.append("{:7s} none".format(name))
                 continue
+            head = str(ring["head"])
+            if name == "rx_ring" and info["version"] == 2:
+                head = "?"
+                if ring["active_block"] is not None:
+                    head = "blk {:d}".format(ring["active_block"])
             self.out.append(fmt.format(
                 name, "{:#018x}".format(ring["pg_vec"]), str(ring["pg_vec_len"]),
                 "{:#x}".format(ring["pg_vec_pages"] * PAGE_SIZE), str(ring["pg_vec_order"]),
                 "{:#x}".format(ring["frame_size"]), str(ring["frame_max"] + 1), str(ring["frames_per_block"]),
-                str(ring["head"]),
+                head,
             ))
 
         for name, ring in info["rings"]:
@@ -256474,6 +257663,14 @@ class KernelPacketCommand(GenericCommand, BufferingOutput):
         if not packets and not netlinks:
             self.quiet_info("Nothing to dump")
             return
+
+        # the reason of a failure (e.g., the symbols of af_packet or the debug information to load) is in the meta
+        packet_failed = packets and self.kpacket.packet_layout is None
+        netlink_failed = netlinks and self.kpacket.netlink_layout is None
+        if packet_failed or netlink_failed:
+            reasons = [(level, line) for level, line in self.kpacket.meta if level != "info"]
+            for func, line in Kernel.export_meta(self, reasons):
+                func(line)
 
         if packets:
             if self.kpacket.packet_layout is None:
