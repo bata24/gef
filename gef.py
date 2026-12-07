@@ -3363,8 +3363,8 @@ class Elf:
             symbols.add(dynstr[name_offset:end])
         return symbols
 
-    def get_symbol_values(self, names, dynamic=False):
-        """Return {name: st_value} of the defined .symtab (.dynsym if `dynamic`) symbols named in `names`
+    def get_symbol_values(self, names, dynamic=False, size=False):
+        """Return {name: st_value} (st_size if `size`) of the defined .symtab (.dynsym if `dynamic`) symbols named in `names`
         (the first one of each name)."""
         if dynamic:
             symtab = self.read_shdr(".dynsym")
@@ -3390,10 +3390,12 @@ class Elf:
             endian = ">"
         if self.e_class == Elf.ELF_64_BITS:
             # Elf64_Sym: st_name, st_info, st_other, st_shndx, st_value, st_size
-            fmt, index_shndx, index_value = "IBBHQQ", 3, 4
+            fmt, index_shndx, index_value, index_size = "IBBHQQ", 3, 4, 5
         else:
             # Elf32_Sym: st_name, st_value, st_size, st_info, st_other, st_shndx
-            fmt, index_shndx, index_value = "IIIBBH", 5, 1
+            fmt, index_shndx, index_value, index_size = "IIIBBH", 5, 1, 2
+        if size:
+            index_value = index_size
         ret = {}
         for sym in struct.iter_unpack(endian + fmt, symtab):
             name = name_offsets.get(sym[0])
@@ -4061,6 +4063,8 @@ class Elf:
         SHF_COMPRESSED       = 0x800
         SHF_RELA_LIVEPATCH   = 0x0010_0000 # noqa: F841
         SHF_RO_AFTER_INIT    = 0x0020_0000 # noqa: F841
+        SHF_GNU_RETAIN       = 0x0020_0000
+        SHF_GNU_MBIND        = 0x0100_0000
         SHF_ORDERED          = 0x4000_0000 # noqa: F841
         SHF_EXCLUDE          = 0x8000_0000
         SHF_MIPS_NODUPES     = 0x0100_0000 # noqa: F841
@@ -4076,6 +4080,8 @@ class Elf:
         SHF_PARISC_SBP       = 0x8000_0000 # noqa: F841
         SHF_ALPHA_GPREL      = 0x1000_0000 # noqa: F841
         SHF_IA_64_SHORT      = 0x1000_0000 # noqa: F841
+        SHF_X86_64_LARGE     = 0x1000_0000 # noqa: F841
+        SHF_ARM_PURECODE     = 0x2000_0000 # noqa: F841
 
         sh_name              = None
         sh_type              = None
@@ -18943,6 +18949,9 @@ class EventHandler:
         PatchCommand.invalidate_history(getattr(_event, "inferior", None))
         KernelVersion.clear_override(inferior=getattr(_event, "inferior", None))
         GefUtil.clear_user_bases(inferior=getattr(_event, "inferior", None))
+        # the watches are kept for the next process, where the addresses may change (e.g., re-run with ASLR)
+        if MemoryWatchCommand.mem_watches.get(getattr(_event, "inferior", None)):
+            warn("The memory watches keep their addresses; register them again if they change")
         # do not show the messages of the exited process at the first stop of the next one
         ContextExtraCommand.empty_extra_messages(_event)
         EventHandler.kpti_transition_active = False
@@ -32462,8 +32471,8 @@ class UnicornEmulator:
             self.current_brk = kwargs.get("initial_brk")
             if kwargs["emulate_mmap"]:
                 name_table = Syscall.get_syscall_table().name_table
-                # RISC-V 32 has only mmap2
-                if is_x86_32() or is_arm32() or is_riscv32():
+                # RISC-V 32 has only mmap2, and libc of MIPS o32 calls mmap2
+                if is_x86_32() or is_arm32() or is_riscv32() or is_mips32():
                     self.mmap_entry = name_table["mmap2"]
                 else:
                     self.mmap_entry = name_table["mmap"]
@@ -33076,6 +33085,17 @@ class UnicornEmulator:
 
         def emulate_mmap(self, sysno):
             """Best-effort emulation of an anonymous private mmap (for main_arena expansion)."""
+
+            def read_arg(reg):
+                # MIPS o32 passes the fifth and sixth arguments on the stack (e.g., `$sp+0x10`)
+                if "+" in reg:
+                    reg_n, off_n = reg.split("+")
+                    address = self.emu.reg_read(self.regs[reg_n]) + int(off_n, 0)
+                    if not self.map_page(address, emu_address=True):
+                        return None
+                    return int.from_bytes(self.emu.mem_read(address, self.ptrsize), self.endian)
+                return self.emu.reg_read(self.regs[reg])
+
             entry = self.mmap_entry
             if sysno != entry.nr:
                 return False
@@ -33089,12 +33109,17 @@ class UnicornEmulator:
                 return False
             a3 = self.emu.reg_read(self.regs[entry.arg_regs[2]]) & 7
             a4 = self.emu.reg_read(self.regs[entry.arg_regs[3]])
-            if a4 != 0x22: # MAP_ANONYMOUS|MAP_PRIVATE
+            flags = 0x22 # MAP_ANONYMOUS|MAP_PRIVATE
+            if is_mips():
+                flags = 0x802 # MAP_ANONYMOUS is 0x800 (0x20 is MAP_RENAME)
+            if a4 != flags:
                 return False
-            a5 = self.emu.reg_read(self.regs[entry.arg_regs[4]])
+            a5 = read_arg(entry.arg_regs[4])
             if a5 not in (0xffff_ffff, (1 << (current_arch.ptrsize * 8)) - 1):
                 return False
-            a6 = self.emu.reg_read(self.regs[entry.arg_regs[5]])
+            a6 = read_arg(entry.arg_regs[5])
+            if a6 is None:
+                return False
 
             map_start = self.find_free_area(a2)
             if map_start is None:
@@ -34331,6 +34356,10 @@ class UnicornEmulateScriptCommand(GenericCommand):
             intno = 0x80
         elif is_arm32() or is_arm64():
             intno = 0x2
+        elif is_mips():
+            intno = 17 # EXCP_SYSCALL
+        elif is_riscv():
+            intno = 8 # RISCV_EXCP_U_ECALL
         else:
             intno = None
         if intno is not None:
@@ -34346,12 +34375,12 @@ class UnicornEmulateScriptCommand(GenericCommand):
         content += "def syscall_hook(emu, user_data):\n"
         content += "    sysno = emu.reg_read(registers[syscall_register])\n"
         if kwargs["emulate_mmap"]:
-            content += "    if emulate_mmap(emu, sysno):\n"
-            content += "        return\n"
-            content += "    if emulate_munmap(emu, sysno):\n"
-            content += "        return\n"
-            content += "    if emulate_brk(emu, sysno):\n"
-            content += "        return\n"
+            content += "    for emulate in (emulate_mmap, emulate_munmap, emulate_brk):\n"
+            content += "        if emulate(emu, sysno):\n"
+            if is_mips():
+                content += "            # MIPS returns 0 in $a3 on success (1 on error, with the errno in $v0)\n"
+                content += "            emu.reg_write(registers['$a3'], 0)\n"
+            content += "            return\n"
         content += "    print('  --> syscall={:d} (not emulated)'.format(sysno))\n"
         content += "    raise EmulationStop('syscall {:d} not emulated'.format(sysno))\n"
         content += "\n"
@@ -34360,11 +34389,25 @@ class UnicornEmulateScriptCommand(GenericCommand):
         if kwargs["emulate_mmap"]:
             name_table = Syscall.get_syscall_table().name_table
 
-            # RISC-V 32 has only mmap2
-            if is_x86_32() or is_arm32() or is_riscv32():
+            # RISC-V 32 has only mmap2, and libc of MIPS o32 calls mmap2
+            if is_x86_32() or is_arm32() or is_riscv32() or is_mips32():
                 mmap_entry = name_table["mmap2"]
             else:
                 mmap_entry = name_table["mmap"]
+
+            # MIPS o32 passes the fifth and sixth arguments on the stack (e.g., `$sp+0x10`)
+            arg_reads = []
+            for reg in mmap_entry.arg_regs[4:6]:
+                if "+" in reg:
+                    reg_n, off_n = reg.split("+")
+                    fmt = "int.from_bytes(emu.mem_read(emu.reg_read(registers['{:s}']) + {:s}, {:d}), '{:s}')"
+                    arg_reads.append(fmt.format(reg_n, off_n, current_arch.ptrsize, Endian.endian_str()))
+                else:
+                    arg_reads.append("emu.reg_read(registers['{:s}'])".format(reg))
+            flags = 0x22 # MAP_ANONYMOUS|MAP_PRIVATE
+            if is_mips():
+                flags = 0x802 # MAP_ANONYMOUS is 0x800 (0x20 is MAP_RENAME)
+
             content += "def emulate_mmap(emu, sysno):\n"
             content += "    if sysno != {:d}:\n".format(mmap_entry.nr)
             content += "        return False\n"
@@ -34380,12 +34423,12 @@ class UnicornEmulateScriptCommand(GenericCommand):
             content += "    a3 = emu.reg_read(registers['{:s}'])\n".format(mmap_entry.arg_regs[2])
             content += "    a3 &= 7\n"
             content += "    a4 = emu.reg_read(registers['{:s}'])\n".format(mmap_entry.arg_regs[3])
-            content += "    if a4 != 0x22: # MAP_ANONYMOUS|MAP_PRIVATE\n"
+            content += "    if a4 != {:#x}: # MAP_ANONYMOUS|MAP_PRIVATE\n".format(flags)
             content += "        return False\n"
-            content += "    a5 = emu.reg_read(registers['{:s}'])\n".format(mmap_entry.arg_regs[4])
+            content += "    a5 = {:s}\n".format(arg_reads[0])
             content += "    if a5 not in (0xffff_ffff, {:#x}):\n".format((1 << (current_arch.ptrsize * 8)) - 1)
             content += "        return False\n"
-            content += "    a6 = emu.reg_read(registers['{:s}'])\n".format(mmap_entry.arg_regs[5])
+            content += "    a6 = {:s}\n".format(arg_reads[1])
             content += "\n"
             content += "    regions = [(None, 0, None)] + list(emu.mem_regions())\n"
             content += "    regions = regions[::-1]\n"
@@ -41879,6 +41922,8 @@ class RegistersCommand(GenericCommand):
                         help="an array of registers. (default: current_arch.all_registers, "
                              "with $fs_base/$gs_base of x86 and $cs:$ip etc. of x86_16)")
     parser.add_argument("-s", "--simple", action="store_true", help="skip dereference.")
+    parser.add_argument("-c", "--columns", type=AddressUtil.parse_address,
+                        help="the width that -s fits the registers in. (default: the terminal width)")
     _syntax_ = parser.format_help()
 
     _example_ = "\n".join([
@@ -42099,7 +42144,11 @@ class RegistersCommand(GenericCommand):
             # so they are padded to the longest one
             lengths = [len(Color.remove_color(line)) for line in lines]
             one_width = max(lengths)
-            nb = max(1, GefUtil.get_terminal_size()[1] // one_width)
+            if self.args.columns is None:
+                columns = GefUtil.get_terminal_size()[1]
+            else:
+                columns = self.args.columns
+            nb = max(1, columns // one_width)
             padded_lines = []
             for line, length in zip(lines, lengths):
                 padded_lines.append(line + " " * (one_width - length))
@@ -43766,6 +43815,12 @@ class ElfInfoCommand(GenericCommand, BufferingOutput):
         Elf.Shdr.SHT_GNU_versym               : "GNU_versym",
     }
 
+    # the OS-specific section flags of GNU (`R` and `D` of readelf)
+    os_sflags = {
+        Elf.Shdr.SHF_GNU_RETAIN : "GNU_RETAIN",
+        Elf.Shdr.SHF_GNU_MBIND  : "GNU_MBIND",
+    }
+
     # the prefix of the processor-specific types (e.g., PT_ARM_EXIDX and SHT_ARM_ATTRIBUTES), which share the values
     machine_prefixes = {
         Elf.EM_AARCH64     : "AARCH64",
@@ -43820,6 +43875,74 @@ class ElfInfoCommand(GenericCommand, BufferingOutput):
         if elf.e_shstrndx_raw != elf.e_shstrndx:
             shstrndx += " (e_shstrndx: {:#x})".format(elf.e_shstrndx_raw)
 
+        # the major ones of the processor-specific flags, as readelf shows
+        e_flags = []
+        if elf.e_machine == Elf.EM_ARM:
+            eabi = elf.e_flags >> 24 # EF_ARM_EABIMASK
+            if eabi:
+                e_flags.append("Version{:d} EABI".format(eabi))
+            if eabi == 5:
+                if elf.e_flags & 0x200: # EF_ARM_ABI_FLOAT_SOFT
+                    e_flags.append("soft-float ABI")
+                if elf.e_flags & 0x400: # EF_ARM_ABI_FLOAT_HARD
+                    e_flags.append("hard-float ABI")
+            if elf.e_flags & 0x0080_0000: # EF_ARM_BE8
+                e_flags.append("BE8")
+        elif elf.e_machine == Elf.EM_MIPS:
+            if elf.e_flags & 0x1: # EF_MIPS_NOREORDER
+                e_flags.append("noreorder")
+            if elf.e_flags & 0x2: # EF_MIPS_PIC
+                e_flags.append("pic")
+            if elf.e_flags & 0x4: # EF_MIPS_CPIC
+                e_flags.append("cpic")
+            if elf.e_flags & 0x20: # EF_MIPS_ABI2 (n32)
+                e_flags.append("abi2")
+            if elf.e_flags & 0x200: # EF_MIPS_FP64
+                e_flags.append("fp64")
+            if elf.e_flags & 0x400: # EF_MIPS_NAN2008
+                e_flags.append("nan2008")
+            # EF_MIPS_ABI, which is 0 for n32 and n64
+            abis = {0x1000: "o32", 0x2000: "o64", 0x3000: "eabi32", 0x4000: "eabi64"}
+            if (elf.e_flags & 0xf000) in abis:
+                e_flags.append(abis[elf.e_flags & 0xf000])
+            if elf.e_flags & 0x0400_0000: # EF_MIPS_ARCH_ASE_M16
+                e_flags.append("mips16")
+            if elf.e_flags & 0x0200_0000: # EF_MIPS_ARCH_ASE_MICROMIPS
+                e_flags.append("micromips")
+            # EF_MIPS_ARCH
+            archs = [
+                "mips1", "mips2", "mips3", "mips4", "mips5", "mips32", "mips64",
+                "mips32r2", "mips64r2", "mips32r6", "mips64r6",
+            ]
+            if elf.e_flags >> 28 < len(archs):
+                e_flags.append(archs[elf.e_flags >> 28])
+        elif elf.e_machine == Elf.EM_RISCV:
+            if elf.e_flags & 0x1: # EF_RISCV_RVC
+                e_flags.append("RVC")
+            # EF_RISCV_FLOAT_ABI
+            float_abis = {0: "soft-float ABI", 2: "single-float ABI", 4: "double-float ABI", 6: "quad-float ABI"}
+            e_flags.append(float_abis[elf.e_flags & 0x6])
+            if elf.e_flags & 0x8: # EF_RISCV_RVE
+                e_flags.append("RVE")
+            if elf.e_flags & 0x10: # EF_RISCV_TSO
+                e_flags.append("TSO")
+        elif elf.e_machine == Elf.EM_PPC64:
+            if elf.e_flags & 0x3: # EF_PPC64_ABI
+                e_flags.append("abiv{:d}".format(elf.e_flags & 0x3))
+        elif elf.e_machine == Elf.EM_LOONGARCH:
+            # EF_LOONGARCH_ABI_MODIFIER_MASK
+            float_abis = {1: "SOFT-FLOAT", 2: "SINGLE-FLOAT", 3: "DOUBLE-FLOAT"}
+            if (elf.e_flags & 0x7) in float_abis:
+                e_flags.append(float_abis[elf.e_flags & 0x7])
+            e_flags.append("OBJ-v{:d}".format((elf.e_flags >> 6) & 0x3)) # EF_LOONGARCH_OBJABI_MASK
+        elif elf.e_machine == Elf.EM_CSKY:
+            if elf.e_flags >> 28: # EF_CSKY_ABIMASK
+                e_flags.append("abiv{:d}".format(elf.e_flags >> 28))
+        if e_flags:
+            e_flags_s = "{:#x} - {:s}".format(elf.e_flags, ", ".join(e_flags))
+        else:
+            e_flags_s = "{:#x}".format(elf.e_flags)
+
         data = [
             ("Magic", "{:s} ({:s})".format(magic_hex, magic_str)),
             ("Class", "{:#x} - {:s}".format(elf.e_class, self.classes.get(elf.e_class, "Unknown"))),
@@ -43839,7 +43962,7 @@ class ElfInfoCommand(GenericCommand, BufferingOutput):
             ("Number of Section Headers", shnum),
             ("ELF Header Size", "{0:d} ({0:#x})".format(elf.e_ehsize)),
             ("Section Header String Table Index", shstrndx),
-            ("Processor Specific Flags", "{:#x}".format(elf.e_flags)),
+            ("Processor Specific Flags", e_flags_s),
         ]
 
         self.out.append(titlify("ELF Header - {:s}".format(filename)))
@@ -43904,6 +44027,8 @@ class ElfInfoCommand(GenericCommand, BufferingOutput):
             return
 
         stype = {**self.stype, **self.get_machine_types(elf, Elf.Shdr, "SHT")}
+        # some of SHF_MIPS_* are in the OS-specific range
+        sflags = {**self.os_sflags, **self.get_machine_types(elf, Elf.Shdr, "SHF")}
         name_width = max([len(s.sh_name) for s in elf.shdrs])
         # the addresses of 64-bit (e.g., 0xffffffff81000000 of vmlinux) do not fit the width of the others
         if elf.get_bits() == 64:
@@ -43956,7 +44081,16 @@ class ElfInfoCommand(GenericCommand, BufferingOutput):
                 i, s.sh_name, name_width, sh_type, s.sh_addr, addr_width, s.sh_offset, s.sh_size,
                 s.sh_entsize, sh_flags, s.sh_link, s.sh_info, s.sh_addralign,
             ]
-            self.out.append(fmt.format(*args))
+            line = fmt.format(*args)
+            # the names of `o` and `p` do not fit the column, so they follow the row
+            names = []
+            for value, name in sflags.items():
+                # SHF_MIPS_STRING and SHF_PARISC_SBP are the same bit as SHF_EXCLUDE
+                if value & 0x7ff0_0000 and s.sh_flags & value:
+                    names.append(name)
+            if names:
+                line += " ({:s})".format(", ".join(names))
+            self.out.append(line)
 
             if self.args.verbose:
                 if s.sh_type == Elf.Shdr.SHT_NOBITS:
@@ -50303,15 +50437,16 @@ class MainBreakCommand(GenericCommand):
 
     def search_main(self):
         name, libc_start_main = self.get_libc_start_main()
-        if libc_start_main is None and is_x86():
+        if libc_start_main is None and (is_x86() or is_riscv()):
             # _start of a stripped static binary calls the startup function of glibc and uClibc just before hlt
-            # (after a call to get pc on i386), while musl calls _start_c, which jumps to it
+            # (after a call to get pc on i386), or glibc calls it just before ebreak (after a call to load_gp on RISC-V),
+            # while musl calls _start_c, which jumps to it
             auxv = Auxv.get_auxiliary_values() or {}
             if auxv.get("AT_ENTRY") == current_arch.pc:
                 insn = get_insn()
                 last_call = None
                 for _ in range(32):
-                    if insn.mnemonic == "hlt":
+                    if insn.mnemonic in ["hlt", "ebreak", "c.ebreak"]:
                         if last_call is not None:
                             libc_start_main = ContextCodeCommand.get_branch_addr(last_call, use_regs=False)
                         break
@@ -50319,6 +50454,30 @@ class MainBreakCommand(GenericCommand):
                         break
                     if current_arch.is_call(insn):
                         last_call = insn
+                    insn = get_insn_next(insn.address)
+        elif libc_start_main is None and (is_arm64() or is_arm32() or is_csky()):
+            # _start of a stripped static glibc binary calls __libc_start_main first, and abort just after it,
+            # while musl calls _start_c over a literal (ARM) or jumps to it (AArch64)
+            auxv = Auxv.get_auxiliary_values() or {}
+            if auxv.get("AT_ENTRY") == current_arch.pc:
+                insn = get_insn()
+                for _ in range(32):
+                    if current_arch.is_jump(insn) or current_arch.is_ret(insn):
+                        break
+                    if current_arch.is_call(insn):
+                        next_insn = get_insn_next(insn.address)
+                        # C-SKY pads the relaxed jsri with nop32 (`lsli r0, r0, 0`)
+                        if is_csky() and next_insn.mnemonic == "lsli":
+                            next_insn = get_insn_next(next_insn.address)
+                        if current_arch.is_call(next_insn):
+                            target = ContextCodeCommand.get_branch_addr(insn, use_regs=False)
+                            # capstone shows the target in Thumb with bit0, which does not hit
+                            if is_arm32() and target is not None:
+                                target &= ~1
+                            # the 4-byte literal of musl just before _start_c may be decoded as a call in Thumb
+                            if target != (insn.address & ~1) + len(insn.opcodes) + 4:
+                                libc_start_main = target
+                        break
                     insn = get_insn_next(insn.address)
 
         if libc_start_main == 0:
@@ -50409,6 +50568,15 @@ class MainBreakCommand(GenericCommand):
                         val = target
                 except (gdb.error, ValueError):
                     pass
+        # the PIC _start of a static glibc passes __wrap_main, which jumps to main (after bti on AArch64). Follow it only
+        # for the startup function found from _start, since main may also start with a tail call.
+        if is_arm64() or is_riscv():
+            if name is None:
+                insn = get_insn(val)
+                if insn.mnemonic == "bti":
+                    insn = get_insn_next(insn.address)
+                if insn.mnemonic in ["b", "j", "c.j"]:
+                    val = ContextCodeCommand.get_branch_addr(insn, use_regs=False)
         # the function pointer is a descriptor for ELFv1 of PPC64 and a plabel (bit1) of HPPA, and has bit0 for Thumb
         if is_ppc64():
             if PPC64.is_elfv1():
@@ -51725,7 +51893,9 @@ class ContextRegistersCommand(GenericCommand):
 
         # exec registers
         if Config.get("context_regs.show_registers_raw"):
-            opt = "-s"
+            # fit the columns to the redirect target, not to the terminal of gdb
+            _, tty_columns = GefUtil.get_terminal_size(redirect=redirect)
+            opt = "-s -c {:d}".format(tty_columns)
         else:
             opt = ""
         # `registers` without arguments shows all registers
@@ -52507,6 +52677,10 @@ class ContextMemoryAccessCommand(GenericCommand):
     RE_FINDALL_SEG1 = re.compile(r"(?:^|[\s,])\[(.+?)\]")
     # `D(B)` must start an operand (e.g., `8(sp)`, `($a1)`, `a3(a1)` of lwxc1 and `8(%r3,%r2)` of s390x)
     RE_FINDALL_SEG4 = re.compile(r"(?:^|[\s,])([-$\w]*\(.+?\))")
+    # SH4 (e.g., `@(8,r15)`, `@(r0,gbr)`, `@r4+` and `@-r15`)
+    RE_FINDALL_SEG5 = re.compile(r"@(\([^)]+\)|-?\w+)")
+    # the MIT syntax of M68K (e.g., `%a0@`, `%a0@+`, `%sp@-`, `%a0@(8)`, `%a0@(8,%d1:w:4)` and `%pc@(0x800000fe)`)
+    RE_FINDALL_SEG6 = re.compile(r"%\w+@(?:\([^)]*\))?[+-]?")
     # the address of the PC-relative load (e.g., `ldr x0, 0x400158`, `ldr x0, #0x400158` and `lgrl %r1,0x10011e0`)
     RE_FINDALL_LITERAL = re.compile(r",\s*#?(0x[0-9a-f]+)\s*$")
     RE_MATCH_REG1 = re.compile(r"r\d+d?")
@@ -52563,7 +52737,8 @@ class ContextMemoryAccessCommand(GenericCommand):
         if mnemonic == "nop" or (is_x86() and self.RE_LEA.fullmatch(mnemonic)):
             return
         # the operand of an address computation and a branch looks the same (e.g., `la %r1,8(%r2)`, `jalr 8(a1)`)
-        if is_mips() or is_riscv() or is_ppc() or is_sparc() or is_s390x() or is_loongarch64():
+        if is_mips() or is_riscv() or is_ppc() or is_sparc() or is_s390x() or is_loongarch64() or is_alpha() \
+                or is_hppa32() or is_sh4() or is_m68k():
             if not ExecUntilMemaccessCommand.is_memory_access(insn_here):
                 return
 
@@ -52582,11 +52757,21 @@ class ContextMemoryAccessCommand(GenericCommand):
             r = self.RE_FINDALL_SEG4.findall(insn)
         elif is_ppc():
             r = self.RE_FINDALL_SEG4.findall(insn)
-            # X-form (e.g., `lwzx r3,r4,r5`), where the reservation has the hint at the last (e.g., `lwarx r3,0,r4,1`)
-            if not r and mnemonic.rstrip(".").endswith("x"):
+            # Power10 PC-relative (e.g., `pld r3,65584 # 10010178` of gdb, `pld r3, 0x10030(0), 1` of capstone)
+            if mnemonic.startswith("p") and "#" in operands[-1]:
+                r = ["$pc+" + operands[-1].split("#")[0].strip()]
+            elif r and mnemonic.startswith("p") and operands[-1] == "1":
+                r = ["$pc+" + r[0].split("(")[0]]
+            # X-form (e.g., `lwzx r3,r4,r5`, `lvxl v0,r4,r5`), where the reservation has the hint at the last
+            # (e.g., `lwarx r3,0,r4,1`)
+            elif not r and (mnemonic.rstrip(".").endswith("x") or mnemonic in ["lvxl", "stvxl"]):
                 r = [",".join(operands[1:3])]
-            # the string with the immediate length takes the address from rA (e.g., `lswi r6,r4,8`)
-            elif not r and mnemonic in ["lswi", "stswi"]:
+            # X-form without the target (e.g., `dcbz r4,r5`)
+            elif not r and mnemonic in ["dcbz", "dcbzl"]:
+                r = [",".join(operands[0:2])]
+            # rA only, where the rest is the immediate length (e.g., `lswi r6,r4,8`), the length in rB (e.g.,
+            # `lxvl vs0,r4,r5`) or the function code (e.g., `lwat r3,r4,0`)
+            elif not r and mnemonic in ["lswi", "stswi", "lxvl", "lxvll", "stxvl", "stxvll", "lwat", "ldat", "stwat", "stdat"]:
                 r = [operands[1]]
         elif is_loongarch64():
             # the page walk of `lddir` and `ldpte` does not take the address from the operands
@@ -52600,6 +52785,25 @@ class ContextMemoryAccessCommand(GenericCommand):
                 r = [operands[1]]
             else:
                 r = [",".join(operands[1:3])]
+        elif is_alpha():
+            # capstone uses the register number and the unsigned displacement (e.g., `ldl $1,0xfff0($16)`)
+            if Disasm.use_capstone():
+                return
+            r = self.RE_FINDALL_SEG4.findall(insn)
+        elif is_hppa32():
+            r = self.RE_FINDALL_SEG4.findall(insn)
+        elif is_sh4():
+            # also the PC-relative load (e.g., `mov.l 0x4000e0 <lit>,r1`)
+            r = self.RE_FINDALL_SEG5.findall(insn) or re.findall(r"^0x[0-9a-f]+", insn)
+        elif is_m68k():
+            # `pea` and the call push the address, and the memory indirect of 68020 is not supported (e.g., `%a0@(8)@(4)`)
+            if mnemonic == "pea" or current_arch.is_call(insn_here) or ")@" in insn:
+                return
+            # capstone uses the Motorola syntax (e.g., `move.l $8(a0), d0`), and capstone 5 drops the scale of the index
+            if Disasm.use_capstone():
+                return
+            # also the absolute address (e.g., `movel 0x80002010,%d0`)
+            r = self.RE_FINDALL_SEG6.findall(insn) or re.findall(r"(?:^|,)(0x[0-9a-f]+)(?=,|$)", insn)
         else:
             r = self.RE_FINDALL_SEG1.findall(str(insn)) # Unsupported: seg:[reg]
         if not r:
@@ -52765,6 +52969,92 @@ class ContextMemoryAccessCommand(GenericCommand):
                 code = code.replace("+-", "-")
                 code_orig = code
 
+            elif is_alpha():
+                # e.g., `8(sp)` and `-16(a0)`
+                offset, base = code[:-1].split("(")
+                code = "$" + base + "+" + offset
+                code = code.replace("+-", "-")
+                code_orig = code
+                # `ldq_u` and `stq_u` ignore the low 3 bits
+                if mnemonic.endswith("_u"):
+                    code = "({:s})&~7".format(code)
+
+            elif is_hppa32():
+                # e.g., `8(sp)`, `-10(r26)` (hexadecimal), `r25(r26)` (index) and `8(sr1,r26)` (space register)
+                offset, base = code[:-1].split("(")
+                base = base.split(",")[-1]
+                name, _, completer = mnemonic.partition(",")
+                code_parts = []
+                for part in [base, offset]:
+                    if part == "r0":
+                        part = "0" # $r0 of gdb is `flags`
+                    elif part[0].isalpha():
+                        part = "$" + part
+                    else:
+                        part = "{:#x}".format(int(part, 16))
+                    code_parts.append(part)
+                # `,ma` and `,m` (index) modify the base after the access, and `,s` scales the index by the size
+                if completer in ["ma", "m", "sm"]:
+                    code_parts = code_parts[:1]
+                elif completer == "s":
+                    size = {"b": 1, "h": 2, "w": 4, "d": 8}.get(name.rstrip("sx")[-1])
+                    if size is None:
+                        continue
+                    code_parts[1] += "*{:d}".format(size)
+                code = "+".join(code_parts)
+                code = code.replace("+-", "-")
+                code_orig = code
+
+            elif is_sh4():
+                # e.g., `(8,r15)`, `(r0,gbr)`, `r4` (`@r4+` is before the increment) and `0x4000e0`
+                code_parts = []
+                for part in code.strip("()-").split(",")[::-1]:
+                    if part[0].isalpha():
+                        part = "$" + part
+                    code_parts.append(part)
+                # `@-r15` is after the decrement by the size (e.g., `mov.l r1,@-r15`), which `fmov` does not show
+                if code.startswith("-"):
+                    size = {"b": 1, "w": 2, "l": 4}.get(mnemonic.split(".")[-1])
+                    if size is None:
+                        continue
+                    code_parts.append("-{:d}".format(size))
+                code = "+".join(code_parts)
+                code = code.replace("+-", "-")
+                code_orig = code
+
+            elif is_m68k():
+                # e.g., `%a0@`, `%a0@+` (before the increment), `%a0@(8)`, `%a0@(8,%d1:w:4)` and `0x80002010`
+                base, _, rest = code.partition("@")
+                code_parts = []
+                # the PC-relative has the address (e.g., `%pc@(0x800000fe <lit>)`)
+                if base != "%pc":
+                    code_parts.append(base)
+                if rest.startswith("("):
+                    for part in rest[1:-1].split(","):
+                        # the index has the size and the scale (e.g., `%d1:w:4`)
+                        part, *ext = part.strip().split(":")
+                        # old GDB (e.g., 12.1) shows the displacement in 64-bit hex (e.g., `%a0@(0000000000000008,%d1:l)`)
+                        if re.fullmatch(r"[0-9a-f]{16}", part):
+                            part = "{:#x}".format(int.from_bytes(bytes.fromhex(part), "big", signed=True))
+                        if "w" in ext:
+                            part = "(short){:s}".format(part)
+                        if ext and ext[-1].isdigit():
+                            part += "*" + ext[-1]
+                        code_parts.append(part)
+                # `%sp@-` is after the decrement by the size (e.g., `movel %d0,%sp@-`), which `moveml` does not show
+                if rest == "-":
+                    size = {"b": 1, "w": 2, "l": 4}.get(mnemonic[-1])
+                    if size is None or mnemonic.startswith("movem"):
+                        continue
+                    # a byte keeps %sp even
+                    if size == 1 and base == "%sp":
+                        size = 2
+                    code_parts.append("-{:d}".format(size))
+                code = "+".join(code_parts)
+                code = code.replace("%", "$")
+                code = code.replace("+-", "-")
+                code_orig = code
+
             # print
             code_eval = code
             try:
@@ -52850,9 +53140,16 @@ class ContextMemoryAccessCommand(GenericCommand):
         return
 
     def context_memory_access(self, redirect):
-        # the memory operand is converted to the expression per arch, and the others (e.g., Alpha, SH4) show nothing
-        if not (is_x86() or is_arm() or is_mips() or is_riscv() or is_ppc() or is_sparc() or is_s390x() or is_loongarch64()):
+        # the memory operand is converted to the expression per arch, and the others (e.g., OR1K, Nios II) show nothing
+        if not (
+            is_x86() or is_arm() or is_mips() or is_riscv() or is_ppc() or is_sparc() or is_s390x() or is_loongarch64()
+            or is_alpha() or is_hppa32() or is_sh4() or is_m68k()
+        ):
             return
+        if is_mips() and Disasm.use_capstone():
+            # capstone reads MIPS16e and microMIPS (the PC has the ISA bit) as MIPS32
+            if current_arch.pc & 1:
+                return
 
         # a frame of another language (e.g., Rust) does not accept the C casts and `~` of the expressions
         with ContextManager.gdb_parameter("language", "c"):
@@ -53457,7 +53754,8 @@ class ContextMemoryWatchCommand(GenericCommand):
         if current_arch is None:
             return
 
-        for address, (count, unit) in sorted(MemoryWatchCommand.mem_watches.items()):
+        watches = MemoryWatchCommand.mem_watches.get(gdb.selected_inferior(), {})
+        for address, (count, unit) in sorted(watches.items()):
             ContextCommand.context_title("memory:{:#x}".format(address), redirect)
             if unit == "pointers":
                 cmd = "dereference {:#x} {:d} --no-pager".format(address, count)
@@ -54014,9 +54312,10 @@ class MemoryWatchCommand(GenericCommand):
     _note_ = "\n".join([
         "ADDRESS is evaluated once when registered (e.g., `$sp` is the value at that time).",
         "Register it again after the address changes (e.g., re-run with ASLR, or another process).",
+        "The watches are kept for each inferior.",
     ])
 
-    mem_watches = {}
+    mem_watches = {} # {inferior: {address: (count, unit)}}
 
     def __init__(self):
         super().__init__(complete=gdb.COMPLETE_LOCATION)
@@ -54051,13 +54350,14 @@ class MemoryWatchCommand(GenericCommand):
                 return
 
         # a watch is one per address, so the new one replaces the old one
-        if address in MemoryWatchCommand.mem_watches:
-            old_count, old_unit = MemoryWatchCommand.mem_watches[address]
+        watches = MemoryWatchCommand.mem_watches.setdefault(gdb.selected_inferior(), {})
+        if address in watches:
+            old_count, old_unit = watches[address]
             fmt = "Updated memwatch of {:#x} (({}, {}) -> ({}, {}))"
             msg = fmt.format(address, old_count, old_unit, count, unit)
         else:
             msg = "Adding memwatch to {:#x}".format(address)
-        MemoryWatchCommand.mem_watches[address] = (count, unit)
+        watches[address] = (count, unit)
         ok(msg)
         return
 
@@ -54086,7 +54386,7 @@ class MemoryUnwatchCommand(GenericCommand):
     @Decorator.parse_args
     def do_invoke(self, args):
         address = AddressUtil.normalize_address(args.address)
-        res = MemoryWatchCommand.mem_watches.pop(address, None)
+        res = MemoryWatchCommand.mem_watches.get(gdb.selected_inferior(), {}).pop(address, None)
         if not res:
             warn("You weren't watching {:#x}".format(address))
         else:
@@ -54123,12 +54423,13 @@ class MemoryWatchListCommand(GenericCommand):
 
     @Decorator.parse_args
     def do_invoke(self, args):
-        if not MemoryWatchCommand.mem_watches:
+        watches = MemoryWatchCommand.mem_watches.get(gdb.selected_inferior(), {})
+        if not watches:
             info("No memory watches")
             return
 
         info("Memory watches:")
-        for address, (count, unit) in sorted(MemoryWatchCommand.mem_watches.items()):
+        for address, (count, unit) in sorted(watches.items()):
             gef_print("- {:#x} ({}, {})".format(address, count, unit))
         return
 
@@ -58545,8 +58846,9 @@ class SigreturnCommand(GenericCommand):
                              "architectures other than x86/arm/SPARC64. "
                              "(default: from current_arch.sp at the handler entry or at the sigreturn syscall)")
     parser.add_argument("-r", "--rt", action="store_true",
-                        help="interpret the frame as a realtime (SA_SIGINFO) frame on i386/ARM32/MIPS o32. "
-                             "(default: detect it at the sigreturn syscall, and at the handler entry on MIPS o32)")
+                        help="interpret the frame as a realtime (SA_SIGINFO) frame on i386/ARM32/MIPS o32/PPC32/s390x/"
+                             "SH4/m68k/Alpha. (default: detect it at the sigreturn syscall, and at the handler entry "
+                             "other than i386/ARM32)")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     _syntax_ = parser.format_help()
 
@@ -58603,23 +58905,51 @@ class SigreturnCommand(GenericCommand):
                 if "rt_sigreturn" in syscalls and nr == syscalls["rt_sigreturn"].nr:
                     rt = True
                 elif "sigreturn" in syscalls and nr == syscalls["sigreturn"].nr:
-                    if is_x86_32() or is_arm32() or is_mips32():
+                    if is_x86_32() or is_arm32() or is_mips32() or is_ppc32() or is_s390x() or is_sh4() or is_m68k() \
+                            or is_alpha():
                         rt = False
                     else:
-                        # e.g., s390x, SH4, m68k, Alpha and PPC32 make it for a handler without SA_SIGINFO
                         warn("The non-RT frame is not supported on this architecture")
                         return
             elif is_mips32() and not args.rt:
                 # the handler without SA_SIGINFO gets &sf_sc instead of &rs_uc (arch/mips/kernel/signal.c)
                 if get_register("$a2") == base + 24:
                     rt = False
+            elif is_ppc32() and not args.rt:
+                # the handler without SA_SIGINFO gets sc at sp + __SIGNAL_FRAMESIZE instead of &rt_sf->info
+                # (arch/powerpc/kernel/signal_32.c)
+                if get_register("$r4") == base + 64:
+                    rt = False
+            elif is_s390x() and not args.rt:
+                # the handler without SA_SIGINFO gets &frame->sc instead of &frame->info (arch/s390/kernel/signal.c)
+                if get_register("$r3") == base + 160:
+                    rt = False
+            elif is_sh4() and not args.rt:
+                # the handler without SA_SIGINFO gets 0 instead of &frame->info (arch/sh/kernel/signal_32.c)
+                if get_register("$r5") == 0:
+                    rt = False
+            elif is_alpha() and not args.rt:
+                # the handler without SA_SIGINFO gets 0 instead of &frame->info (arch/alpha/kernel/signal.c)
+                if get_register("$a1") == 0:
+                    rt = False
+            elif is_m68k() and not args.rt:
+                # the handler without SA_SIGINFO gets &frame->sc (at +28, or +20 on QEMU-user without retcode) instead of
+                # &frame->uc as the 3rd argument on the stack (arch/m68k/kernel/signal.c)
+                if read_int_from_memory(base + 12, safe=True) in (base + 28, base + 20):
+                    rt = False
 
         if not (is_x86() or is_arm()):
             # LOCATION is the ucontext_t; the default sp points at the frame start,
             # whose ucontext begins after an architecture-specific header.
-            # The non-RT frame of MIPS o32 starts at sp at the handler entry and at the sigreturn syscall alike.
+            # The non-RT frame starts at sp at the handler entry and at the sigreturn syscall alike, other than PPC32 and m68k.
             if not explicit and rt:
                 base += self.frame_to_ucontext(at_syscall)
+            elif not explicit and is_ppc32():
+                # newsp is __SIGNAL_FRAMESIZE below sigframe (handle_signal32 of arch/powerpc/kernel/signal_32.c)
+                base += 64
+            elif not explicit and is_m68k() and at_syscall:
+                # the handler has popped pretcode, and the kernel reads the frame at usp - 4
+                base -= 4
             self.print_ucontext_frame(base, args, rt)
             return
 
@@ -58649,7 +58979,7 @@ class SigreturnCommand(GenericCommand):
         idx = 0
         readable = True
         for entry in entries:
-            if isinstance(entry, str) and entry.endswith(("ss_flags", "uc_sigmask")):
+            if isinstance(entry, str) and entry.endswith(("ss_flags", "uc_sigmask", "sc.oldmask", "extramask")):
                 # named like ucontext, where uc_sigmask of i386 and ARM32 has 2 words
                 addr = base + idx * ptrsize
                 data = read_memory(addr, 8, safe=True)
@@ -58659,6 +58989,13 @@ class SigreturnCommand(GenericCommand):
                     break
                 if entry.endswith("ss_flags"):
                     value_s = UcontextCommand.format_ss_flags(u32(data[:4]))
+                    nwords = 1
+                elif entry.endswith("sc.oldmask"):
+                    # the lower word of the old sigset of the non-RT frame of i386, whose upper word is extramask
+                    value_s = UcontextCommand.format_sigmask(data, 0, True, 4, 4)
+                    nwords = 1
+                elif entry.endswith("extramask"):
+                    value_s = UcontextCommand.format_sigmask(bytes(4) + data[:4], 0, True, 8, 4)
                     nwords = 1
                 else:
                     value_s = UcontextCommand.format_sigmask(data, 0, True, 8, ptrsize)
@@ -58708,7 +59045,10 @@ class SigreturnCommand(GenericCommand):
                 entries += ["rt_sigframe.uc.uc_mcontext." + name for name in self.I386_SC]
                 entries += ["rt_sigframe.uc.uc_sigmask"]
                 return entries
-            return ["sigframe.pretcode", "sigframe.sig"] + ["sigframe.sc." + name for name in self.I386_SC]
+            entries = ["sigframe.pretcode", "sigframe.sig"] + ["sigframe.sc." + name for name in self.I386_SC]
+            # fpstate_unused keeps the offset of extramask (arch/x86/include/asm/sigframe.h)
+            entries += [("skip", 156, "sigframe.fpstate_unused"), "sigframe.extramask"]
+            return entries
 
         uc = ["uc.uc_flags", "uc.uc_link", "uc.uc_stack.ss_sp", "uc.uc_stack.ss_flags", "uc.uc_stack.ss_size"]
         uc += ["uc.uc_mcontext." + name for name in self.ARM_MC]
@@ -58959,10 +59299,52 @@ class SigreturnCommand(GenericCommand):
             prefix = "rt_signal_frame."
             title = "rt_signal_frame @ {:#x} ({:s})".format(base, layout["name"])
         elif not rt:
-            # sigframe of MIPS o32 has sf_ass[4] and sf_pad[2] before sf_sc, which is the same as mcontext_t,
-            # and sf_mask after it (arch/mips/kernel/signal.c)
-            fields = [(24 + offset, size, "sf_sc." + name, kind) for name, offset, size, kind in layout["regs"]]
-            fields.append((616, 16, "sf_mask", "sigmask"))
+            if is_mips32():
+                # sigframe of MIPS o32 has sf_ass[4] and sf_pad[2] before sf_sc, which is the same as mcontext_t,
+                # and sf_mask after it (arch/mips/kernel/signal.c)
+                fields = [(24 + offset, size, "sf_sc." + name, kind) for name, offset, size, kind in layout["regs"]]
+                fields.append((616, 16, "sf_mask", "sigmask"))
+            elif is_ppc32():
+                # sigframe has sctx, whose regs points to mctx after it like uc_regs, and _unused[3] is the upper word
+                # of the old sigset (arch/powerpc/kernel/signal_32.c)
+                mcontext = read_int_from_memory(base + 28, safe=True)
+                if mcontext is None or mcontext < base or mcontext >= base + 1248: # sizeof(struct sigframe)
+                    mcontext = base + 32
+                    warn("sctx.regs does not point into the frame, assume that mctx is at {:#x}".format(mcontext))
+                fields = [(12, 4, "sctx._unused[3]", "extramask"), (16, 4, "sctx.signal", "int")]
+                fields += [(20, 4, "sctx.handler", "ptr"), (24, 4, "sctx.oldmask", "sigmask"), (28, 4, "sctx.regs", "ptr")]
+                for name, offset, size, kind in layout["regs"]:
+                    fields.append((mcontext - base + offset, size, "mctx." + name, kind))
+            elif is_s390x():
+                # sigframe has callee_used_stack[__SIGNAL_FRAMESIZE] and sc before sregs, which is the same as mcontext_t,
+                # and signo after it (arch/s390/kernel/signal.c)
+                fields = [(160, 8, "sc.oldmask", "sigmask"), (168, 8, "sc.sregs", "ptr")]
+                fields += [(176 + offset, size, "sregs." + name, kind) for name, offset, size, kind in layout["regs"]]
+                fields.append((520, 4, "signo", "int"))
+            elif is_sh4() or is_alpha():
+                # sigframe has sc, which is the same as mcontext_t, at the start, and extramask after it on SH4
+                # (arch/sh/kernel/signal_32.c and arch/alpha/kernel/signal.c)
+                fields = []
+                for name, offset, size, kind in layout["regs"]:
+                    if name in ("oldmask", "mask"):
+                        kind = "sigmask"
+                    fields.append((offset, size, "sc." + name, kind))
+                if is_sh4():
+                    fields.append((232, 4, "extramask", "extramask"))
+            elif is_m68k():
+                # sigframe has pretcode, sig, code, psc, retcode[8] and extramask before sc, which has only d0, d1, a0 and a1
+                # of the general registers (arch/m68k/kernel/signal.c)
+                if is_qemu_user():
+                    # QEMU-user has no retcode
+                    sc = 20
+                else:
+                    sc = 28
+                fields = [(0, 4, "pretcode", "ptr"), (4, 4, "sig", "int"), (8, 4, "code", "int"), (12, 4, "psc", "ptr")]
+                fields += [(sc - 4, 4, "extramask", "extramask"), (sc, 4, "sc.mask", "sigmask")]
+                for i, name in enumerate(["usp", "d0", "d1", "a0", "a1"]):
+                    fields.append((sc + 4 + i * 4, 4, "sc." + name, None))
+                # sc_pc follows the 2-byte sc_sr
+                fields += [(sc + 24, 2, "sc.sr", "flags"), (sc + 26, 4, "sc.pc", None), (sc + 30, 2, "sc.formatvec", "raw")]
             prefix = "sigframe."
             title = "sigframe @ {:#x} ({:s})".format(base, layout["name"])
         else:
@@ -58989,7 +59371,12 @@ class SigreturnCommand(GenericCommand):
                 value = UcontextCommand.unpack(data, offset, size)
             if kind == "sigmask":
                 value_s = UcontextCommand.format_sigmask(
-                    data, offset, layout["generic_signo"], layout["sigmask_size"], layout["sigmask_word"],
+                    data, offset, layout["generic_signo"], size, layout["sigmask_word"],
+                )
+            elif kind == "extramask":
+                # the upper 32 signals of the old sigset
+                value_s = UcontextCommand.format_sigmask(
+                    bytes(4) + data[offset:offset + 4], 0, layout["generic_signo"], 8, 4,
                 )
             elif kind == "ss_flags":
                 value_s = UcontextCommand.format_ss_flags(value)
@@ -62373,6 +62760,15 @@ class StandardIoCommand(GenericCommand, BufferingOutput):
         vtables_name = "__io_vtables"
         vtables_start = Symbol.resolve_address("__io_vtables")
         vtables_end = Symbol.resolve_address("__io_vtables[IO_VTABLES_NUM]") # needs DWARF
+        if vtables_start is not None and vtables_end is None:
+            # .symtab without DWARF (e.g., static with symbols) has the size of __io_vtables
+            section = ProcessMap.lookup_file_section(vtables_start)
+            if section and os.path.isfile(section.path):
+                elf = Elf.get_elf(section.path)
+                if elf and elf.is_valid():
+                    size = elf.get_symbol_values(["__io_vtables"], size=True).get("__io_vtables")
+                    if size:
+                        vtables_end = vtables_start + size
         if vtables_start is None:
             # before 2.37
             vtables_name = "__libc_IO_vtables"
@@ -78819,9 +79215,20 @@ class FpuCommand(GenericCommand):
 
         # the float group of gdb has the data registers and most of the control registers
         frame = gdb.selected_frame()
-        regs = []
+        regnames = []
         for desc in frame.architecture().registers("float"):
-            value = frame.read_register(desc.name)
+            regnames.append(desc.name)
+        if not regnames:
+            err("Not found float registers")
+            return False
+
+        # fsr and fir of MIPS are not in the float group (unless the target description has fcsr and fir in it)
+        if is_mips() and "fir" not in regnames:
+            regnames += ["fsr", "fir"]
+
+        regs = []
+        for regname in regnames:
+            value = frame.read_register(regname)
             size = value.type.sizeof
             try:
                 if hasattr(value, "bytes"):
@@ -78835,10 +79242,7 @@ class FpuCommand(GenericCommand):
             except gdb.error:
                 raw = "N/A" # e.g., <unavailable>
             value_str = value.format_string(pretty_structs=False, pretty_arrays=False)
-            regs.append(["$" + desc.name, raw, value_str])
-        if not regs:
-            err("Not found float registers")
-            return False
+            regs.append(["$" + regname, raw, value_str])
 
         gef_print(titlify("FPU Data Register"))
         width_name = max(len(regname) for regname, _, _ in regs)
@@ -78880,6 +79284,14 @@ class FpuCommand(GenericCommand):
             [1, "DZC", "Divide by Zero Cumulative floating-point exception bit"],
             [0, "IOC", "Invalid Operation Cumulative floating-point exception bit"],
         ]
+        # bit18:16 of M-profile is LTPSIZE of Armv8.1-M, not Len
+        if is_arm32_cortex_m():
+            bit_info[11] = [
+                [16, 17, 18], "LTPSIZE", "Loop tail predication size", "Armv8.1-M only",
+                "000: 8-bit, 001: 16-bit, 010: 32-bit, 011: 64-bit, 100: Not applied",
+            ]
+            # Stride and the trap enables are RES0 in M-profile
+            bit_info = [x for x in bit_info if x[1] not in ("Stride", "IDE", "IXE", "UFE", "OFE", "DZE", "IOE")]
         reg = get_register("$fpscr")
         if reg is not None:
             BitInfo("$fpscr", 32, bit_info).print(reg)
@@ -79190,9 +79602,269 @@ class FpuCommand(GenericCommand):
             [2, "Flags.I", "Inexact exception flag"],
             [[0, 1], "RM", "Rounding Mode", "00: RN, 01: RZ, 10: RP, 11: RM"],
         ]
-        reg = get_register("$fsr")
+        # $fsr is int32_t, so read it without the sign extension of MIPS64 (e.g., FCC7)
+        reg = get_register("$fsr", full_width=True)
         if reg is not None:
             BitInfo("$fsr", 32, bit_info).print(reg)
+        else:
+            warn("Failed to get the value")
+        return
+
+    def print_fpu_ppc_other(self):
+        # fpscr (the lower 32 bits; DRN in the upper 32 bits of ISA 2.05 is omitted)
+        gef_print(titlify("FPSCR (Floating-Point Status and Control Register)"))
+        bit_info = [
+            [31, "FX", "Exception Summary"],
+            [30, "FEX", "Enabled Exception Summary"],
+            [29, "VX", "Invalid Operation Exception Summary"],
+            [28, "OX", "Overflow Exception"],
+            [27, "UX", "Underflow Exception"],
+            [26, "ZX", "Zero Divide Exception"],
+            [25, "XX", "Inexact Exception"],
+            [24, "VXSNAN", "Invalid Operation Exception (SNaN)"],
+            [23, "VXISI", "Invalid Operation Exception (Infinity - Infinity)"],
+            [22, "VXIDI", "Invalid Operation Exception (Infinity / Infinity)"],
+            [21, "VXZDZ", "Invalid Operation Exception (Zero / Zero)"],
+            [20, "VXIMZ", "Invalid Operation Exception (Infinity * Zero)"],
+            [19, "VXVC", "Invalid Operation Exception (Invalid Compare)"],
+            [18, "FR", "Fraction Rounded"],
+            [17, "FI", "Fraction Inexact"],
+            [range(12, 17), "FPRF", "Result Flags", "bit4: C (Class Descriptor), bit3-0: FPCC (FL, FG, FE, FU)"],
+            [10, "VXSOFT", "Invalid Operation Exception (Software-Defined Condition)"],
+            [9, "VXSQRT", "Invalid Operation Exception (Invalid Square Root)"],
+            [8, "VXCVI", "Invalid Operation Exception (Invalid Integer Convert)"],
+            [7, "VE", "Invalid Operation Exception Enable"],
+            [6, "OE", "Overflow Exception Enable"],
+            [5, "UE", "Underflow Exception Enable"],
+            [4, "ZE", "Zero Divide Exception Enable"],
+            [3, "XE", "Inexact Exception Enable"],
+            [2, "NI", "Non-IEEE Mode"],
+            [[0, 1], "RN", "Rounding Control", "00: Nearest, 01: Zero, 10: +Infinity, 11: -Infinity"],
+        ]
+        # $fpscr is a signed int of 32 bits, so read it without the sign extension of PPC64 (e.g., FX)
+        reg = get_register("$fpscr", full_width=True)
+        if reg is not None:
+            BitInfo("$fpscr", 32, bit_info).print(reg)
+        else:
+            warn("Failed to get the value")
+        return
+
+    def print_fpu_s390x_other(self):
+        # fpc
+        gef_print(titlify("FPC (Floating-Point Control Register)"))
+        bit_info = [
+            [31, "IMi", "IEEE Invalid Operation exception mask"],
+            [30, "IMz", "IEEE Division by Zero exception mask"],
+            [29, "IMo", "IEEE Overflow exception mask"],
+            [28, "IMu", "IEEE Underflow exception mask"],
+            [27, "IMx", "IEEE Inexact exception mask"],
+            [26, "IMq", "IEEE Quantum exception mask"],
+            [23, "SFi", "IEEE Invalid Operation exception flag"],
+            [22, "SFz", "IEEE Division by Zero exception flag"],
+            [21, "SFo", "IEEE Overflow exception flag"],
+            [20, "SFu", "IEEE Underflow exception flag"],
+            [19, "SFx", "IEEE Inexact exception flag"],
+            [18, "SFq", "IEEE Quantum exception flag"],
+            [range(8, 16), "DXC", "Data Exception Code"],
+            [[4, 5, 6], "DRM", "DFP Rounding Mode"],
+            [[0, 1, 2], "BRM", "BFP Rounding Mode",
+             "000: Nearest, 001: Zero, 010: +Infinity, 011: -Infinity, 111: Prepare for shorter precision"],
+        ]
+        reg = get_register("$fpc")
+        if reg is not None:
+            BitInfo("$fpc", 32, bit_info).print(reg)
+        else:
+            warn("Failed to get the value")
+        return
+
+    def print_fpu_sparc_other(self):
+        # fsr
+        gef_print(titlify("FSR (Floating-Point State Register)"))
+        bit_info = [
+            [[30, 31], "RD", "Rounding Direction", "00: Nearest, 01: Zero, 10: +Infinity, 11: -Infinity"],
+            [27, "NVM", "Invalid Operation trap enable mask"],
+            [26, "OFM", "Overflow trap enable mask"],
+            [25, "UFM", "Underflow trap enable mask"],
+            [24, "DZM", "Division by Zero trap enable mask"],
+            [23, "NXM", "Inexact trap enable mask"],
+            [22, "NS", "Nonstandard floating-point"],
+            [[17, 18, 19], "ver", "FPU version"],
+            [[14, 15, 16], "ftt", "Floating-point trap type",
+             "0: None, 1: IEEE_754_exception, 2: unfinished_FPop, 3: unimplemented_FPop",
+             "4: sequence_error, 5: hardware_error, 6: invalid_fp_register"],
+            [13, "qne", "Queue not empty"],
+            [[10, 11], "fcc0", "Floating-point condition codes", "00: =, 01: <, 10: >, 11: Unordered"],
+            [9, "nva", "Invalid Operation accrued exception"],
+            [8, "ofa", "Overflow accrued exception"],
+            [7, "ufa", "Underflow accrued exception"],
+            [6, "dza", "Division by Zero accrued exception"],
+            [5, "nxa", "Inexact accrued exception"],
+            [4, "nvc", "Invalid Operation current exception"],
+            [3, "ofc", "Overflow current exception"],
+            [2, "ufc", "Underflow current exception"],
+            [1, "dzc", "Division by Zero current exception"],
+            [0, "nxc", "Inexact current exception"],
+        ]
+        # 64-bit fsr of SPARC V9 has fcc1-fcc3
+        if is_sparc64():
+            bit_info = [
+                [[36, 37], "fcc3", "Floating-point condition codes"],
+                [[34, 35], "fcc2", "Floating-point condition codes"],
+                [[32, 33], "fcc1", "Floating-point condition codes"],
+            ] + bit_info
+        reg = get_register("$fsr")
+        if reg is not None:
+            BitInfo("$fsr", current_arch.ptrsize * 8, bit_info).print(reg)
+        else:
+            warn("Failed to get the value")
+        return
+
+    def print_fpu_m68k_other(self):
+        # fpcontrol (the bits of 680x0; those of ColdFire differ a little)
+        gef_print(titlify("FPCR (Floating-Point Control Register)"))
+        bit_info = [
+            [15, "BSUN", "Branch/Set on Unordered exception enable"],
+            [14, "SNAN", "Signaling Not-A-Number exception enable"],
+            [13, "OPERR", "Operand Error exception enable"],
+            [12, "OVFL", "Overflow exception enable"],
+            [11, "UNFL", "Underflow exception enable"],
+            [10, "DZ", "Divide by Zero exception enable"],
+            [9, "INEX2", "Inexact Operation exception enable"],
+            [8, "INEX1", "Inexact Decimal Input exception enable"],
+            [[6, 7], "PREC", "Rounding Precision", "00: Extended, 01: Single, 10: Double"],
+            [[4, 5], "RND", "Rounding Mode", "00: Nearest, 01: Zero, 10: -Infinity, 11: +Infinity"],
+        ]
+        reg = get_register("$fpcontrol")
+        if reg is not None:
+            BitInfo("$fpcontrol", 32, bit_info).print(reg)
+        else:
+            warn("Failed to get the value")
+
+        # fpstatus (the bits of 680x0)
+        gef_print(titlify("FPSR (Floating-Point Status Register)"))
+        bit_info = [
+            [27, "N", "Negative condition code"],
+            [26, "Z", "Zero condition code"],
+            [25, "I", "Infinity condition code"],
+            [24, "NAN", "Not-A-Number condition code"],
+            [23, "S", "Sign of quotient"],
+            [range(16, 23), "Quotient", "Least significant 7 bits of quotient"],
+            [15, "EXC.BSUN", "Branch/Set on Unordered exception status"],
+            [14, "EXC.SNAN", "Signaling Not-A-Number exception status"],
+            [13, "EXC.OPERR", "Operand Error exception status"],
+            [12, "EXC.OVFL", "Overflow exception status"],
+            [11, "EXC.UNFL", "Underflow exception status"],
+            [10, "EXC.DZ", "Divide by Zero exception status"],
+            [9, "EXC.INEX2", "Inexact Operation exception status"],
+            [8, "EXC.INEX1", "Inexact Decimal Input exception status"],
+            [7, "AEXC.IOP", "Invalid Operation accrued exception"],
+            [6, "AEXC.OVFL", "Overflow accrued exception"],
+            [5, "AEXC.UNFL", "Underflow accrued exception"],
+            [4, "AEXC.DZ", "Divide by Zero accrued exception"],
+            [3, "AEXC.INEX", "Inexact accrued exception"],
+        ]
+        reg = get_register("$fpstatus")
+        if reg is not None:
+            BitInfo("$fpstatus", 32, bit_info).print(reg)
+        else:
+            warn("Failed to get the value")
+
+        # fpiaddr
+        gef_print(titlify("FPIAR (Floating-Point Instruction Address Register)"))
+        # the m68k gdbstub of QEMU returns 0 for it (m68k_fpu_gdb_get_reg of target/m68k/helper.c)
+        if is_qemu():
+            warn("QEMU always returns 0 for FPIAR")
+        reg = get_register("$fpiaddr")
+        if reg is not None:
+            BitInfo("$fpiaddr", 32).print(reg)
+        else:
+            warn("Failed to get the value")
+        return
+
+    def print_fpu_sh4_other(self):
+        # fpscr
+        gef_print(titlify("FPSCR (Floating-Point Status/Control Register)"))
+        bit_info = [
+            [21, "FR", "Floating-Point Register Bank"],
+            [20, "SZ", "Transfer Size Mode", "0: 32-bit, 1: 64-bit (register pair) for FMOV"],
+            [19, "PR", "Precision Mode", "0: Single, 1: Double"],
+            [18, "DN", "Denormalization Mode", "0: Denormal, 1: Zero"],
+            [17, "Cause.E", "FPU Error cause"],
+            [16, "Cause.V", "Invalid Operation exception cause"],
+            [15, "Cause.Z", "Divide by Zero exception cause"],
+            [14, "Cause.O", "Overflow exception cause"],
+            [13, "Cause.U", "Underflow exception cause"],
+            [12, "Cause.I", "Inexact exception cause"],
+            [11, "Enables.V", "Invalid Operation exception enable"],
+            [10, "Enables.Z", "Divide by Zero exception enable"],
+            [9, "Enables.O", "Overflow exception enable"],
+            [8, "Enables.U", "Underflow exception enable"],
+            [7, "Enables.I", "Inexact exception enable"],
+            [6, "Flags.V", "Invalid Operation exception flag"],
+            [5, "Flags.Z", "Divide by Zero exception flag"],
+            [4, "Flags.O", "Overflow exception flag"],
+            [3, "Flags.U", "Underflow exception flag"],
+            [2, "Flags.I", "Inexact exception flag"],
+            [[0, 1], "RM", "Rounding Mode", "00: RN, 01: RZ"],
+        ]
+        reg = get_register("$fpscr")
+        if reg is not None:
+            BitInfo("$fpscr", 32, bit_info).print(reg)
+        else:
+            warn("Failed to get the value")
+        return
+
+    def print_fpu_alpha_other(self):
+        # fpcr
+        gef_print(titlify("FPCR (Floating-Point Control Register)"))
+        bit_info = [
+            [63, "SUM", "Summary bit", "OR of the exception bits"],
+            [62, "INED", "Inexact Disable"],
+            [61, "UNFD", "Underflow Disable"],
+            [60, "UNDZ", "Underflow to Zero"],
+            [[58, 59], "DYN_RM", "Dynamic Rounding Mode", "00: Chopped, 01: -Infinity, 10: Normal (Nearest), 11: +Infinity"],
+            [57, "IOV", "Integer Overflow"],
+            [56, "INE", "Inexact Result"],
+            [55, "UNF", "Underflow"],
+            [54, "OVF", "Overflow"],
+            [53, "DZE", "Division by Zero"],
+            [52, "INV", "Invalid Operation"],
+            [51, "OVFD", "Overflow Disable"],
+            [50, "DZED", "Division by Zero Disable"],
+            [49, "INVD", "Invalid Operation Disable"],
+            [48, "DNZ", "Denormal Operands to Zero"],
+            [47, "DNOD", "Denormal Operation Disable"],
+        ]
+        reg = get_register("$fpcr")
+        if reg is not None:
+            BitInfo("$fpcr", 64, bit_info).print(reg)
+        else:
+            warn("Failed to get the value")
+        return
+
+    def print_fpu_hppa_other(self):
+        # fpsr (the upper 32 bits of fr0)
+        gef_print(titlify("FPSR (Floating-Point Status Register)"))
+        bit_info = [
+            [31, "Flags.V", "Invalid Operation exception flag"],
+            [30, "Flags.Z", "Division by Zero exception flag"],
+            [29, "Flags.O", "Overflow exception flag"],
+            [28, "Flags.U", "Underflow exception flag"],
+            [27, "Flags.I", "Inexact exception flag"],
+            [26, "C", "Compare bit"],
+            [range(11, 22), "CQ", "Compare Queue", "bit10-0: CQ0-CQ10"],
+            [[9, 10], "RM", "Rounding Mode", "00: RN, 01: RZ, 10: RP, 11: RM"],
+            [6, "T", "Delayed Trap"],
+            [5, "D", "Denormalized as Zero"],
+            [4, "Enables.V", "Invalid Operation exception enable"],
+            [3, "Enables.Z", "Division by Zero exception enable"],
+            [2, "Enables.O", "Overflow exception enable"],
+            [1, "Enables.U", "Underflow exception enable"],
+            [0, "Enables.I", "Inexact exception enable"],
+        ]
+        reg = get_register("$fpsr")
+        if reg is not None:
+            BitInfo("$fpsr", 32, bit_info).print(reg)
         else:
             warn("Failed to get the value")
         return
@@ -79232,7 +79904,21 @@ class FpuCommand(GenericCommand):
                 self.print_fpu_loongarch_other()
             elif is_mips():
                 self.print_fpu_mips_other()
-        elif is_x86() or is_arm() or is_riscv() or is_loongarch64() or is_mips():
+            elif is_ppc():
+                self.print_fpu_ppc_other()
+            elif is_s390x():
+                self.print_fpu_s390x_other()
+            elif is_sparc():
+                self.print_fpu_sparc_other()
+            elif is_m68k():
+                self.print_fpu_m68k_other()
+            elif is_sh4():
+                self.print_fpu_sh4_other()
+            elif is_alpha():
+                self.print_fpu_alpha_other()
+            elif is_hppa32():
+                self.print_fpu_hppa_other()
+        else:
             info("for fpu other registers' flags description, use `-v`")
         return
 
@@ -195369,7 +196055,7 @@ class TlsfHeapDumpCommand(GenericCommand, BufferingOutput):
         "                            +-------------+    +-------------+",
         "",
         "* `mp` is used as the default pool pointer.",
-        "* Without `mp` (e.g., stripped), all pools are searched by `tlsf_signature` in writable memory.",
+        "* The other pools (and all pools without `mp`, e.g., stripped) are searched by `tlsf_signature` in writable memory.",
         "* `--pool` can be used to specify a TLSF pool (tlsf_t) manually.",
         "* `fl_bitmap` and `sl_bitmap[]` show which free-list classes are non-empty.",
         "* `matrix[fl][sl]` points to a doubly linked free-list of `bhdr_t` chunks.",
@@ -195395,6 +196081,8 @@ class TlsfHeapDumpCommand(GenericCommand, BufferingOutput):
         return
 
     def get_pools(self):
+        pools = []
+
         # `mp` is a common name, so it is not looked up from the current frame, which may have a local `mp`
         for name in ("'tlsf.c'::mp", "::mp"):
             mp = Symbol.resolve_address(name)
@@ -195406,9 +196094,11 @@ class TlsfHeapDumpCommand(GenericCommand, BufferingOutput):
                 continue
 
             if read_int32_from_memory(pool) == 0x2A59FA59: # TLSF_SIGNATURE
-                return [pool]
+                pools.append(pool)
+                break
 
-        # Without `mp` (e.g., stripped), the pools are searched by TLSF_SIGNATURE, which is aligned to a pointer.
+        # `mp` is the last initialized pool (or missing, e.g., stripped), so the other pools (e.g., only for `*_ex`)
+        # are searched by TLSF_SIGNATURE, which is aligned to a pointer.
         # The maps of a core file are all read-only, so its writable load sections are scanned instead,
         # and nothing is scanned without the maps (e.g., qemu-system).
         if is_core_file():
@@ -195422,7 +196112,6 @@ class TlsfHeapDumpCommand(GenericCommand, BufferingOutput):
                     continue
                 regions.append((m.page_start, m.page_end))
 
-        pools = []
         signature = p32(0x2A59FA59)
         for start, end in regions:
             for chunk in range(start, end, 0x10000):
@@ -195431,7 +196120,7 @@ class TlsfHeapDumpCommand(GenericCommand, BufferingOutput):
                     continue
                 for match in re.finditer(re.escape(signature), data):
                     pool = chunk + match.start()
-                    if pool % current_arch.ptrsize:
+                    if pool % current_arch.ptrsize or pool in pools:
                         continue
                     # a stray signature is rejected unless the bitmaps agree with the matrix
                     try:
@@ -235555,8 +236244,9 @@ class ExecUntilMemaccessCommand(ExecUntilCommand):
                 return "[" in operand
             return mnemo != "stbar" and mnemo.startswith(("ld", "st", "cas", "swap"))
         if current_arch.arch in ("PPC", "LOONGARCH"):
-            # `lvsl` and `lvsr` of PPC only compute a permutation, and `vldi` of LoongArch loads an immediate
-            if mnemo in ("lwsync", "lvsl", "lvsr", "vldi", "xvldi"):
+            # `lvsl` and `lvsr` of PPC only compute a permutation, `lxvkq` of PPC and `vldi` of LoongArch load an immediate,
+            # and `stop` of PPC is a power-saving mode
+            if mnemo in ("lwsync", "lvsl", "lvsr", "lxvkq", "stop", "vldi", "xvldi"):
                 return False
             # `dcbz` of PPC zeroes a cache line
             if mnemo in ("dcbz", "dcbzl"):

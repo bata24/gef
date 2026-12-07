@@ -345,14 +345,16 @@ Display many or all register values from current architecture.
 ### Syntax
 
 ```text
-usage: registers [-h] [-s] [REGISTERS ...]
+usage: registers [-h] [-s] [-c COLUMNS] [REGISTERS ...]
 
 positional arguments:
-  REGISTERS     an array of registers. (default: current_arch.all_registers, with $fs_base/$gs_base of x86 and $cs:$ip etc. of x86_16)
+  REGISTERS             an array of registers. (default: current_arch.all_registers, with $fs_base/$gs_base of x86 and $cs:$ip etc. of x86_16)
 
 options:
-  -h, --help    show this help message and exit
-  -s, --simple  skip dereference.
+  -h, --help            show this help message and exit
+  -s, --simple          skip dereference.
+  -c, --columns COLUMNS
+                        the width that -s fits the registers in. (default: the terminal width)
 ```
 
 ### Examples
@@ -2028,6 +2030,7 @@ memory watch $sp
 ```text
 ADDRESS is evaluated once when registered (e.g., `$sp` is the value at that time).
 Register it again after the address changes (e.g., re-run with ASLR, or another process).
+The watches are kept for each inferior.
 ```
 
 ## `smart-cpp-function-name`
@@ -4564,7 +4567,7 @@ positional arguments:
 
 options:
   -h, --help      show this help message and exit
-  -r, --rt        interpret the frame as a realtime (SA_SIGINFO) frame on i386/ARM32/MIPS o32. (default: detect it at the sigreturn syscall, and at the handler entry on MIPS o32)
+  -r, --rt        interpret the frame as a realtime (SA_SIGINFO) frame on i386/ARM32/MIPS o32/PPC32/s390x/SH4/m68k/Alpha. (default: detect it at the sigreturn syscall, and at the handler entry other than i386/ARM32)
   -n, --no-pager  do not use the pager.
 ```
 
@@ -9999,7 +10002,7 @@ Simplified TLSF structure:
                             +-------------+    +-------------+
 
 * `mp` is used as the default pool pointer.
-* Without `mp` (e.g., stripped), all pools are searched by `tlsf_signature` in writable memory.
+* The other pools (and all pools without `mp`, e.g., stripped) are searched by `tlsf_signature` in writable memory.
 * `--pool` can be used to specify a TLSF pool (tlsf_t) manually.
 * `fl_bitmap` and `sl_bitmap[]` show which free-list classes are non-empty.
 * `matrix[fl][sl]` points to a doubly linked free-list of `bhdr_t` chunks.
