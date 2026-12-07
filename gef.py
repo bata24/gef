@@ -72301,6 +72301,475 @@ s390x_syscall_tbl = """
 """
 
 
+# S390X (31bit compat)
+# - arch/s390/kernel/syscalls/syscall.tbl of v6.18, the last one with the compat entries (removed in v6.19)
+s390x_compat_syscall_tbl = """
+1    common     exit                    sys_exit                        sys_exit
+2    common     fork                    sys_fork                        sys_fork
+3    common     read                    sys_read                        compat_sys_s390_read
+4    common     write                   sys_write                       compat_sys_s390_write
+5    common     open                    sys_open                        compat_sys_open
+6    common     close                   sys_close                       sys_close
+7    common     restart_syscall         sys_restart_syscall             sys_restart_syscall
+8    common     creat                   sys_creat                       sys_creat
+9    common     link                    sys_link                        sys_link
+10   common     unlink                  sys_unlink                      sys_unlink
+11   common     execve                  sys_execve                      compat_sys_execve
+12   common     chdir                   sys_chdir                       sys_chdir
+13   32         time                    -                               sys_time32
+14   common     mknod                   sys_mknod                       sys_mknod
+15   common     chmod                   sys_chmod                       sys_chmod
+16   32         lchown                  -                               sys_lchown16
+19   common     lseek                   sys_lseek                       compat_sys_lseek
+20   common     getpid                  sys_getpid                      sys_getpid
+21   common     mount                   sys_mount                       sys_mount
+22   common     umount                  sys_oldumount                   sys_oldumount
+23   32         setuid                  -                               sys_setuid16
+24   32         getuid                  -                               sys_getuid16
+25   32         stime                   -                               sys_stime32
+26   common     ptrace                  sys_ptrace                      compat_sys_ptrace
+27   common     alarm                   sys_alarm                       sys_alarm
+29   common     pause                   sys_pause                       sys_pause
+30   common     utime                   sys_utime                       sys_utime32
+33   common     access                  sys_access                      sys_access
+34   common     nice                    sys_nice                        sys_nice
+36   common     sync                    sys_sync                        sys_sync
+37   common     kill                    sys_kill                        sys_kill
+38   common     rename                  sys_rename                      sys_rename
+39   common     mkdir                   sys_mkdir                       sys_mkdir
+40   common     rmdir                   sys_rmdir                       sys_rmdir
+41   common     dup                     sys_dup                         sys_dup
+42   common     pipe                    sys_pipe                        sys_pipe
+43   common     times                   sys_times                       compat_sys_times
+45   common     brk                     sys_brk                         sys_brk
+46   32         setgid                  -                               sys_setgid16
+47   32         getgid                  -                               sys_getgid16
+48   common     signal                  sys_signal                      sys_signal
+49   32         geteuid                 -                               sys_geteuid16
+50   32         getegid                 -                               sys_getegid16
+51   common     acct                    sys_acct                        sys_acct
+52   common     umount2                 sys_umount                      sys_umount
+54   common     ioctl                   sys_ioctl                       compat_sys_ioctl
+55   common     fcntl                   sys_fcntl                       compat_sys_fcntl
+57   common     setpgid                 sys_setpgid                     sys_setpgid
+60   common     umask                   sys_umask                       sys_umask
+61   common     chroot                  sys_chroot                      sys_chroot
+62   common     ustat                   sys_ustat                       compat_sys_ustat
+63   common     dup2                    sys_dup2                        sys_dup2
+64   common     getppid                 sys_getppid                     sys_getppid
+65   common     getpgrp                 sys_getpgrp                     sys_getpgrp
+66   common     setsid                  sys_setsid                      sys_setsid
+67   common     sigaction               sys_sigaction                   compat_sys_sigaction
+70   32         setreuid                -                               sys_setreuid16
+71   32         setregid                -                               sys_setregid16
+72   common     sigsuspend              sys_sigsuspend                  sys_sigsuspend
+73   common     sigpending              sys_sigpending                  compat_sys_sigpending
+74   common     sethostname             sys_sethostname                 sys_sethostname
+75   common     setrlimit               sys_setrlimit                   compat_sys_setrlimit
+76   32         getrlimit               -                               compat_sys_old_getrlimit
+77   common     getrusage               sys_getrusage                   compat_sys_getrusage
+78   common     gettimeofday            sys_gettimeofday                compat_sys_gettimeofday
+79   common     settimeofday            sys_settimeofday                compat_sys_settimeofday
+80   32         getgroups               -                               sys_getgroups16
+81   32         setgroups               -                               sys_setgroups16
+83   common     symlink                 sys_symlink                     sys_symlink
+85   common     readlink                sys_readlink                    sys_readlink
+86   common     uselib                  sys_uselib                      sys_uselib
+87   common     swapon                  sys_swapon                      sys_swapon
+88   common     reboot                  sys_reboot                      sys_reboot
+89   common     readdir                 -                               compat_sys_old_readdir
+90   common     mmap                    sys_old_mmap                    compat_sys_s390_old_mmap
+91   common     munmap                  sys_munmap                      sys_munmap
+92   common     truncate                sys_truncate                    compat_sys_truncate
+93   common     ftruncate               sys_ftruncate                   compat_sys_ftruncate
+94   common     fchmod                  sys_fchmod                      sys_fchmod
+95   32         fchown                  -                               sys_fchown16
+96   common     getpriority             sys_getpriority                 sys_getpriority
+97   common     setpriority             sys_setpriority                 sys_setpriority
+99   common     statfs                  sys_statfs                      compat_sys_statfs
+100  common     fstatfs                 sys_fstatfs                     compat_sys_fstatfs
+101  32         ioperm                  -                               -
+102  common     socketcall              sys_socketcall                  compat_sys_socketcall
+103  common     syslog                  sys_syslog                      sys_syslog
+104  common     setitimer               sys_setitimer                   compat_sys_setitimer
+105  common     getitimer               sys_getitimer                   compat_sys_getitimer
+106  common     stat                    sys_newstat                     compat_sys_newstat
+107  common     lstat                   sys_newlstat                    compat_sys_newlstat
+108  common     fstat                   sys_newfstat                    compat_sys_newfstat
+110  common     lookup_dcookie          -                               -
+111  common     vhangup                 sys_vhangup                     sys_vhangup
+112  common     idle                    -                               -
+114  common     wait4                   sys_wait4                       compat_sys_wait4
+115  common     swapoff                 sys_swapoff                     sys_swapoff
+116  common     sysinfo                 sys_sysinfo                     compat_sys_sysinfo
+117  common     ipc                     sys_s390_ipc                    compat_sys_s390_ipc
+118  common     fsync                   sys_fsync                       sys_fsync
+119  common     sigreturn               sys_sigreturn                   compat_sys_sigreturn
+120  common     clone                   sys_clone                       sys_clone
+121  common     setdomainname           sys_setdomainname               sys_setdomainname
+122  common     uname                   sys_newuname                    sys_newuname
+124  common     adjtimex                sys_adjtimex                    sys_adjtimex_time32
+125  common     mprotect                sys_mprotect                    sys_mprotect
+126  common     sigprocmask             sys_sigprocmask                 compat_sys_sigprocmask
+127  common     create_module           -                               -
+128  common     init_module             sys_init_module                 sys_init_module
+129  common     delete_module           sys_delete_module               sys_delete_module
+130  common     get_kernel_syms         -                               -
+131  common     quotactl                sys_quotactl                    sys_quotactl
+132  common     getpgid                 sys_getpgid                     sys_getpgid
+133  common     fchdir                  sys_fchdir                      sys_fchdir
+134  common     bdflush                 sys_ni_syscall                  sys_ni_syscall
+135  common     sysfs                   sys_sysfs                       sys_sysfs
+136  common     personality             sys_s390_personality            sys_s390_personality
+137  common     afs_syscall             -                               -
+138  32         setfsuid                -                               sys_setfsuid16
+139  32         setfsgid                -                               sys_setfsgid16
+140  32         _llseek                 -                               sys_llseek
+141  common     getdents                sys_getdents                    compat_sys_getdents
+142  32         _newselect              -                               compat_sys_select
+142  64         select                  sys_select                      -
+143  common     flock                   sys_flock                       sys_flock
+144  common     msync                   sys_msync                       sys_msync
+145  common     readv                   sys_readv                       sys_readv
+146  common     writev                  sys_writev                      sys_writev
+147  common     getsid                  sys_getsid                      sys_getsid
+148  common     fdatasync               sys_fdatasync                   sys_fdatasync
+149  common     _sysctl                 -                               -
+150  common     mlock                   sys_mlock                       sys_mlock
+151  common     munlock                 sys_munlock                     sys_munlock
+152  common     mlockall                sys_mlockall                    sys_mlockall
+153  common     munlockall              sys_munlockall                  sys_munlockall
+154  common     sched_setparam          sys_sched_setparam              sys_sched_setparam
+155  common     sched_getparam          sys_sched_getparam              sys_sched_getparam
+156  common     sched_setscheduler      sys_sched_setscheduler          sys_sched_setscheduler
+157  common     sched_getscheduler      sys_sched_getscheduler          sys_sched_getscheduler
+158  common     sched_yield             sys_sched_yield                 sys_sched_yield
+159  common     sched_get_priority_max  sys_sched_get_priority_max      sys_sched_get_priority_max
+160  common     sched_get_priority_min  sys_sched_get_priority_min      sys_sched_get_priority_min
+161  common     sched_rr_get_interval   sys_sched_rr_get_interval       sys_sched_rr_get_interval_time32
+162  common     nanosleep               sys_nanosleep                   sys_nanosleep_time32
+163  common     mremap                  sys_mremap                      sys_mremap
+164  32         setresuid               -                               sys_setresuid16
+165  32         getresuid               -                               sys_getresuid16
+167  common     query_module            -                               -
+168  common     poll                    sys_poll                        sys_poll
+169  common     nfsservctl              -                               -
+170  32         setresgid               -                               sys_setresgid16
+171  32         getresgid               -                               sys_getresgid16
+172  common     prctl                   sys_prctl                       sys_prctl
+173  common     rt_sigreturn            sys_rt_sigreturn                compat_sys_rt_sigreturn
+174  common     rt_sigaction            sys_rt_sigaction                compat_sys_rt_sigaction
+175  common     rt_sigprocmask          sys_rt_sigprocmask              compat_sys_rt_sigprocmask
+176  common     rt_sigpending           sys_rt_sigpending               compat_sys_rt_sigpending
+177  common     rt_sigtimedwait         sys_rt_sigtimedwait             compat_sys_rt_sigtimedwait_time32
+178  common     rt_sigqueueinfo         sys_rt_sigqueueinfo             compat_sys_rt_sigqueueinfo
+179  common     rt_sigsuspend           sys_rt_sigsuspend               compat_sys_rt_sigsuspend
+180  common     pread64                 sys_pread64                     compat_sys_s390_pread64
+181  common     pwrite64                sys_pwrite64                    compat_sys_s390_pwrite64
+182  32         chown                   -                               sys_chown16
+183  common     getcwd                  sys_getcwd                      sys_getcwd
+184  common     capget                  sys_capget                      sys_capget
+185  common     capset                  sys_capset                      sys_capset
+186  common     sigaltstack             sys_sigaltstack                 compat_sys_sigaltstack
+187  common     sendfile                sys_sendfile64                  compat_sys_sendfile
+188  common     getpmsg                 -                               -
+189  common     putpmsg                 -                               -
+190  common     vfork                   sys_vfork                       sys_vfork
+191  32         ugetrlimit              -                               compat_sys_getrlimit
+191  64         getrlimit               sys_getrlimit                   -
+192  32         mmap2                   -                               compat_sys_s390_mmap2
+193  32         truncate64              -                               compat_sys_s390_truncate64
+194  32         ftruncate64             -                               compat_sys_s390_ftruncate64
+195  32         stat64                  -                               compat_sys_s390_stat64
+196  32         lstat64                 -                               compat_sys_s390_lstat64
+197  32         fstat64                 -                               compat_sys_s390_fstat64
+198  32         lchown32                -                               sys_lchown
+198  64         lchown                  sys_lchown                      -
+199  32         getuid32                -                               sys_getuid
+199  64         getuid                  sys_getuid                      -
+200  32         getgid32                -                               sys_getgid
+200  64         getgid                  sys_getgid                      -
+201  32         geteuid32               -                               sys_geteuid
+201  64         geteuid                 sys_geteuid                     -
+202  32         getegid32               -                               sys_getegid
+202  64         getegid                 sys_getegid                     -
+203  32         setreuid32              -                               sys_setreuid
+203  64         setreuid                sys_setreuid                    -
+204  32         setregid32              -                               sys_setregid
+204  64         setregid                sys_setregid                    -
+205  32         getgroups32             -                               sys_getgroups
+205  64         getgroups               sys_getgroups                   -
+206  32         setgroups32             -                               sys_setgroups
+206  64         setgroups               sys_setgroups                   -
+207  32         fchown32                -                               sys_fchown
+207  64         fchown                  sys_fchown                      -
+208  32         setresuid32             -                               sys_setresuid
+208  64         setresuid               sys_setresuid                   -
+209  32         getresuid32             -                               sys_getresuid
+209  64         getresuid               sys_getresuid                   -
+210  32         setresgid32             -                               sys_setresgid
+210  64         setresgid               sys_setresgid                   -
+211  32         getresgid32             -                               sys_getresgid
+211  64         getresgid               sys_getresgid                   -
+212  32         chown32                 -                               sys_chown
+212  64         chown                   sys_chown                       -
+213  32         setuid32                -                               sys_setuid
+213  64         setuid                  sys_setuid                      -
+214  32         setgid32                -                               sys_setgid
+214  64         setgid                  sys_setgid                      -
+215  32         setfsuid32              -                               sys_setfsuid
+215  64         setfsuid                sys_setfsuid                    -
+216  32         setfsgid32              -                               sys_setfsgid
+216  64         setfsgid                sys_setfsgid                    -
+217  common     pivot_root              sys_pivot_root                  sys_pivot_root
+218  common     mincore                 sys_mincore                     sys_mincore
+219  common     madvise                 sys_madvise                     sys_madvise
+220  common     getdents64              sys_getdents64                  sys_getdents64
+221  32         fcntl64                 -                               compat_sys_fcntl64
+222  common     readahead               sys_readahead                   compat_sys_s390_readahead
+223  32         sendfile64              -                               compat_sys_sendfile64
+224  common     setxattr                sys_setxattr                    sys_setxattr
+225  common     lsetxattr               sys_lsetxattr                   sys_lsetxattr
+226  common     fsetxattr               sys_fsetxattr                   sys_fsetxattr
+227  common     getxattr                sys_getxattr                    sys_getxattr
+228  common     lgetxattr               sys_lgetxattr                   sys_lgetxattr
+229  common     fgetxattr               sys_fgetxattr                   sys_fgetxattr
+230  common     listxattr               sys_listxattr                   sys_listxattr
+231  common     llistxattr              sys_llistxattr                  sys_llistxattr
+232  common     flistxattr              sys_flistxattr                  sys_flistxattr
+233  common     removexattr             sys_removexattr                 sys_removexattr
+234  common     lremovexattr            sys_lremovexattr                sys_lremovexattr
+235  common     fremovexattr            sys_fremovexattr                sys_fremovexattr
+236  common     gettid                  sys_gettid                      sys_gettid
+237  common     tkill                   sys_tkill                       sys_tkill
+238  common     futex                   sys_futex                       sys_futex_time32
+239  common     sched_setaffinity       sys_sched_setaffinity           compat_sys_sched_setaffinity
+240  common     sched_getaffinity       sys_sched_getaffinity           compat_sys_sched_getaffinity
+241  common     tgkill                  sys_tgkill                      sys_tgkill
+243  common     io_setup                sys_io_setup                    compat_sys_io_setup
+244  common     io_destroy              sys_io_destroy                  sys_io_destroy
+245  common     io_getevents            sys_io_getevents                sys_io_getevents_time32
+246  common     io_submit               sys_io_submit                   compat_sys_io_submit
+247  common     io_cancel               sys_io_cancel                   sys_io_cancel
+248  common     exit_group              sys_exit_group                  sys_exit_group
+249  common     epoll_create            sys_epoll_create                sys_epoll_create
+250  common     epoll_ctl               sys_epoll_ctl                   sys_epoll_ctl
+251  common     epoll_wait              sys_epoll_wait                  sys_epoll_wait
+252  common     set_tid_address         sys_set_tid_address             sys_set_tid_address
+253  common     fadvise64               sys_fadvise64_64                compat_sys_s390_fadvise64
+254  common     timer_create            sys_timer_create                compat_sys_timer_create
+255  common     timer_settime           sys_timer_settime               sys_timer_settime32
+256  common     timer_gettime           sys_timer_gettime               sys_timer_gettime32
+257  common     timer_getoverrun        sys_timer_getoverrun            sys_timer_getoverrun
+258  common     timer_delete            sys_timer_delete                sys_timer_delete
+259  common     clock_settime           sys_clock_settime               sys_clock_settime32
+260  common     clock_gettime           sys_clock_gettime               sys_clock_gettime32
+261  common     clock_getres            sys_clock_getres                sys_clock_getres_time32
+262  common     clock_nanosleep         sys_clock_nanosleep             sys_clock_nanosleep_time32
+264  32         fadvise64_64            -                               compat_sys_s390_fadvise64_64
+265  common     statfs64                sys_statfs64                    compat_sys_statfs64
+266  common     fstatfs64               sys_fstatfs64                   compat_sys_fstatfs64
+267  common     remap_file_pages        sys_remap_file_pages            sys_remap_file_pages
+268  common     mbind                   sys_mbind                       sys_mbind
+269  common     get_mempolicy           sys_get_mempolicy               sys_get_mempolicy
+270  common     set_mempolicy           sys_set_mempolicy               sys_set_mempolicy
+271  common     mq_open                 sys_mq_open                     compat_sys_mq_open
+272  common     mq_unlink               sys_mq_unlink                   sys_mq_unlink
+273  common     mq_timedsend            sys_mq_timedsend                sys_mq_timedsend_time32
+274  common     mq_timedreceive         sys_mq_timedreceive             sys_mq_timedreceive_time32
+275  common     mq_notify               sys_mq_notify                   compat_sys_mq_notify
+276  common     mq_getsetattr           sys_mq_getsetattr               compat_sys_mq_getsetattr
+277  common     kexec_load              sys_kexec_load                  compat_sys_kexec_load
+278  common     add_key                 sys_add_key                     sys_add_key
+279  common     request_key             sys_request_key                 sys_request_key
+280  common     keyctl                  sys_keyctl                      compat_sys_keyctl
+281  common     waitid                  sys_waitid                      compat_sys_waitid
+282  common     ioprio_set              sys_ioprio_set                  sys_ioprio_set
+283  common     ioprio_get              sys_ioprio_get                  sys_ioprio_get
+284  common     inotify_init            sys_inotify_init                sys_inotify_init
+285  common     inotify_add_watch       sys_inotify_add_watch           sys_inotify_add_watch
+286  common     inotify_rm_watch        sys_inotify_rm_watch            sys_inotify_rm_watch
+287  common     migrate_pages           sys_migrate_pages               sys_migrate_pages
+288  common     openat                  sys_openat                      compat_sys_openat
+289  common     mkdirat                 sys_mkdirat                     sys_mkdirat
+290  common     mknodat                 sys_mknodat                     sys_mknodat
+291  common     fchownat                sys_fchownat                    sys_fchownat
+292  common     futimesat               sys_futimesat                   sys_futimesat_time32
+293  32         fstatat64               -                               compat_sys_s390_fstatat64
+293  64         newfstatat              sys_newfstatat                  -
+294  common     unlinkat                sys_unlinkat                    sys_unlinkat
+295  common     renameat                sys_renameat                    sys_renameat
+296  common     linkat                  sys_linkat                      sys_linkat
+297  common     symlinkat               sys_symlinkat                   sys_symlinkat
+298  common     readlinkat              sys_readlinkat                  sys_readlinkat
+299  common     fchmodat                sys_fchmodat                    sys_fchmodat
+300  common     faccessat               sys_faccessat                   sys_faccessat
+301  common     pselect6                sys_pselect6                    compat_sys_pselect6_time32
+302  common     ppoll                   sys_ppoll                       compat_sys_ppoll_time32
+303  common     unshare                 sys_unshare                     sys_unshare
+304  common     set_robust_list         sys_set_robust_list             compat_sys_set_robust_list
+305  common     get_robust_list         sys_get_robust_list             compat_sys_get_robust_list
+306  common     splice                  sys_splice                      sys_splice
+307  common     sync_file_range         sys_sync_file_range             compat_sys_s390_sync_file_range
+308  common     tee                     sys_tee                         sys_tee
+309  common     vmsplice                sys_vmsplice                    sys_vmsplice
+310  common     move_pages              sys_move_pages                  sys_move_pages
+311  common     getcpu                  sys_getcpu                      sys_getcpu
+312  common     epoll_pwait             sys_epoll_pwait                 compat_sys_epoll_pwait
+313  common     utimes                  sys_utimes                      sys_utimes_time32
+314  common     fallocate               sys_fallocate                   compat_sys_s390_fallocate
+315  common     utimensat               sys_utimensat                   sys_utimensat_time32
+316  common     signalfd                sys_signalfd                    compat_sys_signalfd
+317  common     timerfd                 -                               -
+318  common     eventfd                 sys_eventfd                     sys_eventfd
+319  common     timerfd_create          sys_timerfd_create              sys_timerfd_create
+320  common     timerfd_settime         sys_timerfd_settime             sys_timerfd_settime32
+321  common     timerfd_gettime         sys_timerfd_gettime             sys_timerfd_gettime32
+322  common     signalfd4               sys_signalfd4                   compat_sys_signalfd4
+323  common     eventfd2                sys_eventfd2                    sys_eventfd2
+324  common     inotify_init1           sys_inotify_init1               sys_inotify_init1
+325  common     pipe2                   sys_pipe2                       sys_pipe2
+326  common     dup3                    sys_dup3                        sys_dup3
+327  common     epoll_create1           sys_epoll_create1               sys_epoll_create1
+328  common     preadv                  sys_preadv                      compat_sys_preadv
+329  common     pwritev                 sys_pwritev                     compat_sys_pwritev
+330  common     rt_tgsigqueueinfo       sys_rt_tgsigqueueinfo           compat_sys_rt_tgsigqueueinfo
+331  common     perf_event_open         sys_perf_event_open             sys_perf_event_open
+332  common     fanotify_init           sys_fanotify_init               sys_fanotify_init
+333  common     fanotify_mark           sys_fanotify_mark               compat_sys_fanotify_mark
+334  common     prlimit64               sys_prlimit64                   sys_prlimit64
+335  common     name_to_handle_at       sys_name_to_handle_at           sys_name_to_handle_at
+336  common     open_by_handle_at       sys_open_by_handle_at           compat_sys_open_by_handle_at
+337  common     clock_adjtime           sys_clock_adjtime               sys_clock_adjtime32
+338  common     syncfs                  sys_syncfs                      sys_syncfs
+339  common     setns                   sys_setns                       sys_setns
+340  common     process_vm_readv        sys_process_vm_readv            sys_process_vm_readv
+341  common     process_vm_writev       sys_process_vm_writev           sys_process_vm_writev
+342  common     s390_runtime_instr      sys_s390_runtime_instr          sys_s390_runtime_instr
+343  common     kcmp                    sys_kcmp                        sys_kcmp
+344  common     finit_module            sys_finit_module                sys_finit_module
+345  common     sched_setattr           sys_sched_setattr               sys_sched_setattr
+346  common     sched_getattr           sys_sched_getattr               sys_sched_getattr
+347  common     renameat2               sys_renameat2                   sys_renameat2
+348  common     seccomp                 sys_seccomp                     sys_seccomp
+349  common     getrandom               sys_getrandom                   sys_getrandom
+350  common     memfd_create            sys_memfd_create                sys_memfd_create
+351  common     bpf                     sys_bpf                         sys_bpf
+352  common     s390_pci_mmio_write     sys_s390_pci_mmio_write         sys_s390_pci_mmio_write
+353  common     s390_pci_mmio_read      sys_s390_pci_mmio_read          sys_s390_pci_mmio_read
+354  common     execveat                sys_execveat                    compat_sys_execveat
+355  common     userfaultfd             sys_userfaultfd                 sys_userfaultfd
+356  common     membarrier              sys_membarrier                  sys_membarrier
+357  common     recvmmsg                sys_recvmmsg                    compat_sys_recvmmsg_time32
+358  common     sendmmsg                sys_sendmmsg                    compat_sys_sendmmsg
+359  common     socket                  sys_socket                      sys_socket
+360  common     socketpair              sys_socketpair                  sys_socketpair
+361  common     bind                    sys_bind                        sys_bind
+362  common     connect                 sys_connect                     sys_connect
+363  common     listen                  sys_listen                      sys_listen
+364  common     accept4                 sys_accept4                     sys_accept4
+365  common     getsockopt              sys_getsockopt                  sys_getsockopt
+366  common     setsockopt              sys_setsockopt                  sys_setsockopt
+367  common     getsockname             sys_getsockname                 sys_getsockname
+368  common     getpeername             sys_getpeername                 sys_getpeername
+369  common     sendto                  sys_sendto                      sys_sendto
+370  common     sendmsg                 sys_sendmsg                     compat_sys_sendmsg
+371  common     recvfrom                sys_recvfrom                    compat_sys_recvfrom
+372  common     recvmsg                 sys_recvmsg                     compat_sys_recvmsg
+373  common     shutdown                sys_shutdown                    sys_shutdown
+374  common     mlock2                  sys_mlock2                      sys_mlock2
+375  common     copy_file_range         sys_copy_file_range             sys_copy_file_range
+376  common     preadv2                 sys_preadv2                     compat_sys_preadv2
+377  common     pwritev2                sys_pwritev2                    compat_sys_pwritev2
+378  common     s390_guarded_storage    sys_s390_guarded_storage        sys_s390_guarded_storage
+379  common     statx                   sys_statx                       sys_statx
+380  common     s390_sthyi              sys_s390_sthyi                  sys_s390_sthyi
+381  common     kexec_file_load         sys_kexec_file_load             sys_kexec_file_load
+382  common     io_pgetevents           sys_io_pgetevents               compat_sys_io_pgetevents
+383  common     rseq                    sys_rseq                        sys_rseq
+384  common     pkey_mprotect           sys_pkey_mprotect               sys_pkey_mprotect
+385  common     pkey_alloc              sys_pkey_alloc                  sys_pkey_alloc
+386  common     pkey_free               sys_pkey_free                   sys_pkey_free
+392     64      semtimedop              sys_semtimedop                  -
+393  common     semget                  sys_semget                      sys_semget
+394  common     semctl                  sys_semctl                      compat_sys_semctl
+395  common     shmget                  sys_shmget                      sys_shmget
+396  common     shmctl                  sys_shmctl                      compat_sys_shmctl
+397  common     shmat                   sys_shmat                       compat_sys_shmat
+398  common     shmdt                   sys_shmdt                       sys_shmdt
+399  common     msgget                  sys_msgget                      sys_msgget
+400  common     msgsnd                  sys_msgsnd                      compat_sys_msgsnd
+401  common     msgrcv                  sys_msgrcv                      compat_sys_msgrcv
+402  common     msgctl                  sys_msgctl                      compat_sys_msgctl
+403     32      clock_gettime64         -                               sys_clock_gettime
+404     32      clock_settime64         -                               sys_clock_settime
+405     32      clock_adjtime64         -                               sys_clock_adjtime
+406     32      clock_getres_time64     -                               sys_clock_getres
+407     32      clock_nanosleep_time64  -                               sys_clock_nanosleep
+408     32      timer_gettime64         -                               sys_timer_gettime
+409     32      timer_settime64         -                               sys_timer_settime
+410     32      timerfd_gettime64       -                               sys_timerfd_gettime
+411     32      timerfd_settime64       -                               sys_timerfd_settime
+412     32      utimensat_time64        -                               sys_utimensat
+413     32      pselect6_time64         -                               compat_sys_pselect6_time64
+414     32      ppoll_time64            -                               compat_sys_ppoll_time64
+416     32      io_pgetevents_time64    -                               compat_sys_io_pgetevents_time64
+417     32      recvmmsg_time64         -                               compat_sys_recvmmsg_time64
+418     32      mq_timedsend_time64     -                               sys_mq_timedsend
+419     32      mq_timedreceive_time64  -                               sys_mq_timedreceive
+420     32      semtimedop_time64       -                               sys_semtimedop
+421     32      rt_sigtimedwait_time64  -                               compat_sys_rt_sigtimedwait_time64
+422     32      futex_time64            -                               sys_futex
+423     32      sched_rr_get_interval_time64    -                       sys_sched_rr_get_interval
+424  common     pidfd_send_signal       sys_pidfd_send_signal           sys_pidfd_send_signal
+425  common     io_uring_setup          sys_io_uring_setup              sys_io_uring_setup
+426  common     io_uring_enter          sys_io_uring_enter              sys_io_uring_enter
+427  common     io_uring_register       sys_io_uring_register           sys_io_uring_register
+428  common     open_tree               sys_open_tree                   sys_open_tree
+429  common     move_mount              sys_move_mount                  sys_move_mount
+430  common     fsopen                  sys_fsopen                      sys_fsopen
+431  common     fsconfig                sys_fsconfig                    sys_fsconfig
+432  common     fsmount                 sys_fsmount                     sys_fsmount
+433  common     fspick                  sys_fspick                      sys_fspick
+434  common     pidfd_open              sys_pidfd_open                  sys_pidfd_open
+435  common     clone3                  sys_clone3                      sys_clone3
+436  common     close_range             sys_close_range                 sys_close_range
+437  common     openat2                 sys_openat2                     sys_openat2
+438  common     pidfd_getfd             sys_pidfd_getfd                 sys_pidfd_getfd
+439  common     faccessat2              sys_faccessat2                  sys_faccessat2
+440  common     process_madvise         sys_process_madvise             sys_process_madvise
+441  common     epoll_pwait2            sys_epoll_pwait2                compat_sys_epoll_pwait2
+442  common     mount_setattr           sys_mount_setattr               sys_mount_setattr
+443  common     quotactl_fd             sys_quotactl_fd                 sys_quotactl_fd
+444  common     landlock_create_ruleset sys_landlock_create_ruleset     sys_landlock_create_ruleset
+445  common     landlock_add_rule       sys_landlock_add_rule           sys_landlock_add_rule
+446  common     landlock_restrict_self  sys_landlock_restrict_self      sys_landlock_restrict_self
+447  common     memfd_secret            sys_memfd_secret                sys_memfd_secret
+448  common     process_mrelease        sys_process_mrelease            sys_process_mrelease
+449  common     futex_waitv             sys_futex_waitv                 sys_futex_waitv
+450  common     set_mempolicy_home_node sys_set_mempolicy_home_node     sys_set_mempolicy_home_node
+451  common     cachestat               sys_cachestat                   sys_cachestat
+452  common     fchmodat2               sys_fchmodat2                   sys_fchmodat2
+453  common     map_shadow_stack        sys_map_shadow_stack            sys_map_shadow_stack
+454  common     futex_wake              sys_futex_wake                  sys_futex_wake
+455  common     futex_wait              sys_futex_wait                  sys_futex_wait
+456  common     futex_requeue           sys_futex_requeue               sys_futex_requeue
+457  common     statmount               sys_statmount                   sys_statmount
+458  common     listmount               sys_listmount                   sys_listmount
+459  common     lsm_get_self_attr       sys_lsm_get_self_attr           sys_lsm_get_self_attr
+460  common     lsm_set_self_attr       sys_lsm_set_self_attr           sys_lsm_set_self_attr
+461  common     lsm_list_modules        sys_lsm_list_modules            sys_lsm_list_modules
+462  common     mseal                   sys_mseal                       sys_mseal
+463  common     setxattrat              sys_setxattrat                  sys_setxattrat
+464  common     getxattrat              sys_getxattrat                  sys_getxattrat
+465  common     listxattrat             sys_listxattrat                 sys_listxattrat
+466  common     removexattrat           sys_removexattrat               sys_removexattrat
+467  common     open_tree_attr          sys_open_tree_attr              sys_open_tree_attr
+468  common     file_getattr            sys_file_getattr                sys_file_getattr
+469  common     file_setattr            sys_file_setattr                sys_file_setattr
+"""
+
+
 # SH4
 # - arch/sh/kernel/syscalls/syscall.tbl
 sh4_syscall_tbl = """
@@ -75824,6 +76293,12 @@ class Syscall:
             args_register = S390X.syscall_parameters
             syscall_list = SyscallS390X.make_syscall_list()
 
+        elif arch == "S390X" and mode == "32":
+            # the 31bit compat ABI of the kernel, which passes the args in the same registers
+            return_register = S390X.return_register
+            args_register = S390X.syscall_parameters
+            syscall_list = SyscallS390X.make_syscall_list("32")
+
         elif arch == "SH4" and mode == "SH4":
             return_register = SH4.return_register
             args_register = SH4.syscall_parameters
@@ -77073,17 +77548,52 @@ class SyscallS390X(Syscall):
             "int fanotify_fd", "unsigned int flags", "u64 mask", "int fd",
             "const char __user *pathname",
         ], # fs/notify/fanotify/fanotify_user.c
+        "compat_sys_old_getrlimit": [
+            "unsigned int resource", "struct compat_rlimit __user *rlim",
+        ], # kernel/sys.c
+        "compat_sys_s390_mmap2": [
+            "struct mmap_arg_struct_emu31 __user *arg",
+        ], # arch/s390/kernel/compat_linux.c (~v6.18)
+        "compat_sys_s390_truncate64": [
+            "const char __user *path", "u32 high", "u32 low",
+        ], # arch/s390/kernel/compat_linux.c (~v6.18)
+        "compat_sys_s390_ftruncate64": [
+            "unsigned int fd", "u32 high", "u32 low",
+        ], # arch/s390/kernel/compat_linux.c (~v6.18)
+        "compat_sys_s390_stat64": [
+            "const char __user *filename", "struct stat64_emu31 __user *statbuf",
+        ], # arch/s390/kernel/compat_linux.c (~v6.18)
+        "compat_sys_s390_lstat64": [
+            "const char __user *filename", "struct stat64_emu31 __user *statbuf",
+        ], # arch/s390/kernel/compat_linux.c (~v6.18)
+        "compat_sys_s390_fstat64": [
+            "unsigned int fd", "struct stat64_emu31 __user *statbuf",
+        ], # arch/s390/kernel/compat_linux.c (~v6.18)
+        "compat_sys_s390_fadvise64_64": [
+            "struct fadvise64_64_args __user *args",
+        ], # arch/s390/kernel/compat_linux.c (~v6.18)
+        "compat_sys_s390_fstatat64": [
+            "unsigned int dfd", "const char __user *filename", "struct stat64_emu31 __user *statbuf", "int flag",
+        ], # arch/s390/kernel/compat_linux.c (~v6.18)
     }
 
     @classmethod
-    def make_syscall_list(cls):
+    def make_syscall_list(cls, abi_str="64"):
         sc_def = cls.parse_common_syscall_defs()
-        tbl = cls.parse_syscall_table_defs(s390x_syscall_tbl)
+        if abi_str == "32":
+            # the 31bit compat ABI (sys_call_table_emu) was removed in v6.19, so its table is fixed at v6.18
+            tbl = cls.parse_syscall_table_defs(s390x_compat_syscall_tbl)
+        else:
+            tbl = cls.parse_syscall_table_defs(s390x_syscall_tbl)
         syscall_list = []
         for entry in tbl:
-            nr, abi, name, func = entry[:4] # don't use compat
-            if abi not in ["common", "64"]:
+            nr, abi, name, func = entry[:4]
+            if abi not in ["common", abi_str]:
                 continue
+            # the compat wrappers in the 5th column (e.g., compat_sys_s390_read) are shown with the args of the native ones,
+            # and the entries without the native one use the compat one (e.g., sys_getuid16, compat_sys_old_readdir)
+            if abi_str == "32" and func == "-":
+                func = entry[4]
             # special case
             if func in cls.arch_specific_dic:
                 syscall_list.append([nr, name, cls.arch_specific_dic[func]])
@@ -91349,7 +91859,8 @@ class KernelAddressHeuristicFinder:
 
         # the following plans are for x86_32 and ARM32
         if not is_x86_32() and not is_arm32():
-            return None
+            # explicitly unsupported (e.g., ks-selftest does not compare it); the users see it by bool()
+            return False
 
         kversion = Kernel.version()
 
@@ -91479,6 +91990,85 @@ class KernelAddressHeuristicFinder:
                     # PA_HASH_ORDER is 7
                     if KernelAddressHeuristicFinderUtil.get_list_head_array_stride(x, 2 ** 7):
                         return x
+        return None
+
+    @staticmethod
+    @Decorator.switch_to_intel_syntax
+    def get_pkmap_count():
+        if not (is_x86_32() or is_arm32() or is_mips32() or is_ppc32() or is_sparc32()):
+            return None
+
+        # plan 1 (directly)
+        if KernelAddressHeuristicFinder.USE_DIRECTLY:
+            x = Ksym.get_addr("pkmap_count")
+            if x:
+                return x
+
+        # plan 2
+        addr = Ksym.get_addr("kunmap_high")
+        if not addr:
+            return None
+        res = KernelAddressHeuristicFinderUtil.disassemble_until_next_symbol(addr, 100)
+        if is_x86_32():
+            # `mov ebx,DWORD PTR [eax*4-0x3d978ae0]` of `--pkmap_count[nr]`
+            return next(iter(KernelAddressHeuristicFinderUtil.x86_dword_ptr_array4_base(res)), None)
+
+        # The others add the scaled index to the base built for the array or its section anchor, then load it with
+        # an offset (e.g., `add r3, r3, r0, lsl #2` and `ldr r2, [r3, #4]` of ARM32, `add r9,r9,r3` and
+        # `lwz r10,5636(r9)` of PPC32, `addu v0,v0,v1` and `lw v1,0(v0)` of MIPS32). SPARC32 loads it with the index
+        # (`ld [ %g2 + %o0 ], %g1`). The base is the last address built before them.
+        lines = res.splitlines()
+        for i, line in enumerate(lines):
+            if is_arm32():
+                m = re.search(r"\badd(?:\.w)?\s+(\w+), \w+, \w+, lsl #2$", line)
+            elif is_ppc32():
+                m = re.search(r"\badd\s+(r\d+),r\d+,r\d+$", line)
+            elif is_mips32():
+                m = re.search(r"\baddu\s+(\w+),\w+,\w+$", line)
+            else:
+                m = re.search(r"\bld\s+\[ %\w+ \+ %\w+ \]", line)
+            if not m:
+                continue
+
+            offset = None
+            if is_sparc32():
+                offset = 0
+            else:
+                # the first load through the sum, unless the sum is overwritten before (e.g., `addu v0,v0,v1` of
+                # `vaddr - PKMAP_BASE` is shifted next)
+                for x in lines[i + 1:]:
+                    insn = KernelAddressHeuristicFinderUtil.parse_insn_line(x, "@" if is_arm32() else "#")
+                    if insn is None:
+                        continue
+                    _, mnemonic, ops = insn
+                    if is_arm32() and re.fullmatch(r"ldr(?:\.w)?", mnemonic):
+                        n = re.fullmatch(r"\[{:s}(?:, #(-?\d+))?\]".format(m.group(1)), ", ".join(ops[1:]))
+                    elif mnemonic in ("lwz", "lw"):
+                        n = re.fullmatch(r"(-?\d+)\({:s}\)".format(m.group(1)), ops[-1])
+                    else:
+                        n = None
+                    if n:
+                        offset = int(n.group(1) or 0)
+                        break
+                    if ops[0] == m.group(1):
+                        break
+            if offset is None:
+                continue
+
+            res_before = "\n".join(lines[:i])
+            if is_arm32():
+                g = list(KernelAddressHeuristicFinderUtil.arm32_movw_movt(res_before))
+                if not g:
+                    g = list(KernelAddressHeuristicFinderUtil.arm32_ldr_pc_relative(res_before))
+            elif is_ppc32():
+                g = list(KernelAddressHeuristicFinderUtil.ppc_addis_use(res_before))
+            elif is_mips32():
+                g = list(KernelAddressHeuristicFinderUtil.mips_lui_use(res_before))
+            else:
+                g = list(KernelAddressHeuristicFinderUtil.sparc32_sethi_use(res_before))
+            if g and is_valid_addr(g[-1] + offset):
+                return g[-1] + offset
+            return None
         return None
 
     @staticmethod
@@ -93725,8 +94315,44 @@ class KernelAddressHeuristicFinder:
                     res, access=("larl", "lrl", "llgfrl", "lgfrl"),
                 ))
                 stores = list(KernelAddressHeuristicFinderUtil.s390x_larl_use(res, access=("strl",)))
+            elif is_ppc64():
+                # -mminimal-toc (without -mcmodel=medium, e.g., Debian 3.2) loads the TOC of the file from the TOC
+                # (`ld r30,-19944(r2)`), then the address of the variable or its section anchor from the former
+                # (`ld r11,-32752(r30)`), which is accessed with an offset (`lwz r9,8(r11)`)
+                pointer_refs, data_refs, stores = [], [], []
+                file_tocs = {}
+                bases = {}
+                toc = get_register("$r2")
+                for line in res.splitlines():
+                    insn = KernelAddressHeuristicFinderUtil.parse_insn_line(line, "#")
+                    if insn is None or not toc:
+                        continue
+                    _, mnemonic, ops = insn
+                    m = re.fullmatch(r"(-?\d+)\((\w+)\)", ops[-1])
+                    if m and mnemonic in ("ld", "lwz", "std", "stw"):
+                        offset, base_reg = int(m.group(1)), m.group(2)
+                        if mnemonic == "ld" and base_reg == "r2":
+                            file_tocs[ops[0]] = read_int_from_memory(toc + offset)
+                            bases.pop(ops[0], None)
+                            continue
+                        if mnemonic == "ld" and base_reg in file_tocs:
+                            bases[ops[0]] = read_int_from_memory(file_tocs[base_reg] + offset)
+                            file_tocs.pop(ops[0], None)
+                            continue
+                        if base_reg in bases:
+                            if mnemonic in ("ld", "std"):
+                                pointer_refs.append(bases[base_reg] + offset)
+                            if mnemonic in ("stw", "std"):
+                                stores.append(bases[base_reg] + offset)
+                            data_refs.append(bases[base_reg] + offset)
+                    # the callee keeps r14-r31, and a store, a branch, a compare and the like write no register
+                    if mnemonic in ("bl", "bctrl", "blrl"):
+                        file_tocs = {k: v for k, v in file_tocs.items() if re.fullmatch(r"r1[4-9]|r2\d|r3[01]", k)}
+                        bases = {k: v for k, v in bases.items() if re.fullmatch(r"r1[4-9]|r2\d|r3[01]", k)}
+                    elif not re.fullmatch(r"st\w*|b\w*|cmp\w*|t[wd]\w*|mt\w+|\w*sync|eieio|nop|dcb\w+|icbi", mnemonic):
+                        file_tocs.pop(ops[0], None)
+                        bases.pop(ops[0], None)
             else:
-                # PPC64 reads the variables through the minimal TOC (`ld r30,-19944(r2)` and `ld r11,-32752(r30)`)
                 # SPARC32 has no sample to confirm the pattern
                 continue
 
@@ -94515,6 +95141,86 @@ class KernelAddressHeuristicFinder:
                 candidates = KernelAddressHeuristicFinderUtil.collect_idr_candidates("bpf_link_free")
             if candidates:
                 return KernelAddressHeuristicFinderUtil.select_idr(candidates)
+        return None
+
+    @staticmethod
+    @Decorator.switch_to_intel_syntax
+    def get_btf_modules():
+        # need CONFIG_DEBUG_INFO_BTF_MODULES=y
+
+        def is_btf_modules(x):
+            # an empty list is not accepted, since any empty list passes
+            try:
+                if not is_double_link_list(x, min_len=1):
+                    return False
+            except gdb.MemoryError:
+                return False
+            # struct btf_module { struct list_head list; struct module *module; struct btf *btf; ... };
+            # struct btf { void *data; ... }; data is the BTF of the module, which starts with the magic
+            magic = struct.pack(Endian.arrow_str() + "H", 0xeb9f)
+            for btf_module in KernelListHead(x).iter_entries():
+                btf = read_int_from_memory(btf_module + current_arch.ptrsize * 3, safe=True)
+                if btf is None:
+                    return False
+                data = read_int_from_memory(btf, safe=True)
+                if data is None:
+                    return False
+                if read_memory(data, 2, safe=True) != magic:
+                    return False
+            return True
+
+        # plan 1 (directly)
+        if KernelAddressHeuristicFinder.USE_DIRECTLY:
+            x = Ksym.get_addr("btf_modules")
+            if x:
+                return x
+
+        kversion = Kernel.version()
+
+        # plan 2 (available v5.11 or later)
+        if kversion and "5.11" <= kversion:
+            for addr in Ksym.get_addrs("btf_try_get_module", match="split"):
+                res = KernelAddressHeuristicFinderUtil.disassemble_until_next_symbol(addr, 60)
+                if is_x86_64():
+                    g = itertools.chain(
+                        KernelAddressHeuristicFinderUtil.x64_qword_ptr_rip_base(res),
+                        KernelAddressHeuristicFinderUtil.x64_x86_cmp_const(res),
+                        # a clang build materializes the head with `mov reg, imm32` (e.g., v6.2 of d3kcache)
+                        KernelAddressHeuristicFinderUtil.x64_x86_mov_reg_const(res),
+                    )
+                elif is_x86_32():
+                    g = itertools.chain(
+                        KernelAddressHeuristicFinderUtil.x86_noptr_ds(res),
+                        KernelAddressHeuristicFinderUtil.x64_x86_cmp_const(res),
+                        KernelAddressHeuristicFinderUtil.x64_x86_mov_reg_const(res),
+                    )
+                elif is_arm64():
+                    g = itertools.chain(
+                        KernelAddressHeuristicFinderUtil.aarch64_adrp_add_ldr(res),
+                        KernelAddressHeuristicFinderUtil.aarch64_adrp_add_add(res),
+                        KernelAddressHeuristicFinderUtil.aarch64_adrp_add(res),
+                    )
+                elif is_arm32() or is_riscv():
+                    # not confirmed yet (no environment of CONFIG_DEBUG_INFO_BTF_MODULES=y)
+                    g = ()
+                elif is_mips():
+                    g = KernelAddressHeuristicFinderUtil.mips_lui_use(res)
+                elif is_ppc():
+                    g = KernelAddressHeuristicFinderUtil.ppc_addis_use(res, follow_addi=True)
+                elif is_s390x():
+                    g = KernelAddressHeuristicFinderUtil.s390x_larl_use(res)
+                elif is_loongarch64():
+                    g = KernelAddressHeuristicFinderUtil.loongarch_pcalau12i_use(res, follow_addi=True)
+                elif is_sparc32():
+                    g = KernelAddressHeuristicFinderUtil.sparc32_sethi_use(res)
+                else:
+                    continue
+                for x in g:
+                    # x may be the section anchor before btf_modules (e.g., `lwzu r10,28(r9)` of PPC32)
+                    for i in range(32):
+                        v = x + current_arch.ptrsize * i
+                        if is_btf_modules(v):
+                            return v
         return None
 
     @staticmethod
@@ -96155,6 +96861,27 @@ class KernelAddressHeuristicFinder:
             layout = KernelResourceLayout.get_layout(x, "PCI IO", 0x100)
             if layout:
                 return KernelResourceLayout.find_iomem_resource(x, layout)
+        return None
+
+    @staticmethod
+    @Decorator.switch_to_intel_syntax
+    def get_soft_reserve_resource():
+        # plan 1 (directly)
+        if KernelAddressHeuristicFinder.USE_DIRECTLY:
+            x = Ksym.get_addr("soft_reserve_resource")
+            if x:
+                return x
+
+        kversion = Kernel.version()
+        if kversion and kversion < "7.0":
+            return None
+
+        # plan 2 (from iomem_resource)
+        x = KernelAddressHeuristicFinder.get_iomem_resource()
+        if x:
+            layout = KernelResourceLayout.get_layout(x, "PCI mem", 0x200)
+            if layout:
+                return KernelResourceLayout.find_iomem_resource(x, layout, name="Soft Reserved")
         return None
 
     @staticmethod
@@ -97891,6 +98618,17 @@ class KernelLayout:
             system_reset_vector = 0xc000_0000_0000_0100
             for i, entry in enumerate(dic["maps"]):
                 if entry.contains_virtual(system_reset_vector):
+                    dic["text_base"] = entry.vstart
+                    dic["text_end"] = entry.vend
+                    text_base_map_index = i
+                    break
+
+        elif is_ppc32():
+            # The kernel image is at the physical address 0 with the exception vectors (e.g., 0x100 of Book3S32).
+            # The module area before it may have a large R-X area that the heuristic way takes (e.g., the 2MB pack
+            # of BPF JIT of v6.3~ in the page tables of Linux). The maps of the kernel have no physical address.
+            for i, entry in enumerate(dic["maps"]):
+                if entry.is_executable() and AddrMap.v2p(entry.vstart) == 0:
                     dic["text_base"] = entry.vstart
                     dic["text_end"] = entry.vend
                     text_base_map_index = i
@@ -105443,6 +106181,14 @@ class KernelSocket:
         self.dwarf_mismatch = set()
         self.offset_proto_name = None
         self.offset_callbacks = None
+        self.offset_private_data = None
+        self.offset_skc_prot = None
+        self.offset_family = None
+        self.family_votes = collections.Counter()
+        self.queue_layout = None
+        self.queue_votes = collections.Counter()
+        self.unix_layout = None
+        self.netlink_layout = None
         return True
 
     def parse_sock(self, sk, socket, file, details):
@@ -105511,6 +106257,7 @@ class KernelSocket:
             "type": stype, "socket_state": sstate, "protocol": prot,
             "protocol_symbol": prot_sym, "protocol_name": prot_iname, "addresses": addresses,
             "queues": queues, "callbacks": callbacks, "meta": self.layout_meta,
+            "offset_family": off_fam, "offset_protocol": offset_prot,
         }
 
     def get_socket(self, sk=None, file=None, details=True):
@@ -105560,6 +106307,101 @@ class KernelSocket:
                 })
         return socks
 
+    def resolve_addresses(self, socks, infos):
+        """Set the local/peer of the AF_UNIX and AF_NETLINK socks without the debug info, where `socks` is the return
+        value of collect_socket_files() and `infos` is the one of get_socket() for each. unix_sock and netlink_sock
+        follow struct sock, whose size depends on the config, so their layouts are voted by all socks."""
+        ptr = current_arch.ptrsize
+        unix_socks, netlink_socks = {}, {}
+        for entry, info in zip(socks, infos):
+            if info["socket"] is None or info["addresses"] is not None:
+                continue
+            if info["family"] == 1:
+                unix_socks[info["sock"]] = info
+            elif info["family"] == 16:
+                _, tgids = netlink_socks.setdefault(info["sock"], (info, set()))
+                tgids.add(entry["pid"])
+
+        # unix_sock has addr, path (dentry and mnt ~v3.3), 1 or 2 mutexes (readlock, or iolock and bindlock v4.8~) and
+        # peer after struct sock, which ends a few words after sk_destruct. The lock debugging makes them larger
+        # (peer is +0x208 from sk_destruct of arm64 v7.2 with PREEMPT_RT and LOCK_STAT).
+        addr_votes, peer_votes, name_votes = collections.Counter(), collections.Counter(), collections.Counter()
+        addr_bad, peer_bad = set(), set()
+        for sk, info in unix_socks.items():
+            destruct = None
+            for label, _, _, offset, _ in info["callbacks"]:
+                if label == "sk_destruct":
+                    destruct = offset
+            if destruct is None or info["protocol"] is None:
+                continue
+            data = read_memory(sk + destruct + ptr, ptr * 0x60, safe=True)
+            if data is None:
+                continue
+            for index, value in enumerate(slice_unpack(data, ptr)):
+                offset = destruct + ptr * (index + 1)
+                # an offset that some socks contradict is never taken, so the memory it points to is not read again
+                if not value or (offset in addr_bad and offset in peer_bad):
+                    continue
+                is_addr = is_peer = False
+                if value % ptr == 0 and KernelAddressHeuristicFinderUtil.is_kernel_space(value):
+                    # addr is unix_address (refcnt, len, [hash ~v5.16,] name) of a bound sock, where len is the size of
+                    # sun_family and the used bytes of sun_path in struct sockaddr_un name
+                    head = read_memory(value, 0x10, safe=True)
+                    if head is not None and u32(head[:4]) and 2 <= u32(head[4:8]) <= 110:
+                        for offset_name in [8, 0xc]:
+                            if u16(head[offset_name:offset_name + 2]) == 1: # AF_UNIX
+                                name_votes[(offset, offset_name)] += 1
+                                is_addr = True
+                    # peer is the sock of the other end, which has the same skc_prot
+                    if read_int_from_memory(value + info["offset_protocol"], safe=True) == info["protocol"]:
+                        if read_int16_from_memory(value + info["offset_family"], safe=True) == 1:
+                            is_peer = True
+                if is_addr:
+                    addr_votes[offset] += 1
+                else:
+                    addr_bad.add(offset)
+                if is_peer:
+                    peer_votes[offset] += 1
+                else:
+                    peer_bad.add(offset)
+
+        # some socks are neither bound nor connected, so the first offset that 2 socks have and no sock contradicts
+        # is taken, and the members of the next object in the slab are behind them
+        offset_addr = offset_peer = None
+        for offset in sorted(addr_votes):
+            if addr_votes[offset] >= 2 and offset not in addr_bad:
+                offset_addr = offset
+                break
+        for offset in sorted(peer_votes):
+            if offset_addr is None or offset <= offset_addr:
+                continue
+            if peer_votes[offset] >= 2 and offset not in peer_bad:
+                offset_peer = offset
+                break
+        if offset_peer is not None:
+            # sun_family of the name, which is after hash ~v5.16
+            offset_name = 8
+            if name_votes[(offset_addr, 0xc)] > name_votes[(offset_addr, 8)]:
+                offset_name = 0xc
+            self.unix_layout = (offset_addr, offset_peer, 4, offset_name)
+
+        # netlink_sock follows struct sock too, and kpacket votes its layout by the netlink socks and the tgids of the
+        # owners, where portid is often the tgid
+        if netlink_socks:
+            items = [(sk, info, tgids) for sk, (info, tgids) in netlink_socks.items()]
+            self.netlink_layout = Kernel.packet().resolve_netlink_layout(items)
+
+        # find_addresses() adds the offsets to the meta of each sock
+        for info in infos:
+            if info["socket"] is None or info["addresses"] is not None:
+                continue
+            if info["family"] not in [1, 16]:
+                continue
+            self.layout_meta = info["meta"]
+            offset_family, offset_prot = info["offset_family"], info["offset_protocol"]
+            info["addresses"] = self.find_addresses(info["sock"], info["family"], offset_family, offset_prot)
+        return
+
     def add_meta(self, name, value, source):
         self.layout_meta.append((name, value, source))
         return
@@ -105570,6 +106412,15 @@ class KernelSocket:
         self.dwarf_mismatch.add(type_name)
         self.meta.append(("warn", "The debug info of {:s} does not match the memory; fall back to heuristic".format(type_name)))
         return
+
+    def vote(self, votes, value):
+        """Count `value` found from a sock in `votes`, and return the value that the first socks agree on, or None.
+        The layout of struct sock is common to all socks, but the state of a sock can mislead the heuristic."""
+        votes[value] += 1
+        value, count = votes.most_common(1)[0]
+        if count >= 3 and count * 2 > sum(votes.values()):
+            return value
+        return None
 
     @Cache.cache_this_session(per_inferior=True, until_new_objfile=True)
     def resolve_by_dwarf(self):
@@ -105623,11 +106474,16 @@ class KernelSocket:
                 return socket, ret
             self.warn_dwarf_mismatch("struct file")
         # lockdep makes the locks in front of it larger (+0x104 of 32-bit v6.1)
-        for i in range(0x60):
-            socket = read_int_from_memory(file + ptr * i)
+        offsets = list(range(0, ptr * 0x60, ptr))
+        # the offset is common to all files, so the one found before is tried first (socket->file points back)
+        if self.offset_private_data is not None:
+            offsets.insert(0, self.offset_private_data)
+        for offset in offsets:
+            socket = read_int_from_memory(file + offset)
             ret = self.validate_socket(socket, file=file)
             if ret:
-                self.add_meta("offsetof(file, private_data)", ptr * i, "heuristic")
+                self.offset_private_data = offset
+                self.add_meta("offsetof(file, private_data)", offset, "heuristic")
                 return socket, ret
         return None, None
 
@@ -105755,6 +106611,16 @@ class KernelSocket:
                     return prot, name or None, ret, offset, "DWARF"
             self.warn_dwarf_mismatch("struct sock_common")
 
+        # the offset is common to all socks, so the one found before is tried first
+        offset = self.offset_skc_prot
+        if offset is not None:
+            prot = read_int_from_memory(sk + offset)
+            if is_valid_addr(prot):
+                name = Symbol.format(prot, ksym="prefer", bracket="")
+                ret = self.read_proto_name(prot)
+                if ret or self.PROTO_SYMBOL_RE.search(name):
+                    return prot, name or None, ret, offset, "heuristic"
+
         # pass 1: a resolvable symbol whose name looks like a proto (fast, needs CONFIG_KALLSYMS_ALL=y).
         for i in range(3, 0x12):
             prot = read_int_from_memory(sk + ptr * i)
@@ -105762,6 +106628,7 @@ class KernelSocket:
                 continue
             name = Symbol.format(prot, ksym="prefer", bracket="")
             if name and self.PROTO_SYMBOL_RE.search(name):
+                self.offset_skc_prot = ptr * i
                 return prot, name, self.read_proto_name(prot), ptr * i, "heuristic"
         # pass 2: a pointer to a verified `struct proto`.
         for i in range(3, 0x12):
@@ -105773,6 +106640,7 @@ class KernelSocket:
             ret = self.read_proto_name(prot)
             if ret:
                 name = Symbol.format(prot, ksym="prefer", bracket="")
+                self.offset_skc_prot = ptr * i
                 return prot, name or None, ret, ptr * i, "heuristic"
         return None, None, None, None, None
 
@@ -105807,6 +106675,14 @@ class KernelSocket:
                 return fam, offset_family, offset_state, "DWARF"
             self.warn_dwarf_mismatch("struct sock_common")
 
+        # the offset that the first socks agree on (~v3.7 has skc_bound_dev_if at 0x10, which is the ifindex of
+        # SO_BINDTODEVICE and looks like a family)
+        offset = self.offset_family
+        if offset is not None:
+            fam = read_int16_from_memory(sk + offset)
+            if 0 < fam < 0x40: # AF_MAX
+                return fam, offset, offset + 2, "heuristic"
+
         matches = []
         for off in range(4, 0x28, 2):
             fam = read_int16_from_memory(sk + off)
@@ -105823,8 +106699,10 @@ class KernelSocket:
         if proto_hint is not None:
             for off, fam, _st in matches:
                 if fam == proto_hint:
+                    self.offset_family = self.vote(self.family_votes, off)
                     return fam, off, off + 2, "heuristic"
         off, fam, _st = matches[0]
+        self.offset_family = self.vote(self.family_votes, off)
         return fam, off, off + 2, "heuristic"
 
     def find_addresses(self, sk, family, offset_family, offset_prot):
@@ -105832,16 +106710,23 @@ class KernelSocket:
         skc_daddr and skc_rcv_saddr are the head of sock_common, and skc_dport and skc_num follow skc_hash.
         skc_v6_daddr and skc_v6_rcv_saddr follow skc_prot and skc_net, where skc_net is a pointer only with
         CONFIG_NET_NS=y.
-        AF_UNIX (the name and the peer sock) and AF_NETLINK (portid) are read only with the debug info."""
+        AF_UNIX (the name and the peer sock) and AF_NETLINK (portid) are read with the debug info, or with the layouts
+        that resolve_addresses() votes by all socks."""
         if family == 1:
             keys = ["unix_sock.addr", "unix_sock.peer", "unix_address.len", "unix_address.name"]
-            offset_addr, offset_peer, offset_len, offset_name = [self.dwarf[key] for key in keys]
-            if None in [offset_addr, offset_peer, offset_len, offset_name]:
-                return None
+            offsets = [self.dwarf[key] for key in keys]
+            source = "DWARF"
+            if None in offsets:
+                if self.unix_layout is None:
+                    return None
+                offsets = self.unix_layout
+                source = "heuristic"
+            offset_addr, offset_peer, offset_len, offset_name = offsets
             # unix_sock->addr is set by bind() or autobind, and unix_peer() is the sock of the other end
             peer = read_int_from_memory(sk + offset_peer)
             if peer and read_int16_from_memory(peer + offset_family, safe=True) != 1:
-                self.warn_dwarf_mismatch("struct unix_sock")
+                if source == "DWARF":
+                    self.warn_dwarf_mismatch("struct unix_sock")
                 return None
             names = []
             for s in [sk, peer]:
@@ -105854,7 +106739,8 @@ class KernelSocket:
                 length = read_int32_from_memory(addr + offset_len, safe=True)
                 # name is struct sockaddr_un, whose sun_path is 108 bytes after the 2-byte sun_family
                 if length is None or not 2 <= length <= 110 or read_int16_from_memory(addr + offset_name) != 1:
-                    self.warn_dwarf_mismatch("struct unix_address")
+                    if source == "DWARF":
+                        self.warn_dwarf_mismatch("struct unix_address")
                     return None
                 path = read_memory(addr + offset_name + 2, length - 2)
                 # the abstract name starts with NUL, and the NULs in it are shown as "@" as `ss -x` does
@@ -105862,8 +106748,8 @@ class KernelSocket:
                     names.append("@" + path[1:].replace(b"\0", b"@").decode(errors="replace"))
                 else:
                     names.append(path.split(b"\0")[0].decode(errors="replace"))
-            for key, offset in zip(keys, [offset_addr, offset_peer, offset_len, offset_name]):
-                self.add_meta("offsetof({:s}, {:s})".format(*key.split(".")), offset, "DWARF")
+            for key, offset in zip(keys, offsets):
+                self.add_meta("offsetof({:s}, {:s})".format(*key.split(".")), offset, source)
             local, peer_name = names
             if peer:
                 peer_name += " (sock {:#x})".format(peer)
@@ -105871,15 +106757,22 @@ class KernelSocket:
 
         if family == 16:
             layout = Kernel.packet().resolve_layout_by_debug_info(KernelPacket.NETLINK_MEMBERS)
+            source = "DWARF"
             if layout is None:
-                return None
-            # wait is an empty list unless netlink_attachskb() waits on it
-            wait = read_int_from_memory(sk + layout["wait"], safe=True)
-            if wait is None or not is_valid_addr(wait):
-                self.warn_dwarf_mismatch("struct netlink_sock")
-                return None
+                layout = self.netlink_layout
+                if layout is None:
+                    return None
+                if not Kernel.packet().is_netlink(sk, layout):
+                    return None
+                source = "heuristic"
+            else:
+                # wait is an empty list unless netlink_attachskb() waits on it
+                wait = read_int_from_memory(sk + layout["wait"], safe=True)
+                if wait is None or not is_valid_addr(wait):
+                    self.warn_dwarf_mismatch("struct netlink_sock")
+                    return None
             for key, _, names in KernelPacket.NETLINK_MEMBERS[:3]:
-                self.add_meta("offsetof(netlink_sock, {:s})".format(names[0]), layout[key], "DWARF")
+                self.add_meta("offsetof(netlink_sock, {:s})".format(names[0]), layout[key], source)
             # portid is 0 for the kernel, and dst_group is ffs(nl_groups) of connect()
             portid = read_int32_from_memory(sk + layout["portid"])
             dst_portid = read_int32_from_memory(sk + layout["dst_portid"])
@@ -105982,6 +106875,13 @@ class KernelSocket:
                 return dict(zip(names, offsets)), None, "DWARF"
             self.warn_dwarf_mismatch("struct sock")
 
+        # the queues that the first socks agree on are used for the rest, since checking them does not reject a wrong
+        # offset (e.g., the empty list head of the wait queue in sk_lock looks like an empty queue in all socks)
+        if self.queue_layout is not None:
+            queues, size = self.queue_layout
+            if all(self.is_sk_buff_head(sk + offset) is not None for _, offset in queues):
+                return dict(queues), size, "heuristic"
+
         ptr = current_arch.ptrsize
         end = limit or ptr * 0x80
         cands = [off for off in range(ptr * 8, end, ptr) if self.is_sk_buff_head(sk + off) is not None]
@@ -106052,7 +106952,9 @@ class KernelSocket:
         for finder in finders:
             ret = finder()
             if ret:
-                return ret[0], ret[1], "heuristic"
+                queues, size = ret
+                self.queue_layout = self.vote(self.queue_votes, (tuple(sorted(queues.items())), size))
+                return queues, size, "heuristic"
         return {}, None, "heuristic"
 
     def find_callbacks(self, sk):
@@ -115072,6 +115974,10 @@ class KernelAddressHeuristicSelftestCommand(GenericCommand, BufferingOutput):
                 finder_args = (offsets,)
                 if name == "find_per_cpu_unit_size":
                     finder_args = (offsets, align_to_pagesize(end - start))
+            elif name == "get_btf_modules":
+                # the finder does not accept an empty list (e.g., no module with BTF is loaded), since any empty list passes
+                if read_int_from_memory(symbol_address) == symbol_address:
+                    return None, None, False, ()
 
             if name in ("get_saved_command_line", "get_node_data0", "get_loadpin_enabled", "get_loadpin_enforce"):
                 value, error = symbol_address, None
@@ -115602,6 +116508,11 @@ class KernelTask:
                 return KernelAddressHeuristicFinder.dereference_current_task(current)
             thread = gdb.selected_thread()
             cpu = KernelPerCpu.get_cpu_index(thread)
+            if cpu is None and is_kgdb():
+                # a task thread of KGDB is not a CPU, so the CPU that KGDB stopped on is used
+                kgdb_active = Ksym.get_addr("kgdb_active")
+                if kgdb_active:
+                    cpu = read_int32_from_memory(kgdb_active, signed=True)
             if cpu is None:
                 # the x86 CPUs are labeled by the index of `__per_cpu_offset`
                 cpu = thread.num - 1
@@ -128865,17 +129776,18 @@ class KernelResourceLayout:
         return candidates[0]
 
     @staticmethod
-    def find_iomem_resource(ioport_resource, layout):
-        # iomem_resource is defined next to ioport_resource
+    def find_iomem_resource(base, layout, name="PCI mem"):
+        # iomem_resource is defined next to ioport_resource, and soft_reserve_resource (v7.0~) next to iomem_resource.
+        # The order differs by the arch (e.g., 0x40 before iomem_resource on x86_64 v7.2, 0x48 after on PPC64).
         for i in range(-0x1000, 0x1000, current_arch.ptrsize):
-            name_addr = ioport_resource + i
+            name_addr = base + i
             name_ptr = read_int_from_memory(name_addr, safe=True)
             if not name_ptr or not is_valid_addr(name_ptr):
                 continue
-            if read_cstring_from_memory(name_ptr, safe=True) != "PCI mem":
+            if read_cstring_from_memory(name_ptr, safe=True) != name:
                 continue
             root = name_addr - layout["name"]
-            if not KernelResourceLayout.get_layout(root, "PCI mem", 0x200, name_addr):
+            if not KernelResourceLayout.get_layout(root, name, 0x200, name_addr):
                 continue
             # iomem_resource is {0, -1}, or {0, 2^phys_bits - 1} on x86, which a wrong width does not read.
             # On big-endian, the 4-byte {0, -1} after zeros reads {0, 0xffffffff} by 8 bytes (e.g., SPARC32 v7.2),
@@ -131500,6 +132412,9 @@ class KernelSyscall:
             defs = [
                 ("sys_call_table (s390x)", "s390x", lambda: KernelAddressHeuristicFinder.get_sys_call_table_other("s390x"),
                  Syscall.get_syscall_table("S390X", "64"), 0),
+                ("sys_call_table_emu (s390)", "s390x_emu",
+                 lambda: KernelAddressHeuristicFinder.get_sys_call_table_other("s390x_emu"),
+                 Syscall.get_syscall_table("S390X", "32"), 0),
             ]
         elif is_loongarch64():
             defs = [
@@ -131636,6 +132551,7 @@ class KernelSyscall:
             "ppc64": ["__powerpc_sys_ni_syscall", "sys_ni_syscall"],
             "ppc64_32": ["__powerpc_sys_ni_syscall", "sys_ni_syscall"],
             "s390x": ["__s390x_sys_ni_syscall", "sys_ni_syscall"],
+            "s390x_emu": ["__s390_sys_ni_syscall", "sys_ni_syscall"],
         }.get(abi, ["sys_ni_syscall"])
         ni_syscalls = {}
         for name in ni_syscall_names:
@@ -131909,6 +132825,7 @@ class KernelSyscallsCommand(GenericCommand, BufferingOutput):
                 "mips64_o32": ("sys32_call_table",),
                 # PPC64 ELFv1 names the function `.compat_sys_ioctl`
                 "ppc64_32": ("compat_sys_call_table", "compat_sys_ioctl", ".compat_sys_ioctl"),
+                "s390x_emu": ("sys_call_table_emu", "compat_sys_ioctl", "__s390_compat_sys_ioctl"),
             }.get(table["abi"])
             kversion = Kernel.version()
             if removed_table and Ksym.get_addr(removed_table[1]):
@@ -132784,7 +133701,7 @@ class GdtInfoCommand(GenericCommand, BufferingOutput):
     parser = argparse.ArgumentParser(prog=_cmdline_)
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--only-gdt", action="store_true", help="show only GDT entries (qemu-system/VMware/KGDB only).")
-    group.add_argument("--only-ldt", action="store_true", help="show only LDT entries (qemu-system/VMware only).")
+    group.add_argument("--only-ldt", action="store_true", help="show only LDT entries (qemu-system/VMware/KGDB only).")
     parser.add_argument("--ldt-base", type=AddressUtil.parse_address, metavar="ADDRESS",
                         help="supply a known full cached LDT base instead of inferring it from the GDT.")
     parser.add_argument("-q", "--quiet", action="store_true", help="enable quiet mode.")
@@ -132797,7 +133714,8 @@ class GdtInfoCommand(GenericCommand, BufferingOutput):
         "When you're debugging a normal userland app you can't read the GDTR or LDTR,",
         "so this is just to show you an example of what information is stored there.",
         "However, the segment registers show the correct (real) values.",
-        "KGDB can't read them either, so it shows the per-cpu `gdt_page` of Linux, and LDT is not supported.",
+        "KGDB can't read them either, so it shows the per-cpu `gdt_page` of Linux, and the LDT of",
+        "`current->active_mm` if the type information is loaded (e.g., `file vmlinux`).",
         "The segment names follow Linux, and they are omitted if the TSS is not at the index used by Linux.",
         "In long-mode compatibility code, QEMU may print only the low 32 bits of the cached LDT base.",
         "The full LDT base is inferred from a matching GDT descriptor; it may differ from the CPU's cached value.",
@@ -133287,9 +134205,28 @@ class GdtInfoCommand(GenericCommand, BufferingOutput):
                 self.err_add_out("Could not find LDTR")
                 return
         else:
-            # KGDB can't read LDTR
-            self.err_add_out("LDT is not supported on KGDB")
-            return
+            # KGDB can't read LDTR, but load_mm_ldt() loads the LDT of the mm on the switch (kernel threads borrow active_mm)
+            task = KernelTask.get_current_task()
+            context = GefUtil.field(GefUtil.typed_struct(task, "struct task_struct"), "active_mm", "context")
+            if context is None:
+                self.err_add_out("Could not find current->active_mm->context (the type information is required)")
+                return
+            # ldt is missing if CONFIG_MODIFY_LDT_SYSCALL=n, and NULL unless modify_ldt() is used
+            ldt = GefUtil.field(context, "ldt")
+            if ldt is None or int(ldt) == 0:
+                base, limit = 0, 0
+            elif ldt.type.strip_typedefs().target().strip_typedefs().code == gdb.TYPE_CODE_STRUCT:
+                # struct ldt_struct (v4.1.y~) has entries and size (nr_entries since v4.14).
+                # With PTI, the CPU reads the alias of entries at ldt_slot_va(slot).
+                base = GefUtil.field_int(ldt, "entries")
+                nr_entries = GefUtil.field_int(ldt, "nr_entries")
+                if nr_entries is None:
+                    nr_entries = GefUtil.field_int(ldt, "size")
+                limit = nr_entries * 8 - 1
+            else:
+                # mm_context_t has `void *ldt` and `int size` (~v4.0)
+                base = int(ldt)
+                limit = GefUtil.field_int(context, "size") * 8 - 1
 
         if truncated:
             if base_override is None:
@@ -190799,9 +191736,14 @@ class KernelSocketCommand(GenericCommand, BufferingOutput):
             self.quiet_info("Nothing to dump")
             return
 
+        # all socks are parsed before they are shown, since the layouts of unix_sock and netlink_sock are voted by them
+        infos = []
         for s in socks:
+            infos.append(self.ksocket.get_socket(file=s["file"], details=not args.meta))
+        self.ksocket.resolve_addresses(socks, infos)
+
+        for s, info in zip(socks, infos):
             self.meta_context = "pid {:d}, fd {:d}, file {:#x}".format(s["pid"] or 0, s["fd"], s["file"])
-            info = self.ksocket.get_socket(file=s["file"], details=not args.meta)
             # the inode number is the one of /proc/net/{tcp,unix,...} and `ls -l /proc/PID/fd`
             header = "[pid {:d}] {:s}  fd {:d}  ino {:d}".format(s["pid"] or 0, s["comm"] or "?", s["fd"], s["ino"])
             if info["socket"] is None:
@@ -191645,9 +192587,9 @@ class KernelDeviceIOCommand(GenericCommand, BufferingOutput):
                 ("I/O-port", KernelAddressHeuristicFinder.get_ioport_resource(), "PCI IO", 0x100),
                 ("I/O-memory", KernelAddressHeuristicFinder.get_iomem_resource(), "PCI mem", 0x200),
             ]
-            # The third root of newer kernels (not v6.6), which takes the soft reserved ranges (e.g., EFI_MEMORY_SP, CXL)
+            # The third root of v7.0~, which takes the soft reserved ranges (e.g., EFI_MEMORY_SP, CXL)
             # out of iomem_resource.
-            soft_reserve_resource = Ksym.get_addr("soft_reserve_resource")
+            soft_reserve_resource = KernelAddressHeuristicFinder.get_soft_reserve_resource()
             if soft_reserve_resource:
                 roots.append(("Soft Reserved", soft_reserve_resource, "Soft Reserved", 0x200))
 
@@ -193587,6 +194529,8 @@ class KtypesCommand(GenericCommand, BufferingOutput):
     _category_ = "06-e. Qemu-system/KGDB Cooperation - Linux Symbol/Type"
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
+    parser.add_argument("-m", "--module", action="append", default=[],
+                        help="dump the types of the loaded module (as shown by `kmod`) with those of vmlinux.")
     parser.add_argument("-r", "--rescan", action="store_true", help="do not use cache.")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     _syntax_ = parser.format_help()
@@ -193594,6 +194538,7 @@ class KtypesCommand(GenericCommand, BufferingOutput):
     _note_ = "\n".join([
         "This command requires CONFIG_DEBUG_INFO_BTF=y and v5.4 or later, which loads .BTF into the memory.",
         "CONFIG_KALLSYMS_ALL=y is not required.",
+        "-m requires CONFIG_DEBUG_INFO_BTF_MODULES=y.",
     ])
 
     def check_command(self):
@@ -193609,7 +194554,43 @@ class KtypesCommand(GenericCommand, BufferingOutput):
         h = hashlib.sha256(abi.encode() + content).hexdigest()
         return os.path.join(GEF_TEMP_DIR, "ktypes-" + h)
 
-    def build_header_file(self):
+    def get_module_btfs(self):
+        """Return [BTF of the module, ...] of the modules given by -m, or None."""
+        if not self.args.module:
+            return []
+
+        btf_modules = KernelAddressHeuristicFinder.get_btf_modules()
+        if btf_modules is None:
+            err("Could not find btf_modules (CONFIG_DEBUG_INFO_BTF_MODULES may not be set, or no module has BTF)")
+            return None
+
+        kmod = Kernel.modules()
+        if not kmod.initialize():
+            err("Could not find modules (CONFIG_MODULES may not be set)")
+            return None
+
+        header_fmt = Endian.arrow_str() + "HBBIIIII"
+        module_btfs = {}
+        # struct btf_module { struct list_head list; struct module *module; struct btf *btf; ... };
+        for btf_module in KernelListHead(btf_modules).iter_entries():
+            module = read_int_from_memory(btf_module + current_arch.ptrsize * 2)
+            name = kmod.get_name(module)
+            if name not in self.args.module:
+                continue
+            # struct btf { void *data; ... }; module->btf_data is freed after the initialization, but data is its copy
+            btf = read_int_from_memory(btf_module + current_arch.ptrsize * 3)
+            data = read_int_from_memory(btf)
+            header = struct.unpack(header_fmt, read_memory(data, struct.calcsize(header_fmt)))
+            header_len, type_off, type_len, str_off, str_len = header[3:]
+            module_btfs[name] = read_memory(data, header_len + max(type_off + type_len, str_off + str_len))
+
+        for name in self.args.module:
+            if name not in module_btfs:
+                err("Could not find the BTF of {:s}; it may not be loaded or have no BTF".format(name))
+                return None
+        return [module_btfs[name] for name in self.args.module]
+
+    def build_header_file(self, module_btf=None):
         addr_size = Kernel.get_btf_addr()
         if addr_size is None:
             # v5.2~v5.3 have .BTF only in the vmlinux file (SHF_ALLOC and __start_BTF are since v5.4)
@@ -193621,7 +194602,10 @@ class KtypesCommand(GenericCommand, BufferingOutput):
             err("Memory read error")
             return None
 
-        base_path = self.get_base_name(content)
+        if module_btf is None:
+            base_path = self.get_base_name(content)
+        else:
+            base_path = self.get_base_name(content + module_btf)
         header_path = base_path + ".h"
 
         # use cache
@@ -193635,6 +194619,12 @@ class KtypesCommand(GenericCommand, BufferingOutput):
             with open(raw_path, "wb") as file:
                 file.write(content)
             cmd = [GefUtil.which("bpftool"), "btf", "dump", "file", raw_path, "format", "c"]
+            if module_btf is not None:
+                # the BTF of a module is split BTF on that of vmlinux, and the header also has the types of vmlinux
+                module_path = os.path.join(directory, "module.btf")
+                with open(module_path, "wb") as file:
+                    file.write(module_btf)
+                cmd = [GefUtil.which("bpftool"), "-B", raw_path, "btf", "dump", "file", module_path, "format", "c"]
             try:
                 header = GefUtil.gef_execute_external(cmd)
             except subprocess.CalledProcessError as e:
@@ -193659,14 +194649,27 @@ class KtypesCommand(GenericCommand, BufferingOutput):
         if not self.check_command():
             return
 
-        header_path = self.build_header_file()
-        if header_path is None:
+        module_btfs = self.get_module_btfs()
+        if module_btfs is None:
             return
 
-        content = open(header_path, "r").read()
+        header_paths = []
+        if module_btfs:
+            for module_btf in module_btfs:
+                header_path = self.build_header_file(module_btf)
+                if header_path is None:
+                    return
+                header_paths.append(header_path)
+        else:
+            header_path = self.build_header_file()
+            if header_path is None:
+                return
+            header_paths.append(header_path)
 
         self.out = []
-        self.out.extend(content.splitlines())
+        for header_path in header_paths:
+            content = open(header_path, "r").read()
+            self.out.extend(content.splitlines())
         self.print_output(check_terminal_size=True)
         return
 
@@ -193680,6 +194683,8 @@ class KtypesLoadCommand(KtypesCommand):
     _aliases_ = ["kt-load"]
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
+    parser.add_argument("-m", "--module", action="append", default=[],
+                        help="also load the types of the loaded module (as shown by `kmod`).")
     parser.add_argument("-r", "--rescan", action="store_true", help="do not use cache.")
     _syntax_ = parser.format_help()
 
@@ -193795,6 +194800,10 @@ class KtypesLoadCommand(KtypesCommand):
         if not self.check_command():
             return
 
+        module_btfs = self.get_module_btfs()
+        if module_btfs is None:
+            return
+
         header_path = self.build_header_file()
         if header_path is None:
             return
@@ -193804,18 +194813,37 @@ class KtypesLoadCommand(KtypesCommand):
             err("Failed to build")
             return
 
+        # each module has its own object, since the modules may define the same name differently
+        module_obj_paths = []
+        for module_btf in module_btfs:
+            module_header_path = self.build_header_file(module_btf)
+            if module_header_path is None:
+                return
+            module_obj_path = self.build_obj_file(module_header_path)
+            if module_obj_path is None:
+                err("Failed to build")
+                return
+            module_obj_paths.append(module_obj_path)
+
         info(obj_path)
-        # `file` replaces the main symbol file (e.g., vmlinux whose debug info is stripped), so the types are added to it
         main_path = gdb.current_progspace().filename
+        # gdb looks up the objfiles in order, so the types of the previous one win.
+        # `file` does not remove the ones added by add-symbol-file (e.g., the types of the modules).
+        for objfile in gdb.objfiles():
+            if objfile.filename == main_path:
+                continue
+            if not os.path.basename(objfile.filename or "").startswith("ktypes-"):
+                continue
+            gdb.execute("remove-symbol-file {:s}".format(GefUtil.quote_gdb_argument(objfile.filename)), to_string=True)
+        # `file` replaces the main symbol file (e.g., vmlinux whose debug info is stripped), so the types are added to it
         if main_path is None or os.path.basename(main_path).startswith("ktypes-"):
             gdb.execute("file {:s}".format(GefUtil.quote_gdb_argument(obj_path)), to_string=True)
         else:
-            # gdb looks up the objfiles in order, so the types of the previous one win
-            for objfile in gdb.objfiles():
-                if not os.path.basename(objfile.filename or "").startswith("ktypes-"):
-                    continue
-                gdb.execute("remove-symbol-file {:s}".format(GefUtil.quote_gdb_argument(objfile.filename)), to_string=True)
             gdb.execute("add-symbol-file {:s}".format(GefUtil.quote_gdb_argument(obj_path)), to_string=True)
+        # the objects of the modules also have the types of vmlinux, so they follow the object of vmlinux
+        for module_obj_path in module_obj_paths:
+            info(module_obj_path)
+            gdb.execute("add-symbol-file {:s}".format(GefUtil.quote_gdb_argument(module_obj_path)), to_string=True)
         info("Kernel types are loaded successfully")
         return
 
@@ -225947,6 +226975,9 @@ class PageTableRiscv(PageTable):
     """Dump pagetable for riscv64/32."""
 
     mapping_cache_fields = ("mappings",)
+    # G-stage of hgatp, which maps the guest-physical addresses of VS-stage
+    gstage_mappings = None
+    is_gstage = False
 
     def is_invalid_entry(self, entry, level, addr, va, bit_shift):
         if (entry & 1) == 0:
@@ -226038,8 +227069,8 @@ class PageTableRiscv(PageTable):
                 if (entry & 1) == 0:
                     continue
 
-                # calc virtual address
-                if (i >> (self.bits["L5_BITS"] - 1)) & 1:
+                # calc virtual address (a guest-physical address of G-stage is not sign-extended)
+                if (i >> (self.bits["L5_BITS"] - 1)) & 1 and not self.is_gstage:
                     sign_ext = 0xfe00_0000_0000_0000
                 else:
                     sign_ext = 0
@@ -226139,7 +227170,7 @@ class PageTableRiscv(PageTable):
                     new_va = va_base + (i << bit_shift)
                     new_va_end = new_va + (1 << bit_shift)
                 else:
-                    if (i >> (self.bits["L4_BITS"] - 1)) & 1:
+                    if (i >> (self.bits["L4_BITS"] - 1)) & 1 and not self.is_gstage:
                         sign_ext = 0xffff_0000_0000_0000
                     else:
                         sign_ext = 0
@@ -226238,7 +227269,7 @@ class PageTableRiscv(PageTable):
                     new_va = va_base + (i << bit_shift)
                     new_va_end = new_va + (1 << bit_shift)
                 else:
-                    if (i >> (self.bits["L3_BITS"] - 1)) & 1:
+                    if (i >> (self.bits["L3_BITS"] - 1)) & 1 and not self.is_gstage:
                         sign_ext = 0xffff_ff80_0000_0000
                     else:
                         sign_ext = 0
@@ -226494,21 +227525,126 @@ class PageTableRiscv(PageTable):
         self.mappings = self.PTE
         return
 
+    def read_memory(self, paddr, size):
+        """A table of VS-stage is at a guest-physical address, which G-stage translates."""
+        if self.gstage_mappings is None:
+            return super().read_memory(paddr, size)
+        index = bisect.bisect_right(self.gstage_starts, paddr) - 1
+        if index >= 0 and self.gstage_mappings[index].contains_virtual(paddr):
+            entry = self.gstage_mappings[index]
+            return super().read_memory(entry.paddr + paddr - entry.vaddr, size)
+        # e.g., the host reclaimed the page
+        self.warn_add_out("Could not translate the table at {:#x} by G-stage; skipped".format(paddr))
+        return b"\0" * size
+
+    def pagewalk_gstage(self, hgatp):
+        """Walk G-stage, whose root table has 4 times as many entries, and whose address is not sign-extended."""
+        self.quiet_add_out(titlify("G-stage"))
+        bits, tables = self.bits, self.TABLES
+        self.is_gstage = True
+        self.TABLES = [(0, (hgatp & 0xfff_ffff_ffff) * get_pagesize(), [])]
+        mode = (hgatp >> 60) & 0b1111
+        if mode == 10: # Sv57x4
+            self.quiet_info_add_out("G-stage: RV64 Sv57x4 page table")
+            self.bits = {
+                "ENTRY_SIZE": 8,
+                "L5_BITS": 11, "L4_BITS": 9, "L3_BITS": 9, "L2_BITS": 9, "L1_BITS": 9, "OFFSET": 12,
+            }
+            self.pagewalk_L5()
+            self.pagewalk_L4()
+            self.pagewalk_L3()
+            self.pagewalk_L2()
+            self.pagewalk_L1()
+        elif mode == 9: # Sv48x4
+            self.quiet_info_add_out("G-stage: RV64 Sv48x4 page table")
+            self.bits = {
+                "ENTRY_SIZE": 8,
+                "L4_BITS": 11, "L3_BITS": 9, "L2_BITS": 9, "L1_BITS": 9, "OFFSET": 12,
+            }
+            self.pagewalk_L4()
+            self.pagewalk_L3()
+            self.pagewalk_L2()
+            self.pagewalk_L1()
+        elif mode == 8: # Sv39x4
+            self.quiet_info_add_out("G-stage: RV64 Sv39x4 page table")
+            self.bits = {
+                "ENTRY_SIZE": 8,
+                "L3_BITS": 11, "L2_BITS": 9, "L1_BITS": 9, "OFFSET": 12,
+            }
+            self.pagewalk_L3()
+            self.pagewalk_L2()
+            self.pagewalk_L1()
+        self.is_gstage = False
+        self.gstage_mappings = sorted(self.PTE)
+        self.gstage_starts = [entry.vaddr for entry in self.gstage_mappings]
+        self.bits, self.TABLES, self.PTE = bits, tables, []
+        self.quiet_add_out(titlify("VS-stage"))
+        return
+
+    def translate_gstage_mappings(self, mappings):
+        """Join GVA -> GPA of VS-stage and GPA -> HPA of G-stage. G-stage takes every access of the guest
+        as the one of the user (U=1), so its permissions of the user limit both of the guest."""
+        translated = []
+        for entry in mappings:
+            end = entry.paddr + entry.total_size
+            index = max(0, bisect.bisect_right(self.gstage_starts, entry.paddr) - 1)
+            for gentry in itertools.islice(self.gstage_mappings, index, None):
+                if gentry.vaddr >= end:
+                    break
+                start = max(entry.paddr, gentry.vaddr)
+                size = min(end, gentry.vaddr + gentry.total_size) - start
+                if size <= 0:
+                    continue
+                match = re.search(r"USER/([RWX-]{3})", gentry.flags)
+                if match:
+                    gstage_perm = match.group(1)
+                else:
+                    gstage_perm = "---"
+                flags = []
+                for flag in entry.flags.split():
+                    if flag.startswith(("USER/", "KERN/")):
+                        prefix, perm = flag.split("/")
+                        flag = prefix + "/" + "".join(c if c == g else "-" for c, g in zip(perm, gstage_perm))
+                    flags.append(flag)
+                page_size = min(entry.page_size, gentry.page_size)
+                translated.append(PageTable.Entry(
+                    entry.vaddr + start - entry.paddr, gentry.paddr + start - gentry.vaddr,
+                    page_size, size // page_size, " ".join(flags),
+                ))
+        self.quiet_info_add_out("PT Entry (translated by G-stage): {:d}".format(len(translated)))
+        return translated
+
     def pagewalk(self, args):
         self.prepare_pagewalk(args)
+        hgatp = self.args.user_specified_hgatp
         if self.args.user_specified_satp is not None:
             satp = self.args.user_specified_satp
         else:
-            # QEMU swaps satp for vsatp of the guest while V=1 (bit 2 of priv), whose PPN is a guest-physical address
-            priv = get_register("priv")
-            if priv is not None and (priv >> 2) & 1:
-                self.err_add_out("Unsupported two-stage translation (V=1, $satp is vsatp of the guest)")
-                return
+            # QEMU swaps satp for vsatp of the guest while V=1 (bit 2 of priv), whose PPN is a guest-physical address.
+            # gdbstub has no satp of HS then, and $vsatp is stale once the guest writes satp.
+            if hgatp is None:
+                priv = get_register("priv")
+                if priv is not None and (priv >> 2) & 1:
+                    hgatp = get_register("hgatp")
+                    if hgatp is None:
+                        self.err_add_out("Failed to read $hgatp (V=1, $satp is vsatp of the guest)")
+                        return
             satp = get_register("satp")
         if satp is None:
             self.err_add_out("Failed to read $satp")
             return
         self.quiet_info_add_out("satp: {:#018x}".format(satp))
+        # Bare G-stage maps guest-physical addresses as they are
+        if hgatp is not None and (hgatp >> 60) & 0b1111 == 0:
+            hgatp = None
+        if hgatp is not None:
+            self.quiet_info_add_out("hgatp: {:#018x}".format(hgatp))
+            if is_riscv32():
+                self.err_add_out("RV32 two-stage translation is unsupported")
+                return
+            if (hgatp >> 60) & 0b1111 not in (8, 9, 10):
+                self.err_add_out("RV64 unknown G-stage mode")
+                return
 
         sstatus = get_register("sstatus")
         if sstatus is None:
@@ -226547,13 +227683,19 @@ class PageTableRiscv(PageTable):
                     "ENTRY_SIZE": 8,
                     "L5_BITS": 9, "L4_BITS": 9, "L3_BITS": 9, "L2_BITS": 9, "L1_BITS": 9, "OFFSET": 12,
                 }
-                if not self.use_cached_mapping("mappings", satp=satp, sum=self.sstatus_sum, mxr=self.sstatus_mxr):
+                if not self.use_cached_mapping(
+                    "mappings", satp=satp, hgatp=hgatp or 0, sum=self.sstatus_sum, mxr=self.sstatus_mxr,
+                ):
                     self.mappings = None
+                    if hgatp is not None:
+                        self.pagewalk_gstage(hgatp)
                     self.pagewalk_L5()
                     self.pagewalk_L4()
                     self.pagewalk_L3()
                     self.pagewalk_L2()
                     self.pagewalk_L1()
+                    if hgatp is not None:
+                        self.mappings = self.translate_gstage_mappings(self.mappings)
                     self.merge_mappings()
             elif mode == 9: # Sv48
                 self.quiet_info_add_out("RV64 Sv48 page table")
@@ -226561,12 +227703,18 @@ class PageTableRiscv(PageTable):
                     "ENTRY_SIZE": 8,
                     "L4_BITS": 9, "L3_BITS": 9, "L2_BITS": 9, "L1_BITS": 9, "OFFSET": 12,
                 }
-                if not self.use_cached_mapping("mappings", satp=satp, sum=self.sstatus_sum, mxr=self.sstatus_mxr):
+                if not self.use_cached_mapping(
+                    "mappings", satp=satp, hgatp=hgatp or 0, sum=self.sstatus_sum, mxr=self.sstatus_mxr,
+                ):
                     self.mappings = None
+                    if hgatp is not None:
+                        self.pagewalk_gstage(hgatp)
                     self.pagewalk_L4()
                     self.pagewalk_L3()
                     self.pagewalk_L2()
                     self.pagewalk_L1()
+                    if hgatp is not None:
+                        self.mappings = self.translate_gstage_mappings(self.mappings)
                     self.merge_mappings()
             elif mode == 8: # Sv39
                 self.quiet_info_add_out("RV64 Sv39 page table")
@@ -226574,11 +227722,17 @@ class PageTableRiscv(PageTable):
                     "ENTRY_SIZE": 8,
                     "L3_BITS": 9, "L2_BITS": 9, "L1_BITS": 9, "OFFSET": 12,
                 }
-                if not self.use_cached_mapping("mappings", satp=satp, sum=self.sstatus_sum, mxr=self.sstatus_mxr):
+                if not self.use_cached_mapping(
+                    "mappings", satp=satp, hgatp=hgatp or 0, sum=self.sstatus_sum, mxr=self.sstatus_mxr,
+                ):
                     self.mappings = None
+                    if hgatp is not None:
+                        self.pagewalk_gstage(hgatp)
                     self.pagewalk_L3()
                     self.pagewalk_L2()
                     self.pagewalk_L1()
+                    if hgatp is not None:
+                        self.mappings = self.translate_gstage_mappings(self.mappings)
                     self.merge_mappings()
             else:
                 self.err_add_out("RV64 unknown mode")
@@ -227118,8 +228272,9 @@ class PageTablePpc(PageTable):
     because qemu-system-ppc64 can also run 32-bit CPUs.
     - Book3S 64-bit (POWER): radix tree with process table, or hash table with SLB.
       The hash table of pseries is outside the guest, so Linux page tables are used instead.
-      vmemmap of Linux is bolted to the hash table without page tables, so it is not shown.
+      vmemmap of Linux is bolted to the hash table without page tables, so its list (vmemmap_list) is used instead.
     - Book3S 32-bit (G3, G4): BAT and hash table, which caches only the pages referenced recently.
+      So Linux page tables are also used if they are found, whose roots are read by the code of hash_page().
     - Book E (e500, 44x): TLB. It has no architected page table, so Linux page tables are also used if they are found,
       whose layout is read from the data TLB error handler. Those of 64-bit Linux (e5500, e6500) are unsupported.
     """
@@ -227431,8 +228586,50 @@ class PageTablePpc(PageTable):
         # The linear map is bolted to the hash table without page tables.
         for start, end in self.ram_ranges:
             self.PTE.append(PageTable.Entry(self.LINEAR_BASE + start, start, end - start, 1, "KERN/??? LINEAR"))
-        # So is vmemmap, whose physical pages are only in vmemmap_list.
-        self.warn_add_out("vmemmap (struct page) is bolted to the hash table without page tables, so it is not shown")
+        # So is vmemmap, whose physical pages are only in vmemmap_list of struct vmemmap_backing {list, phys, virt_addr}.
+        # Its head is in the bss of the kernel image, which starts with swapper_pg_dir (+0x132538 on v4.19).
+        vmemmap = None
+        offsets = []
+        if swapper is not None:
+            offsets = range(0, 0x40_0000, 0x1_0000)
+        for offset in offsets:
+            if not self.in_ram(swapper + offset):
+                break
+            for head in self.read_members(swapper + offset, 0x1_0000):
+                if head >> 60 != 0xc or head & 7:
+                    continue
+                vmemmap = []
+                entry = head
+                while entry:
+                    paddr = self.linear_to_phys(entry)
+                    if paddr is None or entry & 7 or len(vmemmap) == 0x1_0000:
+                        break
+                    members = self.read_members(paddr, 24)
+                    if len(members) < 3:
+                        break
+                    next_entry, phys, virt = members
+                    if not self.in_ram(phys) or (phys | virt) & ((1 << page_shift) - 1):
+                        break
+                    # a struct page is outside the linear map
+                    if virt >> 60 not in (0xc, 0xf) or self.linear_to_phys(virt) is not None:
+                        break
+                    vmemmap.append((virt, phys))
+                    entry = next_entry
+                # the end of the list, whose lowest address is for PFN 0, the start of vmemmap (aligned to 1TB)
+                if entry == 0 and min(vmemmap)[0] & 0xff_ffff_ffff == 0:
+                    break
+                vmemmap = None
+            if vmemmap is not None:
+                break
+        if vmemmap is None:
+            self.warn_add_out("Could not find vmemmap_list, so vmemmap (struct page) is not shown")
+        else:
+            # Linux uses 16MB pages for vmemmap if it can, or the base pages
+            size = 1 << page_shift
+            if not any((virt | phys) & 0xff_ffff for virt, phys in vmemmap):
+                size = 0x100_0000
+            for virt, phys in vmemmap:
+                self.PTE.append(PageTable.Entry(virt, phys, size, 1, "KERN/??? VMEMMAP"))
         self.finish_pagewalk()
 
         pc = current_arch.pc
@@ -227524,7 +228721,8 @@ class PageTablePpc(PageTable):
             self.PTE.append(PageTable.Entry(va, pa, size, 1, flags))
         return
 
-    def walk_book3s32_htab(self, htab, groups):
+    def walk_book3s32_htab(self, htab, groups, known_pages):
+
         def perm_of(key, pp, can_execute):
             if key == 0:
                 perm = ["RW", "RW", "RW", "R-"][pp]
@@ -227553,46 +228751,52 @@ class PageTablePpc(PageTable):
             page_index = ((word0 & 0x3f) << 10) | ((group ^ vsid) & 0x3ff)
             pp = word1 & 0b11
             wimg = (word1 >> 3) & 0xf
-            extra = []
+            extra = ["HTAB"]
             if (word1 >> 8) & 1:
                 extra.append("ACCESSED")
             if (word1 >> 7) & 1:
                 extra.append("DIRTY")
             extra.append("WIMG={:04b}".format(wimg))
             for segment, sr in segments[vsid]:
+                va = (segment << 28) | (page_index << 12)
+                # the page tables of Linux, from which the hash table is filled, show it
+                if va in known_pages:
+                    continue
                 can_execute = ((sr >> 28) & 1) == 0 and (wimg & 1) == 0 # N, G
                 kern_perm = perm_of((sr >> 30) & 1, pp, can_execute)
                 user_perm = perm_of((sr >> 29) & 1, pp, can_execute)
                 flags = self.format_flags_book3s32(user_perm, kern_perm, extra)
-                va = (segment << 28) | (page_index << 12)
                 self.add_leaf(1, htab + i * 4, (word0 << 32) | word1, va, word1 & 0xffff_f000, 0x1000, flags)
         return
 
-    def walk_book3s32_pgd(self, pgd):
+    def walk_book3s32_pgd(self, tables):
         """Walk the 2-level page tables of Linux, which the hash table caches (the 64-bit PTE is unsupported).
+        tables is [(PGD, the first index, the end index), ...], since hash_page() takes the kernel from swapper_pg_dir.
         Linux clears Kp of the segments of the user since v5.2. Before it, Kp is set on all of them,
         and _PAGE_USER tells the user instead, whose bit is _PAGE_READ since v6.9."""
         user_segments = [i for i, sr in enumerate(self.segment_registers) if (sr >> 29) & 1 == 0] # Kp
         no_exec_segments = [i for i, sr in enumerate(self.segment_registers) if (sr >> 28) & 1] # N
-        try:
-            pgd_entries = struct.unpack(">1024I", self.read_memory(pgd, 0x1000))
-        except gdb.MemoryError:
-            return
         leaves = []
-        for i, pde in enumerate(pgd_entries):
-            # a PGD entry is the physical address of the PTE table
-            if pde == 0 or pde & 0xfff or not self.in_ram(pde):
-                continue
-            va = i << 22
-            self.add_level_line(2, pgd + i * 4, pde, va, va + 0x40_0000, "TABLE")
+        for pgd, start, end in tables:
             try:
-                ptes = struct.unpack(">1024I", self.read_memory(pde, 0x1000))
+                pgd_entries = struct.unpack(">1024I", self.read_memory(pgd, 0x1000))
             except gdb.MemoryError:
                 continue
-            for j, pte in enumerate(ptes):
-                if pte & 1 == 0: # _PAGE_PRESENT
+            for i in range(start, end):
+                pde = pgd_entries[i]
+                # a PGD entry is the physical address of the PTE table
+                if pde == 0 or pde & 0xfff or not self.in_ram(pde):
                     continue
-                leaves.append((pde + j * 4, pte, va | (j << 12)))
+                va = i << 22
+                self.add_level_line(2, pgd + i * 4, pde, va, va + 0x40_0000, "TABLE")
+                try:
+                    ptes = struct.unpack(">1024I", self.read_memory(pde, 0x1000))
+                except gdb.MemoryError:
+                    continue
+                for j, pte in enumerate(ptes):
+                    if pte & 1 == 0: # _PAGE_PRESENT
+                        continue
+                    leaves.append((pde + j * 4, pte, va | (j << 12)))
 
         # _PAGE_EXEC (0x200) is unused before v5.4, where the segment (SR.N) and the guarded page (WIMG.G) decide it
         has_exec_bit = any(pte & 0x200 for _, pte, _ in leaves)
@@ -227635,18 +228839,94 @@ class PageTablePpc(PageTable):
             self.quiet_info_add_out("SR{:<2d}: {:#010x}".format(i, sr))
 
         pgd = self.args.user_specified_pgd
+        thread = get_register("$sprg3")
+        handler = None
+        if pgd is None and thread is not None and self.in_ram(thread):
+            # hash_page() fills the hash table from the page tables of Linux at the first access, like:
+            #         lis     r0, TASK_SIZE@h
+            #         cmplw   0, r4, r0
+            #         mfspr   r8, SPRN_SPRG_THREAD    # the physical address of current->thread
+            #         lwz     r5, PGDIR(r8)
+            #         blt+    112f
+            #         lis     r5, swapper_pg_dir@ha
+            #         addi    r5, r5, swapper_pg_dir@l
+            # 112:    addis   r5, r5, -PAGE_OFFSET@h  # tophys(r5, r5)
+            #         rlwimi  r5, r4, 12, 20, 29      # the offset in PGD of the 32-bit PTE
+            # It is called from the DSI handler at 0x300, directly or via hash_page_dsi (v5.15).
+            # Not for v5.4 and v5.10, which use SPRN_SPRG_PGDIR, and v4.x and before, which use `add r5, r5, r7` for tophys.
+            blocks = [0x300]
+            visited = set()
+            for _ in range(3): # the DSI handler, hash_page_dsi and hash_page
+                targets = []
+                for start in blocks:
+                    if start in visited:
+                        continue
+                    visited.add(start)
+                    try:
+                        words = struct.unpack(">64I", self.read_memory(start, 0x100))
+                    except gdb.MemoryError:
+                        continue
+                    lis = {}
+                    info_dict = {}
+                    thread_reg = None
+                    pgdir_reg = None
+                    for i, insn in enumerate(words):
+                        op = insn >> 26
+                        rt = (insn >> 21) & 0x1f
+                        ra = (insn >> 16) & 0x1f
+                        imm = insn & 0xffff
+                        simm = imm - ((imm & 0x8000) << 1)
+                        if op == 18 and insn & 2 == 0: # b, bl
+                            targets.append(start + i * 4 + (insn & 0x3ff_fffc) - ((insn & 0x200_0000) << 1))
+                        elif op == 16 and insn & 2 == 0: # bc
+                            targets.append(start + i * 4 + (insn & 0xfffc) - ((insn & 0x8000) << 1))
+                        elif op == 15 and ra == 0: # lis
+                            lis[rt] = imm << 16
+                        elif op == 31 and ((insn >> 1) & 0x3ff) == 32 and (insn >> 11) & 0x1f in lis: # cmplw
+                            info_dict["task_size"] = lis[(insn >> 11) & 0x1f]
+                        elif op == 31 and ((insn >> 1) & 0x3ff) == 339: # mfspr
+                            if ((insn >> 16) & 0x1f) | (((insn >> 11) & 0x1f) << 5) == 275: # SPRG3
+                                thread_reg = rt
+                        elif op == 32 and ra == thread_reg and rt != ra: # lwz
+                            info_dict["pgdir_offset"] = imm
+                            pgdir_reg = rt
+                        elif op == 14 and rt == ra and ra == pgdir_reg and ra in lis: # addi
+                            info_dict["swapper"] = (lis[ra] + simm) & 0xffff_ffff
+                        elif op == 15 and rt == ra and ra == pgdir_reg and "swapper" in info_dict: # addis
+                            info_dict["to_phys"] = simm << 16
+                        elif op == 20 and ra == pgdir_reg and "to_phys" in info_dict: # rlwimi
+                            if rt == 4 and (insn >> 1) & 0x7fff == (12 << 10) | (20 << 5) | 29:
+                                info_dict["page_offset"] = -info_dict["to_phys"] & 0xffff_ffff
+                            break
+                    if "page_offset" in info_dict and "task_size" in info_dict:
+                        handler = info_dict
+                        break
+                if handler is not None:
+                    break
+                blocks = targets
+        swapper = None
+        if handler is not None:
+            pgdir, = struct.unpack(">I", self.read_memory(thread + handler["pgdir_offset"], 4))
+            if self.in_ram((pgdir - handler["page_offset"]) & 0xffff_ffff):
+                pgd = (pgdir - handler["page_offset"]) & 0xffff_ffff
+                swapper = (handler["swapper"] - handler["page_offset"]) & 0xffff_ffff
         srs = " ".join("{:x}".format(sr) for sr in self.segment_registers)
         if self.use_cached_mapping("mappings", sdr1=sdr1, sr=srs, pgd=pgd or 0):
             return
 
         self.add_bat_entries()
-        if pgd is not None:
+        if swapper is not None:
+            self.quiet_info_add_out("PGD: {:#x}, swapper_pg_dir: {:#x}".format(pgd, swapper))
+            split = handler["task_size"] >> 22
+            self.walk_book3s32_pgd([(pgd, 0, split), (swapper, split, 1024)])
+            if htab:
+                self.walk_book3s32_htab(htab, groups, {entry.vaddr for entry in self.PTE})
+        elif pgd is not None:
             self.quiet_info_add_out("PGD: {:#x}".format(pgd))
-            self.walk_book3s32_pgd(pgd)
+            self.walk_book3s32_pgd([(pgd, 0, 1024)])
         elif htab:
-            # hash_page() fills the hash table from the page tables of Linux at the first access
             self.warn_add_out("The hash table caches only the pages accessed recently (use --pgd for the page tables)")
-            self.walk_book3s32_htab(htab, groups)
+            self.walk_book3s32_htab(htab, groups, set())
         self.finish_pagewalk()
         return
 
@@ -233011,6 +234291,8 @@ class PagewalkRiscvCommand(PagewalkCommand):
                         help="show all level pagetables only associated specified address.")
     parser.add_argument("--satp", dest="user_specified_satp", metavar="SATP", type=AddressUtil.parse_address,
                         help="use specified value as satp.")
+    parser.add_argument("--hgatp", dest="user_specified_hgatp", metavar="HGATP", type=AddressUtil.parse_address,
+                        help="use specified value as hgatp to walk satp as VS-stage (default: $hgatp if V=1).")
     parser.add_argument("-D", "--disable-color", action="store_true", help="disable RWX colored output.")
     parser.add_argument("-c", "--use-cache", action="store_true", help="use previous result.")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
@@ -236748,15 +238030,42 @@ class HighMemDumpCommand(GenericCommand, BufferingOutput):
     _note_ = "\n".join([
         "This command requires CONFIG_HIGHMEM=y.",
         "The mappings made by kmap_atomic(), kmap_local_page() and vmap() are not shown.",
+        "`users` is pkmap_count - 1. 0 means that it is kunmap()-ed, but it stays until the pkmap is flushed.",
     ])
 
     PA_HASH_ORDER = 7
 
-    def dump_entry(self, page, virt):
+    def dump_entry(self, page, virt, users):
         heap_page_address_color = Config.get("theme.heap_page_address")
         virt_str = Color.colorify_hex(virt, heap_page_address_color)
-        self.out.append("page:{:#010x}  virt:{:s}".format(page, virt_str))
+        if users is None:
+            self.out.append("page:{:#010x}  virt:{:s}".format(page, virt_str))
+        else:
+            self.out.append("page:{:#010x}  virt:{:s}  users:{:d}".format(page, virt_str, users))
         return
+
+    def get_users(self, pkmap_count, entries):
+        # kunmap_high() only decrements pkmap_count[PKMAP_NR(virt)] to 1, and flush_all_zero_pkmaps() removes the entry
+        # on the next round of the pkmap
+        consts = KernelAddressHeuristicFinder.consts()
+        if pkmap_count is None or consts is None or not entries:
+            return {}
+        # PKMAP_BASE depends on the arch and the config, so PKMAP_NR() is decided by the slots in use.
+        # LAST_PKMAP is 1024, or 512 (e.g., x86 PAE, ARM32 and MIPS XPA).
+        pages = sorted(virt >> consts.PAGE_SHIFT for _page, virt in entries)
+        for last_pkmap in (1024, 512):
+            data = read_memory(pkmap_count, last_pkmap * 4, safe=True)
+            if data is None:
+                continue
+            counts = slice_unpack(data, 4)
+            used = [i for i, count in enumerate(counts) if count]
+            if len(used) != len(pages):
+                continue
+            base = pages[0] - used[0]
+            if all(page - base == i for page, i in zip(pages, used)):
+                return {virt: counts[(virt >> consts.PAGE_SHIFT) - base] - 1 for _page, virt in entries}
+        self.warn_add_out("pkmap_count at {:#x} does not match the table (e.g., stopped in kmap())".format(pkmap_count))
+        return {}
 
     def parse_slot(self, index, page_slot):
         # struct page_address_map {
@@ -236778,22 +238087,23 @@ class HighMemDumpCommand(GenericCommand, BufferingOutput):
             return entries, "slot[{:d}]: the list is broken at {:#x} ({:s})".format(index, lh.broken_at, lh.broken_reason)
         return entries, None
 
-    def dump_table(self, page_address_htable, sizeof_page_address_slot):
+    def dump_table(self, page_address_htable, sizeof_page_address_slot, pkmap_count):
         slots = []
         for i in range(2 ** self.PA_HASH_ORDER):
             page_slot = page_address_htable + sizeof_page_address_slot * i
             entries, error = self.parse_slot(i, page_slot)
             if entries or error:
                 slots.append((i, page_slot, entries, error))
+        all_entries = [entry for _i, _page_slot, slot_entries, _error in slots for entry in slot_entries]
+        users = self.get_users(pkmap_count, all_entries)
 
         if self.args.sort_by_page or self.args.sort_by_virt:
-            entries = [entry for _i, _page_slot, slot_entries, _error in slots for entry in slot_entries]
             if self.args.sort_by_virt:
-                entries = sorted(entries, key=lambda x: x[1])
+                entries = sorted(all_entries, key=lambda x: x[1])
             else:
-                entries = sorted(entries)
+                entries = sorted(all_entries)
             for page, virt in entries:
-                self.dump_entry(page, virt)
+                self.dump_entry(page, virt, users.get(virt))
             for _i, _page_slot, _entries, error in slots:
                 if error:
                     self.warn_add_out("Incomplete: {:s}".format(error))
@@ -236801,7 +238111,7 @@ class HighMemDumpCommand(GenericCommand, BufferingOutput):
             for i, page_slot, entries, error in slots:
                 self.quiet_add_out(titlify("slot[{:d}] @ {:#x}".format(i, page_slot)))
                 for page, virt in entries:
-                    self.dump_entry(page, virt)
+                    self.dump_entry(page, virt, users.get(virt))
                 if error:
                     self.warn_add_out("Incomplete: {:s}".format(error))
 
@@ -236838,8 +238148,14 @@ class HighMemDumpCommand(GenericCommand, BufferingOutput):
                 return
         self.quiet_info("sizeof(page_address_slot): {:#x}".format(sizeof_page_address_slot))
 
+        pkmap_count = KernelAddressHeuristicFinder.get_pkmap_count()
+        if pkmap_count is None:
+            warn("Could not find pkmap_count, so the number of the users is not shown")
+        else:
+            self.quiet_info("pkmap_count: {:#x}".format(pkmap_count))
+
         self.out = []
-        self.dump_table(page_address_htable, sizeof_page_address_slot)
+        self.dump_table(page_address_htable, sizeof_page_address_slot, pkmap_count)
         self.print_output(check_terminal_size=True)
         return
 
@@ -241965,12 +243281,18 @@ class KmallocAllocatedByCommand(GenericCommand):
                 gdb.execute("set $npc={:#x}".format(self.syscall_pc + len(insn)), to_string=True)
         return
 
-    def continue_syscall(self, syscall_name):
+    def continue_syscall(self, syscall_name, breakpoints=()):
+        ret_pc = self.syscall_pc + len(self.syscall_insn)
         gdb.execute("continue")
-        if (
-            not self.hwbp.matched or get_register("$pc") != self.syscall_pc + len(self.syscall_insn)
-            or current_arch.sp != self.scratch_start
-        ):
+        if not self.hwbp.matched or get_register("$pc") != ret_pc:
+            # Interrupted (e.g., Ctrl+C in the allocator), so the syscall is run to the return without the breakpoints.
+            # test_syscall tracks what it made or removed, then stops.
+            info("Continuing to the syscall return of `sleep`... (Ctrl+C again to give up the cleanup)")
+            for bp in breakpoints:
+                bp.enabled = False
+            self.interrupted = True
+            gdb.execute("continue")
+        if not self.hwbp.matched or get_register("$pc") != ret_pc or current_arch.sp != self.scratch_start:
             raise gdb.GdbError("Syscall interrupted before returning to the test process")
         self.tested_syscall.add(syscall_name)
         ret = get_register(current_arch.return_register)
@@ -242207,6 +243529,8 @@ class KmallocAllocatedByCommand(GenericCommand):
         ]
 
         valid_syscall = self.get_valid_syscall()
+        # the syscalls that returned ENOSYS without sys_call_table
+        missing = set()
 
         def resolve(name, args):
             candidates = [(name, args)] + [(alt, convert(args)) for alt, convert in alternatives.get(name, [])]
@@ -242221,6 +243545,12 @@ class KmallocAllocatedByCommand(GenericCommand):
             for alt, alt_args in matched:
                 if valid_syscall is not None and alt in valid_syscall:
                     return alt, alt_args
+            # without sys_call_table, the one that has returned other than ENOSYS is preferred (e.g., ipc after msgget
+            # of s390x v4.x), and the ones that returned ENOSYS are skipped
+            if valid_syscall is None:
+                returned = [(alt, alt_args) for alt, alt_args in matched if alt in self.tested_syscall and alt not in missing]
+                untested = [(alt, alt_args) for alt, alt_args in matched if alt not in self.tested_syscall]
+                matched = returned + untested
             if matched:
                 return matched[0]
             if any(alt in self.syscall_table for alt, _ in candidates):
@@ -242302,7 +243632,10 @@ class KmallocAllocatedByCommand(GenericCommand):
             )
             if u2i(ret_history[-1]) >= 0:
                 fd = ret_history[-1]
+                left = "mqueue {:s}".format(MQ_NAME[:-1])
+                self.leftovers[left] = resolve("mq_unlink", [MQ_NAME])
                 yield ("mq_unlink(name)", "mq_unlink", [MQ_NAME])
+                del self.leftovers[left]
                 msg = "A" * 0x100
                 yield ("mq_timedsend(fd, &msg, sizeof(msg), 0, NULL)", "mq_timedsend", [fd, msg, len(msg), 0, 0])
                 buf = "\0" * 0x100
@@ -243038,7 +244371,9 @@ class KmallocAllocatedByCommand(GenericCommand):
             yield ('mknod("/tmp/pipe", S_IFIFO|0644, 0)', "mknod", [TMP_PIPE, 0o10000 | 0o644, 0])
             self.skipped_syscall.add("mknodat")
             if u2i(ret_history[-1]) >= 0:
+                self.leftovers[TMP_PIPE[:-1]] = resolve("unlink", [TMP_PIPE])
                 yield ('unlink("/tmp/pipe")', "unlink", [TMP_PIPE])
+                del self.leftovers[TMP_PIPE[:-1]]
 
             yield "open -> sync_file_range -> copy_file_range -> close -> unlink -> close"
             TMP_XXX2 = test_dir + "/xxx2\0"
@@ -243051,6 +244386,7 @@ class KmallocAllocatedByCommand(GenericCommand):
                 )
                 if u2i(ret_history[-1]) >= 0:
                     fd_out = ret_history[-1]
+                    self.leftovers[TMP_XXX2[:-1]] = resolve("unlink", [TMP_XXX2])
                     yield (
                         "sync_file_range(fd_out, 0, 4, SYNC_FILE_RANGE_WAIT_AFTER)",
                         "sync_file_range", [fd_out, 0, 4, 4],
@@ -243061,6 +244397,7 @@ class KmallocAllocatedByCommand(GenericCommand):
                     )
                     yield ("close(fd_out)", "close", [fd_out])
                     yield ('unlink("/tmp/xxx2")', "unlink", [TMP_XXX2])
+                    del self.leftovers[TMP_XXX2[:-1]]
                 yield ("close(fd_in)", "close", [fd_in])
 
             yield "access -> utime -> stat -> statx -> truncate"
@@ -243162,7 +244499,9 @@ class KmallocAllocatedByCommand(GenericCommand):
             yield ('link("/tmp/xxx", "/tmp/xxx3")', "link", [TMP_XXX, TMP_XXX3])
             self.skipped_syscall.add("linkat")
             if u2i(ret_history[-1]) >= 0:
+                self.leftovers[TMP_XXX3[:-1]] = resolve("unlink", [TMP_XXX3])
                 yield ('unlink("/tmp/xxx3")', "unlink", [TMP_XXX3])
+                del self.leftovers[TMP_XXX3[:-1]]
                 self.skipped_syscall.add("unlinkat")
 
             yield "symlink -> readlink -> rename -> unlink"
@@ -243170,6 +244509,7 @@ class KmallocAllocatedByCommand(GenericCommand):
             yield ('symlink("/tmp/xxx", "/tmp/xxx4")', "symlink", [TMP_XXX, TMP_XXX4])
             self.skipped_syscall.add("symlinkat")
             if u2i(ret_history[-1]) >= 0:
+                self.leftovers[TMP_XXX4[:-1]] = resolve("unlink", [TMP_XXX4])
                 buf = "\0" * 0x100
                 yield ('readlink("/tmp/xxx4", &buf, sizeof(buf))', "readlink", [TMP_XXX4, buf, len(buf)])
                 self.skipped_syscall.add("readlinkat")
@@ -243178,10 +244518,14 @@ class KmallocAllocatedByCommand(GenericCommand):
                 self.skipped_syscall.add("renameat")
                 self.skipped_syscall.add("renameat2")
                 if u2i(ret_history[-1]) >= 0:
+                    del self.leftovers[TMP_XXX4[:-1]]
+                    self.leftovers[TMP_XXX5[:-1]] = resolve("unlink", [TMP_XXX5])
                     yield ('unlink("/tmp/xxx5")', "unlink", [TMP_XXX5])
+                    del self.leftovers[TMP_XXX5[:-1]]
                     self.skipped_syscall.add("unlinkat")
                 else:
                     yield ('unlink("/tmp/xxx4")', "unlink", [TMP_XXX4])
+                    del self.leftovers[TMP_XXX4[:-1]]
 
             yield "inotify_init1 -> inotify_add_watch -> inotify_rm_watch -> close"
             yield ("fd = inotify_init1(0)", "inotify_init1", [0])
@@ -243310,6 +244654,7 @@ class KmallocAllocatedByCommand(GenericCommand):
             yield ('mkdir("/tmp/yyy", 0777)', "mkdir", [TMP_YYY, 0o777])
             self.skipped_syscall.add("mkdirat")
             if u2i(ret_history[-1]) >= 0:
+                self.leftovers[TMP_YYY[:-1]] = resolve("rmdir", [TMP_YYY])
                 yield ('fd = open_tree(-1, "/tmp/yyy", 0)', "open_tree", [-1, TMP_YYY, 0])
                 if u2i(ret_history[-1]) >= 0:
                     fd = ret_history[-1]
@@ -243319,6 +244664,7 @@ class KmallocAllocatedByCommand(GenericCommand):
                 if u2i(ret_history[-1]) >= 0:
                     yield ('chdir("..")', "chdir", ["..\0"])
                 yield ('rmdir("/tmp/yyy")', "rmdir", [TMP_YYY])
+                del self.leftovers[TMP_YYY[:-1]]
 
             yield "chdir -> rmdir"
             yield ('chdir("/")', "chdir", ["/\0"])
@@ -243556,37 +244902,46 @@ class KmallocAllocatedByCommand(GenericCommand):
 
         ret_history = []
         for testcase in gen_testcase():
+            # gen_testcase has tracked the result of the interrupted syscall
+            if self.interrupted:
+                raise gdb.GdbError("Syscall test interrupted")
             if isinstance(testcase, str):
                 gef_print(titlify(testcase, msg_color="bold"))
                 self.scheduled_syscall |= set(testcase.split(" -> "))
                 continue
 
             desc, syscall_name, args = testcase
-            name, args = resolve(syscall_name, args)
-            if name is None:
-                # unavailable on this ABI; the dependent testcases see -ENOSYS
-                ret_history.append(-38)
-                continue
             if test_dir not in desc:
                 desc = desc.replace("/tmp/", test_dir + "/")
-            if name != syscall_name:
-                desc = "{:s} (as {:s})".format(desc, name)
-            gef_print(titlify("{:s};".format(desc)))
-            self.setup_syscall(name, args)
-            for bp in breakpoints:
-                bp.enabled = True
-            ret = self.continue_syscall(name)
-            gef_print("ret: {:#x}".format(ret))
-            signed_ret = u2i(ret, current_arch.bit_length)
-            if -4095 <= signed_ret < 0:
-                gef_print(Color.colorify("WARNING: r < 0", "bold red underline"))
-                gdb.execute("errno {:#x}".format(ret))
-                # a 32-bit address may have the MSB set, so only an error is made negative
-                ret = signed_ret
-            ret_history.append(ret)
+            # unavailable on this ABI; the dependent testcases see -ENOSYS
+            ret = -38
+            while True:
+                name, alt_args = resolve(syscall_name, args)
+                if name is None or name in missing:
+                    break
+                title = desc
+                if name != syscall_name:
+                    title = "{:s} (as {:s})".format(desc, name)
+                gef_print(titlify("{:s};".format(title)))
+                self.setup_syscall(name, alt_args)
+                for bp in breakpoints:
+                    bp.enabled = True
+                ret = self.continue_syscall(name, breakpoints)
+                gef_print("ret: {:#x}".format(ret))
+                signed_ret = u2i(ret, current_arch.bit_length)
+                if -4095 <= signed_ret < 0:
+                    gef_print(Color.colorify("WARNING: r < 0", "bold red underline"))
+                    gdb.execute("errno {:#x}".format(ret))
+                    # a 32-bit address may have the MSB set, so only an error is made negative
+                    ret = signed_ret
 
-            for bp in breakpoints:
-                bp.enabled = False
+                for bp in breakpoints:
+                    bp.enabled = False
+                if valid_syscall is not None or ret != -38 or self.interrupted:
+                    break
+                # the next candidate is tried
+                missing.add(name)
+            ret_history.append(ret)
 
         self.dump_untested_syscall()
         return
@@ -243746,6 +245101,7 @@ class KmallocAllocatedByCommand(GenericCommand):
         self.ptrsize = current_arch.ptrsize
         # set at the first stop, after which `sleep` runs the syscalls of this command
         self.syscall_pc = None
+        self.interrupted = False
         # what to remove if interrupted: {description: (syscall_name, args)}
         self.leftovers = {}
         hwbp = None
@@ -243842,6 +245198,23 @@ class KernelWatchBreakpoint(gdb.Breakpoint):
         self.sym = sym
         self.watcher = watcher
         self.enabled = False
+        return
+
+
+class KernelWatchRetBreakpoint(gdb.Breakpoint):
+    """The common part of the return breakpoints of kuaf-watch and kpage-watch: an internal breakpoint at the return
+    address `loc` of the call of `sym` that `task_addr` made from `caller_pc`. It remembers the call context, so that
+    the return of another call (e.g. of another thread or an interrupt) is told apart, and removes the disabled ones
+    of its class."""
+
+    def __init__(self, loc, sym, caller_pc, task_addr, watcher):
+        super().__init__("*{:#x}".format(loc), gdb.BP_BREAKPOINT, internal=True)
+        self.sym = sym
+        self.caller_pc = caller_pc
+        self.task_addr = task_addr
+        self.watcher = watcher
+        self.call_context = Kernel.get_call_context(task_addr)
+        KernelAllocTracer.clear_disabled_breakpoints(self.__class__.__name__, owner=self.watcher)
         return
 
 
@@ -244016,6 +245389,47 @@ class KuafWatchBulkFreeBreakpoint(KernelWatchBreakpoint):
         return stop
 
 
+class KuafWatchFreeRetBreakpoint(KernelWatchRetBreakpoint):
+    """Create a breakpoint at a free function return for kuaf-watch, which watches the access to the freed object."""
+
+    def __init__(self, loc, sym, caller_pc, task_addr, freed, watcher):
+        super().__init__(loc, sym, caller_pc, task_addr, watcher)
+        self.freed = freed
+        return
+
+    def stop(self):
+        Cache.reset_gef_caches()
+        task_addr, task_name = KernelAllocTracer.get_task()
+        if self.call_context != Kernel.get_call_context(task_addr, at_return=True):
+            return False
+        self.enabled = False
+        # an interrupt may allocate it again before the return
+        if self.freed in self.watcher.freed_slots:
+            self.watcher.add_access_watchpoint(self.freed)
+        return False
+
+
+class KuafWatchAccessWatchpoint(gdb.Breakpoint):
+    """Create an access watchpoint on a freed object for kuaf-watch."""
+
+    def __init__(self, addr, size, watcher):
+        super().__init__("*(char (*)[{:d}]) {:#x}".format(size, addr), gdb.BP_WATCHPOINT, gdb.WP_ACCESS, internal=True)
+        self.addr = addr
+        self.watcher = watcher
+        return
+
+    def stop(self):
+        Cache.reset_gef_caches()
+        task_addr, task_name = KernelAllocTracer.get_task()
+        # the allocator accesses the object before it returns the object (e.g., the free pointer and init_on_alloc)
+        identity, sp = Kernel.get_call_context(task_addr)
+        names = ["KuafWatchAllocRetBreakpoint", "KuafWatchBulkAllocRetBreakpoint"]
+        for bp in GefUtil.get_owned_breakpoints(self.watcher):
+            if bp.__class__.__name__ in names and bp.enabled and bp.call_context[0] == identity and sp <= bp.call_context[1]:
+                return False
+        return self.watcher.handle_access(self.addr, current_arch.pc)
+
+
 @register_command
 class KuafWatchCommand(GenericCommand):
     """Track the alloc/free/reuse lifecycle of a slab object (or an entire cache) for UAF analysis."""
@@ -244029,6 +245443,8 @@ class KuafWatchCommand(GenericCommand):
     parser.add_argument("-c", "--cache", help="follow an entire slab cache by name instead of specific objects.")
     parser.add_argument("-s", "--stop-on-reuse", action="store_true", help="stop at the first reuse (re-allocation) event.")
     parser.add_argument("-t", "--backtrace", action="store_true", help="display a backtrace for each event.")
+    parser.add_argument("-w", "--watch-access", action="store_true",
+                        help="stop at the first access to the freed object (needs ADDRESS).")
     _syntax_ = parser.format_help()
 
     _example_ = "\n".join([
@@ -244036,12 +245452,16 @@ class KuafWatchCommand(GenericCommand):
         "{0:s} 0xffff888012345600 0xffff888012345700  # watch several objects at once",
         "{0:s} --cache kmalloc-256                    # watch every object of a cache",
         "{0:s} 0xffff888012345600 -s                  # break at the first reuse",
+        "{0:s} 0xffff888012345600 -w                  # break at the use after free",
     ]).format(_cmdline_)
 
     _note_ = "\n".join([
         "Disable `-enable-kvm` option for qemu-system (#PF may occur).",
         "Append `tsc=unstable` option for kernel cmdline.",
         "This command requires CONFIG_RANDSTRUCT=n.",
+        "`-w` sets an access watchpoint from the return of the free to the allocation. The accesses by the allocation",
+        "are ignored, but the others by the allocator (e.g., deactivate_slab() of SLUB) and the reuse of the slab page",
+        "are reported too.",
     ])
 
     @staticmethod
@@ -244099,6 +245519,10 @@ class KuafWatchCommand(GenericCommand):
         self.freed_slots.discard(allocated)
         self.rcu_slots.discard(allocated)
         self.used_slots.add(allocated)
+        # it is deleted later, as a breakpoint should not be deleted in stop()
+        watchpoint = self.watchpoints.pop(allocated, None)
+        if watchpoint is not None:
+            watchpoint.enabled = False
         if reuse:
             self.emit_event("REUSE", allocated, cache, caller_pc, sym)
         else:
@@ -244129,7 +245553,25 @@ class KuafWatchCommand(GenericCommand):
         self.freed_slots.add(to_free)
         self.used_slots.discard(to_free)
         self.emit_event(tag, to_free, cache, caller_pc, sym)
+        # the free function writes the object (e.g., the free pointer and init_on_free), so it is watched after the return.
+        # An RCU request leaves the object accessible until the grace period ends.
+        if self.watch_access and tag != "RCU":
+            watchpoint = self.watchpoints.pop(to_free, None)
+            if watchpoint is not None:
+                watchpoint.enabled = False
+            task_addr, task_name = KernelAllocTracer.get_task()
+            KuafWatchFreeRetBreakpoint(caller_pc, sym, caller_pc, task_addr, to_free, self)
         return False
+
+    def handle_access(self, addr, pc):
+        self.emit_event("UAF", addr, self.watched[addr], pc, "access")
+        return True
+
+    def add_access_watchpoint(self, addr):
+        KernelAllocTracer.clear_disabled_breakpoints("KuafWatchAccessWatchpoint", owner=self)
+        if addr not in self.watchpoints:
+            self.watchpoints[addr] = KuafWatchAccessWatchpoint(addr, self.object_sizes[addr], self)
+        return
 
     @Decorator.parse_args
     @Decorator.only_if_gdb_running
@@ -244146,6 +245588,9 @@ class KuafWatchCommand(GenericCommand):
             return
         if args.cache is not None and args.address:
             err("Specify either ADDRESS or --cache CACHE")
+            return
+        if args.cache is not None and args.watch_access:
+            err("--watch-access needs ADDRESS")
             return
 
         kversion = Kernel.version()
@@ -244165,7 +245610,10 @@ class KuafWatchCommand(GenericCommand):
         self.offset_pid = KernelAllocTracer.get_offset_pid()
         self.stop_on_reuse = args.stop_on_reuse
         self.backtrace = args.backtrace
+        self.watch_access = args.watch_access
         self.watched = {}
+        self.object_sizes = {}
+        self.watchpoints = {}
         self.freed_slots = set()
         self.used_slots = set()
         self.rcu_slots = set()
@@ -244201,6 +245649,7 @@ class KuafWatchCommand(GenericCommand):
                     # several interior pointers can designate the same object
                     continue
                 self.watched[base] = cache
+                self.object_sizes[base] = object_size
                 if state == "freed":
                     self.freed_slots.add(base)
                 elif state == "allocated":
@@ -244268,6 +245717,9 @@ class KuafWatchCommand(GenericCommand):
                 return
             for bp in breakpoints:
                 bp.enabled = True
+            if self.watch_access:
+                for base in self.freed_slots:
+                    self.add_access_watchpoint(base)
 
             info("Setup is complete. continuing...")
             gdb.execute("continue")
@@ -244275,22 +245727,6 @@ class KuafWatchCommand(GenericCommand):
         finally:
             info("kuaf-watch is complete, cleaning up...")
             GefUtil.delete_breakpoints(self, report_pending=True)
-        return
-
-
-class KernelWatchRetBreakpoint(gdb.Breakpoint):
-    """The common part of the return breakpoints of kpage-watch: an internal breakpoint at the return address `loc` of
-    the call of `sym` that `task_addr` made from `caller_pc`. It remembers the call context, so that the return of
-    another call (e.g. of another thread or an interrupt) is told apart, and removes the disabled ones of its class."""
-
-    def __init__(self, loc, sym, caller_pc, task_addr, watcher):
-        super().__init__("*{:#x}".format(loc), gdb.BP_BREAKPOINT, internal=True)
-        self.sym = sym
-        self.caller_pc = caller_pc
-        self.task_addr = task_addr
-        self.watcher = watcher
-        self.call_context = Kernel.get_call_context(task_addr)
-        KernelAllocTracer.clear_disabled_breakpoints(self.__class__.__name__, owner=self.watcher)
         return
 
 

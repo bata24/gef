@@ -10346,7 +10346,7 @@ Dump page tables for RISC-V 32/64.
 ### Syntax
 
 ```text
-usage: pagewalk riscv [-h] [-L] [-N] [-P] [-Q] [-f REGEX] [-v VADDR] [-p PADDR] [-t VADDR] [--satp SATP] [-D] [-c] [-n] [-q]
+usage: pagewalk riscv [-h] [-L] [-N] [-P] [-Q] [-f REGEX] [-v VADDR] [-p PADDR] [-t VADDR] [--satp SATP] [--hgatp HGATP] [-D] [-c] [-n] [-q]
 
 options:
   -h, --help            show this help message and exit
@@ -10360,6 +10360,7 @@ options:
   -p, --prange PADDR    filter by map included specified physical address.
   -t, --trace VADDR     show all level pagetables only associated specified address.
   --satp SATP           use specified value as satp.
+  --hgatp HGATP         use specified value as hgatp to walk satp as VS-stage (default: $hgatp if V=1).
   -D, --disable-color   disable RWX colored output.
   -c, --use-cache       use previous result.
   -n, --no-pager        do not use the pager.
@@ -10486,7 +10487,7 @@ usage: gdtinfo [-h] [--only-gdt | --only-ldt] [--ldt-base ADDRESS] [-q] [-v] [-n
 options:
   -h, --help          show this help message and exit
   --only-gdt          show only GDT entries (qemu-system/VMware/KGDB only).
-  --only-ldt          show only LDT entries (qemu-system/VMware only).
+  --only-ldt          show only LDT entries (qemu-system/VMware/KGDB only).
   --ldt-base ADDRESS  supply a known full cached LDT base instead of inferring it from the GDT.
   -q, --quiet         enable quiet mode.
   -v, --verbose       also display bit information of gdt entries.
@@ -10500,7 +10501,8 @@ This command is intended to dump the GDTR and LDTR when working with qemu-system
 When you're debugging a normal userland app you can't read the GDTR or LDTR,
 so this is just to show you an example of what information is stored there.
 However, the segment registers show the correct (real) values.
-KGDB can't read them either, so it shows the per-cpu `gdt_page` of Linux, and LDT is not supported.
+KGDB can't read them either, so it shows the per-cpu `gdt_page` of Linux, and the LDT of
+`current->active_mm` if the type information is loaded (e.g., `file vmlinux`).
 The segment names follow Linux, and they are omitted if the TSS is not at the index used by Linux.
 In long-mode compatibility code, QEMU may print only the low 32 bits of the cached LDT base.
 The full LDT base is inferred from a matching GDT descriptor; it may differ from the CPU's cached value.
@@ -10867,6 +10869,7 @@ options:
 ```text
 This command requires CONFIG_HIGHMEM=y.
 The mappings made by kmap_atomic(), kmap_local_page() and vmap() are not shown.
+`users` is pkmap_count - 1. 0 means that it is kunmap()-ed, but it stays until the pkmap is flushed.
 ```
 
 ## `p2v`
@@ -11365,12 +11368,13 @@ Display kernel type information from scanning kernel memory.
 ### Syntax
 
 ```text
-usage: ktypes [-h] [-r] [-n]
+usage: ktypes [-h] [-m MODULE] [-r] [-n]
 
 options:
-  -h, --help      show this help message and exit
-  -r, --rescan    do not use cache.
-  -n, --no-pager  do not use the pager.
+  -h, --help           show this help message and exit
+  -m, --module MODULE  dump the types of the loaded module (as shown by `kmod`) with those of vmlinux.
+  -r, --rescan         do not use cache.
+  -n, --no-pager       do not use the pager.
 ```
 
 ### Notes
@@ -11378,6 +11382,7 @@ options:
 ```text
 This command requires CONFIG_DEBUG_INFO_BTF=y and v5.4 or later, which loads .BTF into the memory.
 CONFIG_KALLSYMS_ALL=y is not required.
+-m requires CONFIG_DEBUG_INFO_BTF_MODULES=y.
 ```
 
 ## `ktypes-load`
@@ -11389,11 +11394,12 @@ Load kernel type information from scanning kernel memory.
 ### Syntax
 
 ```text
-usage: ktypes-load [-h] [-r]
+usage: ktypes-load [-h] [-m MODULE] [-r]
 
 options:
-  -h, --help    show this help message and exit
-  -r, --rescan  do not use cache.
+  -h, --help           show this help message and exit
+  -m, --module MODULE  also load the types of the loaded module (as shown by `kmod`).
+  -r, --rescan         do not use cache.
 ```
 
 ### Notes
@@ -11401,6 +11407,7 @@ options:
 ```text
 This command requires CONFIG_DEBUG_INFO_BTF=y and v5.4 or later, which loads .BTF into the memory.
 CONFIG_KALLSYMS_ALL=y is not required.
+-m requires CONFIG_DEBUG_INFO_BTF_MODULES=y.
 This command also requires a C compiler for the target, e.g., `aarch64-linux-gnu-gcc` of Debian
 or `aarch64-linux-gcc` of buildroot. The host `gcc` is used for x86 only on an x86 host.
 ```
@@ -15415,7 +15422,7 @@ Track the alloc/free/reuse lifecycle of a slab object (or an entire cache) for U
 ### Syntax
 
 ```text
-usage: kuaf-watch [-h] [-c CACHE] [-s] [-t] [ADDRESS ...]
+usage: kuaf-watch [-h] [-c CACHE] [-s] [-t] [-w] [ADDRESS ...]
 
 positional arguments:
   ADDRESS              the slab object address(es) (or interior pointer) to watch.
@@ -15425,6 +15432,7 @@ options:
   -c, --cache CACHE    follow an entire slab cache by name instead of specific objects.
   -s, --stop-on-reuse  stop at the first reuse (re-allocation) event.
   -t, --backtrace      display a backtrace for each event.
+  -w, --watch-access   stop at the first access to the freed object (needs ADDRESS).
 ```
 
 ### Examples
@@ -15434,6 +15442,7 @@ kuaf-watch 0xffff888012345600                     # watch one object's alloc/fre
 kuaf-watch 0xffff888012345600 0xffff888012345700  # watch several objects at once
 kuaf-watch --cache kmalloc-256                    # watch every object of a cache
 kuaf-watch 0xffff888012345600 -s                  # break at the first reuse
+kuaf-watch 0xffff888012345600 -w                  # break at the use after free
 ```
 
 ### Notes
@@ -15442,6 +15451,9 @@ kuaf-watch 0xffff888012345600 -s                  # break at the first reuse
 Disable `-enable-kvm` option for qemu-system (#PF may occur).
 Append `tsc=unstable` option for kernel cmdline.
 This command requires CONFIG_RANDSTRUCT=n.
+`-w` sets an access watchpoint from the return of the free to the allocation. The accesses by the allocation
+are ignored, but the others by the allocator (e.g., deactivate_slab() of SLUB) and the reuse of the slab page
+are reported too.
 ```
 
 ## `thunk-tracer`
