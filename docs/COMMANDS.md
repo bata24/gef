@@ -2315,7 +2315,7 @@ positional arguments:
 
 options:
   -h, --help    show this help message and exit
-  --max MAXLEN  limit the number of bytes to hexdump per transfer.
+  --max MAXLEN  limit the number of bytes to hexdump per transfer. (default: xtap.max_default)
 ```
 
 ### Examples
@@ -3827,7 +3827,7 @@ options:
   -v, --verbose         shows the section currently being searched.
   -s, --start START     start address of the search.
   -l, --length LENGTH   length of the search.
-  -m, --max-results MAX_RESULTS
+  -m, --max-results, --limit MAX_RESULTS
                         stop after this many matches (0: unlimited).
   -x, --exec-or-stack   show only the values decoded into executable regions or stacks.
 ```
@@ -7505,6 +7505,7 @@ heap snapshot --all
 ```text
 The snapshot is saved in /tmp/gef as heap-ss-arenaN-HHMMSS-*.raw and .json,
 where N is the number of the arena (as -a takes). It can be compared by `heap snapshot-compare`.
+A thread arena with several heaps is saved as a snapshot for each heap.
 ```
 
 ## `heap snapshot-compare`
@@ -7545,6 +7546,7 @@ heap snapshot-compare /path/to/snapshot1 /path/to/snapshot2  # compare file1 and
 Please specify the file obtained by the `heap snapshot` command.
 Usually, it is saved in /tmp/gef/heap-ss-arenaN-...
 A file name without a directory is looked up there, so use ./NAME for the current directory.
+The snapshot of each heap of a thread arena with several heaps is compared with the heap at the same address.
 
 A line starting with `+` has a difference, and the different words are bold.
 The size of a chunk is magenta, the last line of a chunk is underlined, and in-use chunks are graphite.

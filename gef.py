@@ -13043,7 +13043,7 @@ class OR1K(Architecture):
 
     nop_insn = b"\x00\x00\x00\x15" # l.nop 0x0
     infloop_insn = b"\x00\x00\x00\x00" # l.j self
-    trap_insn = None
+    trap_insn = b"\x01\x00\x00\x21" # l.trap 1 (qemu-user aborts on it)
     ret_insn = b"\x00\x48\x00\x44" # l.jr r9
     syscall_insn = b"\x01\x00\x00\x20" # l.sys 0x1
 
@@ -27276,7 +27276,7 @@ class XtapCommand(GenericCommand):
     parser.add_argument("fd", metavar="FD", nargs="+", type=AddressUtil.parse_address,
                         help="the file descriptor(s) to tap.")
     parser.add_argument("--max", dest="maxlen", type=AddressUtil.parse_address,
-                        help="limit the number of bytes to hexdump per transfer.")
+                        help="limit the number of bytes to hexdump per transfer. (default: xtap.max_default)")
     _syntax_ = parser.format_help()
 
     _example_ = "\n".join([
@@ -27328,6 +27328,11 @@ class XtapCommand(GenericCommand):
         19: ("recvmmsg", "recvmmsg"),
         20: ("sendmmsg", "sendmmsg"),
     }
+
+    def __init__(self):
+        super().__init__()
+        self.add_setting("max_default", -1, "Limit of bytes to hexdump per transfer if --max is omitted (-1: unlimited)")
+        return
 
     def read_iovec_array(self, vec_addr, vlen):
         """Return a list of (base, length) tuples from a struct iovec array."""
@@ -27666,6 +27671,9 @@ class XtapCommand(GenericCommand):
             return
         self.target_fds = list(args.fd)
         self.maxlen = args.maxlen
+        # unlimited by default, where a large transfer takes long to hexdump (e.g., 9 seconds for 2 MiB)
+        if self.maxlen is None and Config.get("xtap.max_default") >= 0:
+            self.maxlen = Config.get("xtap.max_default")
         self.catch_numbers = []
         self.hooked_names = []
         self.hooked_set = set()
@@ -29717,7 +29725,8 @@ class SearchMangledPtrCommand(GenericCommand):
                         help="shows the section currently being searched.")
     parser.add_argument("-s", "--start", type=AddressUtil.parse_address, help="start address of the search.")
     parser.add_argument("-l", "--length", type=AddressUtil.parse_address, help="length of the search.")
-    parser.add_argument("-m", "--max-results", type=AddressUtil.parse_address, default=0,
+    # --limit is the name of search-pattern, whose -l is --length here
+    parser.add_argument("-m", "--max-results", "--limit", type=AddressUtil.parse_address, default=0,
                         help="stop after this many matches (0: unlimited).")
     parser.add_argument("-x", "--exec-or-stack", action="store_true",
                         help="show only the values decoded into executable regions or stacks.")
@@ -39262,50 +39271,52 @@ class GlibcHeapSnapshotCommand(GenericCommand):
     _note_ = "\n".join([
         "The snapshot is saved in {:s} as heap-ss-arenaN-HHMMSS-*.raw and .json,".format(GEF_TEMP_DIR),
         "where N is the number of the arena (as -a takes). It can be compared by `heap snapshot-compare`.",
+        "A thread arena with several heaps is saved as a snapshot for each heap.",
     ])
 
-    last_dumped_filepaths = {} # arena address -> the last snapshot, the default of heap snapshot-compare
+    last_dumped_filepaths = {} # arena address -> the last snapshots (of each heap), the default of heap snapshot-compare
 
     @staticmethod
-    def dump_heap(arena):
+    def dump_heap(arena, heap=None):
+        # The offsets from heap_base in a snapshot cannot hold several heaps, so each heap of a thread arena with
+        # several heaps is dumped by (start, end, top) of get_heaps. An old heap has no top (None).
+        heap_base = arena.heap_base
+        end = top = arena.top
+        if heap is not None:
+            heap_base, end, top = heap
         try:
-            section = ProcessMap.lookup(arena.heap_base).section
-            region_size = section.page_end - arena.heap_base
+            section = ProcessMap.lookup(heap_base).section
+            region_size = section.page_end - heap_base
         except Exception:
             err("Failed to get memory range")
             return None
+        if top is None:
+            # an old heap is dumped to its end, since the next heap may be in the same mapping (e.g., full heaps)
+            region_size = end - heap_base
 
-        raw = read_memory(arena.heap_base, region_size, safe=True)
+        raw = read_memory(heap_base, region_size, safe=True)
         if raw is None:
             err("Failed to dump memory")
             return None
 
         # heap snapshot-compare needs top in the dump. It may be outside of it, e.g., when a thread arena
         # has a new heap below heap_base, or top is corrupted.
-        if not 0 <= arena.top - arena.heap_base <= len(raw):
-            heaps = arena.get_heaps()
-            if len(heaps) > 1:
-                # the offsets from heap_base in the snapshot cannot hold several heaps
-                err("A thread arena with {:d} heaps is not supported (top {:#x} is outside the first heap {:#x}-{:#x})".format(
-                    len(heaps), arena.top, arena.heap_base, arena.heap_base + len(raw),
-                ))
-            else:
-                err("The top chunk {:#x} is outside the dumped range {:#x}-{:#x}".format(
-                    arena.top, arena.heap_base, arena.heap_base + len(raw),
-                ))
+        if not 0 <= end - heap_base <= len(raw):
+            err("The top chunk {:#x} is outside the dumped range {:#x}-{:#x}".format(
+                end, heap_base, heap_base + len(raw),
+            ))
             return None
 
         # info
         try:
-            heap_base = arena.heap_base
             dump_start = heap_base
             if arena.is_main_arena:
                 if current_arch.ptrsize == 4 and GlibcHeap.HeapInfo.MALLOC_ALIGNMENT() == 0x10:
                     dump_start += 8
 
             info = {
-                "heap_base": arena.heap_base,
-                "top": arena.top,
+                "heap_base": heap_base,
+                "top": end,
                 "ptrsize": current_arch.ptrsize,
                 "endian": Endian.endian_str(),
                 "arena": arena.addr,
@@ -39320,7 +39331,11 @@ class GlibcHeapSnapshotCommand(GenericCommand):
                 # 0x555555fa9530|+0x00030: 0x72637365642d6461 0x696c2f726f747069  <- end_offset
 
                 # before reading the size, since a chunk after top may be unreadable
-                if current_chunk.chunk_base_address > arena.top:
+                if current_chunk.chunk_base_address > end:
+                    break
+                # the last fencepost of an old heap is recorded as top, where heap snapshot-compare stops
+                if top is None and current_chunk.size == 0:
+                    info["top"] = current_chunk.chunk_base_address
                     break
                 start_offset = current_chunk.chunk_base_address - heap_base
                 chunks.append({
@@ -39333,7 +39348,7 @@ class GlibcHeapSnapshotCommand(GenericCommand):
                 if current_chunk.size == 0:
                     break
                 chunks[-1]["extra"] = ",".join(arena.get_bins_info(current_chunk))
-                if current_chunk.chunk_base_address == arena.top:
+                if current_chunk.chunk_base_address == top:
                     break
 
                 next_chunk = current_chunk.get_next_chunk()
@@ -39351,8 +39366,8 @@ class GlibcHeapSnapshotCommand(GenericCommand):
         return raw, info
 
     @staticmethod
-    def take_snapshot(arena, arena_name):
-        ret = GlibcHeapSnapshotCommand.dump_heap(arena)
+    def take_snapshot(arena, arena_name, heap=None):
+        ret = GlibcHeapSnapshotCommand.dump_heap(arena, heap)
         if ret is None:
             return None
         raw, info = ret
@@ -39388,7 +39403,6 @@ class GlibcHeapSnapshotCommand(GenericCommand):
             err("Failed to write {:s}.json: {!s}".format(base, e))
             return None
 
-        GlibcHeapSnapshotCommand.last_dumped_filepaths[arena.addr] = raw_filepath
         return raw_filepath
 
     @staticmethod
@@ -39460,9 +39474,18 @@ class GlibcHeapSnapshotCommand(GenericCommand):
             if arena.heap_base is None or not is_valid_addr(arena.heap_base):
                 err("Heap is not initialized ({:s})".format(arena_name))
                 continue
-            path = self.take_snapshot(arena, arena_name)
-            if path:
-                info("Snapshot successful: {:s}".format(path))
+            # A thread arena with several heaps is saved as a snapshot for each heap.
+            heaps = arena.get_heaps()
+            if len(heaps) == 1:
+                heaps = [None] # from heap_base, though get_heaps may start main_arena at heap_base + 8
+            paths = []
+            for heap in heaps:
+                path = self.take_snapshot(arena, arena_name, heap)
+                if path:
+                    info("Snapshot successful: {:s}".format(path))
+                    paths.append(path)
+            if paths:
+                GlibcHeapSnapshotCommand.last_dumped_filepaths[arena.addr] = paths
         return
 
 
@@ -40413,9 +40436,15 @@ class GlibcHeapTimelineCommand(GenericCommand):
                     try:
                         number = int(params["event"][0])
                         offset = int(params["offset"][0])
-                        digest = state["data"][number][offset]
-                        compressed, stored = state["blobs"][digest]
-                    except (KeyError, IndexError, ValueError):
+                        # a chunk has the hex of the digest (None without the data), and a deleted event has no chunks
+                        chunks = []
+                        if number > 0:
+                            chunks = state["events"][number - 1]["chunks"]
+                        chunk = next(c for c in chunks if c["start_offset"] == offset)
+                        compressed, stored = False, b""
+                        if chunk["data_hash"] is not None:
+                            compressed, stored = state["blobs"][bytes.fromhex(chunk["data_hash"])]
+                    except (KeyError, IndexError, ValueError, StopIteration):
                         self.send_error(404)
                         return
                     data = stored
@@ -40572,7 +40601,7 @@ class GlibcHeapTimelineCommand(GenericCommand):
                 "events": [], "serial": 0, "breakpoints": [], "returns": set(),
                 "active": set(), "preview_label": None, "preview_parent": None,
                 "preview_operation": None, "preview_arguments": (),
-                "identity_serial": 0, "server": None, "url": None, "data": {}, "aux_data": {},
+                "identity_serial": 0, "server": None, "url": None, "aux_data": {},
                 "blobs": {}, "observed_serial": 0,
                 "batch_serials": {}, "batch_context": None, "groups": {}, "deleted": set(),
                 "latest_observed_by_arena": {}, "pending_event": None, "tls": {}, "tls_offset": None, "tid_offset": None,
@@ -40919,13 +40948,10 @@ class GlibcHeapTimelineCommand(GenericCommand):
         if prior_number is not None:
             prior_event = state["events"][prior_number - 1]
         prior_chunks = {}
-        prior_data = {}
         if prior_event is not None and prior_event["heap_base"] is not None:
             prior_chunks = {
                 prior_event["heap_base"] + chunk["start_offset"]: chunk for chunk in prior_event["chunks"]
             }
-            prior_data = state["data"][prior_number]
-        chunk_data = {}
         aux_data = []
         replay_ready = arena is not None and heap_base is not None and top is not None and bool(regions)
         heap_end = None
@@ -40955,11 +40981,10 @@ class GlibcHeapTimelineCommand(GenericCommand):
             if data:
                 chunk["data_hash"] = digest.hex()
             # Each event has all the chunks, but few of them change at a call (e.g., 13 of 1243 for ls). So an unchanged
-            # chunk shares the dict and the digest of the prior event, and the chunks of a recorded event must not be modified.
+            # chunk shares the dict of the prior event, and the chunks of a recorded event must not be modified.
+            # data_hash refers to the blob, and no map from the offset to the digest is kept for each event.
             if chunk == previous:
                 chunks[index] = previous
-                digest = prior_data[offset]
-            chunk_data[offset] = digest
             if address == top and not chunk["corrupt"] and chunk["size"] > header_size:
                 if arena is not None and arena.is_main_arena:
                     heap_end = address + chunk["size"]
@@ -41080,7 +41105,6 @@ class GlibcHeapTimelineCommand(GenericCommand):
         }
         if group is not None:
             event.update({"group_id": group["id"], "group_parent": group["parent"], "group_step": group["step"]})
-        state["data"][event["number"]] = chunk_data
         state["aux_data"][event["number"]] = aux_data
         if kind == "emulated":
             # emulate_from publishes it after correcting the result, since the viewer does not fetch an event again
@@ -41243,19 +41267,19 @@ class GlibcHeapTimelineCommand(GenericCommand):
         for number in removed:
             event = state["events"][number - 1]
             event.update({"deleted": True, "chunks": [], "bins": {}, "targets": [], "replay_ready": False})
-            state["data"].pop(number, None)
             state["aux_data"].pop(number, None)
             child_group = state["groups"].get(event.get("group_id"))
             if child_group is not None:
                 child_group["deleted"] = True
         state["deleted"].update(removed)
+        # the chunks have the hex of the digests, and a deleted event has no chunks
         used = set()
-        for data in state["data"].values():
-            used.update(data.values())
+        for event in state["events"]:
+            used.update(chunk["data_hash"] for chunk in event["chunks"])
         for data in state["aux_data"].values():
-            used.update(digest for _, digest in data)
+            used.update(digest.hex() for _, digest in data)
         for digest in tuple(state["blobs"]):
-            if digest not in used:
+            if digest.hex() not in used:
                 del state["blobs"][digest]
         return sorted(removed)
 
@@ -41283,10 +41307,10 @@ class GlibcHeapTimelineCommand(GenericCommand):
         if not source["replay_ready"]:
             raise RuntimeError("This state has no complete allocator snapshot")
         segments = list(state["aux_data"][source_number])
-        segments.extend(
-            (source["heap_base"] + offset, digest)
-            for offset, digest in state["data"][source_number].items()
-        )
+        # a chunk without the data has no data_hash, and nothing is written for it
+        for chunk in source["chunks"]:
+            if chunk["data_hash"] is not None:
+                segments.append((source["heap_base"] + chunk["start_offset"], bytes.fromhex(chunk["data_hash"])))
         patches = []
         tag = PatchCommand.PatchInfo.get_unique_tag()
         # the temporary patches clear the redo history, so restore it after reverting them
@@ -41381,7 +41405,7 @@ class GlibcHeapTimelineCommand(GenericCommand):
             })
             if group is not None:
                 failed.update({"group_id": group["id"], "group_parent": group["parent"], "group_step": group["step"]})
-            state["data"][failed["number"]] = state["data"][source_number]
+            # dict(source) shares the chunks, which refer to the blobs
             state["aux_data"][failed["number"]] = state["aux_data"][source_number]
             state["events"].append(failed)
             return failed
@@ -41600,6 +41624,7 @@ class GlibcHeapSnapshotCompareCommand(GenericCommand, BufferingOutput):
         "Please specify the file obtained by the `heap snapshot` command.",
         "Usually, it is saved in {:s}/heap-ss-arenaN-...".format(GEF_TEMP_DIR),
         "A file name without a directory is looked up there, so use ./NAME for the current directory.",
+        "The snapshot of each heap of a thread arena with several heaps is compared with the heap at the same address.",
         "",
         "A line starting with `+` has a difference, and the different words are " + Color.boldify("bold") + ".",
         "The size of a chunk is " + Color.colorify("magenta", "magenta") + ", the last line of a chunk is " + \
@@ -41902,7 +41927,7 @@ class GlibcHeapSnapshotCompareCommand(GenericCommand, BufferingOutput):
             ret2 = GlibcHeapSnapshotCommand.read_snapshot(args.file_path2)
             file_path1 = os.path.basename(args.file_path)
             file_path2 = os.path.basename(args.file_path2)
-            use_current = False
+            self.compare_snapshots(ret1, file_path1, ret2, file_path2, False)
         else:
             if not is_alive():
                 warn("No debugging session active")
@@ -41924,24 +41949,42 @@ class GlibcHeapSnapshotCompareCommand(GenericCommand, BufferingOutput):
                 err("Heap is not initialized")
                 return
 
-            # the last snapshot of the same arena (not of the last arena of --all), checked before dumping the heap
-            last_dumped_filepath = GlibcHeapSnapshotCommand.last_dumped_filepaths.get(arena.addr)
-            if args.file_path is None and last_dumped_filepath is None:
+            # the last snapshots of the same arena (not of the last arena of --all), checked before dumping the heap
+            last_dumped_filepaths = GlibcHeapSnapshotCommand.last_dumped_filepaths.get(arena.addr)
+            if args.file_path is None and last_dumped_filepaths is None:
                 err("No snapshot of the arena has been taken; run heap snapshot or specify FILE_PATH")
                 return
 
-            ret1 = GlibcHeapSnapshotCommand.dump_heap(arena)
-            file_path1 = "Current memory"
-            use_current = True
-
             if args.file_path is None:
-                ret2 = GlibcHeapSnapshotCommand.read_snapshot(last_dumped_filepath)
-                file_path2 = os.path.basename(last_dumped_filepath)
+                file_paths = last_dumped_filepaths
             else:
-                ret2 = GlibcHeapSnapshotCommand.read_snapshot(args.file_path)
-                file_path2 = os.path.basename(args.file_path)
+                file_paths = [args.file_path]
 
-        self.compare_snapshots(ret1, file_path1, ret2, file_path2, use_current)
+            # A thread arena with several heaps has a snapshot for each heap. Each snapshot is compared with the heap
+            # at the same address, and the heaps that are not in the snapshots are told.
+            heaps = arena.get_heaps()
+            by_address = len(heaps) > 1 or len(file_paths) > 1
+            for file_path in file_paths:
+                ret2 = GlibcHeapSnapshotCommand.read_snapshot(file_path)
+                heap = None
+                if by_address:
+                    if ret2 is None:
+                        return
+                    heap_base = None
+                    if isinstance(ret2[1], dict):
+                        heap_base = ret2[1].get("heap_base")
+                    for start, end, top in heaps:
+                        if start == heap_base:
+                            heap = (start, end, top)
+                    if heap is None:
+                        err("The heap of {:s} is not in the arena".format(os.path.basename(file_path)))
+                        continue
+                    heaps.remove(heap)
+                ret1 = GlibcHeapSnapshotCommand.dump_heap(arena, heap)
+                self.compare_snapshots(ret1, "Current memory", ret2, os.path.basename(file_path), True)
+            if by_address:
+                for start, _, _ in heaps:
+                    info("The heap at {:#x} is not in the snapshot".format(start))
         return
 
 
@@ -173860,7 +173903,7 @@ class HashTestCommand(HashCommand, BufferingOutput):
             "d866c0438ebd8dfe792008c5826a9534c43368809b3da8a7fceb3c77ac37c60ee3f5278b2b043f31c0caa6d5a9c17906",
         "SHAMATA-512":
             "fd3c751fd59dcd6fe2b381cf325bb11ec6a9172c4e1592df06bdd8ede7dbc182281b87e1e5fbe25753c098ca49c9997e50f88012c3cb0106f5566138a0b2e8bd",
-        # https://csrc.nist.rip/groups/ST/hash/sha-3/Round1/documents/Spectral_Hash.zip
+        # https://csrc.nist.rip/groups/ST/hash/sha-3/Round1/documents/SpectralHashUpdate.zip
         "SpectralHash-128":
             "457b59f8e79683508275d50c4a8de4d4",
         "SpectralHash-160":
@@ -174351,7 +174394,7 @@ class HashTestCommand(HashCommand, BufferingOutput):
             "ec998320",
         "FarmHash-64 (fp)":
             "abbe83f33b1b5134",
-        "FarmHash-128 (fp)":
+        "FarmHash-128 (fp)":    # CityHash-128 with the 64-bit halves swapped (see FarmHash128.hexdigest)
             "bf1498f876dbe279a7f9a86a2d60c968",
         # https://github.com/ztanml/fast-hash
         "FastHash-32":
@@ -174636,10 +174679,27 @@ class HashTestCommand(HashCommand, BufferingOutput):
             "0eab42de4c3ceb9235fc91acffe746b29c29a8c366b7c60e4e67c466f36a4304c00fa9caf9d87976ba469bcbe06713b435f091ef2769fb160cdab33d3670680e",
         "Skein256-256":
             "c8877087da56e072870daa843f176e9453115929094c3a40c463a196c29bf7ba",
+        # https://github.com/bcgit/bc-java
+        "Skein256-512":
+            "357728de58a5f23315854840e0f2688d75376e7360030bba4dbd7da20306cd50"
+            "cc75e66ddb6b0afd20bd0a7dacf88c8f421523f5315c0002388c39ec34eb4996",
+        "Skein256-1024":
+            "5aed19e3dd3210a8ee30c7551e08866aa176d2814bfb607125304297ccd7e845"
+            "993090e785c51da6d9aa6e295d0e869abbc58978dae405a8bb8bd5c9ddbf2010"
+            "dcbb4355c88a2a0e6c27234e4dcfbf0a318732843bb3cf8839e2efcadb3d9646"
+            "1f452c0aaa8b32cea7c3d6e03fed145c9bd6ded76c3fcb757777a36e245352f8",
+        # https://github.com/jonelo/jacksum
         "Skein512-256":
             "39ccc4554a8b31853b9de7a1fe638a24cce6b35a55f2431009e18780335d2621",
         "Skein512-512":
             "bc5b4c50925519c290cc634277ae3d6257212395cba733bbad37a4af0fa06af41fca7903d06564fea7a2d3730dbdb80c1f85562dfcc070334ea4d1d9e72cba7a",
+        # https://github.com/bcgit/bc-java
+        "Skein512-1024":
+            "8c339f4249efd1880ceda3ea247c4de4521821d5bc15036bd2794a391e4f448f"
+            "832c2c92292841034a96689fa750c07e89a595f4909fc065c522205e697d1634"
+            "b08d0d58e913ac374c6a6b46eba7ea5af3978495602724cd851853ac94badc2f"
+            "98c2360283a8b33b7710ff4610d14103f6a8ae2348a799679976a837c5b4aef2",
+        # https://github.com/jonelo/jacksum
         "Skein1024-256":
             "0e5203ea7b10d1e3320f0b015eb852b82619ad599880bcf156ed2e75c59bf1fc",
         "Skein1024-512":
@@ -174647,6 +174707,33 @@ class HashTestCommand(HashCommand, BufferingOutput):
         "Skein1024-1024":
             "0fff9563bb3279289227ac77d319b6fff8d7e9f09da1247b72a0a265cd6d2a62645ad547ed8193db48cff847c06494a03f55666d3b47eb4c20456c9373c86297" \
             "d630d5578ebd34cb40991578f9f52b18003efa35d3da6553ff35db91b81ab890bec1b189b7f52cb2a783ebb7d823d725b0b4a71f6824e88f68f982eefc6d19c6",
+        # https://csrc.nist.rip/groups/ST/hash/sha-3/Round2/documents/Blue_Midnight_Wish_Round2.zip
+        "BMW-224":
+            "e57c183da7e2cd3e90258ca04499b222420f9b6797bbab131b4d286e",
+        "BMW-256":
+            "82cac4bf6f4c2b41fbcc0e0984e9d8b76d7662f8e1789cdfbd85682acc55577a",
+        "BMW-384":
+            "1db2643911391720e712a8c24457ee456fabfd555f479156e4b24278d6f6bcfb03fab1ec2a2626b79f2880216bc29b29",
+        "BMW-512":
+            "6a725655c42bc8a2a20549dd5a233a6a2beb01616975851fd122504e604b46af"
+            "7d96697d0b6333db1d1709d6df328d2a6c786551b0cce2255e8c7332b4819c0e",
+        # https://github.com/jedisct1/supercop/tree/master/crypto_hash
+        "CubeHash10+1/1+10-256":
+            "80f72e07d04ddadb44a78823e0af2ea9f72ef3bf366fd773aa1fa33fc030e5cb",
+        "CubeHash80+8/1+80-256":
+            "38d1e8a22d7baac6fd5262d83de89cacf784a02caa866335299987722aeabc59",
+        "CubeHash160+16/32+160-256":
+            "44c6de3ac6c73c391bf0906cb7482600ec06b216c7c54a2a8688a6a42676577d",
+        "CubeHash10+1/1+10-512":
+            "3f917707df9acd9b94244681b3812880e267d204f1fdf795d398799b584fa8f1"
+            "f4a0b2dbd52fd1c4b6c5e020dc7a96192397dd1bce9b6d16484049f85bb71f2f",
+        "CubeHash80+8/1+80-512":
+            "90bc3f2948f7374065a811f1e47a208a53b1a2f3be1c0072759ed49c9c6c7f28"
+            "f26eb30d5b0658c563077d599da23f97df0c2c0ac6cce734ffe87b2e76ff7294",
+        "CubeHash160+16/32+160-512":
+            "4a1d00bbcfcb5a9562fb981e7f7db3350fe2658639d948b9d57452c22328bb32"
+            "f468b072208450bad5ee178271408be0b16e5633ac8a1e3cf9864cfbfc8e043a",
+        # https://github.com/jonelo/jacksum
         "ECHO-224":
             "17da087595166f733fff7cdb0bca6438f303d0e00c48b5e7a3075905",
         "ECHO-256":
@@ -174663,6 +174750,17 @@ class HashTestCommand(HashCommand, BufferingOutput):
             "466d05f6812b58b8628e53816b2a99d173b804a964de971829159c3791ac8b524eebbf5fc73ba40ea8eea446d5424a30",
         "Fugue-512":
             "3124f0cbb5a1c2fb3ce747ada63ed2ab3bcd74795cef2b0e805d5319fcc360b4617b6a7eb631d66f6d106ed0724b56fa8c1110f9b8df1c6898e7ca3c2dfccf79",
+        # https://csrc.nist.rip/groups/ST/hash/sha-3/Round2/documents/Hamsi_Round2.zip
+        "Hamsi-224":
+            "6f5708887722a92764a4d55527feaeba32f297f05d35a8276301d508",
+        "Hamsi-256":
+            "750e9ec469f4db626bee7e0c10ddaa1bd01fe194b94efbabebd24764dc2b13e9",
+        "Hamsi-384":
+            "3943cd34e3b96b197a8bf4bac7aa982d18530dd12f41136b26d7e88759255f21153f4a4bd02e523612b8427f9dd96c8d",
+        "Hamsi-512":
+            "5cd7436a91e27fc809d7015c3407540633dab391127113ce6ba360f0c1e35f40"
+            "4510834a551610d6e871e75651ea381a8ba628af1dcf2b2be13af2eb6247290f",
+        # https://github.com/jonelo/jacksum
         "Luffa-224":
             "dbb8665871f4154d3e4396aefbba417cb7837dd683c332ba6be87e02",
         "Luffa-256":
@@ -174671,6 +174769,245 @@ class HashTestCommand(HashCommand, BufferingOutput):
             "117d3ad49024dfe2994f4e335c9b330b48c537a13a9b7fa465938e1a02ff862bcdf33838bc0f371b045d26952d3ea0c5",
         "Luffa-512":
             "6e7de4501189b3ca58f3ac114916654bbcd4922024b4cc1cd764acfe8ab4b7805df133eab345ffdb1c414564c924f48e0a301824e2ac4c34bd4efde2e43da90e",
+        # https://github.com/aidansteele/sphlib
+        "Shabal-192":
+            "e10dc32232f98b039dbbcfa41269b9cdf67a73c841214c81",
+        # https://csrc.nist.rip/groups/ST/hash/sha-3/Round2/documents/Shabal_Round2.zip
+        "Shabal-224":
+            "562b4fdbe1706247552927f814b66a3d74b465a090af23e277bf8029",
+        "Shabal-256":
+            "aec750d11feee9f16271922fbaf5a9be142f62019ef8d720f858940070889014",
+        "Shabal-384":
+            "ff093d67d22b06a674b5f384719150d617e0ff9c8923569a2ab60cda886df63c91a25f33cd71cc22c9eebc5cd6aee52a",
+        "Shabal-512":
+            "fc2d5dff5d70b7f6b1f8c2fcc8c1f9fe9934e54257eded0cf2b539a2ef0a19cc"
+            "ffa84f8d9fa135e4bd3c09f590f3a927ebd603ac29eb729e6f2a9af031ad8dc6",
+        # https://csrc.nist.rip/groups/ST/hash/sha-3/Round2/documents/CODE_KAT_SHAvite.zip
+        "SHAvite3-224":
+            "2ed9862a83a02fe3e5f0cff49ca9cc4c90a79645360a8e97a44381a7",
+        "SHAvite3-256":
+            "4ae7a5f7712d261500e00bf9d7b2b711159377e772982594b360b20308a67dfa",
+        "SHAvite3-384":
+            "9f5b848891c9c2facc1afe22e69ec8c911990a2d4353cad95efbfa22d2c3937e62176695c601c0a876b6de90da19357e",
+        "SHAvite3-512":
+            "bdaeefdcf51bd9eb736e491234c6b1c650839ac77641daf79e6178bb283b3e72"
+            "b052bf834e0f0f655c00e13d8eeedceaf828e488a8e50e28ab224e2047950f44",
+        # https://csrc.nist.rip/groups/ST/hash/sha-3/Round2/documents/SIMD_Round2.zip
+        "SIMD-224":
+            "43e1d53656d7b85d10d5499e28afdef90bb497730d2853c8609b534b",
+        "SIMD-256":
+            "8029e81e7320e13ed9001dc3d8021fec695b7a25cd43ad805260181c35fcaea8",
+        "SIMD-384":
+            "5fdd62778fc213221890ad3bac742a4af107ce2692d6112e795b54b25dcd5e0f4bf3ef1b770ab34b38f074a5e0ecfcb5",
+        "SIMD-512":
+            "51a5af7e243cd9a5989f7792c880c4c3168c3d60c4518725fe5757d1f7a69c63"
+            "66977eaba7905ce2da5d7cfd07773725f0935b55f3efb954996689a49b6d29e0",
+        # https://csrc.nist.rip/groups/ST/hash/sha-3/Round1/documents/Abacus.zip
+        "Abacus-224":
+            "1272bd4697f0886c213db034cb8ae3300fde2d6d75785eda6150a2c5",
+        "Abacus-256":
+            "8740006a59e57ce233e5445c3dd8b5d17ed6c8dbeb76dd32358bc5abff819c62",
+        "Abacus-384":
+            "98b6051083b0ef67e6987146a15c299eadfc5323c4285cecc8622377e3e45dfc34e8e8bea84df6c1a6fa04cb8f922fcd",
+        "Abacus-512":
+            "93cd4958a9dc5f6d9f85c954318b1c2c1b260bf0681aa19df7a2273da564015e"
+            "324ecea46f79f7fc17162216ea64a7d6f55dd5493b7798688d5f975b1f4bde6e",
+        # https://csrc.nist.rip/groups/ST/hash/sha-3/Round1/documents/ARIRANGUpdate.zip
+        "ARIRANG-224":
+            "1937aa37e0f3262a0d539de60f1a9c5947aea2ba8cc51b7b2d468c23",
+        "ARIRANG-256":
+            "aab605111e406a8103bed1495daef867bfa9b70289b50533b9c4817d08a8def2",
+        "ARIRANG-384":
+            "e413208d8dfd0ceb37cccc149e5afc16c458fdffe6ee8213bc2f69c5f617da26d84aec6123a2f6549aa6441fba165f5f",
+        "ARIRANG-512":
+            "65d6e76d7cc4065eed05d0a825ca99de85f4cf275786b37f9ff5390ffefa0ffe"
+            "463405df20f3fc5285c7511ca2df60400db636a0a370f36c487c0b54df8280c3",
+        # https://csrc.nist.rip/groups/ST/hash/sha-3/Round1/documents/AURORA.zip
+        "AURORA-224":
+            "ece7e61a12614974214b7031d7214724de1808823a94bfc878f1d4aa",
+        "AURORA-224M":
+            "064b7ecd3833fbff6fdd7e655761a387a88401b12cf4bb2d3dd46bae",
+        "AURORA-256":
+            "f072a1bd37d792fa3518e0632985887e3fea13d8fbde05b2891f3593ce754720",
+        "AURORA-256M":
+            "6217e7eb8b05bd1a86dbcbd951a2287118201ace12ddeb2a6b8c77eb14cfec4d",
+        "AURORA-384":
+            "d0de9e1e3691b7646d4911fe1f3102dd4546d1a2b5fc1541a9fad624c04ab90e90c5b90b713cf0c5770ad1fcc6c1ee28",
+        "AURORA-512":
+            "3ffa44b174882cc79ece3d8dff292fa0eef985a3c4fea7439be164a283401cf4"
+            "38ba5c830cfecc9c22b66686d79eb17eb9d82d7271bb0e85f518e78ed0674655",
+        # https://csrc.nist.rip/groups/ST/hash/sha-3/Round1/documents/Blender.zip (reference code built for 32-bit)
+        "Blender-224":
+            "21694ebfaf2ccbf78f0d98903353d9db820675d7cf24e39fd818e3ef",
+        "Blender-256":
+            "98fef3418262e83ebb21461e147cbba650f8c7b9fb5357f43e4d3ea944cbf6a5",
+        "Blender-384":
+            "0313e696aab8748c7161b38269130947684c6b32bcd7e0677ee1d1e5efb82c9604490177fc1c11204839d6f431ae33df",
+        "Blender-512":
+            "03485eed66c2417466c7f774a119844caa1e0f1333a2c3a7f80bc3af475b7655"
+            "18256c0c1fb96e0aafbd0f7de8bf16f28a961b5849edcfb5cad3fd1edefaf1db",
+        # https://csrc.nist.rip/groups/ST/hash/sha-3/Round1/documents/BOOLE.zip
+        "BOOLE-224":
+            "872a3519735a235069542bc4aa703e65fbde425fbee2407b632e5c90",
+        "BOOLE-256":
+            "49a6890944236938936b052fe03b70b13e0b1e2332c3a0233689c252bf1974cc",
+        "BOOLE-384":
+            "813909d882b313ec0ef8dda8dbb0e1d2cc28ac3c36b4b1a7c18e32615456dd9fa2a9cdac1be00d7a7f15b36db7abb1e5",
+        "BOOLE-512":
+            "f523f13862b01cc38e8209377647689a091429f02a145dc61787797af56db035"
+            "243a15e86d23ded86e85ca3bb586b0fd6863a1352fc681cb91b6f6a9cf38d6b0",
+        # https://csrc.nist.rip/groups/ST/hash/sha-3/Round1/documents/Cheetah.zip
+        "Cheetah-224":
+            "6542bdb9c7208a9f517f84887833f207127ba4adb599adab0adc2ce6",
+        "Cheetah-256":
+            "878481456b210863740fce9d5f3dee7d62ac4970197e101a5d6799676a175429",
+        "Cheetah-384":
+            "440595a37c87527d74f9c063a095266fb9a86f83b32ad9f8daac8221899b954fd0cb95b4982218c3e5799e0fef46225b",
+        "Cheetah-512":
+            "ac60a1be77fa36a9a85d6aa03f6d5aef1b44dd8afa7e3364b2325e9177513751"
+            "c1c640cf5049ba404ed2d8573be7844d9f1c047271752b0dfa3307ab2492b183",
+        # https://csrc.nist.rip/groups/ST/hash/sha-3/Round1/documents/CHIUpdate.zip
+        "CHI-224":
+            "532af150697beba8ac038c53fac985a367701991a34f5c6502cfb7f0",
+        "CHI-256":
+            "fa11172a4a65e8efe6ec9c5ddafac765935fab6be89604edb17902b507302270",
+        "CHI-384":
+            "841eae69ce0d7edc0ab1b3038eb7fd62bd3b73b8e3481798243cf14e258dee93e433e5202e806a18f44f4383b3168f59",
+        "CHI-512":
+            "5ee66ada5094be5d8b822716bb5bdad19f58a632be85a1643f535fca6e109467"
+            "cd609f16f1f46de6afd16a41a2a4ab932e997e261a4bf71931d804ea8dabcd1a",
+        # https://csrc.nist.rip/groups/ST/hash/sha-3/Round1/documents/DCH.zip
+        "DCH-224":
+            "49432ef52b4b024e44317da3d021e9a6af1096b83d5c3019289fd037",
+        "DCH-256":
+            "49432ef52b4b024e44317da3d021e9a6af1096b83d5c3019289fd037a00c1c21",
+        "DCH-384":
+            "49432ef52b4b024e44317da3d021e9a6af1096b83d5c3019289fd037a00c1c21e119ff032ff9e017e20c268fc272cd96",
+        "DCH-512":
+            "49432ef52b4b024e44317da3d021e9a6af1096b83d5c3019289fd037a00c1c21"
+            "e119ff032ff9e017e20c268fc272cd969f5f72c3927ea35d94e3c1fc97e8e4d7",
+        # https://csrc.nist.rip/groups/ST/hash/sha-3/Round1/documents/DyamicSHA.zip
+        "DynamicSHA-224":
+            "03a9cb183889ad84344beba9353513184c578b983a4e863cd38372f9",
+        "DynamicSHA-256":
+            "fb60512c819a939b219ba127e3b3cecca2fd03e5cb865f3cf141eabe77ebc91a",
+        "DynamicSHA-384":
+            "60a58f5cc796d319827d3eeebcd9b3c9d507702ec2a1697fad54dd29dc00b1d1c721a3c0706cf22597add8f2ecd37068",
+        "DynamicSHA-512":
+            "192bc0a6e4e5845d4257d4f05f477745d32a9d557b5ba8284eb09b0b1e960272"
+            "d74e251bfd13e5bc7bffc80caca62e6a8bd85203f903607960a259d3c30ded3e",
+        # https://csrc.nist.rip/groups/ST/hash/sha-3/Round1/documents/DynamicSHA_2.zip
+        "DynamicSHA2-224":
+            "3a01368716c83c437a23a755d8ac6a59707c32906792d63ab89c9478",
+        "DynamicSHA2-256":
+            "8a9510725f8bc37cc1c3cf7488c77d18e25cee2cb386cb55614a09d32c4d047b",
+        "DynamicSHA2-384":
+            "35374cc4ba70ff53e605e4f34e50271ba4a4d439dc55c841d2c65f5a601de13f8b68dcc0f9883678905d265fe05bf3ed",
+        "DynamicSHA2-512":
+            "ae7eca5a8c5d01628ef2884df2c156b77aa47a81abd7d2397c98c0d7af4d5648"
+            "9ecaf0db5d6a30def1afc7ba806abf5fe4e03ae968ffa0579abc26fbc724c8e8",
+        # https://csrc.nist.rip/groups/ST/hash/sha-3/Round1/documents/ECOH.zip
+        "ECOH-224":
+            "c86a6dba2030177d298a1104ef3d575466d6b3ddf306f94ebe96cfa4",
+        "ECOH-256":
+            "ac160817c86a6dba2030177d298a1104ef3d575466d6b3ddf306f94ebe96cfa4",
+        "ECOH-384":
+            "bd946b4998ebc6c45f55f4e575b1a5e167803f4995125bff881c27359351377bd323b7ce42d62c1c8173d465c554da34",
+        "ECOH-512":
+            "757ab7847f7a720fa639b6e8cba29eb135c2a9586dc8bc8b99cd5444aa69113d"
+            "5112147ed12c1e7bb8c9fdedfc0ba560312c6e15e40b901a53881f3cdcfe4156",
+        # https://csrc.nist.rip/groups/ST/hash/sha-3/Round1/documents/EDON-R.zip
+        "EDONR-224":
+            "f8874b4b00f69697f74a4222764579c9d9391ca5f0e244753ecd7801",
+        "EDONR-256":
+            "86e7c84024c55dbdc9339b395c95e88db8f781719851ad1d237c6e6a8e370b80",
+        "EDONR-384":
+            "ef02504b75483d4ef570b1f927c207b96ca5008669081c1f10b001481d9fdc1b17f04f5ba7b0f5df41473d99bc52d711",
+        "EDONR-512":
+            "c7afbdf3e5b4590eb0b25000bf83fb16d4f9b722ee7f9a2dc2bd382035e8ee38"
+            "d6f6f15c7b8eec85355ac59af989799950c64557eab0e687d0fcbdba90ae9704",
+        # https://csrc.nist.rip/groups/ST/hash/sha-3/Round1/documents/EnRUPT.zip
+        "EnRUPT-224":
+            "4c09168c7d70ff63f1fa8d97ea746f3e114280838e049e2b4bbfb783",
+        "EnRUPT-256":
+            "1d16904f8f0ec26aef3575317eef8cb06eb764c92e89b433e16f9f8709501620",
+        "EnRUPT-384":
+            "2ccfaa182c721034ae11a7f81a80b31e4d908faa9bb4a7737157e2c5770fe3c6df38d026a171f35dae5e458c4fab32fc",
+        "EnRUPT-512":
+            "094342ee6b9e78e1d2b55ede037574c9dd5985518d25e54e6a76e2d05a61da80"
+            "2d5b9be90fd1c355ace5d920f095b34dbc9855a308e46425b342702dad68bdc4",
+        # https://csrc.nist.rip/groups/ST/hash/sha-3/Round1/documents/ESSENCE.zip
+        "ESSENCE-224":
+            "b7ccdcb4b7ced5ae4bcbad872a459a5b49546ff1adaa635f54f6c59f",
+        "ESSENCE-256":
+            "44e11b566aabfe3930700cdef3ee5ef79b299bcf84be4e6579b278f1a30717ad",
+        "ESSENCE-384":
+            "b4fdec516a854f42656cdb5d08e3754d044916f8fb82c6bad1a1c47b80ce02c7cc774f2e54b1cca44062eb2c84e43b8a",
+        "ESSENCE-512":
+            "01c348edf4ef4ccab940ba52eda6cc081705f7516d64fc8ba51b8d9d400e8679"
+            "baabd93e78537c35db87e9687d79bf8b6dba228504b7eed5e07c0bc2fe8913ce",
+        # https://csrc.nist.rip/groups/ST/hash/sha-3/Round1/documents/FSB.zip
+        "FSB-160":
+            "bd874daa024be58a7bb2725914132819f9c64c2e",
+        "FSB-224":
+            "c66ded00ab44a5d29b16133a7078cdb431e8d089ec6fdef7d265b554",
+        "FSB-256":
+            "344eaf42ab2a9716a07cfd61d6e717a341b701162cbabc71673f9599167bb0b0",
+        "FSB-384":
+            "ed1f3e8d9c5f9af16d82a80043b227e3cd942453d5bd55222d62270c3aca8cc608ed16aba4202b59c194d5e783d80cca",
+        "FSB-512":
+            "a60c6ba0e439d4a2137252e34623e1b1a0a35bff1d3893c11b0a31db8d906399"
+            "0bee6c3084b24aea384c3ea08866d643fadeb679959778636a950b95da5c93f9",
+        # https://csrc.nist.rip/groups/ST/hash/sha-3/Round1/documents/Khichidi-1.zip
+        "Khichidi1-224":
+            "2e6a0131f8f0747ee96bb3a37357ea63a295256cd326b1c4a10151a3",
+        "Khichidi1-256":
+            "33bd038ed2d9fb65cf2f4f0811e49957207809aad5f17b57c59cdfd5a268b609",
+        "Khichidi1-384":
+            "02c33e0298e5b09d7877b018f9d68db149655d1a8395588882d5957d06bd527feadfb41773211f75287b306e30e5d0a3",
+        "Khichidi1-512":
+            "9c12f8f5e2dc3a315f958297ffdfdc81914fcded093e8ead7d02e9832b9ebc06"
+            "bdbe009c055530f510e7504ffed2adfbf9734cfa4950c0949c2baaa88e30d41a",
+        # https://csrc.nist.rip/groups/ST/hash/sha-3/Round1/documents/LANE.zip
+        "Lane-224":
+            "059b1d054b857bb991c68f42122b6871b3b36c4a3af2d50899a73cda",
+        "Lane-256":
+            "39d0a057848d3b41a1539a9d1fb843d95c7cac409bdd2597655542584eda637b",
+        "Lane-384":
+            "a77d6bd42e74f21b9ec470ae0525c53f5b35d6b6c3241f8007f4cacc6aa496df663a90a35eef8d45703452742e33110c",
+        "Lane-512":
+            "bdee2ca1f13ab522a3a9e045dc6f236deab315dc8c322ee20333837762a422ca"
+            "43bcd6f79964cded6531011f3207b76a6859097eaa5fc6e865bedfa80d73ee91",
+        # https://csrc.nist.rip/groups/ST/hash/sha-3/Round1/documents/Lesamnta.zip
+        "Lesamnta-224":
+            "58166233cfb5ca0719eebf68fe7c12e5c79f6c69466e9792b3e9d198",
+        "Lesamnta-256":
+            "860f46f4442fa068fca207244b45bd70cef2323bf162fa78cebac75a60508a38",
+        "Lesamnta-384":
+            "b47860e67df03def9fc41a557217545e375d075f92070d4ea2558dd97b0c6bb294a34397ce512c32326bf6b12d5c867f",
+        "Lesamnta-512":
+            "6095e77ff9c5ce53b4c464184f4f495e5d123b0500a8c7ecf0f6df7034dc918e"
+            "fef8e44b066c1cc8b99abf15cc499da40211754882eaf7b1d9544900521b84a0",
+        # https://csrc.nist.rip/groups/ST/hash/sha-3/Round1/documents/LUX.zip
+        "LUX-224":
+            "838e48755d12bd952ef42f443e7cd6366899f8f7964fdbc2f99c15a1",
+        "LUX-256":
+            "838e48755d12bd952ef42f443e7cd6366899f8f7964fdbc2f99c15a11cdcf5bb",
+        "LUX-384":
+            "702afdb22d0cbe3c3618807dfe3e602fdf4bd06ebe0150d05d5c15389554478b004189cdf805810c72bb2db87a4bf080",
+        "LUX-512":
+            "702afdb22d0cbe3c3618807dfe3e602fdf4bd06ebe0150d05d5c15389554478b"
+            "004189cdf805810c72bb2db87a4bf08063c8f7de00117e45265dfae7fb1b5f5d",
+        # https://csrc.nist.rip/groups/ST/hash/sha-3/Round1/documents/MCSSHA3.zip
+        "MCSSHA3-224":
+            "86e0035b2fa878ebb39bc5f8146743c32d86db0ced3aab1f7d8ba203",
+        "MCSSHA3-256":
+            "98860db896bdf160b8c085213f72da607ce6a75d2c6814b706a4a75aae6aa10f",
+        "MCSSHA3-384":
+            "8c5f0a85fe328244123a409c5a1e137655e0cb5efbe8480975c5a8db33b7353e3f52335a130626ad5235e93b5a0f3277",
+        "MCSSHA3-512":
+            "476c3369a04e9162f2e906edebae1146252bc3f95eb072dae1811393c2022136"
+            "4fa1845711efebc0f5ae4a28cb1d4d087f30808510697ef8792b7e20fda3b402",
         # https://csrc.nist.rip/groups/ST/hash/sha-3/Round1/documents/MD6.zip
         "MD6-128":
             "032f75b3ca02a393196a818328bd32e8",
@@ -174684,11 +175021,243 @@ class HashTestCommand(HashCommand, BufferingOutput):
             "3a262fdf04040d1ce70d2d1f7b1da085a3c461a55fd2d963cbca87cec85149df",
         "MD6-512Spec":
             "e3bde7f708d2006335b09d95a0e8648a87f782e7a1ef17d676d84cc91fe006331749fcf14bf2a4c80ae1aeb52ed0799c8fc9420c59344d4731690e18f7a2cef3",
+        # https://csrc.nist.rip/groups/ST/hash/sha-3/Round1/documents/MeshHash.zip
+        "MeshHash-224":
+            "5838f009b56fe24423f6a2df4820f3bbe4c93df98437887861d72970",
+        "MeshHash-256":
+            "6f7876515ab36a202624e40851901727f8aaafcfd71a3da8ed27dbd7ca6e2b0f",
+        "MeshHash-384":
+            "d65f9c057e471d66547cc9d24105af02901085e841bb266ab727e119bb94931b421ef3698fe8e11ee277ba0d71d8f21b",
+        "MeshHash-512":
+            "935f374c4f40acd47f6b07a02d2b1769aca9289a33baa8f36f4bc1bdf25bf567"
+            "c5c4c80d9fa0dff513005ff603cf42ad7e45fc38499ea183955fa787f7a26b2f",
+        # https://csrc.nist.rip/groups/ST/hash/sha-3/Round1/documents/NaSHA.zip
+        "NaSHA-224":
+            "6684dcd940f060fdf60c0f2a13bdf4c05bd7a591776c412f1ad5e969",
+        "NaSHA-256":
+            "bc115b058c7a7268d8dd316fa425d54288b16ed364da40b67f43d20c60ef887a",
+        "NaSHA-384":
+            "59dbc94c8867315a19f72114b05654474446733a83335b69d80793817a911f18e75097e0c423cb9627707f7170d2f1d1",
+        "NaSHA-512":
+            "20c011b1270b8ad29f95767162e28bba1e60f052728e6e8453ad1a0b6dd0b990"
+            "81ab6bb0ecb055ed19f74d1cfe738765094e597f4e82155b0bf3929735802560",
+        # https://csrc.nist.rip/groups/ST/hash/sha-3/Round1/documents/SANDstorm.zip
+        "SANDstorm-224":
+            "f351cc5f721dbf13ca9086630c07112e71f96c7e13a0bea3879ccacd",
+        "SANDstorm-256":
+            "7325f39f1c05fe934064afd4513e0ce649ffb671f0c809836f65921dd36b2399",
+        "SANDstorm-384":
+            "2a8469e051340868aca6ff9a9ce7ec9ee9074cfb1ab7c0d78b87ca51589897b06f33cf8bd40b42044b2fecb3ee8bcba2",
+        "SANDstorm-512":
+            "7bc6848a21a1fbd68eeb18a7fcca5734ba005835406a5b5cddb199f94b26044f"
+            "da7b6121410322f5b0efcdc31df9a78d61d25ab949c7066cd6664f4f6b200ce7",
+        # https://csrc.nist.rip/groups/ST/hash/sha-3/Round1/documents/Sarmal.zip
+        "Sarmal-224":
+            "1eef607918a69093fb2f2fe9a5151011a5ddbf3168f2bca6a44a3f28",
+        "Sarmal-256":
+            "7586abec5e1ea80ac6059f7317090f6141f7034527586d73406833d28ca76c46",
+        "Sarmal-384":
+            "9db79fcb580ad1506af16d0de79993e1ff3c7e037a5ac31a6e57b867c5657b2b1f5297fde2c360fe8a2901923b0774ac",
+        "Sarmal-512":
+            "e25fcac17d4d9683f28665fbdf6dfb4700f6b1a15036846f940cc05bc033bd7b"
+            "84c2673c46fb86e75cdfcba86e4ccf986821f1ddec4afbb19d99a510527d31a3",
+        # https://csrc.nist.rip/groups/ST/hash/sha-3/Round1/documents/sgail.zip
+        "Sgail-224":
+            "5f1629c054cd986d07d14a5bf051b110bda8c8e2141a82e636b0c3ab",
+        "Sgail-256":
+            "5f1629c054cd986d07d14a5bf051b110bda8c8e2141a82e636b0c3ab408a97ce",
+        "Sgail-384":
+            "5f1629c054cd986d07d14a5bf051b110bda8c8e2141a82e636b0c3ab408a97ce08d9f9ffd6b9aec08cf3b0fcd7ce3291",
+        "Sgail-512":
+            "5f1629c054cd986d07d14a5bf051b110bda8c8e2141a82e636b0c3ab408a97ce"
+            "08d9f9ffd6b9aec08cf3b0fcd7ce3291f2a91afa727a4f0ec00e183c55c2ea1d",
+        "Sgail-768":
+            "1857db81e99a1e9d04c9f30a26715af8f675081f6d6a488a70283a9abe3b666f"
+            "ded12acb535e745c3d847fda29d6b82b9c6fb1e452492738a798b94a6f0fcd0c"
+            "b58695463789fa30cf5594a3c15b147320462da44889ace72ee29449c266b526",
+        "Sgail-1024":
+            "1857db81e99a1e9d04c9f30a26715af8f675081f6d6a488a70283a9abe3b666f"
+            "ded12acb535e745c3d847fda29d6b82b9c6fb1e452492738a798b94a6f0fcd0c"
+            "b58695463789fa30cf5594a3c15b147320462da44889ace72ee29449c266b526"
+            "46479a54e4e65513f019bf4149a555c60381c50637bb851882604fc4b33f380c",
+        "Sgail-1536":
+            "dfb6752c7a3f163e85bff67026b221a7c8f5397511f07fdd0b38e549d7db35ca"
+            "a19fa6219c8641542ed57f0af192529feeca6a9fa180c2c9c230015bb74d66ee"
+            "cd6e1bfea1ffd6ed4ce38ddc7b4d80e441d6f55844ae343ab6b28a09a3e9f8da"
+            "f0bc7542d9b55cbea8b72bfda5e9704fd3af7c6e8d0cc41be7a4a11e220384af"
+            "6917a37a169eabec18ef47ad0d486ec2f4172e9a4048d9f6c67052fb9e1cfacb"
+            "d3b362ecfadf3a209c84bcd99580349ebbb7ec0b7a2856d7234a84f3e98ee97d",
+        "Sgail-2048":
+            "dfb6752c7a3f163e85bff67026b221a7c8f5397511f07fdd0b38e549d7db35ca"
+            "a19fa6219c8641542ed57f0af192529feeca6a9fa180c2c9c230015bb74d66ee"
+            "cd6e1bfea1ffd6ed4ce38ddc7b4d80e441d6f55844ae343ab6b28a09a3e9f8da"
+            "f0bc7542d9b55cbea8b72bfda5e9704fd3af7c6e8d0cc41be7a4a11e220384af"
+            "6917a37a169eabec18ef47ad0d486ec2f4172e9a4048d9f6c67052fb9e1cfacb"
+            "d3b362ecfadf3a209c84bcd99580349ebbb7ec0b7a2856d7234a84f3e98ee97d"
+            "d5cb61cbf0f51ed08e8b917362f3454305048e509443e9ce9dca64e66a4e3d10"
+            "8f1dda18ac7f2d84cd883eb0246d7447a2c6390c32db45b07e31bb09d3c1d95d",
+        # https://csrc.nist.rip/groups/ST/hash/sha-3/Round1/documents/SHAMATA.zip
+        "SHAMATA-224":
+            "6fce4182d4aab5dbc4e4f3cd4de5d7672f07482c0b6672faf7c53fc2",
+        "SHAMATA-256":
+            "35a2fbc72c9b61de6af8e7768c10a70976434e1da2c35a6e923735f00c5f5166",
+        "SHAMATA-384":
+            "41cd168382c1fd8c7e23eb08f4a2e04310ee2ccc030542867ca82f4e4a74d66c4460a943cba39f066b37dbd7108f6fb0",
+        "SHAMATA-512":
+            "43faddcd020073aa4da394d8af133dd4fb5945d54ed0ef2d027d357a0443a72a"
+            "72b50d2d9149c4fe2f367a4e51b6d844dfd18c0a2669706c5a73c288f2a81999",
+        # https://csrc.nist.rip/groups/ST/hash/sha-3/Round1/documents/SpectralHashUpdate.zip
+        "SpectralHash-128":
+            "ed297ccb91e2a81ca2df73f24f12c747",
+        "SpectralHash-224":
+            "e8f2192cff2e59f489f8244802f94409c7ab75bf8625fc1aeb4f5d1f",
+        "SpectralHash-256":
+            "ec7c8524cdfabab3f4447d06464409f5420274f6b755fe0c45ee16ad64eaf47f",
+        "SpectralHash-288":
+            "d63f20a54cefaad573f2211fa064321053f551089e9f6bbd2b7e06316dc9696993d5747f",
+        "SpectralHash-320":
+            "d63f20aaa53bf54d5b9dc8c21faa188621229fd4a208af4fd97752bdf40e31b6f2552e991eb5d0fd",
+        "SpectralHash-352":
+            "eb0fe4055294f7f54cade7711921fd50c418a2469f6a588315b4f6cbdd457be80e18d9bc4ab2e8c8bad3a0fd",
+        "SpectralHash-384":
+            "eb07f3015a534f7faa32abcf710c907f4a1a41a5131a7ed458a18b6d1ed8bdd457dfa0343159be25acb5190ba69d83b9",
+        "SpectralHash-416":
+            "f583bcc12b4d34fbfca8c557cf7486441ee941a40d2c4c54fcd45c50a2d9a3dd8bef54afdfa21a0c56b7c65ac5a864274d1d83b9",
+        "SpectralHash-448":
+            "f583bcc12ba69d3eff954c55be7dd20c885ee8906881a2c4a2a6f350b8b0a2acd0f7617de54ab77e44320c5b5bf19758b686513a74760771",
+        "SpectralHash-480":
+            "fac1e798195d1a74fdff954c2adf9f76419085f7448344068a8944a6f1a85e2c"
+            "34558d0f7b0b7794956efc8c32162db6fc32eb8b69328ae9d0ec0f71",
+        "SpectralHash-512":
+            "fac1e798195e8d353f77f2a4c2a6fcf5d90b210df742a0d880d8a89a253bc6a0"
+            "bc54345ac683dec96ef9495b3bf11862162edb7f0cbd71669324574743b01ee1",
+        # https://csrc.nist.rip/groups/ST/hash/sha-3/Round1/documents/SWIFFTX.zip
+        "SWIFFTX-224":
+            "ccc733ef096d09371d718ec7c071f35f43a635c21ec26e7f6e298a58",
+        "SWIFFTX-256":
+            "9d34bbe9aa8fe7365cec2a897518ab6e538dc3646201c23022278d9e5aee7854",
+        "SWIFFTX-384":
+            "1d24df9700e14dc5a19ad1b3bb20d3f50068eb0cbdafd482ad6a914ed4022ced5005046e201e8f9cf7c3b493d8c64135",
+        "SWIFFTX-512":
+            "1a44aeffbe02e50d9fa413efbcbca22d4818bba04c9c0ae59ba13b2e2e053272"
+            "05748d4e4297f4baa3d2d4ef344281576a64f747aca715b439a0deef34b084c2",
+        # https://csrc.nist.rip/groups/ST/hash/sha-3/Round1/documents/Tangle.zip
+        "Tangle-224":
+            "225dd0d7b58cb62e45dd3c987bc2773068e20e863e0017350a91735c",
+        "Tangle-256":
+            "6e069da386ae7b34a5e6ba2da201fe740c4e7a627b2a276e6949c36cfdddf45d",
+        "Tangle-384":
+            "5084e4a76e762fcfe7004b4a7217dc8270f0effb7c1cf27b7aeed401fb03c0538961bbb2c06b966a8c85032de031f94d",
+        "Tangle-512":
+            "52c2a0e45a8c033f5f6be1ee929f10081049572831fcc0dfcac7dc9b0e3cac6b"
+            "1a7336bdbc3fc1735d0b076ebeae77f8c6e572e6f66020aff5c0040a690d4ab0",
+        "Tangle-768":
+            "ae9932705fe5af9790ac6c2bac4cb8f2c54c0b13638f4ed54c42dd3a0ffb4aa2"
+            "f1ee6b0649d31424e3aa16ce57e33a07d024d004ec7a6f8c9c3b91e4d8dba2d3"
+            "9ae4afa3680a7fa76e2469e4efdae6d6f87d21237cdc64a9fc674fa1592f6be3",
+        "Tangle-1024":
+            "6c039e81c7dbf9965cc4df82eebf1d48f1000a5b67bbdbc937c2b4854b83f6a3"
+            "f88fb42d70196ff5bd83f73eee79ef0920488cb9d4c5c19bf791dd30d867637d"
+            "c8d4576ae3dab02f71da7b923ecab9d61722715096a75e978502b9e6826adcb0"
+            "a96f6b0c95f0f74a63afedac9deb69cf5c50ff50ca6846d51baa60420d2ba3ae",
+        # https://csrc.nist.rip/groups/ST/hash/sha-3/Round1/documents/TIB3.zip
+        "TIB3-224":
+            "4b3415d24eeff7523051e5c1152f0176db6b1f6043346e04c1760066",
+        "TIB3-256":
+            "40f1d4b6a4751d322286845e6d12c0be4ff67d136ac1b81169b584ebd04f082c",
+        "TIB3-384":
+            "b6a8e9084fb3667af383b637c8f176fe76c4b8d7ddd02b4a32e75ca6b67b7bd5b2ab0bfcfca586423113b7dcd2a0b5ac",
+        "TIB3-512":
+            "c3250f7b9b43dca239a6a29078f68fcb7104fef9ab70f8e85adac74a8eb44f51"
+            "bce5105a01517cea14a0eeda76e820e4009f15554b03f84833cf417e9857756a",
+        # https://csrc.nist.rip/groups/ST/hash/sha-3/Round1/documents/Twister.zip
+        "Twister-224":
+            "93cfde255c161d1d06644413c6d7d7c1442e4654671afafc09d4a40e",
+        "Twister-256":
+            "cc043565d3016a5f4f0635ff0de23eef069ce518266a488748db9d69f0664484",
+        "Twister-384":
+            "c19f4457e1b269f4c4502a54f5c1946544a0f1b6d1c9985b5c94137806c4f8d7f188374a2d7e01685b97e40f18dd6808",
+        "Twister-512":
+            "8f5a88005b2833afcaa6ec3762f8135c00dce5a50b74e4c340aff10165745ec8"
+            "8b0b542d49345e863afaa21a3f2d735191612dc214a8e4a8ca54147bda477ad2",
+        # https://csrc.nist.rip/groups/ST/hash/sha-3/Round1/documents/VortexUpdate.zip
+        "Vortex-224":
+            "9b75d97fbc5b5097b609393b674a700103423b9d3a7ba702e5e19b3d",
+        "Vortex-256":
+            "9b75d97fbc5b5097b609393b674a700103423b9d3a7ba702e5e19b3d3f763503",
+        "Vortex-384":
+            "4d887965ab96cb60307ed0bd07ec0cba6676d529fa503bd2cab9b21c8fde6e19f930ebc90f33cb5107cfeb9379267099",
+        "Vortex-512":
+            "4d887965ab96cb60307ed0bd07ec0cba6676d529fa503bd2cab9b21c8fde6e19"
+            "f930ebc90f33cb5107cfeb937926709986fe8bf0e46cc0d0876740cd01aacda2",
+        # https://csrc.nist.rip/groups/ST/hash/sha-3/Round1/documents/WaMM.zip
+        "WaMM-224":
+            "8319a9e305bf42a3c3c630f2e8243b2eddca08ee8768da132f65e5f2",
+        "WaMM-256":
+            "22a17fc565b2dcf7d400e8693b00c47cf6130de1236514146810d97bf861abeb",
+        "WaMM-384":
+            "41a21c4d402e57136b2259d0744fbce4d87d1d8b18337c76dadf67006b04b98ab90b85194367560802c6b1243914b4f8",
+        "WaMM-512":
+            "eb71b52e14e5647ee718dbc1a85db8535b3b0e10e804ce7f05d3836afbe28d8d"
+            "5325a5459e1e37bb9990720444b0dd61fddb0104ef69597b6d877381851b60ca",
+        # https://csrc.nist.rip/groups/ST/hash/sha-3/Round1/documents/Waterfall.zip
+        "Waterfall-224":
+            "194cae7a882682d1a4c13c9fc643e7972956398a7d58df16a8cb7e4e",
+        "Waterfall-256":
+            "3a9659246e3c9a44ccfcceea81969fab9c99269eac6b01833088c20189fcde33",
+        "Waterfall-384":
+            "489e9ffbab80463e01a6957800a0922834fe188c165bc096bae3a121532d6f4bee1cfcbfc4eac96f6903e4db56629cdb",
+        "Waterfall-512":
+            "9d52884e8fa91909531d15e5906d8b6a02232611d38627dd4b2666538594b13d"
+            "d969b90d3521970c77252f72f5d790ead114524bf4f5945049d8e7f7179bd865",
+        # https://csrc.nist.gov/CSRC/media/Projects/lightweight-cryptography/documents/round-2/submissions-rnd2/ace.zip
+        "ACE-H-256":
+            "7bb64c8e459cb184fc9a82c508828529ae6a2fa6e74d1cbd017dc3cff54e4a76",
+        # https://github.com/jedisct1/supercop/tree/master/crypto_hash
+        "Atelopus32":
+            "2e4776ee7b35b93732d0864e759b3dd5b65ed8801335100218ced7f6b77f751b",
+        "Atelopus64":
+            "2a88e18ed6e7bd20e2625d781779d7eefd2ea6482209dfa88df9e4a8a58aca37"
+            "ba87d1e558adc0c3154b995f6fee73bb3eebebaa5894d711a244a6bbf3df8023",
         # https://github.com/jonelo/jacksum
         "Ascon-Hash":
             "7346bc14f036e87ae03d0997913088f5f68411434b3cf8b54fa796a80d251f91",
         "Ascon-HashA":
             "aecd027026d0675f9de7a8ad8ccf512db64b1edcf0b20c388a0c7cc617aaa2c4",
+        # https://github.com/bcgit/bc-java
+        "Ascon-Xof":
+            "5d4cbde6350ea4c174bd65b5b332f8408f99740b81aa02735eaefbcf0ba0339e"
+            "fb5a02c4cbb333b8690b43217f31de293716702dc83c0b8f265aba4f33cd137e"
+            "9ad3be6eeb8e4dc38e435d2e3d69c07f60793a373eb1fa2a3a7333692c61c2f2"
+            "f673d531c9011cd86f645c8fe3c4fa9cbade73916d11e992645fc585c526282b",
+        "Ascon-XofA":
+            "7c10dffd6bb03be262d72fbe1b0f530013c6c4eadaabde278d6f29d579e3908d"
+            "63ced399c956ab1168dcfcc27fb691e11762dc5d32f3df8e691d287ff3ff66bd"
+            "7643f12076985dc3ff14f4cde42639541f623921fa5e5cc3feb1501e2ca2daa5"
+            "8aae26e65e034cfe11ae6a82eafd5a8d454dcd24579934fe7cc9d47a0280ef9b",
+        "Ascon-Hash-NIST":
+            "0b3be5850f2f6b98caf29f8fdea89b64a1fa70aa249b8f839bd53baa304d92b2",
+        "Ascon-Xof-NIST":
+            "473d5e6164f58b39dfd84aacdb8ae42ec2d91fed33388ee0d960d9b3993295c6"
+            "ad77855a5d3b13fe6ad9e6098988373af7d0956d05a8f1665d2c67d1a3ad10ff",
+        # https://github.com/agievich/bee2
+        "Bash256":
+            "114c3dfae373d9bcbc3602d6386f2d6a2059ba1bf9048dbaa5146a6cb775709d",
+        "Bash384":
+            "296f63cddf8e4963a657a8861fad1d9d75baf67e747b7e00af8e55bab9e2627bb0e2b752d867e70beb88d13d495a4ecb",
+        "Bash512":
+            "d3a5f9b655ce3efc1c3e6f2fa1e10f39ec1c3950462097ced1130814868e49e3"
+            "887581066cd78a97b6685a410e239d12a357faff1b252d6310aa1f95fd4a0283",
+        # https://github.com/DO-SAY-GO/DISCoHAsH
+        "Bebb4185":
+            "5c7ffd95cd8064294b6a202c2722e418a87c632194d1c88732b53233b36597b5",
+        # https://github.com/agievich/bee2
+        "BelT Hash":
+            "eb6ba8bde3821909b63e14764485530fd8e875a23834d41d6c100ac446828c7e",
+        # https://github.com/jedisct1/supercop/tree/master/crypto_hash
+        "BBLAKE256":
+            "5e05831120d74f5cd1a20727aab25fe286d3a81418906207f9e5793be83a5773",
+        # https://github.com/jonelo/jacksum
         "BLAKE2sp":
             "dd0e891776933f43c7d032b08a917e25741f8aa9a12c12e1cac8801500f2ca4f",
         "BLAKE2bp":
@@ -174700,6 +175269,17 @@ class HashTestCommand(HashCommand, BufferingOutput):
             "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262",
         "BLAKE3-512":
             "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262e00f03e7b69af26b7faaf09fcd333050338ddfe085b8cc869ca98b206c08243a",
+        # https://github.com/jedisct1/supercop/tree/master/crypto_hash
+        "CLXHash":
+            "f581af054c6bb005e84f90379b0f7b57114df7728efd2eab7201854d93672a07",
+        "Coral256":
+            "727789f7bdad805dca8abf3d8caf81151caf553f4ec8ce405d2b1959d70b70d9",
+        # https://github.com/sebastien-riou/DryGASCON
+        "Drygascon128":
+            "1edc77386e20a37c721d6e77adabb9c4830f199f5ed25284a13c1d84b9fc257a",
+        "Drygascon256":
+            "6896590a319fde1f3b18ebae1df1e5e8fb0756a878ee9e2165b085ff3aed6805"
+            "f8f73d5714c75960a6a8095dae5ef9c00d3f055490d4cf45d4a26b37fd7b5441",
         # pycryptodome
         "ED2K-Blue":
             "31d6cfe0d16ae931b73c59d7e0c089c0",
@@ -174751,8 +175331,38 @@ class HashTestCommand(HashCommand, BufferingOutput):
             "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
         "FORK-256":
             "e6a3c4881d6b1ee37f70847d9c8424a3e2ac408079570ed5ed9d20d0214d7599",
+        # https://github.com/jedisct1/supercop/tree/master/crypto_hash
+        "Fugue2":
+            "7b6faa15095eeb796b50c8f1a9766a8b856b428e7121e3c7ef8164d0b989784f",
+        "Gage1h256c224r008":
+            "b60ec33d0a10b39c6adb62413005b2f38f4902589ef22d45995767ad729ec791",
+        "Gage1h256c224r016":
+            "45f59ed9383e37adab8ea02d16ab41b714ce5e41569ee1b0b1ee481730d3a5d6",
+        "Gage1h256c224r032":
+            "6a3c0cae1dd349b5726157339a69c256b81fe2b2286db02eddc5be46764d69bc",
+        "Gage1h256c224r064":
+            "e0c2d450472f16ca5ddf16a0b56a33f2d8fb9742aac6d84eab448b3235c0eda5",
+        "Gage1h256c256r016":
+            "66efbe11a1e7ce7853cec9c2d82db97e26a1c3e911578cd91248d8fd878742c2",
+        "Gage1h256c256r032":
+            "e0c2d4505ddf16a0d8fb9742ab448b3250ae94a6dd496abb534317a5e1f4e2e2",
+        "Gage1h256c256r064":
+            "af829b054a3e3241091e259f6c14057c466e6bd57923ac70e14f8a8fde6240df",
+        "Gage1h256c256r128":
+            "a534a7715d6b55cd42b64375ccd1a559a47114e0b87a30c42a435e1cf0f5c7e8",
+        "Gage1h256c512r032":
+            "11d52efd974022c521bbfbbe14d6cfedcba2891f2b1f316b20bce73675a64e1b",
+        "Gage1h256c512r064":
+            "e1764fd5581895611dd2b89cac34ce6f718296e60fbe783fdefa02d4ad9b3e19",
+        "Gimli24":
+            "27ae20e95fbc2bf01e972b0015eea431c20fc8818f25bc6dbe66232230db352f",
+        # https://github.com/jonelo/jacksum
         "GOST":
             "ce85b99cc46752fffee35cab9a7b0278abb4c2d2055cff685af4912c49490f8d",
+        # https://github.com/bcgit/bc-java
+        "GOST94cp":
+            "981e5f3ca30c841487830f84fb433e13ac1101569b9c13584ac483234cd656c0",
+        # https://github.com/jonelo/jacksum
         "HAS-160":
             "307964ef34151d37c8047adec7ab50f4ff89762d",
         "HAVAL-128,3":
@@ -174785,6 +175395,9 @@ class HashTestCommand(HashCommand, BufferingOutput):
             "c92b2e23091e80e375dadce26982482d197b1a2521be82da819f8ca2c579b99b",
         "HAVAL-256,5":
             "be417bb4dd5cfb76c7126f4f8eeb1553a449039307b1a3cd451dbfdc0fbbe330",
+        # https://github.com/jedisct1/supercop/tree/master/crypto_hash
+        "Heron256":
+            "9f150a0961791a560157449daa0930f57edab2dcc4705fe1c0935e840b9a43ad",
         # pycryptodome
         "KangarooTwelve128-128":
             "1ac2d450fc3b4205d19da7bfca1b3751",
@@ -174799,6 +175412,21 @@ class HashTestCommand(HashCommand, BufferingOutput):
             "b23d2e9cea9f4904e02bec06817fc10ce38ce8e93ef4c89e6537076af8646404",
         "KangarooTwelve256-512":
             "b23d2e9cea9f4904e02bec06817fc10ce38ce8e93ef4c89e6537076af8646404e3e8b68107b8833a5d30490aa33482353fd4adc7148ecb782855003aaebde4a9",
+        # https://github.com/bcgit/bc-java, https://github.com/emn178/js-sha3
+        "KMAC128-128":
+            "e6aff27fef95903eb939bc3745730d34",
+        "KMAC128-256":
+            "5c135c615152fb4d9784dd1155f9b6034e013fd77165c327dfa4d36701983ef7",
+        "KMAC128-512":
+            "d42efc4603c81d163fc6d407ef89b66b4153c92fb8133a2fb854ccedc97e3802"
+            "2f5a736f2833d974cadd2fb93409707a9d7b5b31dc32b0af42292608863925bf",
+        "KMAC256-128":
+            "bb82232affee609a9f8e8f641cc6cf40",
+        "KMAC256-256":
+            "0b002c51ec240a9ae0e9399cecb6a6a136452522342f7e6c17c62b8cd51f583b",
+        "KMAC256-512":
+            "2b70c18a81bb6446868dbc411e0dc1331c4399101d6b8b14ea16e951eee00103"
+            "3207bfe3bede15b946bfc209c62fc5d95e3e7b530b507319f24947d6ad7c18fe",
         # https://github.com/jonelo/jacksum
         "Kupyna-256":
             "cd5101d1ccdf0d1d1f4ada56e888cd724ca1a0838a3521e7131d4fb78d0f5eb6",
@@ -174826,8 +175454,24 @@ class HashTestCommand(HashCommand, BufferingOutput):
             "31d6cfe0d16ae931b73c59d7e0c089c0",
         "MDC-2":
             "52525252525252522525252525252525",
+        # https://github.com/fortra/impacket
+        "NTLM hash":
+            "31d6cfe0d16ae931b73c59d7e0c089c0",
+        # https://github.com/jonelo/jacksum
         "Panama":
             "aa0cc954d757d7ac7779ca3342334ca471abd47d5952ac91ed837ecd5b16922b",
+        # https://github.com/bcgit/bc-java
+        "ParallelHash-128":
+            "96427c30224408859f95e89e4fa84e1c7a1478dbf2008ac982ce61a77f37a272",
+        "ParallelHashXOF-128":
+            "2b0ba71802defd1a1594f6410c8598dd86c8332b39e7e80bd7a7bc35ae16ca42",
+        "ParallelHash-256":
+            "0f866326a08d4716be9a3643bc1e125495ea63ded6d79cf4808b88ec86c5cdeb"
+            "33b04cade8a434d247ad3ee9e7ce9cf0b7e5e6d74da66c9d529742af0d17e739",
+        "ParallelHashXOF-256":
+            "4367d6502141d3b085b38d55489bb060606e0aedbcfe4d57c67a46d0effab6f2"
+            "7b842ebfb4d2972987781aac917db7d74209de0a5f4ef93e44ef57545c4ca46c",
+        # https://github.com/jonelo/jacksum
         "PhotonBeetle":
             "44a99882fea033566856a27e7f0c94dc84fac7e411b08b890a4a574e3db75d4a",
         "RadioGatun-32":
@@ -174848,6 +175492,12 @@ class HashTestCommand(HashCommand, BufferingOutput):
             "6ed0dd02806fa89e25de060c19d3ac86cabb87d6a0ddd05c333b84f4",
         "SHA-512/256 (Python)":
             "c672b8d1ef56ed28ab87c3622c5114069bdd3ad7b8f9737498d0c01ecef0967a",
+        # https://github.com/rhash/RHash
+        "Snefru-128":
+            "8617f366566a011837f4fb4ba5bedea2",
+        "Snefru-256":
+            "8617f366566a011837f4fb4ba5bedea2b892f3ed8b894023d16ae344b2be5881",
+        # https://github.com/jonelo/jacksum
         "Streebog-256":
             "3f539a213e97c802cc229d474c6aa32a825a360b2a933a949fd925208d9ce1bb",
         "Streebog-512":
@@ -174903,6 +175553,9 @@ class HashTestCommand(HashCommand, BufferingOutput):
             "19fa61d75522a4669b44e39c1d2e1726c530232130d407f89afee0964997f7a73e83be698b288febcf88e3e03c4f0757ea8964e59b63d93708b138cc42a66eb3",
         "Xoodyak":
             "ea152f2b47bce24efb66c479d4adf17bd324d806e85ff75ee369ee50dc8f8bd1",
+        # https://github.com/jedisct1/supercop/tree/master/crypto_hash
+        "Beamsplitter":
+            "edb7251b4365acc7",
         # https://pypi.org/project/cityhash/
         "CityHash-32":
             "dc56d17a",
@@ -174917,11 +175570,61 @@ class HashTestCommand(HashCommand, BufferingOutput):
             "9ae16a3b2f90404f",
         "FarmHash-128 (fp)":
             "3cb540c392e51e293df09dfc64c09a2b",
+        # https://github.com/ztanml/fast-hash
+        "FastHash-32":
+            "00000000",
+        "FastHash-64":
+            "0000000000000000",
+        # https://github.com/DO-SAY-GO/floppsy
+        "Floppsy":
+            "7f5f8491f0b745bf",
+        # https://crates.io/crates/gxhash
+        "GxHash-32":
+            "3fe8ff96",
+        "GxHash-64":
+            "3fe8ff96436cd9ee",
+        "GxHash-128":
+            "3fe8ff96436cd9eeb4d8545d81d8c6e3",
+        # https://github.com/veorq/SipHash
+        "HalfSipHash-32_2_4":
+            "7e2db205",
+        "HalfSipHash-64_2_4":
+            "0fd0838d66bd7e11",
+        # https://github.com/rurban/smhasher (halftime-hash.hpp, entropy from std::mt19937_64)
+        "HalfTimeHash-64":
+            "f141195091204e87",
+        "HalfTimeHash-128":
+            "d65effb7d6227796",
+        "HalfTimeHash-256":
+            "473f24322f681e99",
+        "HalfTimeHash-512":
+            "fc70c755887a25f3",
+        # https://github.com/google/highwayhash
+        "HighwayHash-64":
+            "6944d5b975da3570",
+        "HighwayHash-128":
+            "2f6380a491d0415ae514c834a55b3b00",
+        "HighwayHash-256":
+            "5415de88e9eeaa62f54662c43dc403544bf5d4b1ec544ea07195b25d437acd85",
+        # https://github.com/avaneev/komihash
+        "KomiHash":
+            "b7683ea7430132b4",
         # https://pypi.org/project/metrohash/
         "MetroHash-64":
             "7d961e0708b05f70",
         "MetroHash-128":
             "cbd1413dcaf30500b65fc68446b10646",
+        # https://github.com/aappleby/smhasher
+        "Murmur1":
+            "00000000",
+        "Murmur2":
+            "00000000",
+        "Murmur2a":
+            "00000000",
+        "Murmur64a":
+            "0000000000000000",
+        "Murmur64b":
+            "0000000000000000",
         # https://pypi.org/project/mmh3/
         "Murmur3a":
             "00000000",
@@ -174934,6 +175637,13 @@ class HashTestCommand(HashCommand, BufferingOutput):
             "d70077739d4b921e",
         "SipHash-64_1_3":
             "2c530c1562a7fbd1",
+        # https://github.com/veorq/SipHash
+        "SipHash-64_4_8":
+            "f38a7306d86dec23",
+        "SipHash-128_2_4":
+            "5049d74780a3e07d4202ab47d4cef2f4",
+        "SipHash-128_4_8":
+            "4740165e3b9f9ebcef07d1018a0c1bb4",
         # https://pypi.org/project/spookyhash/
         "SpookyHash-32":
             "1909f56b",
@@ -174941,6 +175651,21 @@ class HashTestCommand(HashCommand, BufferingOutput):
             "1909f56bfc062723",
         "SpookyHash-128":
             "1909f56bfc062723c751e8b465ee728b",
+        # https://github.com/erthink/t1ha
+        "T1HA0-32":
+            "00000000",
+        "T1HA1-64":
+            "0000000000000000",
+        "T1HA2-64":
+            "0000000000000000",
+        "T1HA2-128":
+            "87971bdcefd96b8d4ec7f6a48e33b00a",
+        # https://github.com/rurban/smhasher
+        "WYHash-32":
+            "a45f982f",
+        # https://github.com/wangyi-fudan/wyhash (old_versions/wyhash_final2.h)
+        "WYHash-64":
+            "42bc986dc5eec4d3",
         # https://github.com/jonelo/jacksum
         "xxHash-32":
             "02cc5d05",
@@ -174951,15 +175676,87 @@ class HashTestCommand(HashCommand, BufferingOutput):
             "2d06800538d394c2",
         "xxHash3-128":
             "99aa06d3014798d86001c324468d497f",
+        # https://www.partow.net/programming/hashfunctions/ (C implementation)
+        "RS Hash":
+            "00000000",
+        "JS Hash":
+            "4e67c6a7",
         # https://github.com/jonelo/jacksum
         "PJW Hash":
             "00000000",
         "ELF Hash":
             "00000000",
+        # https://www.partow.net/programming/hashfunctions/ (C implementation)
+        "BKDR Hash":
+            "00000000",
+        "SDBM Hash":
+            "00000000",
+        "DJB2":
+            "00001505",
+        "DEK Hash":
+            "00000000",
+        "AP Hash":
+            "aaaaaaaa",
+        # https://github.com/jonelo/jacksum
         "JOAAT":
             "00000000",
         "Adler32":
             "00000001",
+        # http://www.azillionmonkeys.com/qed/hash.html
+        "SuperFastHash":
+            "00000000",
+        # https://github.com/silvasur/buzhash
+        "BuzHash":
+            "00000000",
+        # openssl dgst
+        "MD5 x2 (raw)":
+            "59adb24ef3cdbe0297f05b395827453f",
+        "MD5 x3 (raw)":
+            "8b8154f03b75f58a6c702235bf643629",
+        "MD5 x4 (raw)":
+            "0a314fe6160e361429dd96a2b098126b",
+        "MD5 x5 (raw)":
+            "b3786b60f640690c03030ebcff4bdf8d",
+        "MD5 x2 (hex)":
+            "74be16979710d4c4e7c6647856088456",
+        "MD5 x3 (hex)":
+            "acf7ef943fdeb3cbfed8dd0d8f584731",
+        "MD5 x4 (hex)":
+            "5a8dccb220de5c6775c873ead6ff2e43",
+        "MD5 x5 (hex)":
+            "76682f743ae018364a082b2e87f2d2f5",
+        "SHA1 x2 (raw)":
+            "be1bdec0aa74b4dcb079943e70528096cca985f8",
+        "SHA1 x3 (raw)":
+            "80324ed2458e5d51e851972d092a0996dc038e8b",
+        "SHA1 x4 (raw)":
+            "de1b879d934299b3f03f0a5cdb99c50bdc5cb4ea",
+        "SHA1 x5 (raw)":
+            "37be132e8a4e134e03a907b7b4f939352d9b31ad",
+        "SHA1 x2 (hex)":
+            "10a34637ad661d98ba3344717656fcc76209c2f8",
+        "SHA1 x3 (hex)":
+            "3e6c06b1a28a035e21aa0a736ef80afadc43122c",
+        "SHA1 x4 (hex)":
+            "3c7435cfd4e31b9be3991041c9a4f8292b752e5b",
+        "SHA1 x5 (hex)":
+            "63027d7630360e4203c0e3f970ec2ffcfe5f8f1b",
+        "SHA-256 x2 (raw)":
+            "5df6e0e2761359d30a8275058e299fcc0381534545f55cf43e41983f5d4c9456",
+        "SHA-256 x3 (raw)":
+            "aa6ac2d4961882f42a345c7615f4133dde8e6d6e7c1b6b40ae4ff6ee52c393d0",
+        "SHA-256 x4 (raw)":
+            "75d7682c8b5955557b2ef33654f31512b9b3edd17f74b5bf422ccabbd7537e1a",
+        "SHA-256 x5 (raw)":
+            "9ff42bc5a042d3c79a61d7cb6769408fe13b1e5fc30e01e19a100e79109ed688",
+        "SHA-256 x2 (hex)":
+            "cd372fb85148700fa88095e3492d3f9f5beb43e555e5ff26d95f5a6adc36f8e6",
+        "SHA-256 x3 (hex)":
+            "e67e72111b363d80c8124d28193926000980e1211c7986cacbd26aacc5528d48",
+        "SHA-256 x4 (hex)":
+            "f7d062d662826ed95869851db06bb539b402047baee53a00e0aa35bfbe98265d",
+        "SHA-256 x5 (hex)":
+            "2a132dbfe4784627b86aa3807cd19cfeff487aab3dd7a60d0ab119a72e736936",
     }
 
     # bytes(pos % 251 for pos in range(17 ** 4)), ptn(17 ** 4) of RFC 9861 (only the tree hashes)
@@ -175006,6 +175803,17 @@ class HashTestCommand(HashCommand, BufferingOutput):
         # https://github.com/jonelo/jacksum
         "MarsupilamiFourteen":
             "35af0a5fc6c4d111fbc68f879d05506aafd300b5ab136986d7aed8a9f1be331e8664381864672e81ba32d828b2c05192a5886846f6c7570e7ebaeb97b59bd73e",
+        # https://github.com/bcgit/bc-java
+        "ParallelHash-128":
+            "16e4380445fe9a08e6be029a7b193520d1f3763f027235fc05db950c377ed2e7",
+        "ParallelHashXOF-128":
+            "070498fcd3725ef91dc86917127ade81e5506a758415d99433c880e5c2a6a78c",
+        "ParallelHash-256":
+            "2ba9725a32078a2ac9b3230a2169d7cb31216844c87b52a8519ec6d5bd97e8ce"
+            "c86687958435934a3e63740efba0f175e9133a95c6aaa55da1a0890aecc3cd74",
+        "ParallelHashXOF-256":
+            "55ed23a3ba759f6b95010ab338dc400674098de56f5ed065cbb15304dc094cc1"
+            "1f2b25699dd839d4cb0d0f1a3597e7c418db6f671ffcd360259f560b1a520882",
     }
 
     def hash_check_one(self, hname, h, expected=None, label=None):
@@ -177705,9 +178513,11 @@ class BaseNEncodeMemoryCommand(BaseNEncodeCommand):
                 continue
             try:
                 b = bfunc(mem)
-                # base122 may have control characters (e.g., ESC) for the terminal, so it is shown by repr
+                # base122 may have control characters (e.g., ESC) for the terminal, so it is shown by repr.
+                # The repr shows U+0080 as `\x80` unlike its UTF-8 bytes, so the hex is also shown for `base-n-decode --hex`.
                 if bname == "base122":
                     self.out.append("{:17s}: {!r}".format(bname, b.decode("utf-8")))
+                    self.out.append("{:17s}: {:s}".format(bname + " (hex)", b.hex()))
                 else:
                     self.out.append("{:17s}: {:s}".format(bname, b.decode("utf-8")))
             except ValueError as exc:
@@ -177793,9 +178603,11 @@ class BaseNEncodeFileCommand(BaseNEncodeCommand):
                 continue
             try:
                 b = bfunc(value)
-                # base122 may have control characters (e.g., ESC) for the terminal, so it is shown by repr
+                # base122 may have control characters (e.g., ESC) for the terminal, so it is shown by repr.
+                # The repr shows U+0080 as `\x80` unlike its UTF-8 bytes, so the hex is also shown for `base-n-decode --hex`.
                 if bname == "base122":
                     self.out.append("{:17s}: {!r}".format(bname, b.decode("utf-8")))
+                    self.out.append("{:17s}: {:s}".format(bname + " (hex)", b.hex()))
                 else:
                     self.out.append("{:17s}: {:s}".format(bname, b.decode("utf-8")))
             except ValueError as exc:
@@ -177851,9 +178663,11 @@ class BaseNEncodeValueCommand(BaseNEncodeCommand):
                     continue
             try:
                 b = bfunc(value)
-                # base122 may have control characters (e.g., ESC) for the terminal, so it is shown by repr
+                # base122 may have control characters (e.g., ESC) for the terminal, so it is shown by repr.
+                # The repr shows U+0080 as `\x80` unlike its UTF-8 bytes, so the hex is also shown for `base-n-decode --hex`.
                 if bname == "base122":
                     self.out.append("{:17s}: {!r}".format(bname, b.decode("utf-8")))
+                    self.out.append("{:17s}: {:s}".format(bname + " (hex)", b.hex()))
                 else:
                     self.out.append("{:17s}: {:s}".format(bname, b.decode("utf-8")))
             except ValueError as exc:
