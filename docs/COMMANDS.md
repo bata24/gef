@@ -8288,17 +8288,17 @@ PartitionAlloc free-list viewer for Chromium v160.
 ### Syntax
 
 ```text
-usage: partition-alloc-dump [-h] [-f] [-r ROOT] [-n] [-v] [--debug] {fast_malloc,array_buffer,buffer,fm,ab,b}
+usage: partition-alloc-dump [-h] [-f] [-r ROOT] [-n] [-v] [--debug] {fast_malloc,array_buffer,buffer,malloc,fm,ab,b,m}
 
 positional arguments:
-  {fast_malloc,array_buffer,buffer,fm,ab,b}
-                        the target buffer_root. The last three are abbreviated forms.
+  {fast_malloc,array_buffer,buffer,malloc,fm,ab,b,m}
+                        the target buffer_root, or malloc for allocator_shim. The last four are abbreviated forms.
 
 options:
   -h, --help            show this help message and exit
   -f, --force-heuristic
                         use heuristic roots detection.
-  -r, --root ROOT       the memory address of target {buffer,array_buffer,fast_malloc}_root_, or of the root itself.
+  -r, --root ROOT       the address of target {buffer,array_buffer,fast_malloc}_root_ or g_roots, or of the root itself.
   -n, --no-pager        do not use the pager.
   -v, --verbose         display also empty buckets, empty/decommitted slot spans, the sentinel bucket and the ring.
   --debug               [FOR DEVELOPER] enable debug print.
@@ -8309,6 +8309,7 @@ options:
 ```gdb
 partition-alloc-dump array_buffer  # walk from array_buffer_root_
 partition-alloc-dump ab            # same above
+partition-alloc-dump malloc        # walk from the root of malloc, and the ThreadCaches of all threads
 ```
 
 ### Notes
@@ -8421,7 +8422,7 @@ Dump v8 (Chromium and d8) heap objects in each space.
 usage: v8-dump-space [-h] [-m MAX_COUNT] [-n] [-v] [-vv] [TARGET_SPACE]
 
 positional arguments:
-  TARGET_SPACE          the space name to dump: old_space, new_space, ro_space, trusted_space or all. o, n, r, t and a are abbreviated forms. (default: all)
+  TARGET_SPACE          the space name to dump: old_space, new_space, ro_space, trusted_space, lo_space, new_lo_space, code_space or all. o, n, r, t, l, nl, c and a are abbreviated forms. (default: all)
 
 options:
   -h, --help            show this help message and exit
@@ -8446,7 +8447,6 @@ v8-dump-space o -m 10          # same above
 It only works with the debug build of d8 or Chromium.
 Since many parts are detected heuristically and testing is insufficient,
 it is highly likely that it will not work depending on the version of v8.
-Large object spaces and code space are not dumped.
 
 For Chromium: this command needs `--no-sandbox` to bypass `seccomp`.
 Also, since it uses V8 commands internally, `_v8_internal_Print_Object` must be resolvable.
