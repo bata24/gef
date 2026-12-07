@@ -11674,7 +11674,7 @@ class S390X(Architecture):
 
     nop_insn = b"\x07\x07" # bcr 0, %r7
     infloop_insn = b"\x00\x00\xf4\xa7" # j 0
-    trap_insn = None
+    trap_insn = None # 0x0001 is SIGTRAP only while ptraced, and SIGILL otherwise and on qemu-user
     ret_insn = b"\xfe\x07" # br %r14
     syscall_insn = b"\x00\x0a" # svc 0x0
 
@@ -13942,6 +13942,9 @@ class LOONGARCH64(Architecture):
         mnemo = insn.mnemonic
         if mnemo == "b":
             return True
+        # gdb shows `jirl $zero, $reg, 0` as `jr $reg`
+        if mnemo == "jr":
+            return True
         if mnemo == "jirl":
             return len(insn.operands) >= 1 and insn.operands[0] == "$zero"
         return False
@@ -14122,7 +14125,7 @@ class ARC(Architecture):
     nop_insn = b"\xe0\x78" # nop_s
     infloop_insn = b"\x00\xf0" # b_s 0
     infloop_insn2 = b"\x01\xf0" # b_s 2 (if $pc % 4 == 2)
-    trap_insn = None
+    trap_insn = b"\x3e\x78" # trap_s 1 (the kernel sends SIGTRAP by trap_is_brkpt, but qemu-arc ignores it)
     ret_insn = b"\xe0\x7e" # j_s [blink]
     syscall_insn = b"\x1e\x78" # trap_s 0
 
@@ -33581,7 +33584,13 @@ class UnicornEmulator:
             an error string otherwise."""
             rt = None
             opc2 = None
-            opcodes = bytes(insn.bytes)
+            # future-calls passes a gef Instruction, which has opcodes and operands instead of bytes and op_str
+            if hasattr(insn, "op_str"):
+                opcodes = bytes(insn.bytes)
+                op_str = insn.op_str
+            else:
+                opcodes = bytes(insn.opcodes)
+                op_str = ", ".join(insn.operands)
             if len(opcodes) == 4:
                 word = int.from_bytes(opcodes, "little")
                 opc1 = (word >> 21) & 0x7
@@ -33593,7 +33602,7 @@ class UnicornEmulator:
                     rt = (word >> 12) & 0xf
                     opc2 = (word >> 5) & 0x7
             if opc2 is None and insn.mnemonic == "mrc":
-                operands = insn.op_str.lower()
+                operands = op_str.lower()
                 match = re.search(
                     r"p15,\s*#?(?:0x)?0,\s*r(\d+),\s*c13,\s*c0,\s*#?(?:0x)?([234])",
                     operands,
@@ -33964,47 +33973,9 @@ class UnicornEmulator:
             if is_arm32() and (self.emu.reg_read(self.regs["$cpsr"]) & 0x20):
                 start |= 1
             if is_arm32():
-                rt = None
-                opc2 = None
-                if len(insn.opcodes) == 4:
-                    word = int.from_bytes(bytes(insn.opcodes), "little")
-                    opc1 = (word >> 21) & 0x7
-                    crn = (word >> 16) & 0xf
-                    coproc = (word >> 8) & 0xf
-                    crm = word & 0xf
-                    is_mrc = (word & 0x0f10_0010) == 0x0e10_0010
-                    if is_mrc and opc1 == 0 and crn == 13 and coproc == 15 and crm == 0:
-                        rt = (word >> 12) & 0xf
-                        opc2 = (word >> 5) & 0x7
-                if opc2 is None and insn.mnemonic == "mrc":
-                    operands = ", ".join(insn.operands).lower()
-                    match = re.search(
-                        r"p15,\s*#?(?:0x)?0,\s*r(\d+),\s*c13,\s*c0,\s*#?(?:0x)?([234])",
-                        operands,
-                    )
-                    if match:
-                        rt = int(match.group(1))
-                        operand = match.group(2)
-                        if operand.startswith("0x"):
-                            opc2 = int(operand, 16)
-                        else:
-                            opc2 = int(operand, 10)
-                if opc2 is not None:
-                    value = self.arm32_c13_c0.get(opc2)
-                    dst = "$r{:d}".format(rt)
-                    if value is None:
-                        return "unsupported mrc p15, #0, {:s}, c13, c0, #{:d}".format(dst[1:], opc2)
-                    if rt == 15:
-                        self.write_pc(insn.address + 4)
-                        return None
-                    if dst not in self.regs:
-                        return "unsupported mrc destination {:s}".format(dst)
-                    try:
-                        self.emu.reg_write(self.regs[dst], AddressUtil.normalize_address(value))
-                        self.write_pc(insn.address + 4)
-                        return None
-                    except self.unicorn.UcError as e:
-                        return str(e)
+                reason = self.emulate_arm32_mrc(insn)
+                if reason != "skip":
+                    return reason
             if is_arm64() and self.is_arm64_atomic(insn.mnemonic.lower()):
                 return self.emulate_arm64_atomic(insn)
             if is_arm64() and self.is_arm64_mops(insn.mnemonic.lower()):
@@ -42061,7 +42032,9 @@ class RegistersCommand(GenericCommand):
         "{0:s} $eax $eip $esp",
     ]).format(_cmdline_)
 
-    def get_all_registers(self):
+    @staticmethod
+    def get_all_registers():
+        # context-regs uses it as well, so that both show the same registers by default
         if is_x86_16():
             # $cs:$ip etc. are shown by dump_seg_reg_x86_16
             all_registers = current_arch.all_registers + current_arch.virtual_registers
@@ -47834,6 +47807,10 @@ class DwarfExceptionHandler:
     DW_EH_PE_omit     = 0xff
 
     def read_encoded(self, encoding, data, pos):
+        # the pointer aligned in place (e.g., the personality of MicroBlaze), like read_encoded_value_with_base of libgcc,
+        # where the sections are aligned to the pointer size
+        if encoding == self.DW_EH_PE_aligned:
+            pos = (pos + self.ptr_size - 1) & ~(self.ptr_size - 1)
         if (encoding & 0xf) == self.DW_EH_PE_ptr:
             pos, res = self.read_nbyte(data, pos, self.ptr_size)
         elif (encoding & 0xf) == self.DW_EH_PE_uleb128:
@@ -47938,7 +47915,8 @@ class DwarfExceptionHandler:
     def encoded_offset(self, encoding, value, pos_off, data_off=None, func_off=None):
         # returns the offset from load_base, or None if it cannot be resolved statically
         application = encoding & 0x70
-        if application == self.DW_EH_PE_absptr:
+        # DW_EH_PE_aligned is an absolute pointer
+        if application in [self.DW_EH_PE_absptr, self.DW_EH_PE_aligned]:
             if value == 0:
                 return None
             offset = value - self.load_base
@@ -50569,8 +50547,8 @@ class DwarfExceptionHandler:
         Elf.EM_SH: {1: (4, "abs"), 2: (4, "pcrel")},
         # R_68K_32, R_68K_PC32
         Elf.EM_68K: {1: (4, "abs"), 4: (4, "pcrel")},
-        # R_PARISC_DIR32, R_PARISC_PCREL32
-        Elf.EM_PARISC: {1: (4, "abs"), 9: (4, "hppa_pcrel")},
+        # R_PARISC_DIR32, R_PARISC_PCREL32, R_PARISC_PCREL64 (of HPPA64)
+        Elf.EM_PARISC: {1: (4, "abs"), 9: (4, "hppa_pcrel"), 72: (8, "hppa_pcrel")},
         # R_ALPHA_REFLONG, R_ALPHA_REFQUAD, R_ALPHA_SREL32 (of EM_ALPHA_UNOFFICIAL used by binutils)
         Elf.EM_ALPHA_UNOFFICIAL: {1: (4, "abs"), 2: (8, "abs"), 10: (4, "pcrel")},
         # R_SPARC_32, R_SPARC_UA32, R_SPARC_DISP32
@@ -50578,6 +50556,21 @@ class DwarfExceptionHandler:
         Elf.EM_SPARC32PLUS: {3: (4, "abs"), 23: (4, "abs"), 6: (4, "pcrel")},
         # R_SPARC_64, R_SPARC_UA32, R_SPARC_UA64, R_SPARC_DISP32
         Elf.EM_SPARCV9: {32: (8, "abs"), 23: (4, "abs"), 54: (8, "abs"), 6: (4, "pcrel")},
+        # R_ARC_32, R_ARC_32_PCREL, and R_ARC_64 of ARCv3 64-bit
+        Elf.EM_ARC_COMPACT: {4: (4, "abs"), 49: (4, "pcrel")},
+        Elf.EM_ARCV2: {4: (4, "abs"), 49: (4, "pcrel")},
+        Elf.EM_ARC_COMPACT3: {4: (4, "abs"), 49: (4, "pcrel")},
+        Elf.EM_ARC_COMPACT3_64: {4: (4, "abs"), 5: (8, "abs"), 49: (4, "pcrel")},
+        # R_CKCORE_PCREL32
+        Elf.EM_CSKY: {5: (4, "pcrel")},
+        # R_MICROBLAZE_32
+        Elf.EM_MICROBLAZE: {1: (4, "abs")},
+        # R_NIOS2_BFD_RELOC_32 (R_NIOS2_GOTOFF of -fPIC needs the GOT, which is not laid out)
+        Elf.EM_ALTERA_NIOS2: {12: (4, "abs")},
+        # R_OR1K_32_PCREL
+        Elf.EM_OPENRISC: {9: (4, "pcrel")},
+        # R_XTENSA_32_PCREL, and R_XTENSA_PDIFF32 (e.g., pc_range), whose difference is in place
+        Elf.EM_XTENSA: {14: (4, "pcrel"), 59: (4, "diff")},
     }
 
     def read_section(self, section_name, quiet=False, optional=False):
@@ -50640,6 +50633,9 @@ class DwarfExceptionHandler:
                         unsupported.add(r_type)
                         continue
                     size, kind = types[r_type]
+                    # only the linker relaxation of Xtensa adjusts the difference, which gas puts in place
+                    if kind == "diff":
+                        continue
                     # the ULEB128 in place keeps its length, which may be padded by 0x80
                     if kind in ["set_uleb128", "add_uleb128", "sub_uleb128"]:
                         end, uleb = self.get_uleb128(data, r_offset)
@@ -51182,6 +51178,57 @@ class MainBreakCommand(GenericCommand):
                     return name, 0
         return None, None
 
+    def follow_dlstart_c(self, start_c):
+        """Return __dls2 called from _start_c of a stripped static-pie musl binary, start_c for the others, or None."""
+        if start_c is None:
+            return None
+        elf = Elf.get_elf()
+        if elf is None or not elf.is_valid():
+            return start_c
+        if not elf.is_static() or not elf.is_pie():
+            return start_c
+
+        # _start_c of rcrt1 is _dlstart_c (ldso/dlstart.c), which relocates itself and calls __dls2 by a register at
+        # last (GETFUNCSYM), and __dls2 calls __libc_start_main like _start_c of crt1. The register may be loaded from
+        # a pointer that is not relocated yet, so run to the call.
+        insn = start_c
+        branch = None
+        for _ in range(512):
+            if current_arch.is_ret(insn):
+                break
+            if current_arch.is_call(insn) or current_arch.is_jump(insn):
+                if ContextCodeCommand.get_branch_addr(insn, use_regs=False) is None:
+                    branch = insn
+                    break
+            insn = get_insn_next(insn.address)
+        if branch is None:
+            return None
+
+        addr = branch.address
+        # the address in Thumb has bit0, which does not hit
+        if is_arm32():
+            addr &= ~1
+        bp = EntryBreakBreakpoint("*{:#x}".format(addr))
+        try:
+            with ContextManager.hidden_context():
+                gdb.execute("continue") # do not use c wrapper
+        except gdb.error as e:
+            err(str(e))
+            return None
+        finally:
+            if bp.is_valid():
+                bp.delete()
+        if not bp.hit:
+            if is_alive():
+                # stopped by another reason in the hidden context
+                gdb.execute("context")
+                warn("Stopped before __dls2")
+            return None
+        dls2 = ContextCodeCommand.get_branch_addr(branch)
+        if dls2 is None:
+            return None
+        return get_insn(dls2)
+
     def search_main(self):
         name, libc_start_main = self.get_libc_start_main()
         if libc_start_main is None and (is_x86() or is_riscv() or is_s390x() or is_m68k() or is_sparc() or is_alpha()):
@@ -51261,11 +51308,12 @@ class MainBreakCommand(GenericCommand):
                     insn = get_insn_next(insn.address)
         elif libc_start_main is None and is_mips():
             # _start of a stripped static glibc binary gets gp from ra of bal (`lui gp, X`, `addiu gp, gp, X` and
-            # `addu gp, gp, ra`), and calls __libc_start_main loaded from the GOT (`lw t9, X(gp)` and `jalr t9`),
-            # while musl loads gp from a literal after bal and calls _start_c
+            # `addu gp, gp, ra`, or daddu of n64), and calls __libc_start_main loaded from the GOT (`lw t9, X(gp)`, or ld
+            # of n64, and `jalr t9`), while musl loads gp from a literal after bal and calls _start_c
             auxv = Auxv.get_auxiliary_values() or {}
             if auxv.get("AT_ENTRY") == current_arch.pc:
                 insn = get_insn()
+                mask = (1 << current_arch.bit_length) - 1
                 ra = gp = t9 = None
                 for _ in range(32):
                     if current_arch.is_jump(insn) or current_arch.is_ret(insn):
@@ -51276,14 +51324,16 @@ class MainBreakCommand(GenericCommand):
                         ra = insn.address + 8
                     elif insn.mnemonic == "lui" and ops[0] == "gp":
                         gp = int(ops[1], 0) << 16
+                        if gp & 0x8000_0000:
+                            gp -= 1 << 32
                     elif insn.mnemonic == "addiu" and ops[:2] == ["gp", "gp"] and gp is not None:
                         gp += int(ops[2], 0)
-                    elif insn.mnemonic == "addu" and ops == ["gp", "gp", "ra"] and gp is not None and ra is not None:
+                    elif insn.mnemonic in ["addu", "daddu"] and ops == ["gp", "gp", "ra"] and gp is not None and ra is not None:
                         gp += ra
-                    elif insn.mnemonic == "lw" and ops[0] == "t9" and gp is not None:
+                    elif insn.mnemonic in ["lw", "ld"] and ops[0] == "t9" and gp is not None:
                         m = re.fullmatch(r"(-?\w+)\(\$?gp\)", ops[1])
                         if m:
-                            t9 = read_int_from_memory((gp + int(m.group(1), 0)) & 0xffff_ffff, safe=True)
+                            t9 = read_int_from_memory((gp + int(m.group(1), 0)) & mask, safe=True)
                     elif insn.mnemonic == "jalr":
                         if ops == ["t9"]:
                             libc_start_main = t9
@@ -51352,9 +51402,11 @@ class MainBreakCommand(GenericCommand):
                 start_c = None
                 for _ in range(32):
                     if current_arch.is_call(insn) or current_arch.is_jump(insn):
-                        next_insn = get_insn_next(insn.address)
-                        if ContextCodeCommand.get_branch_addr(insn, use_regs=False) == next_insn.address:
-                            start_c = next_insn
+                        next_addr = get_insn_next(insn.address).address
+                        target = ContextCodeCommand.get_branch_addr(insn, use_regs=False)
+                        # _start_c of rcrt1 (static-pie) may be aligned to 16 bytes after the padding (e.g., GCC on x86_64)
+                        if target in [next_addr, (next_addr + 0xf) & ~0xf]:
+                            start_c = self.follow_dlstart_c(get_insn(target))
                         break
                     if current_arch.is_ret(insn):
                         break
@@ -51388,15 +51440,18 @@ class MainBreakCommand(GenericCommand):
                             start_c = next_insn
                             insn = next_insn
                             continue
-                        # capstone shows the target in Thumb with bit0, and blx switches ARM and Thumb
+                        # capstone shows the target in Thumb with bit0, and blx switches ARM and Thumb. _start_c of rcrt1
+                        # (static-pie) may be aligned after the padding.
                         if is_arm32() and target is not None:
-                            if (target & ~1) == (insn.address & ~1) + len(insn.opcodes) + 4:
+                            literal_end = (insn.address & ~1) + len(insn.opcodes) + 4
+                            if 0 <= (target & ~1) - literal_end < 0x10:
                                 thumb = insn.address & 1
                                 if insn.mnemonic == "blx":
                                     thumb ^= 1
                                 start_c = get_insn((target & ~1) | thumb)
                         break
                     insn = get_insn_next(insn.address)
+                start_c = self.follow_dlstart_c(start_c)
                 if start_c is not None:
                     insn = start_c
                     last_call = None
@@ -51442,10 +51497,12 @@ class MainBreakCommand(GenericCommand):
                             if target is None:
                                 break
                             if start_c is None:
-                                # _start_c gets gp from t9
-                                start_c = target
-                                regs = {"zero": 0, "t9": target}
-                                insn = get_insn(target)
+                                # _start_c gets gp from t9, and so does __dls2 called by t9 from _start_c of rcrt1
+                                start_c = self.follow_dlstart_c(get_insn(target))
+                                if start_c is None:
+                                    break
+                                regs = {"zero": 0, "t9": start_c.address}
+                                insn = start_c
                                 continue
                             name = "__libc_start_main"
                             libc_start_main = target
@@ -51499,9 +51556,11 @@ class MainBreakCommand(GenericCommand):
                             target = ContextCodeCommand.get_branch_addr(insn, use_regs=False)
                         next_insn = get_insn_next(insn.address)
                         if start_c is None and target == next_insn.address:
-                            start_c = next_insn
+                            start_c = self.follow_dlstart_c(next_insn)
+                            if start_c is None:
+                                break
                             regs = {}
-                            insn = next_insn
+                            insn = start_c
                             continue
                         if start_c is not None:
                             name = "__libc_start_main"
@@ -51516,6 +51575,46 @@ class MainBreakCommand(GenericCommand):
                     elif insn.operands:
                         regs.pop(insn.operands[0], None)
                     insn = get_insn_next(insn.address)
+        elif libc_start_main is None and (is_ppc32() or is_ppc64() or is_s390x()):
+            # _start of a stripped static musl binary calls (PPC) or jumps to (s390x) _start_c just after the offset to
+            # _DYNAMIC (after a call to get pc over it on PPC32, and the padding on s390x), which calls __libc_start_main
+            # at last, or jumps to it (a tail call of GCC on PPC32)
+            auxv = Auxv.get_auxiliary_values() or {}
+            if auxv.get("AT_ENTRY") == current_arch.pc:
+                insn = get_insn()
+                start_c = None
+                for _ in range(32):
+                    if current_arch.is_ret(insn) or current_arch.is_conditional_branch(insn):
+                        break
+                    if current_arch.is_call(insn) or current_arch.is_jump(insn):
+                        target = ContextCodeCommand.get_branch_addr(insn, use_regs=False)
+                        if is_ppc32() and target == insn.address + 8:
+                            insn = get_insn(target)
+                            continue
+                        # PPC64 calls the local entry of _start_c (after its global entry setting up r2)
+                        if target is not None and insn.address < target <= insn.address + 32:
+                            start_c = get_insn(target)
+                        break
+                    insn = get_insn_next(insn.address)
+                start_c = self.follow_dlstart_c(start_c)
+                if start_c is not None:
+                    insn = start_c
+                    last_call = None
+                    for _ in range(32):
+                        if current_arch.is_ret(insn):
+                            if last_call is not None:
+                                name = "__libc_start_main"
+                                libc_start_main = ContextCodeCommand.get_branch_addr(last_call, use_regs=False)
+                            break
+                        if current_arch.is_conditional_branch(insn):
+                            break
+                        if current_arch.is_jump(insn):
+                            name = "__libc_start_main"
+                            libc_start_main = ContextCodeCommand.get_branch_addr(insn, use_regs=False)
+                            break
+                        if current_arch.is_call(insn):
+                            last_call = insn
+                        insn = get_insn_next(insn.address)
 
         if libc_start_main == 0:
             elf = Elf.get_elf()
@@ -51593,8 +51692,9 @@ class MainBreakCommand(GenericCommand):
             _, val = current_arch.get_ith_parameter(0)
         if is_ppc32() or is_ppc64():
             # PPC glibc passes (argc, argv, ev, auxvec, rtld_fini, stinfo, stack_on_entry), and main is stinfo->main
-            # (sysdeps/unix/sysv/linux/powerpc/libc-start.c). musl and uClibc pass main first like the others.
-            if name == "__libc_start_main" and GefUtil.get_libc() != "musl":
+            # (sysdeps/unix/sysv/linux/powerpc/libc-start.c). musl and uClibc pass main first like the others, and musl
+            # passes 0 as the 6th argument (r8), which tells a stripped static musl binary.
+            if name == "__libc_start_main" and GefUtil.get_libc() != "musl" and get_register("$r8") != 0:
                 val = read_int_from_memory(get_register("$r8") + current_arch.ptrsize)
         if is_x86_32():
             try:
@@ -52864,15 +52964,7 @@ class ContextRegistersCommand(GenericCommand):
 
     @Cache.cache_this_session
     def get_target_registers(self):
-        if is_x86_16():
-            # $cs:$ip etc. are shown by RegistersCommand.dump_seg_reg_x86_16
-            all_registers = current_arch.all_registers + current_arch.virtual_registers
-            all_registers += list(current_arch.seg_extended_registers)
-        elif is_x86():
-            all_registers = current_arch.all_registers + current_arch.virtual_registers
-        else:
-            all_registers = current_arch.all_registers
-
+        all_registers = RegistersCommand.get_all_registers()
         ignored_registers = Config.get("context_regs.ignore_registers").split()
 
         # fast path
@@ -53464,6 +53556,7 @@ class ContextCodeCommand(GenericCommand):
 
         # jirl?
         #   loongarch64: jirl $ra, $ra, 0
+        #   loongarch64: jr $t0
         if is_loongarch64():
             if insn.mnemonic == "jirl":
                 if not use_regs:
@@ -53473,6 +53566,10 @@ class ContextCodeCommand(GenericCommand):
                     off = int(insn.operands[2], 0)
                     addr = get_register(reg) + off
                     return addr
+            if insn.mnemonic == "jr":
+                if not use_regs:
+                    return None
+                return get_register(insn.operands[0])
 
         return None
 
@@ -53747,6 +53844,8 @@ class ContextMemoryAccessCommand(GenericCommand):
     RE_FINDALL_SEG5 = re.compile(r"@(\([^)]+\)|-?\w+)")
     # the MIT syntax of M68K (e.g., `%a0@`, `%a0@+`, `%sp@-`, `%a0@(8)`, `%a0@(8,%d1:w:4)` and `%pc@(0x800000fe)`)
     RE_FINDALL_SEG6 = re.compile(r"%\w+@(?:\([^)]*\))?[+-]?")
+    # D(...) and D of s390x as an operand (e.g., `0(8,%r1)` and `8` of `mvc 0(8,%r1),8`)
+    RE_FINDALL_SEG7 = re.compile(r"(?:^|,)\s*((?:0x[0-9a-f]+|\d+)(?:\([^)]*\))?)\s*(?=,|$)")
     # the address of the PC-relative load (e.g., `ldr x0, 0x400158`, `ldr x0, #0x400158` and `lgrl %r1,0x10011e0`)
     RE_FINDALL_LITERAL = re.compile(r",\s*#?(0x[0-9a-f]+)\s*$")
     RE_MATCH_REG1 = re.compile(r"r\d+d?")
@@ -53816,8 +53915,18 @@ class ContextMemoryAccessCommand(GenericCommand):
             r = self.RE_FINDALL_SEG1.findall(insn) or self.RE_FINDALL_LITERAL.findall(insn)
         elif is_mips() or is_s390x():
             r = self.RE_FINDALL_SEG4.findall(insn)
+            # SS of s390x has two addresses, whose base of 0 is not shown either (e.g., `mvc 0(8,%r1),8`, `mvcsk 8,16`),
+            # but the second of `srp` is the shift amount and that of `tprot` is the key
+            if is_s390x() and re.fullmatch(
+                r"mv(?:c(?:in|[kps]|[ds]k|rl|os)?|[nz])|[nox]c|clc|tr(?:tr?)?|ed(?:mk)?|(?:un)?pk[au]|ectg|csst|lpdg?|lmd",
+                mnemonic,
+            ):
+                r = self.RE_FINDALL_SEG7.findall(insn)
+                # the first of `mvck` has the length in the register (e.g., `0(%r1,%r2)`, `0(%r1)` of capstone for the base 0)
+                if r and mnemonic in ["mvck", "mvcp", "mvcs"]:
+                    r[0] = re.sub(r"\(\s*%r\d+,?", "(", r[0])
             # also the PC-relative load of MIPS16, R6 and s390x (e.g., `lw a0,0x40011c <lit>`, `lgrl %r1,0x10011e0`)
-            if not r and (is_mips() or mnemonic.endswith("rl")):
+            elif not r and (is_mips() or mnemonic.endswith("rl")):
                 r = self.RE_FINDALL_LITERAL.findall(insn)
             # The index and the base of 0 of s390x are not shown (e.g., `lg %r1,8`, `mvi 8,1`), where the displacement
             # is the first number, but the mask comes first in some (e.g., `icm %r1,15,8`, `pfd 2,8`).
@@ -53866,12 +53975,7 @@ class ContextMemoryAccessCommand(GenericCommand):
                 r = [operands[1]]
             else:
                 r = [",".join(operands[1:3])]
-        elif is_alpha():
-            # capstone uses the register number and the unsigned displacement (e.g., `ldl $1,0xfff0($16)`)
-            if Disasm.use_capstone():
-                return
-            r = self.RE_FINDALL_SEG4.findall(insn)
-        elif is_hppa32() or is_or1k() or is_nios2():
+        elif is_alpha() or is_hppa32() or is_or1k() or is_nios2():
             r = self.RE_FINDALL_SEG4.findall(insn)
         elif is_microblaze():
             # e.g., `lwi r3, r4, 8` and `lw r3, r4, r5`
@@ -53896,20 +54000,54 @@ class ContextMemoryAccessCommand(GenericCommand):
             else:
                 r = self.RE_FINDALL_SEG1.findall(insn)
         elif is_arc32() or is_arc64():
-            # `push_s` and `pop_s` are `st.aw r1,[sp,-4]` and `ld.ab r1,[sp,4]` (`pushl_s` and `popl_s` of ARC64 by 8),
-            # but `enter_s` and `leave_s` are not supported
+            # `push_s` and `pop_s` are `st.aw r1,[sp,-4]` and `ld.ab r1,[sp,4]` (`pushl_s` and `popl_s` of ARC64 by 8)
             if mnemonic == "push_s":
                 r = ["sp,-4"]
             elif mnemonic == "pushl_s":
                 r = ["sp,-8"]
             elif mnemonic in ["pop_s", "popl_s"]:
                 r = ["sp"]
+            # `enter_s` stores the registers in the list below sp (e.g., `enter_s [r13-r14,fp,blink]`, `[r13-gp]` of gdb
+            # for r13-r26), and `leave_s` loads them from fp if fp is in the list, or from sp
+            elif mnemonic == "enter_s":
+                count = 0
+                for part in operands:
+                    first, _, last = part.strip("[]").partition("-")
+                    count += 1
+                    if last:
+                        count += int(last.replace("gp", "r26")[1:]) - int(first[1:])
+                r = ["sp,-{:d}".format(count * current_arch.ptrsize)]
+            elif mnemonic == "leave_s":
+                if "fp" in [part.strip("[]") for part in operands]:
+                    r = ["fp"]
+                else:
+                    r = ["sp"]
             else:
                 r = self.RE_FINDALL_SEG1.findall(insn)
         elif is_csky():
-            # also the PC-relative load (e.g., `lrw r3, 0x12345678 // 0x80c8 <lit>`), but `push` and `pop` are not supported
+            # also the PC-relative load (e.g., `lrw r3, 0x12345678 // 0x80c8 <lit>`)
             if mnemonic == "lrw":
                 r = re.findall(r"//\s*(0x[0-9a-f]+)", insn)
+            # `jmpi` and `jsri` load the target from the literal, whose address is not shown (e.g., `jmpi 0x80B4 // 0x80b4`),
+            # by the offset in the lower half of the 32-bit form
+            elif mnemonic in ["jmpi", "jsri"] and insn_here.size == 4:
+                r = ["{:#x}".format((insn_here.address + (u16(insn_here.opcodes[2:4]) << 2)) & ~3)]
+            # `push` stores the registers in the list below sp (e.g., `push r4-r11, r15, r16-r17, r28`),
+            # `ipush` stores r0-r3, r12 and r13, and `nie` stores epsr and epc, and the others load them from sp
+            elif mnemonic == "push":
+                count = 0
+                for part in operands:
+                    first, _, last = part.partition("-")
+                    count += 1
+                    if last:
+                        count += int(last[1:]) - int(first[1:])
+                r = ["sp,-{:d}".format(count * 4)]
+            elif mnemonic == "ipush":
+                r = ["sp,-24"]
+            elif mnemonic == "nie":
+                r = ["sp,-8"]
+            elif mnemonic in ["pop", "ipop", "nir"]:
+                r = ["sp"]
             else:
                 r = self.RE_FINDALL_SEG4.findall(insn)
         elif is_sh4():
@@ -54092,6 +54230,10 @@ class ContextMemoryAccessCommand(GenericCommand):
             elif is_alpha():
                 # e.g., `8(sp)` and `-16(a0)`
                 offset, base = code[:-1].split("(")
+                # capstone uses the register number and the unsigned displacement (e.g., `0xfff0($16)`)
+                if base.startswith("$"):
+                    base = current_arch.all_registers[int(base[1:])][1:]
+                    offset = "{:d}".format(u2i(int(offset, 0), 16))
                 code = "$" + base + "+" + offset
                 code = code.replace("+-", "-")
                 code_orig = code
@@ -54100,7 +54242,7 @@ class ContextMemoryAccessCommand(GenericCommand):
                     code = "({:s})&~7".format(code)
 
             elif is_hppa32():
-                # e.g., `8(sp)`, `-10(r26)` (hexadecimal), `r25(r26)` (index) and `8(sr1,r26)` (space register)
+                # e.g., `8(sp)`, `-10(r26)` and `c(r26)` (hexadecimal), `r25(r26)` (index) and `8(sr1,r26)` (space register)
                 offset, base = code[:-1].split("(")
                 base = base.split(",")[-1]
                 name, _, completer = mnemonic.partition(",")
@@ -54108,10 +54250,10 @@ class ContextMemoryAccessCommand(GenericCommand):
                 for part in [base, offset]:
                     if part == "r0":
                         part = "0" # $r0 of gdb is `flags`
-                    elif part[0].isalpha():
-                        part = "$" + part
-                    else:
+                    elif re.fullmatch(r"-?(?:0x)?[0-9a-f]+", part):
                         part = "{:#x}".format(int(part, 16))
+                    else:
+                        part = "$" + part
                     code_parts.append(part)
                 # `,ma` and `,m` (index) modify the base after the access, and `,s` scales the index by the size
                 if completer in ["ma", "m", "sm"]:
@@ -54187,7 +54329,7 @@ class ContextMemoryAccessCommand(GenericCommand):
                 code_orig = code
 
             elif is_csky():
-                # e.g., `(r4,0x8)`, `(r4,r6 << 2)`, `(r4)` of `ldm` and `0x80c8` of `lrw`
+                # e.g., `(r4,0x8)`, `(r4,r6 << 2)`, `(r4)` of `ldm`, `0x80c8` of `lrw` and `sp,-12` of `push`
                 code_parts = []
                 for part in code.strip("()").split(","):
                     part = part.replace(" ", "")
@@ -54198,6 +54340,7 @@ class ContextMemoryAccessCommand(GenericCommand):
                         part = "(" + part + ")"
                     code_parts.append(part)
                 code = "+".join(code_parts)
+                code = code.replace("+-", "-")
                 code_orig = code
 
             elif is_sh4():
@@ -54208,8 +54351,16 @@ class ContextMemoryAccessCommand(GenericCommand):
                         part = "$" + part
                     code_parts.append(part)
                 # `@-r15` is after the decrement by the size (e.g., `mov.l r1,@-r15`), which `fmov` does not show
+                # (e.g., `fmov fr0,@-r15` for `fmov dr0,@-r15`), but moves 8 bytes when FPSCR.SZ (bit 20) is set
                 if code.startswith("-"):
                     size = {"b": 1, "w": 2, "l": 4}.get(mnemonic.split(".")[-1])
+                    if mnemonic.startswith("fmov"):
+                        fpscr = get_register("$fpscr")
+                        if fpscr is None:
+                            continue
+                        size = 4
+                        if fpscr & (1 << 20):
+                            size = 8
                     if size is None:
                         continue
                     code_parts.append("-{:d}".format(size))
@@ -54236,13 +54387,23 @@ class ContextMemoryAccessCommand(GenericCommand):
                         if ext and ext[-1].isdigit():
                             part += "*" + ext[-1]
                         code_parts.append(part)
-                # `%sp@-` is after the decrement by the size (e.g., `movel %d0,%sp@-`), which `moveml` does not show
+                # `%sp@-` is after the decrement by the size (e.g., `movel %d0,%sp@-`), and that of `movem` is by all the
+                # registers in the list (e.g., `moveml %d2-%d3/%a2,%sp@-`, `fmoveml %fpsr/%fpcr,%sp@-`)
                 if rest == "-":
                     size = {"b": 1, "w": 2, "l": 4}.get(mnemonic[-1])
-                    if size is None or mnemonic.startswith("movem"):
+                    if size is None:
                         continue
+                    if mnemonic.startswith(("movem", "fmovem")):
+                        names = "%d0 %d1 %d2 %d3 %d4 %d5 %d6 %d7 %a0 %a1 %a2 %a3 %a4 %a5 %fp %sp".split()
+                        count = 0
+                        for part in operands[0].split("/"):
+                            first, _, last = part.partition("-")
+                            count += 1
+                            if last:
+                                count += names.index(last) - names.index(first)
+                        size *= count
                     # a byte keeps %sp even
-                    if size == 1 and base == "%sp":
+                    elif size == 1 and base == "%sp":
                         size = 2
                     code_parts.append("-{:d}".format(size))
                 code = "+".join(code_parts)
@@ -63788,18 +63949,15 @@ class FpChainCommand(GenericCommand):
         "{0:s} 0x7ffff7e13480  # dump the chain from the specified address as _IO_list_all",
     ]).format(_cmdline_)
 
-    def get_io_list_all(self):
-        # the language of the frame (e.g., Rust) cannot evaluate it
-        with ContextManager.gdb_parameter("language", "c"):
-            return Symbol.resolve_address("_IO_list_all")
-
     @Decorator.parse_args
     @Decorator.only_if_gdb_running
     @Decorator.exclude_specific_gdb_mode(mode=("qemu-system", "kgdb", "vmware", "wine"))
     @Decorator.exclude_specific_arch(arch=("x86_16", "ARM32M"))
     def do_invoke(self, args):
         if args.address is None:
-            io_list_all = self.get_io_list_all()
+            # the language of the frame (e.g., Rust) cannot evaluate it
+            with ContextManager.gdb_parameter("language", "c"):
+                io_list_all = Symbol.resolve_address("_IO_list_all")
             if not io_list_all:
                 err("Could not find _IO_list_all")
                 return
@@ -63863,17 +64021,26 @@ class StandardIoCommand(GenericCommand, BufferingOutput):
         "{0:s} 0x5555555592a0 0x555555559480  # dump the FILEs side by side",
     ]).format(_cmdline_)
 
-    def get_offset(self, member_name, member_defines):
+    def get_offset_and_size(self, member_name, member_defines):
         sizes, names = zip(*member_defines)
         member_idx = names.index(member_name)
         member_offset = sum(sizes[:member_idx])
-        return member_offset
-
-    def get_size(self, member_name, member_defines):
-        sizes, names = zip(*member_defines)
-        member_idx = names.index(member_name)
         member_size = sizes[member_idx]
-        return member_size
+        return member_offset, member_size
+
+    def read_pointers(self, struct_array, offset):
+        # the pointer at the offset of each struct, or 0 if it or the pointer is unreadable
+        pointers = []
+        for st in struct_array:
+            if not is_valid_addr(st + offset):
+                pointers.append(0)
+                continue
+            value = read_int_from_memory(st + offset)
+            if not is_valid_addr(value):
+                pointers.append(0)
+                continue
+            pointers.append(value)
+        return pointers
 
     def process_member(self, member_name, member_defines, struct_array):
         # member name
@@ -63884,8 +64051,7 @@ class StandardIoCommand(GenericCommand, BufferingOutput):
             member_size = current_arch.ptrsize
             msg = "{:>5s} | {:16s}: ".format("off", "member")
         else:
-            member_offset = self.get_offset(member_name, member_defines)
-            member_size = self.get_size(member_name, member_defines)
+            member_offset, member_size = self.get_offset_and_size(member_name, member_defines)
             msg = "{:+#05x} | {:16s}: ".format(member_offset, member_name)
 
         val_width = [10, 18][is_64bit()]
@@ -64018,25 +64184,15 @@ class StandardIoCommand(GenericCommand, BufferingOutput):
             *mode_member,
             [current_arch.ptrsize, "vtable"],
         ]
-        offset = self.get_offset("_offset", struct_io_file_member)
+        offset, _ = self.get_offset_and_size("_offset", struct_io_file_member)
         struct_io_file_member[24][0] = align(offset, align_long_long) - offset
         for _, m in struct_io_file_member:
             self.process_member(m, struct_io_file_member, struct_io_file_array)
 
         # vtable
         self.out.append(titlify("FILE->vtable"))
-        vtable_offset = self.get_offset("vtable", struct_io_file_member)
-        struct_io_jump_t_array = []
-        for x in struct_io_file_array:
-            vtable_addr = x + vtable_offset
-            if not is_valid_addr(vtable_addr):
-                struct_io_jump_t_array.append(0)
-            else:
-                vtable = read_int_from_memory(vtable_addr)
-                if not is_valid_addr(vtable):
-                    struct_io_jump_t_array.append(0)
-                else:
-                    struct_io_jump_t_array.append(vtable)
+        vtable_offset, _ = self.get_offset_and_size("vtable", struct_io_file_member)
+        struct_io_jump_t_array = self.read_pointers(struct_io_file_array, vtable_offset)
 
         # glibc 2.24 and later calls _IO_vtable_check, which aborts unless foreign vtables are accepted,
         # if the vtable is not in the section of the vtables (IO_validate_vtable)
@@ -64068,7 +64224,7 @@ class StandardIoCommand(GenericCommand, BufferingOutput):
 
         # glibc compatible with 2.0 (_IO_JUMPS_OFFSET is 1, e.g., i386) reads the vtable at `&vtable + _vtable_offset`
         # (_IO_JUMPS_FUNC), but the other glibc ignores _vtable_offset
-        member_offset = self.get_offset("_vtable_offset", struct_io_file_member)
+        member_offset, _ = self.get_offset_and_size("_vtable_offset", struct_io_file_member)
         for x in struct_io_file_array:
             if not is_valid_addr(x + member_offset):
                 continue
@@ -64106,18 +64262,8 @@ class StandardIoCommand(GenericCommand, BufferingOutput):
 
         # wide_data
         self.out.append(titlify("FILE->_wide_data"))
-        wide_data_offset = self.get_offset("_wide_data", struct_io_file_member)
-        struct_io_wide_data_array = []
-        for x in struct_io_file_array:
-            wide_data_addr = x + wide_data_offset
-            if not is_valid_addr(wide_data_addr):
-                struct_io_wide_data_array.append(0)
-            else:
-                wide_data = read_int_from_memory(wide_data_addr)
-                if not is_valid_addr(wide_data):
-                    struct_io_wide_data_array.append(0)
-                else:
-                    struct_io_wide_data_array.append(wide_data)
+        wide_data_offset, _ = self.get_offset_and_size("_wide_data", struct_io_file_member)
+        struct_io_wide_data_array = self.read_pointers(struct_io_file_array, wide_data_offset)
         # struct _IO_codecvt has the function pointers before 2.30, and the union `_IO_iconv_t` before 2.31
         if libc_version is not None and libc_version < (2, 30):
             size_codecvt = [0x70, 0xc0][is_64bit()]
@@ -64149,18 +64295,8 @@ class StandardIoCommand(GenericCommand, BufferingOutput):
 
         # wide_data vtable
         self.out.append(titlify("FILE->_wide_data->_wide_vtable"))
-        wide_data_vtable_offset = self.get_offset("_wide_vtable", struct_io_wide_data_member)
-        struct_io_wide_data_jump_t_array = []
-        for x in struct_io_wide_data_array:
-            wide_data_vtable_addr = x + wide_data_vtable_offset
-            if not is_valid_addr(wide_data_vtable_addr):
-                struct_io_wide_data_jump_t_array.append(0)
-            else:
-                wide_data_vtable = read_int_from_memory(wide_data_vtable_addr)
-                if not is_valid_addr(wide_data_vtable):
-                    struct_io_wide_data_jump_t_array.append(0)
-                else:
-                    struct_io_wide_data_jump_t_array.append(wide_data_vtable)
+        wide_data_vtable_offset, _ = self.get_offset_and_size("_wide_vtable", struct_io_wide_data_member)
+        struct_io_wide_data_jump_t_array = self.read_pointers(struct_io_wide_data_array, wide_data_vtable_offset)
         for _, m in struct_io_jump_t_member:
             self.process_member(m, struct_io_jump_t_member, struct_io_wide_data_jump_t_array)
         return
@@ -203504,19 +203640,70 @@ class PartitionAllocDumpCommand(GenericCommand, BufferingOutput):
         if not self.args.force_heuristic:
             needle = Symbol.resolve_address("'partition_alloc::tools::kThreadCacheNeedleArray'")
         if needle is None:
-            for start, end in self.get_writable_ranges() or []:
+            chromium_rw_ranges = self.get_writable_ranges()
+            if chromium_rw_ranges is None:
+                return None
+            for start, end in chromium_rw_ranges:
                 data_list = slice_unpack(read_memory(start, end - start), ptrsize)
                 for idx in range(len(data_list) - 3):
                     if data_list[idx] == needle1 and data_list[idx + 3] == needle2:
                         needle = start + idx * ptrsize
-        # Debian v156 x64 has neither the symbol nor the needles.
-        if needle is None:
-            self.err_add_out("Could not find the ThreadCache registry (no symbol or kThreadCacheNeedleArray)")
-            return None
-        if read_int_from_memory(needle) != needle1 or read_int_from_memory(needle + 3 * ptrsize) != needle2:
-            self.err_add_out("Corrupted kThreadCacheNeedleArray @{:#x}".format(needle))
-            return None
-        registry = read_int_from_memory(needle + ptrsize)
+        tids = set()
+        if needle is not None:
+            if read_int_from_memory(needle) != needle1 or read_int_from_memory(needle + 3 * ptrsize) != needle2:
+                self.err_add_out("Corrupted kThreadCacheNeedleArray @{:#x}".format(needle))
+                return None
+            registry = read_int_from_memory(needle + ptrsize)
+        else:
+            # Debian v156 x64 has neither the symbol nor the needles. Until v157, the static ThreadCacheRegistry is also in
+            # the writable area, and its list_head_ points to the ThreadCache registered last, whose prev_ is NULL.
+            # ThreadCache::operator new allocates ThreadCaches out of the internal root, not out of the root of malloc,
+            # so list_head_ is searched from the pointers to a writable mapping out of the image.
+            if is_core_file():
+                # the maps of a core file are read-only, so its writable load sections are used instead
+                writable_ranges = sorted(ProcessMap.get_core_writable_ranges())
+            else:
+                writable_ranges = sorted((p.page_start, p.page_end) for p in ProcessMap.get_process_maps() if p.is_writable())
+            writable_starts = [start for start, _ in writable_ranges]
+            rw_start = min(start for start, _ in chromium_rw_ranges)
+            rw_end = max(end for _, end in chromium_rw_ranges)
+            # thread_id_ is the thread ID in the PID namespace of the process (e.g., a sandboxed renderer),
+            # which a live process shows in NSpid and a core file has as the LWP
+            for thread in gdb.selected_inferior().threads():
+                pid, lwp, _ = thread.ptid
+                if lwp > 0:
+                    tids.add(lwp)
+                    if not is_core_file() and not is_remote_debug():
+                        tids.update(Pid.get_nspid(pid, lwp)[-1:])
+            heads = {}
+            checked = set()
+            for start, end in chromium_rw_ranges:
+                data_list = slice_unpack(read_memory(start, end - start), ptrsize)
+                for idx, x in enumerate(data_list):
+                    if x == 0 or x & (ptrsize - 1) or rw_start <= x < rw_end or x in checked:
+                        continue
+                    checked.add(x)
+                    i = bisect.bisect_right(writable_starts, x) - 1
+                    if i < 0 or writable_ranges[i][1] <= x:
+                        continue
+                    # read_thread_cache() searches root_ within 0x2000 bytes, where most pointers do not have the root
+                    data = read_memory(x, 0x2000, safe=True)
+                    if data is not None and root.addr not in slice_unpack(data, ptrsize):
+                        continue
+                    thread_cache = self.read_thread_cache(x, root)
+                    if thread_cache is None:
+                        continue
+                    if read_int_from_memory(thread_cache.root_addr + 3 * ptrsize, safe=True) != 0: # prev_
+                        continue
+                    if tids and thread_cache.thread_id_ not in tids:
+                        continue
+                    heads.setdefault(x, start + idx * ptrsize)
+            # The whole list is checked below. Other pointers to a ThreadCache, such as a stale one, make it ambiguous.
+            if len(heads) != 1:
+                self.err_add_out("Could not find the ThreadCache registry (no symbol, kThreadCacheNeedleArray or list_head_)")
+                return None
+            _, list_head_addr = heads.popitem()
+            registry = list_head_addr - align_to_ptrsize(self.lock_size)
         head = read_int_from_memory(align_to_ptrsize(registry + self.lock_size))
 
         # Until v157, ThreadCacheRegistry links ThreadCache itself, whose next_ and prev_ follow root_ and thread_id_
@@ -203524,6 +203711,9 @@ class PartitionAllocDumpCommand(GenericCommand, BufferingOutput):
         # Since v159, PartitionTlsRegistry links PartitionTls, which has the ThreadCache of each thread_cache_index.
         # Each layout is checked with all the backlinks of prev_.
         for is_tls_list in (False, True):
+            # the registry found without the needles is ThreadCacheRegistry
+            if is_tls_list and needle is None:
+                continue
             thread_caches = []
             prev = 0
             current = head
@@ -203540,6 +203730,9 @@ class PartitionAllocDumpCommand(GenericCommand, BufferingOutput):
                             raise gdb.error("Unregistered PartitionTls at {:#x}".format(current))
                     elif thread_cache is None:
                         raise gdb.error("No ThreadCache at {:#x}".format(current))
+                    # tids is set only for the registry found without the needles
+                    elif tids and thread_cache.thread_id_ not in tids:
+                        raise gdb.error("No thread of ThreadCache at {:#x}".format(current))
                     else:
                         link = thread_cache.root_addr + 2 * ptrsize
                     if read_int_from_memory(link + ptrsize) != prev:
@@ -237734,17 +237927,26 @@ class QemuMemoryRegionDumpCommand(GenericCommand, BufferingOutput):
             candidates = [self.offset_size]
         else:
             candidates = range(self.offset_ops + current_arch.ptrsize, self.offset_subregions, current_arch.ptrsize)
+        # struct Int128 {lo, hi} (before QEMU 2.8, or without __int128 on 32-bit hosts) is in the host byte order since QEMU 6.2
+        offset_lo = GefUtil.offsetof("Int128", "lo")
+        if offset_lo is not None:
+            orders = [offset_lo == 0]
+        elif Endian.is_big_endian():
+            orders = [False, True]
+        else:
+            orders = [False]
         sizes = []
         for offset in candidates:
-            if self.get_size(self.system_memory, offset) != 1 << 64:
-                continue
-            if self.get_size(self.system_io, offset) != 0x10000:
-                continue
-            addrs = [read_int64_from_memory(root + offset + 16, safe=True) for root in (self.system_memory, self.system_io)]
-            if addrs == [0, 0]:
-                sizes.append(offset)
+            for lo_first in orders:
+                if self.get_size(self.system_memory, offset, lo_first) != 1 << 64:
+                    continue
+                if self.get_size(self.system_io, offset, lo_first) != 0x10000:
+                    continue
+                addrs = [read_int64_from_memory(root + offset + 16, safe=True) for root in (self.system_memory, self.system_io)]
+                if addrs == [0, 0]:
+                    sizes.append((offset, lo_first))
         if len(sizes) == 1:
-            self.offset_size = sizes[0]
+            self.offset_size, self.size_lo_first = sizes[0]
             self.offset_addr = self.offset_size + 16
         else:
             self.offset_size = None
@@ -237783,13 +237985,28 @@ class QemuMemoryRegionDumpCommand(GenericCommand, BufferingOutput):
                 self.offset_ram_block = candidates[0]
                 self.offset_host = current_arch.ptrsize * 3
 
+            # ram_addr (uintptr_t, or uint64_t aligned to 8 bytes with Xen except on i386) follows destructor
+            # before QEMU 2.6, as RAM_ADDR_INVALID (-1) in both roots
+            offset_ram_addr = None
+            if self.offset_ram_block is None and self.offset_addr is not None:
+                roots = (self.system_memory, self.system_io)
+                for offset in (self.offset_addr + 8 + current_arch.ptrsize, self.offset_addr + 16):
+                    values = [read_int_from_memory(root + offset, safe=True, signed=True) for root in roots]
+                    if values == [-1, -1]:
+                        offset_ram_addr = offset
+                        break
+
             # ram is set for RAM and ROM, which have no callbacks unlike rom_device and ram_device,
             # and not for the regions without RAMBlock, unlike romd_mode
             candidates = []
-            if self.offset_ram_block is not None:
+            if self.offset_ram_block is not None or offset_ram_addr is not None:
                 expected = []
                 for mr in regions:
-                    if not read_int_from_memory(mr + self.offset_ram_block, safe=True):
+                    if self.offset_ram_block is not None:
+                        ram_block = read_int_from_memory(mr + self.offset_ram_block, safe=True)
+                    else:
+                        ram_block = read_int_from_memory(mr + offset_ram_addr, safe=True, signed=True) not in (None, -1)
+                    if not ram_block:
                         expected.append(0)
                         continue
                     handlers = self.get_callbacks(read_int_from_memory(mr + self.offset_ops))
@@ -237798,26 +238015,42 @@ class QemuMemoryRegionDumpCommand(GenericCommand, BufferingOutput):
                     else:
                         expected.append(None)
                 if 1 in expected:
-                    for offset in range(self.offset_ram_block):
+                    if self.offset_ram_block is not None:
+                        offsets = range(self.offset_ram_block)
+                    else:
+                        # the flags follow align (QEMU 2.2+) after ram_addr
+                        offsets = range(offset_ram_addr + current_arch.ptrsize, self.offset_subregions)
+                    for offset in offsets:
                         for mr, value in zip(regions, expected):
                             if value is not None and read_int8_from_memory(mr + offset, safe=True) != value:
                                 break
                         else:
                             candidates.append(offset)
             if len(candidates) == 1:
-                # romd_mode, ram, subpage and readonly lead the flags, and nonvolatile precedes rom_device since QEMU 3.1
+                # romd_mode and ram lead the flags (after subpage and terminates before QEMU 2.6)
                 self.offset_ram = candidates[0]
                 self.offset_romd_mode = self.offset_ram - 1
-                self.offset_readonly = self.offset_ram + 2
-                if major_minor is not None and major_minor < (3, 1):
+                if offset_ram_addr is None:
+                    # subpage and readonly follow ram, and nonvolatile precedes rom_device since QEMU 3.1
+                    self.offset_readonly = self.offset_ram + 2
+                    if major_minor is not None and major_minor < (3, 1):
+                        self.offset_rom_device = self.offset_ram + 3
+                    else:
+                        self.offset_nonvolatile = self.offset_ram + 3
+                        self.offset_rom_device = self.offset_ram + 4
+                elif major_minor is not None and major_minor < (2, 2):
+                    # readonly, enabled and rom_device follow ram before QEMU 2.6, after skip_dump since QEMU 2.2
+                    self.offset_readonly = self.offset_ram + 1
+                    self.offset_enabled = self.offset_ram + 2
                     self.offset_rom_device = self.offset_ram + 3
                 else:
-                    self.offset_nonvolatile = self.offset_ram + 3
+                    self.offset_readonly = self.offset_ram + 2
+                    self.offset_enabled = self.offset_ram + 3
                     self.offset_rom_device = self.offset_ram + 4
 
             # enabled follows terminates and ram_device after align (QEMU 2.6+), as the only flag set in both roots there
             candidates = []
-            if self.offset_addr is not None:
+            if self.offset_addr is not None and offset_ram_addr is None:
                 for offset in range(self.offset_addr + 8, self.offset_subregions):
                     values = [read_int8_from_memory(root + offset, safe=True) for root in (self.system_memory, self.system_io)]
                     if values == [1, 1]:
@@ -237869,8 +238102,12 @@ class QemuMemoryRegionDumpCommand(GenericCommand, BufferingOutput):
             )))
         return True
 
-    def get_size(self, mr, offset):
-        # Int128 is __int128 or struct {lo, hi}, which u128 reads except on a 32-bit big-endian host
+    def get_size(self, mr, offset, lo_first):
+        # Int128 is __int128 or struct {lo, hi}, which is not a 128-bit integer on a big-endian host before QEMU 6.2
+        if lo_first:
+            lo = read_int64_from_memory(mr + offset)
+            hi = read_int64_from_memory(mr + offset + 8)
+            return (hi << 64) | lo
         return u128(read_memory(mr + offset, 16))
 
     def get_callbacks(self, ops):
@@ -237941,7 +238178,7 @@ class QemuMemoryRegionDumpCommand(GenericCommand, BufferingOutput):
             self.out.append("{:s}MemoryRegion: {:s}".format(indent, Color.boldify(name)))
         else:
             # the same form as `info mtree`, where the end is the last address and hwaddr wraps around
-            last = max(self.get_size(mr, self.offset_size) - 1, 0)
+            last = max(self.get_size(mr, self.offset_size, self.size_lo_first) - 1, 0)
             end = (start + last) & 0xffff_ffff_ffff_ffff
             attributes = "prio {:d}".format(read_int32_from_memory(mr + self.offset_priority, signed=True))
             if self.offset_alias is not None:
@@ -239239,10 +239476,11 @@ class ExecUntilMemaccessCommand(ExecUntilCommand):
                 r"|(?:mv|cl)cl[eu]?|mvst|clst|srstu?|cksm|cuse", mnemo
             ):
                 return True
-            # `tcdb` and `tdcdt` test a class by the bits of the address, and `sldt` shifts by the address
+            # `tcdb` and `tdcdt` test a class by the bits of the address, and `sldt` shifts by the address,
+            # and S also takes the rounding mode, the address-space control, the key and the abort code (e.g., `srnm 8(%r2)`)
             if re.fullmatch(
                 r"la[ey]?|laey|lcbb|ecag|nop|s[lr][al][gk]?|s[lr]d[al]|rllg?|v(?:es(?:l|ra|rl)|erll|lgv|lvg)[bhfg]?"
-                r"|b(?!i).*|cl?g?[ri]b\w*|tc[edx]b|td[cg][edx]t|s[lr][dx]t", mnemo
+                r"|b(?!i).*|cl?g?[ri]b\w*|tc[edx]b|td[cg][edx]t|s[lr][dx]t|srnm[bt]?|sacf?|spka|tabort", mnemo
             ):
                 return False
             if "(" in operand:
@@ -239250,6 +239488,13 @@ class ExecUntilMemaccessCommand(ExecUntilCommand):
             # `tbegin 0,65280` (e.g., of the lock elision of glibc) stores no TDB, and `.long` and `(bad)` are not decoded
             if mnemo.startswith(("tbegin", ".", "(bad)")):
                 return False
+            # S accesses the memory only in the clocks, the timers, the PSW, the FPC, the prefix and some others
+            # (e.g., `stck 8`, `lpswe 8`), whose opcode is shared with the others (e.g., `srnm 8`, `sac 8`)
+            if re.fullmatch(
+                r"st?ck[ce]?|stckf|st?pt|lpswe?|ssm|st?px|stidp|stap|stfle|stfpc|lfpc|lfas|stsi|tpi|stcrw|stcps"
+                r"|[mt]sch|st?sch|sie|rp|lpp|l[cps]ctl|qsi|qctri", mnemo
+            ):
+                return True
             # The index and the base of 0 are not shown (e.g., `lg %r1,8`, `mvi 8,1`), which looks like an immediate
             # (e.g., `lghi %r1,8`), so take the format by the opcode: RX, RS, SI, SS, RXY, RSY, SIY, SIL, RXE, RXF, VRX
             # and VRS, but not S (e.g., `stck 8`, `srnm 8`), VRI (e.g., `vrepi %v1,8,0`) and the RI-like formats
@@ -239273,7 +239518,8 @@ class ExecUntilMemaccessCommand(ExecUntilCommand):
         if is_alpha():
             return bool(re.fullmatch(r"ld(?:[bw]u|[lq](?:_[lu])?|[fgst])|st(?:[bwlq]|[lq]_[cu]|[fgst])", mnemo))
         if current_arch.arch == "HPPA":
-            return bool(re.fullmatch(r"f?(?:ld|st)(?:[bhwd]|c[wd]|d?by)[asxm]{0,2}", mnemo.split(",")[0]))
+            # capstone v6.x shows the coprocessor forms (e.g., `cldds 8(r26),r4` for `fldd 8(r26),fr4`)
+            return bool(re.fullmatch(r"[cf]?(?:ld|st)(?:[bhwd]|c[wd]|d?by)[asxm]{0,2}", mnemo.split(",")[0]))
         if is_nios2():
             return mnemo.startswith(("ld", "st", "push.n", "pop.n"))
         if is_microblaze():
@@ -260144,10 +260390,31 @@ class PeekPageFrameCommand(GenericCommand, BufferingOutput):
             self.host_version = tuple(map(int, match.groups()))
         else:
             self.host_version = None
-        # pagemap is of the host, where only the arches selecting HAVE_ARCH_SOFT_DIRTY or HAVE_ARCH_USERFAULTFD_WP (v7.2)
-        # set the bits. PPC64 has soft-dirty only on Book3S, and RISC-V needs Svrsw60t59b.
-        self.has_soft_dirty = host.machine in ("x86_64", "ppc64", "ppc64le", "s390x", "riscv64")
-        self.has_uffd_wp = host.machine in ("x86_64", "aarch64", "riscv64")
+        # pagemap is of the host, where a new mapping (e.g., the first one of gdb) has "sd" in VmFlags of smaps (3.13~)
+        # only if the page table tracks soft-dirty (HAVE_ARCH_SOFT_DIRTY, CONFIG_MEM_SOFT_DIRTY, and Svrsw60t59b of RISC-V)
+        self.has_soft_dirty = False
+        with open("/proc/self/smaps") as smaps:
+            for line in smaps:
+                if line.startswith("VmFlags:"):
+                    self.has_soft_dirty = "sd" in line.split()
+                    break
+        # linux32 changes the machine of uname, but not kernel.arch (6.1~)
+        if os.path.exists("/proc/sys/kernel/arch"):
+            machine = open("/proc/sys/kernel/arch").read().strip()
+        else:
+            machine = host.machine
+        # uffd-wp needs CONFIG_USERFAULTFD, which has the sysctl, and HAVE_ARCH_USERFAULTFD_WP of x86_64, ARM64 (6.10~),
+        # or RISC-V with Svrsw60t59b, which cpuinfo shows only when the kernel knows it
+        if not os.path.exists("/proc/sys/vm/unprivileged_userfaultfd"):
+            self.has_uffd_wp = False
+        elif machine == "x86_64":
+            self.has_uffd_wp = True
+        elif machine == "aarch64":
+            self.has_uffd_wp = self.host_version is not None and self.host_version >= (6, 10)
+        elif machine == "riscv64":
+            self.has_uffd_wp = "svrsw60t59b" in open("/proc/cpuinfo").read()
+        else:
+            self.has_uffd_wp = False
         self.pfn_zero_warned = False
         return
 
@@ -260222,7 +260489,7 @@ class PeekPageFrameCommand(GenericCommand, BufferingOutput):
             elif version < (4, 2):
                 if status == self.page_size.bit_length() - 1:
                     page_shift = status
-                elif status in (0, 1) and entry:
+                elif status in (0, 1) and entry and (self.has_soft_dirty or status):
                     soft_dirty = status
             else:
                 if self.has_soft_dirty or self.get_bit(entry, 55):
