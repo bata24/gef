@@ -6670,6 +6670,7 @@ options:
 ```gdb
 peek-pageframe 0x555555555060                       # read pagemap of single address
 peek-pageframe -f 0x7ffffffdd000 -t 0x7ffffffff000  # read pagemap of an address range
+peek-pageframe -i -f 0 -t 0x800000000000            # read present pages of the mapped parts
 ```
 
 ### Notes
