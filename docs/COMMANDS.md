@@ -10774,6 +10774,7 @@ kpercpu -l                     # list all the static per-cpu symbols
 
 ```text
 Looking up a variable by name requires CONFIG_KALLSYMS_ALL=y.
+`<- selected` marks the cpu of the selected thread (a vCPU of qemu-system, or a CPU shadow thread of KGDB).
 ```
 
 ## `ks-selftest`
@@ -11100,6 +11101,16 @@ options:
   --meta                display offset information.
   -r, --rescan          do not use cache.
   -q, --quiet           quiet execution.
+```
+
+### Examples
+
+```gdb
+slab-virtual to_virt 0xfffffe8000001c00     # slab (slab_meta area) -> virt (slab_data area)
+slab-virtual to_page 0xfffffe8000001c00     # slab -> page (backing_folio)
+slab-virtual from_virt 0xfffffe8800123000   # virt -> slab
+slab-virtual from_page 0xffffea0000123400   # page -> slab
+slab-virtual --meta                         # display the layout
 ```
 
 ### Notes
@@ -14161,6 +14172,9 @@ Which sub-command holds the index-to-pointer mapping depends on the kernel versi
 
 `kwalk list` and `kwalk rbtree` work on any version, and also outside the kernel.
 
+`[N]` of `kwalk list` and `kwalk rbtree` is the sequence number. `[0xN]` of `kwalk radix` and `kwalk xarray`
+is the index in the tree, and `[0xN-0xM]` of `kwalk maple` is the range of the indices.
+
 Simplified structures:
 
 +-list_head---+              +-rb_root-------------+
@@ -14242,6 +14256,7 @@ singly linked list of the structs.
 ADDRESS is the starting node or head; the first displayed entry is the pointer
 read from ADDRESS+OFFSET, not ADDRESS itself. NULL and a returning sentinel head
 are therefore also shown as the final entry.
+The end of hlist_nulls (an odd value) and LIST_POISON1/2 of list_del() also stop the walk.
 ```
 
 ## `kwalk maple`
@@ -14319,7 +14334,7 @@ kwalk radix -o 8 0xffffffff82640e60   # skip searching offsetof(the struct, rnod
 ### Notes
 
 ```text
-A tree holding only one item cannot be auto-detected; pass `--rnode-offset` for it.
+A tree holding no item or only one item cannot be auto-detected; pass `--rnode-offset` for it.
 ```
 
 ## `kwalk rbtree`
@@ -14331,7 +14346,7 @@ Dump the nodes of the red-black tree.
 ### Syntax
 
 ```text
-usage: kwalk rbtree [-h] [-r] [-C CONTAINER_OF] [-n] [-q] ADDRESS
+usage: kwalk rbtree [-h] [-r] [-s] [-C CONTAINER_OF] [-n] [-q] ADDRESS
 
 positional arguments:
   ADDRESS               the address of the struct rb_root (or rb_root_cached).
@@ -14339,6 +14354,7 @@ positional arguments:
 options:
   -h, --help            show this help message and exit
   -r, --rb-node         treat ADDRESS as a struct rb_node instead of a struct rb_root.
+  -s, --sorted          dump in the order of the key (in-order, as rb_first() and rb_next()).
   -C, --container-of CONTAINER_OF
                         also displays each entry minus this offset, like container_of().
   -n, --no-pager        do not use the pager.
@@ -14350,12 +14366,14 @@ options:
 ```gdb
 kwalk rbtree 0xffff9c6081b3d7a0        # dump the rb_nodes under the rb_root
 kwalk rbtree -r 0xffff9c6081b3d7a8     # dump the rb_nodes under the rb_node
+kwalk rbtree -s 0xffff9c6081b3d7a0     # dump the rb_nodes in the order of the key
 ```
 
 ### Notes
 
 ```text
 struct rb_root_cached starts with a struct rb_root, so pass its address as is.
+The default order is the node, the right and the left sub-tree.
 ```
 
 ## `kwalk xarray`
@@ -15166,7 +15184,7 @@ Call predefined system-calls and print kmalloc-N chunks allocated and freed.
 ### Syntax
 
 ```text
-usage: kmalloc-allocated-by [-h] [-f FILTER] [-N] [-t] [-d] [--meta]
+usage: kmalloc-allocated-by [-h] [-f FILTER] [-N] [-t] [-d] [-p PID] [--meta]
 
 options:
   -h, --help           show this help message and exit
@@ -15174,6 +15192,7 @@ options:
   -N, --print-null     display kfree(NULL).
   -t, --backtrace      display backtrace.
   -d, --dump-chunk     dump the first 0x40 bytes of each chunk.
+  -p, --pid PID        select the `sleep` process of this pid.
   --meta               display offset information.
 ```
 
@@ -15182,6 +15201,7 @@ options:
 ```gdb
 kmalloc-allocated-by       # simple output
 kmalloc-allocated-by -dt   # useful output
+kmalloc-allocated-by -p 99 # select the `sleep` of pid 99 if there are some
 ```
 
 ### Notes
@@ -15229,6 +15249,9 @@ Disable `-enable-kvm` option for qemu-system (#PF may occur).
 Append `tsc=unstable` option for kernel cmdline.
 The objects of the caches other than kmalloc-* (e.g., by kmem_cache_alloc) are not traced.
 This command requires CONFIG_RANDSTRUCT=n.
+Only resolved hooks are observed; nested wrappers (hooked functions calling each other) are folded.
+Unknown tasks use CPU/thread and stack identity; non-local exits may leave returns unobserved.
+kfree_rcu() of a cache with sheaves (v6.18~) returns the objects without the hooked functions.
 ```
 
 ## `kpage-watch`
@@ -15348,6 +15371,14 @@ options:
   -h, --help  show this help message and exit
 ```
 
+### Notes
+
+```text
+This command requires the retpoline mitigation on v5.16~ (and the stable kernels with the retbleed fixes).
+Otherwise (e.g., eIBRS CPUs, `spectre_v2=off` and `mitigations=off`), most calls of the thunks are rewritten
+to `call *%reg` or to the ITS thunks allocated at runtime, and they are not observed.
+```
+
 ## `usermodehelper-tracer`
 
 Collect and display the usermode helpers (path and argv) started via call_usermodehelper_setup.
@@ -15359,6 +15390,13 @@ usage: usermodehelper-tracer [-h]
 
 options:
   -h, --help  show this help message and exit
+```
+
+### Notes
+
+```text
+With CONFIG_STATIC_USERMODEHELPER=y (v4.11~), the kernel executes CONFIG_STATIC_USERMODEHELPER_PATH instead.
+It is shown if the embedded kernel config is available or the code of x64/x86/ARM64/ARM32 tells it.
 ```
 
 # 06-j. Qemu-system/KGDB Cooperation - TrustZone

@@ -85599,6 +85599,12 @@ class KernelConstsPpc(KernelConstsBase):
     sizeof_struct_page = None
 
     @property
+    def CONFIG_HIGHMEM(self):
+        # v5.11~ renamed it to __nr_free_highpages
+        addr = Ksym.get_addr("nr_free_highpages") or Ksym.get_addr("__nr_free_highpages")
+        return bool(addr)
+
+    @property
     def PAGE_SHIFT(self):
         if hasattr(self, "cached_PAGE_SHIFT"):
             return self.cached_PAGE_SHIFT
@@ -86003,6 +86009,12 @@ class KernelConstsSparc32(KernelConstsBase):
     VMEMMAP_START = None
     VMEMMAP_END = None
     FIXADDR_TOP = 0xfcff_f000
+
+    @property
+    def CONFIG_HIGHMEM(self):
+        # v5.11~ renamed it to __nr_free_highpages
+        addr = Ksym.get_addr("nr_free_highpages") or Ksym.get_addr("__nr_free_highpages")
+        return bool(addr)
 
     @property
     def FIXADDR_START(self):
@@ -89276,7 +89288,8 @@ class KernelAddressHeuristicFinder:
     @staticmethod
     @Decorator.switch_to_intel_syntax
     def get_page_address_htable():
-        if not is_x86_32() and not is_arm32():
+        # HASHED_PAGE_VIRTUAL is used by the 32-bit arches whose CONFIG_HIGHMEM does not define WANT_PAGE_VIRTUAL
+        if not (is_x86_32() or is_arm32() or is_mips32() or is_ppc32() or is_sparc32()):
             return None
 
         # plan 1 (directly)
@@ -89303,6 +89316,12 @@ class KernelAddressHeuristicFinder:
                         KernelAddressHeuristicFinderUtil.arm32_movw_movt(res),
                         KernelAddressHeuristicFinderUtil.arm32_ldr_pc_relative(res),
                     )
+                elif is_mips32():
+                    g = KernelAddressHeuristicFinderUtil.mips_lui_use(res)
+                elif is_ppc32():
+                    g = KernelAddressHeuristicFinderUtil.ppc_addis_use(res)
+                elif is_sparc32():
+                    g = KernelAddressHeuristicFinderUtil.sparc32_sethi_use(res)
                 for x in g:
                     # PA_HASH_ORDER is 7
                     if KernelAddressHeuristicFinderUtil.get_list_head_array_stride(x, 2 ** 7):
@@ -96446,6 +96465,7 @@ class KernelXArray:
         xa.parse()                        # -> [entry, entry, ...]
         xa.parse_indexed()                # -> [(index, entry), ...]
         xa.broken                         # -> {node: reason, ...} if the last walk was incomplete
+        xa.num_values                     # -> the number of the value entries skipped in the last walk
 
     struct xarray {
         spinlock_t xa_lock;
@@ -96487,6 +96507,7 @@ class KernelXArray:
         self.head_offset = xa_head_offset
         self.seen = set()
         self.broken = {}
+        self.num_values = 0
         return
 
     @classmethod
@@ -96510,6 +96531,7 @@ class KernelXArray:
         """Return the list of (index, entry) pairs in the xarray."""
         self.seen = set()
         self.broken = {}
+        self.num_values = 0
         cls = type(self)
         head_offset = self.head_offset
         if head_offset is None:
@@ -96595,6 +96617,9 @@ class KernelXArray:
         if not cls.is_node(entry):
             if entry & 3 == 0 and is_valid_addr(entry):
                 return [(index, entry)]
+            # e.g., a shadow or swap entry of the page cache, the bitmap of IDA
+            if entry & 1:
+                self.num_values += 1
             return []
 
         node = entry - 2
@@ -96640,7 +96665,9 @@ class KernelRadixTree:
             ...                               # offsetof(the struct, rnode) is not found
         rt.rnode_offset                       # -> the found offset
         rt.parse()                            # -> [entry, entry, ...]
+        rt.parse_indexed()                    # -> [(index, entry), ...]
         rt.broken                             # -> {node: reason, ...} if the last walk was incomplete
+        rt.num_values                         # -> the number of the exceptional entries skipped in the last walk
 
     struct radix_tree_root {
         unsigned int height; // ~v4.6
@@ -96684,6 +96711,7 @@ class KernelRadixTree:
         self.offset_slots = None
         self.seen = set()
         self.broken = {}
+        self.num_values = 0
         return
 
     def parse(self):
@@ -96832,6 +96860,7 @@ class KernelRadixTree:
         """Iterate all (index, leaf entry) pairs in the radix_tree lazily."""
         self.seen = set()
         self.broken = {}
+        self.num_values = 0
         # Re-read the root every time, because the tree may be updated after the last walk.
         if not self.read_root():
             return
@@ -96843,6 +96872,8 @@ class KernelRadixTree:
             # The tree holds only one item, which is stored in rnode directly.
             if self.rnode & 3 == 0 and is_valid_addr(self.rnode):
                 yield 0, self.rnode
+            elif self.rnode & 3 == cls.RADIX_TREE_EXCEPTIONAL_ENTRY:
+                self.num_values += 1
             return
         yield from self.parse_node_indexed(self.rnode - cls.RADIX_TREE_INDIRECT_PTR, self.height, 0)
         return
@@ -96885,6 +96916,7 @@ class KernelRadixTree:
             if entry == 0:
                 continue
             if entry & 3 == cls.RADIX_TREE_EXCEPTIONAL_ENTRY: # a value, not a pointer
+                self.num_values += 1
                 continue
             child_index = index + (slot << shift)
             if height is None:
@@ -96914,8 +96946,10 @@ class KernelMapleTree:
             ...                           # offsetof(mm_struct, mm_mt.ma_root) is not found
         mt.root_offset                    # -> the found offset
         mt.parse()                        # -> [entry, entry, ...]
+        mt.parse_indexed()                # -> [(first index, last index, entry), ...]
         mt.get_next()                     # -> entry (pop one by one, None if exhausted)
         mt.broken                         # -> {node: reason, ...} if the last walk was incomplete
+        mt.num_values                     # -> the number of the value entries skipped in the last walk
 
     struct maple_tree {
         union {
@@ -96998,6 +97032,7 @@ class KernelMapleTree:
         self.max_depth = 0
         self.seen = set()
         self.broken = {}
+        self.num_values = 0
         self.walker = None
         return
 
@@ -97027,10 +97062,21 @@ class KernelMapleTree:
         """Return the list of all leaf entries in the maple_tree."""
         return list(self.iter_entries())
 
+    def parse_indexed(self):
+        """Return the list of (first index, last index, leaf entry) in the maple_tree."""
+        return list(self.iter_indexed_entries())
+
     def iter_entries(self):
         """Iterate all leaf entries in the maple_tree lazily."""
+        for _, _, entry in self.iter_indexed_entries():
+            yield entry
+        return
+
+    def iter_indexed_entries(self):
+        """Iterate all (first index, last index, leaf entry) in the maple_tree lazily."""
         self.seen = set()
         self.broken = {}
+        self.num_values = 0
         # Re-read the root every time, because the tree may be updated after the last walk.
         if not self.read_root():
             return
@@ -97039,10 +97085,12 @@ class KernelMapleTree:
         if not type(self).is_node(self.ma_root):
             # a tree holding a single entry at index 0 keeps it directly in ma_root
             if is_valid_addr(self.ma_root):
-                yield self.ma_root
+                yield 0, 0, self.ma_root
+            elif self.ma_root & 1:
+                self.num_values += 1
             return
         # the root covers the indices up to ULONG_MAX
-        yield from self.parse_node(self.ma_root, 1, (1 << (type(self).ptrsize * 8)) - 1)
+        yield from self.parse_node(self.ma_root, 1, 0, (1 << (type(self).ptrsize * 8)) - 1)
         return
 
     def find_root_offset(self, max_offset):
@@ -97131,8 +97179,8 @@ class KernelMapleTree:
             self.walker = self.iter_entries()
         return next(self.walker, None)
 
-    def parse_node(self, entry, depth, node_max):
-        """Iterate the leaf entries under `entry` recursively. `node_max` is the last index that the node covers."""
+    def parse_node(self, entry, depth, node_min, node_max):
+        """Iterate (first index, last index, leaf entry) under `entry` recursively. The node covers [node_min, node_max]."""
         cls = type(self)
         pointer = entry & ~cls.MAPLE_NODE_POINTER_MASK
         if pointer in self.seen:
@@ -97182,25 +97230,32 @@ class KernelMapleTree:
             elif last_pivot == node_max:
                 num_slots = num_pivots
 
+        slot_min = node_min
         for i in range(num_slots):
             slot = read_int_from_memory(slot_top + cls.ptrsize * i, safe=True)
             if slot is None:
                 self.broken[pointer] = "unreadable"
                 return
+            # the slot covers the indices up to its pivot, and the last slot up to the max of this node.
+            # a dense node has no pivot, and each slot covers one index.
+            slot_max = node_max
+            if node_type == cls.MAPLE_DENSE:
+                slot_max = slot_min
+            elif i < num_pivots:
+                slot_max = read_int_from_memory(pivot_top + cls.ptrsize * i, safe=True)
+                if slot_max is None:
+                    self.broken[pointer] = "unreadable"
+                    return
             if (slot & ~(cls.MAPLE_NODE_TYPE_MASK)) == 0:
-                continue
-            if is_leaf:
+                pass
+            elif is_leaf:
                 if is_valid_addr(slot):
-                    yield slot
+                    yield slot_min, slot_max, slot
+                elif slot & 1:
+                    self.num_values += 1
             else:
-                # the child covers the indices up to its pivot, and the last slot up to the max of this node
-                child_max = node_max
-                if i < num_pivots:
-                    child_max = read_int_from_memory(pivot_top + cls.ptrsize * i, safe=True)
-                    if child_max is None:
-                        self.broken[pointer] = "unreadable"
-                        return
-                yield from self.parse_node(slot, depth + 1, child_max)
+                yield from self.parse_node(slot, depth + 1, slot_min, slot_max)
+            slot_min = slot_max + 1
         return
 
 
@@ -97210,6 +97265,7 @@ class KernelRBTree:
     How to use:
         rb = KernelRBTree(htb + offset_rb_root)   # the address of the struct rb_root
         rb.parse()                                 # -> [rb_node, rb_node, ...] (not sorted)
+        rb.parse(inorder=True)                     # -> [rb_node, rb_node, ...] (sorted by the key)
         rb.broken                                  # -> {node: reason, ...} if the last walk was incomplete
 
     struct rb_root {
@@ -97245,7 +97301,7 @@ class KernelRBTree:
             self.offset_left = self.offset_right + current_arch.ptrsize
         return
 
-    def parse(self):
+    def parse(self, inorder=False):
         """Return the list of all rb_nodes in the tree."""
         self.seen = set()
         self.broken = {}
@@ -97256,16 +97312,20 @@ class KernelRBTree:
         if root is None:
             self.broken[self.address] = "unreadable"
             return []
-        return self.parse_node(root)
+        return self.parse_node(root, inorder)
 
-    def parse_node(self, rb_node):
-        """Return the list of the rb_nodes under `rb_node`, in the order of the node, the right and the left sub-tree.
+    def parse_node(self, rb_node, inorder=False):
+        """Return the list of the rb_nodes under `rb_node`, in the order of the node, the right and the left sub-tree,
+        or in the order of the key (the left sub-tree, the node and the right sub-tree, as rb_next()) if `inorder`.
         A broken tree or a non-rb_root address (e.g., a long list_head) can make a chain deeper than the recursion
         limit, so it is walked with an explicit stack."""
         ret = []
-        stack = [rb_node]
+        stack = [(rb_node, False)]
         while stack:
-            rb_node = stack.pop()
+            rb_node, expanded = stack.pop()
+            if expanded:
+                ret.append(rb_node)
+                continue
             if not rb_node:
                 continue
             if rb_node & (current_arch.ptrsize - 1):
@@ -97284,12 +97344,20 @@ class KernelRBTree:
             if right is None or left is None:
                 self.broken[rb_node] = "unreadable"
 
-            ret.append(rb_node)
-            # the right sub-tree is popped first
-            if left:
-                stack.append(left)
-            if right:
-                stack.append(right)
+            if inorder:
+                # the left sub-tree, the node and the right sub-tree are popped in this order
+                if right:
+                    stack.append((right, False))
+                stack.append((rb_node, True))
+                if left:
+                    stack.append((left, False))
+            else:
+                ret.append(rb_node)
+                # the right sub-tree is popped first
+                if left:
+                    stack.append((left, False))
+                if right:
+                    stack.append((right, False))
         return ret
 
 
@@ -232610,14 +232678,14 @@ class KernelSlabVirtual:
     def is_slab_virtual_meta(self, slab):
         return slab in range(self.SLAB_BASE_ADDR, self.SLAB_DATA_BASE_ADDR)
 
-    def is_slab_virtual_addr(self, address): # for developer
+    def is_slab_virtual_addr(self, address):
         return address in range(self.SLAB_DATA_BASE_ADDR, self.SLAB_END_ADDR)
 
     def slab_to_virt(self, slab):
         """Convert slab-meta (aka slab-virtual) into virt (aka slab-data).
         Return (virt, [(level, message), ...]), where virt is None on an error."""
         if not is_valid_addr(slab):
-            return None, [("err", "Memory Error")]
+            return None, [("err", "Memory error")]
 
         if not self.is_slab_virtual_meta(slab):
             return None, [("err", "Address is not in valid range")]
@@ -232642,7 +232710,7 @@ class KernelSlabVirtual:
             return None, [("err", "Memory error")]
 
         if not self.is_slab_virtual_addr(virt):
-            return None, [("err", "Address is not slab address")]
+            return None, [("err", "Address is not a slab address")]
 
         messages = []
         if virt & 0xfff:
@@ -232757,15 +232825,22 @@ class KernelSlabVirtual:
         messages.append(("info", "vmemmap_base: {:#x}".format(vmemmap_base)))
 
         # Step2: get physical addr and mapped virtual address
-        pfn = (page - vmemmap_base) // self.sizeof_struct_page
+        # x86_64 reserves 1TB for vmemmap, so the slab meta (e.g., shown by slub-dump) is outside
+        if page not in range(vmemmap_base, vmemmap_base + (1 << 40)):
+            messages.append(("err", "Address is not in vmemmap"))
+            return None, messages
+        pfn, remainder = divmod(page - vmemmap_base, self.sizeof_struct_page)
+        if remainder:
+            messages.append(("warn", "Address is NOT aligned"))
         phys_addr = pfn << self.PAGE_SHIFT
 
-        # `p2v` returns 2 results (direct mapping area and slab data)
-        r = AddrMap.p2v(phys_addr)
-        if not r or len(r) < 2:
-            return None, messages
-        slab, sub_messages = self.virt_to_slab(max(r))
-        return slab, messages + sub_messages
+        # `p2v` returns the aliases (e.g., direct mapping area and slab data)
+        for virt in AddrMap.p2v(phys_addr):
+            if self.is_slab_virtual_addr(virt):
+                slab, sub_messages = self.virt_to_slab(virt)
+                return slab, messages + sub_messages
+        messages.append(("err", "The page is not mapped in the slab data area"))
+        return None, messages
 
 
 @register_command
@@ -232784,6 +232859,14 @@ class SlabVirtualCommand(GenericCommand):
     parser.add_argument("-r", "--rescan", action="store_true", help="do not use cache.")
     parser.add_argument("-q", "--quiet", action="store_true", help="quiet execution.")
     _syntax_ = parser.format_help()
+
+    _example_ = "\n".join([
+        "{0:s} to_virt 0xfffffe8000001c00     # slab (slab_meta area) -> virt (slab_data area)",
+        "{0:s} to_page 0xfffffe8000001c00     # slab -> page (backing_folio)",
+        "{0:s} from_virt 0xfffffe8800123000   # virt -> slab",
+        "{0:s} from_page 0xffffea0000123400   # page -> slab",
+        "{0:s} --meta                         # display the layout",
+    ]).format(_cmdline_)
 
     _note_ = "\n".join([
         "This command works only in CONFIG_SLAB_VIRTUAL=y (implemented at https://github.com/thejh/linux).",
@@ -232862,15 +232945,34 @@ class SlabVirtualCommand(GenericCommand):
         kversion = Kernel.version()
         if kversion is None:
             err("Could not find Linux kernel")
-            return False
+            return
         if kversion < "6.1":
             err("Unsupported before v6.1")
-            return False
+            return
 
         # detect CONFIG_SLAB_VIRTUAL=y without `slub-dump`
         if KernelAddressHeuristicFinder.get_slub_tlbflush_queue() is None:
             err("CONFIG_SLAB_VIRTUAL=n is NOT supported")
             return
+
+        # the 6.6 branch enables it by `slab_virtual=1` of the cmdline (static key `slab_virtual_key`), unlike 6.1 and 6.12
+        if "6.6" <= kversion < "6.12":
+            enabled = None
+            slab_virtual_key = Ksym.get_addr("slab_virtual_key")
+            if slab_virtual_key:
+                # `enabled` of struct static_key
+                enabled = read_int32_from_memory(slab_virtual_key) != 0
+            else:
+                kcmdline = Kernel.cmdline()
+                if kcmdline:
+                    r = re.search(r"slab_virtual=(\d+)", kcmdline.cmdline)
+                    if r:
+                        enabled = r.group(1) != "0"
+                    else:
+                        enabled = False
+            if enabled is False:
+                err("slab_virtual is disabled at boot (append `slab_virtual=1` to the kernel cmdline)")
+                return
 
         self.kslabv = Kernel.slab_virtual()
         if args.rescan:
@@ -232884,7 +232986,7 @@ class SlabVirtualCommand(GenericCommand):
             err("Failed to initialize")
             return
 
-        if ret and not args.meta:
+        if not args.meta:
             self.quiet_info("layout: " + self.kslabv.layout_source)
 
         if args.meta:
@@ -232983,7 +233085,7 @@ class PageInfoCommand(GenericCommand):
                 KernelPage.get_pagetype_str(slot6_raw),
             ))
         elif slot6_kind == "mapcount":
-            gef_print("  mapcountraw        : {:#x}".format(mapcount_raw & 0xffffffff))
+            gef_print("  mapcount_raw       : {:#x}".format(mapcount_raw & 0xffffffff))
         if userspace_mapcount is None:
             gef_print("  userspace_mapped   : N/A")
             gef_print("  userspace_mapcount : N/A")
@@ -232995,7 +233097,11 @@ class PageInfoCommand(GenericCommand):
 
         gef_print("in_buddy_list   : {}".format(buddy_free))
         if not buddy_free:
-            gef_print("  free_status        : unknown (PCP free pages are not checked)")
+            # the free pages in the buddy and PCP lists have no reference, but the frozen pages (e.g., slab of v6.14~) too
+            if refcount:
+                gef_print("  free_status        : in use (refcount is not 0)")
+            else:
+                gef_print("  free_status        : unknown (PCP lists and the inner pages of buddy blocks are not checked)")
         gef_print("refcount        : {:#x}".format(refcount))
         return
 
@@ -233136,8 +233242,8 @@ class HighMemDumpCommand(GenericCommand, BufferingOutput):
 
     @Decorator.parse_args
     @Decorator.only_if_gdb_running
-    @Decorator.only_if_specific_gdb_mode(mode=("qemu-system",))
-    @Decorator.only_if_specific_arch(arch=("x86_32", "ARM32"))
+    @Decorator.only_if_specific_gdb_mode(mode=("qemu-system", "kgdb"))
+    @Decorator.only_if_specific_arch(arch=("x86_32", "ARM32", "MIPS32", "PPC32", "SPARC32"))
     @Decorator.only_if_in_kernel_or_kpti_disabled
     def do_invoke(self, args):
         self.quiet_info("Wait for memory scan")
@@ -236178,8 +236284,9 @@ class CallTraceCommand(ExecUntilCommand):
 class CallUsermodehelperSetupBreakpoint(gdb.Breakpoint):
     """Create a breakpoint to print argv information at call_usermodehelper_setup (or call_usermodehelper)."""
 
-    def __init__(self, loc, owner=None):
+    def __init__(self, loc, static_path, owner=None):
         super().__init__("*{:#x}".format(Kernel.get_local_entry(loc)), gdb.BP_BREAKPOINT, internal=False)
+        self.static_path = static_path
         self.owner = owner
         return
 
@@ -236194,6 +236301,10 @@ class CallUsermodehelperSetupBreakpoint(gdb.Breakpoint):
             path_s = "<unreadable>"
         else:
             path_s = "'{:s}'".format(path)
+        if self.static_path == "":
+            path_s += " (blocked by CONFIG_STATIC_USERMODEHELPER)"
+        elif self.static_path is not None:
+            path_s += " (CONFIG_STATIC_USERMODEHELPER executes '{:s}' instead)".format(self.static_path)
         argv = []
         while True:
             string_addr = read_int_from_memory(addr2)
@@ -236220,6 +236331,11 @@ class UsermodehelperTracerCommand(GenericCommand):
     parser = argparse.ArgumentParser(prog=_cmdline_)
     _syntax_ = parser.format_help()
 
+    _note_ = "\n".join([
+        "With CONFIG_STATIC_USERMODEHELPER=y (v4.11~), the kernel executes CONFIG_STATIC_USERMODEHELPER_PATH instead.",
+        "It is shown if the embedded kernel config is available or the code of x64/x86/ARM64/ARM32 tells it.",
+    ])
+
     @Decorator.parse_args
     @Decorator.only_if_gdb_running
     @Decorator.only_if_specific_gdb_mode(mode=("qemu-system", "vmware"))
@@ -236243,9 +236359,22 @@ class UsermodehelperTracerCommand(GenericCommand):
             code = KernelAddressHeuristicFinderUtil.disassemble_until_next_symbol(wrapper, 200)
             if "{:#x}".format(addr) not in code and "{:#x}".format(Kernel.get_local_entry(addr)) not in code:
                 hooks.append(wrapper)
+
+        # `sub_info->path` is CONFIG_STATIC_USERMODEHELPER_PATH instead of the first argument, and empty one blocks all
+        static_path = None
+        configs = Kernel.config().get_configs()
+        if configs:
+            if configs.get("CONFIG_STATIC_USERMODEHELPER") == "y":
+                static_path = configs["CONFIG_STATIC_USERMODEHELPER_PATH"][1:-1] # strip the quotes
+        else:
+            res = KernelAddressHeuristicFinderUtil.disassemble_until_next_symbol(addr, 50)
+            source = KernelChecksecCommand.get_usermodehelper_path_source(res)
+            if source and source[0] == "const":
+                static_path = read_cstring_from_memory(source[1], max_length=0x1000, allow_non_ascii=True)
+
         try:
             for hook in hooks:
-                CallUsermodehelperSetupBreakpoint(hook, self)
+                CallUsermodehelperSetupBreakpoint(hook, static_path, self)
             info("Setup is complete. continuing...")
             gdb.execute("continue")
             info("usermodehelper-tracer is complete, cleaning up...")
@@ -236352,6 +236481,12 @@ class ThunkTracerCommand(GenericCommand):
     parser = argparse.ArgumentParser(prog=_cmdline_)
     _syntax_ = parser.format_help()
 
+    _note_ = "\n".join([
+        "This command requires the retpoline mitigation on v5.16~ (and the stable kernels with the retbleed fixes).",
+        "Otherwise (e.g., eIBRS CPUs, `spectre_v2=off` and `mitigations=off`), most calls of the thunks are rewritten",
+        "to `call *%reg` or to the ITS thunks allocated at runtime, and they are not observed.",
+    ])
+
     @Decorator.parse_args
     @Decorator.only_if_gdb_running
     @Decorator.only_if_specific_gdb_mode(mode=("qemu-system",))
@@ -236371,11 +236506,23 @@ class ThunkTracerCommand(GenericCommand):
                     continue
                 gef_print(sym + ": ", end="")
                 ThunkBreakpoint(addr, sym, reg, owner=self)
+                # v6.2~ rewrites the calls to these under call depth tracking (e.g., `retbleed=stuff`)
+                for kind in ("call", "jump"):
+                    sym = "__x86_indirect_{:s}_thunk_{:s}".format(kind, reg.replace("$", ""))
+                    addr = Ksym.get_addr(sym)
+                    if addr is None:
+                        continue
+                    gef_print(sym + ": ", end="")
+                    ThunkBreakpoint(addr, sym, reg, owner=self)
             if missing:
                 warn("Unresolved hooks: {:s}".format(", ".join(missing)))
-            if not GefUtil.get_owned_breakpoints(self):
+            breakpoints = GefUtil.get_owned_breakpoints(self)
+            if not breakpoints:
                 warn("No thunk hooks resolved; nothing will be observed")
                 return
+            # the thunks are patched to `jmp *%reg` (with lfence) unless retpoline is selected
+            if Ksym.get_addr("apply_retpolines") and not current_arch.is_call(get_insn(breakpoints[0].loc)):
+                warn("Retpoline is not selected, so most calls of the thunks have been rewritten")
             info("Only resolved thunks are observed; caller addresses may be unknown")
             info("Setup is complete. continuing...")
             gdb.execute("continue")
@@ -236483,7 +236630,7 @@ class KernelAllocTracer:
 
     @staticmethod
     def resolve_slab_object(addr):
-        """Resolve (object_base, cache_name, object_size, state) for a slab address, or None."""
+        """Resolve (object_base, cache_name, object_size, state, kmem_cache) for a slab address, or None."""
         obj = Kernel.get_slab_object(addr)
         if not obj:
             return None
@@ -236494,7 +236641,7 @@ class KernelAllocTracer:
             state = None
         else:
             state = "allocated"
-        return obj["object_base"], obj["name"], obj["object_size"], state
+        return obj["object_base"], obj["name"], obj["object_size"], state, obj.get("kmem_cache")
 
     @staticmethod
     def get_kmem_cache_name_offset(allocator):
@@ -237023,6 +237170,15 @@ class KernelAllocTracerOutput:
                 breakpoints.append(bp)
             else:
                 missing.append(sym)
+        # kfree_rcu() (v5.6~) frees the objects by kfree_bulk(), i.e., kmem_cache_free_bulk(NULL, size, array).
+        # Without the cache names, it cannot tell the kmalloc objects, but SLOB calls kfree for each of them anyway.
+        if extra_info:
+            sym = "kmem_cache_free_bulk" # v4.3~
+            func_addr = Ksym.get_addr(sym)
+            if func_addr:
+                gef_print(sym + ": ", end="")
+                bp = KfreeBulkBreakpoint(func_addr, sym, 2, option_info, extra_info)
+                breakpoints.append(bp)
         if missing:
             warn("Unresolved hooks: {:s}".format(", ".join(missing)))
         return breakpoints
@@ -237203,6 +237359,39 @@ class KfreeBreakpoint(gdb.Breakpoint):
         self.enabled = False
         return
 
+    def print_freed(self, to_free, task_addr, task_name):
+        task_prefix = Color.boldify("[task:{:#018x} {:16s}]".format(task_addr, task_name))
+        to_free_s = Color.colorify_hex(to_free, Config.get("theme.heap_chunk_address_freed"))
+
+        if self.extra:
+            ret = KernelAllocTracer.virt2name_and_size(to_free)
+            if ret:
+                # print more info
+                name, chunk_size = ret
+                if not name.startswith(("kmalloc-", "dma-kmalloc-", "size-")):
+                    return
+                if self.option.filter and name not in self.option.filter:
+                    return
+                name_s = Color.colorify(name, Config.get("theme.heap_chunk_label"))
+                chunk_size_s = Color.colorify("{:<#6x}".format(chunk_size), Config.get("theme.heap_chunk_size"))
+                gef_print("{:s} {:40s}: {:s} (size: {:s} name: {:s})".format(
+                    task_prefix, self.sym, to_free_s, chunk_size_s, name_s,
+                ))
+                KernelAllocTracerOutput.print_backtrace(self.option.backtrace)
+                KernelAllocTracerOutput.dump_chunk(self.option.dump_chunk, to_free)
+                return
+            # fall through
+
+        # the cache is unknown (e.g., large kmalloc, NULL), so it does not match the filter
+        if self.option.filter:
+            return
+
+        # print less info
+        gef_print("{:s} {:40s}: {:s}".format(task_prefix, self.sym, to_free_s))
+        KernelAllocTracerOutput.print_backtrace(self.option.backtrace)
+        KernelAllocTracerOutput.dump_chunk(self.option.dump_chunk, to_free)
+        return
+
     def stop(self):
         Cache.reset_gef_caches()
 
@@ -237220,36 +237409,42 @@ class KfreeBreakpoint(gdb.Breakpoint):
         if self.option.task_name and task_name not in self.option.task_name:
             return False
 
-        task_prefix = Color.boldify("[task:{:#018x} {:16s}]".format(task_addr, task_name))
-        to_free_s = Color.colorify_hex(to_free, Config.get("theme.heap_chunk_address_freed"))
+        self.print_freed(to_free, task_addr, task_name)
+        return False
 
-        if self.extra:
-            ret = KernelAllocTracer.virt2name_and_size(to_free)
-            if ret:
-                # print more info
-                name, chunk_size = ret
-                if not name.startswith(("kmalloc-", "dma-kmalloc-", "size-")):
-                    return False
-                if self.option.filter and name not in self.option.filter:
-                    return False
-                name_s = Color.colorify(name, Config.get("theme.heap_chunk_label"))
-                chunk_size_s = Color.colorify("{:<#6x}".format(chunk_size), Config.get("theme.heap_chunk_size"))
-                gef_print("{:s} {:40s}: {:s} (size: {:s} name: {:s})".format(
-                    task_prefix, self.sym, to_free_s, chunk_size_s, name_s,
-                ))
-                KernelAllocTracerOutput.print_backtrace(self.option.backtrace)
-                KernelAllocTracerOutput.dump_chunk(self.option.dump_chunk, to_free)
-                return False
-            # fall through
 
-        # the cache is unknown (e.g., large kmalloc, NULL), so it does not match the filter
-        if self.option.filter:
+class KfreeBulkBreakpoint(KfreeBreakpoint):
+    """Create a breakpoint to print information of kmem_cache_free_bulk (e.g., kfree_bulk() of kfree_rcu())."""
+
+    def stop(self):
+        Cache.reset_gef_caches()
+
+        # filtering by task addr
+        task_addr, task_name = KernelAllocTracer.get_task()
+        if self.option.target_task and task_addr != self.option.target_task:
             return False
 
-        # print less info
-        gef_print("{:s} {:40s}: {:s}".format(task_prefix, self.sym, to_free_s))
-        KernelAllocTracerOutput.print_backtrace(self.option.backtrace)
-        KernelAllocTracerOutput.dump_chunk(self.option.dump_chunk, to_free)
+        # filtering by task name
+        if self.option.task_name and task_name not in self.option.task_name:
+            return False
+
+        # kmem_cache_free_bulk(struct kmem_cache *s, size_t size, void **p)
+        # kfree_bulk() passes NULL as `s`, and the batch of the other caches (e.g., maple_node) is skipped quickly
+        kmem_cache = Kernel.get_ith_parameter(0)[1]
+        if kmem_cache:
+            slab_cache_name_ptr = read_int_from_memory(kmem_cache + self.extra.kmem_cache_offset_name)
+            slab_cache_name = read_cstring_from_memory(slab_cache_name_ptr)
+            if not slab_cache_name.startswith(("kmalloc-", "dma-kmalloc-", "size-")):
+                return False
+        size = Kernel.get_ith_parameter(1)[1]
+        array = Kernel.get_ith_parameter(self.index_of_addr_arg)[1]
+        if size == 0:
+            return False
+        for to_free in slice_unpack(read_memory(array, size * current_arch.ptrsize), current_arch.ptrsize):
+            # the array has no NULL in practice, but it is skipped like kfree(NULL)
+            if not self.option.print_null and to_free == 0:
+                continue
+            self.print_freed(to_free, task_addr, task_name)
         return False
 
 
@@ -237595,6 +237790,9 @@ class KmallocTracerCommand(GenericCommand):
         "Append `tsc=unstable` option for kernel cmdline.",
         "The objects of the caches other than kmalloc-* (e.g., by kmem_cache_alloc) are not traced.",
         "This command requires CONFIG_RANDSTRUCT=n.",
+        "Only resolved hooks are observed; nested wrappers (hooked functions calling each other) are folded.",
+        "Unknown tasks use CPU/thread and stack identity; non-local exits may leave returns unobserved.",
+        "kfree_rcu() of a cache with sheaves (v6.18~) returns the objects without the hooked functions.",
     ])
 
     @Decorator.parse_args
@@ -237643,8 +237841,6 @@ class KmallocTracerCommand(GenericCommand):
         # create option_info
         option_info = KernelAllocTracer.create_option_info(args)
 
-        info("Only resolved hooks are observed; nested wrappers (hooked functions calling each other) are folded")
-        info("Unknown tasks use CPU/thread and stack identity; non-local exits may leave returns unobserved")
         try:
             # set breakpoints
             breakpoints = KernelAllocTracerOutput.set_bp_to_kmalloc_kfree(option_info, self.extra_info)
@@ -237759,12 +237955,14 @@ class KmallocAllocatedByCommand(GenericCommand):
     parser.add_argument("-N", "--print-null", action="store_true", help="display kfree(NULL).")
     parser.add_argument("-t", "--backtrace", action="store_true", help="display backtrace.")
     parser.add_argument("-d", "--dump-chunk", action="store_true", help="dump the first 0x40 bytes of each chunk.")
+    parser.add_argument("-p", "--pid", type=int, help="select the `sleep` process of this pid.")
     parser.add_argument("--meta", action="store_true", help="display offset information.")
     _syntax_ = parser.format_help()
 
     _example_ = "\n".join([
         "{0:s}       # simple output",
         "{0:s} -dt   # useful output",
+        "{0:s} -p 99 # select the `sleep` of pid 99 if there are some",
     ]).format(_cmdline_)
 
     _note_ = "\n".join([
@@ -237786,7 +237984,21 @@ class KmallocAllocatedByCommand(GenericCommand):
         sp = current_arch.sp + self.buf_offset
         values = []
         buffers = []
+        pack = {4: p32, 8: p64}[current_arch.ptrsize]
         for arg, arg_full in zip(args, entry.args_full):
+            if isinstance(arg, list):
+                # an array of unsigned long (e.g., the arguments of socketcall), which follows the buffers it points to
+                array = b""
+                for elem in arg:
+                    if isinstance(elem, str):
+                        elem = String.str2bytes(elem)
+                    if isinstance(elem, bytes):
+                        buffers.append((sp, elem))
+                        array += pack(sp)
+                        sp = align(sp + len(elem), 16)
+                    else:
+                        array += pack(elem & ((1 << current_arch.bit_length) - 1))
+                arg = array
             if isinstance(arg, str):
                 arg = String.str2bytes(arg)
             if isinstance(arg, bytes):
@@ -237850,8 +238062,8 @@ class KmallocAllocatedByCommand(GenericCommand):
             ret = -ret & ((1 << current_arch.bit_length) - 1)
         return ret
 
-    def dump_untested_syscall(self):
-        valid_syscall = []
+    def get_valid_syscall(self):
+        """Return the names of the valid entries of sys_call_table, or None if it is not found."""
         if is_x86_64():
             abi = "x86_64"
         elif is_x86_32():
@@ -237872,25 +238084,28 @@ class KmallocAllocatedByCommand(GenericCommand):
             abi = "sparc32"
         else:
             abi = "riscv" + current_arch.mode
-        table_found = False
+        valid_syscall = None
         for table in self.syscall_tables:
             if table["abi"] != abi:
                 continue
             # the entries are empty if sys_call_table is not found, which tells nothing about the validity
             if table["address"] is None:
                 continue
-            table_found = True
+            valid_syscall = []
             for entry in table["entries"]:
                 if entry["valid"]:
                     valid_syscall.append(entry["name"])
+        return valid_syscall
 
+    def dump_untested_syscall(self):
+        valid_syscall = self.get_valid_syscall()
         invalid_syscall = []
         tested_syscall = []
         untested_syscall = []
         skipped_syscall = []
         # sort by index and translate from set to list
         for name in self.syscall_table:
-            if table_found and name not in valid_syscall:
+            if valid_syscall is not None and name not in valid_syscall:
                 invalid_syscall.append(name)
             elif name in self.tested_syscall:
                 tested_syscall.append(name)
@@ -237933,7 +238148,13 @@ class KmallocAllocatedByCommand(GenericCommand):
             # RISCV32 has only the syscalls whose time structures consist of 64-bit members
             return b"".join(p64(v) for v in slice_unpack(x, current_arch.ptrsize))
 
-        # Each testcase is written for x86_64. If the ABI lacks it, the first alternative it has is used:
+        def ipc(call, first, second=0, third=0, ptr=0, fifth=0):
+            # sys_s390_ipc has no fifth (arch/s390/kernel/syscall.c)
+            if is_s390x():
+                return [call, first, second, third, ptr]
+            return [call, first, second, third, ptr, fifth]
+
+        # Each testcase is written for x86_64. If the ABI or the kernel lacks it, the first alternative they have is used:
         # e.g., the generic ABI (ARM64, RISC-V) has only the *at variants, the 32-bit ABIs use mmap2,
         # x86_32 splits 64-bit arguments into two, ARM32 reorders them to align register pairs,
         # and RISCV32 has only the *_time64 variants of the syscalls taking time structures.
@@ -237985,7 +238206,11 @@ class KmallocAllocatedByCommand(GenericCommand):
             # SPARC passes the restorer before sigsetsize
             "rt_sigaction": [("rt_sigaction", lambda a: a[:3] + [0] + a[3:])],
             # PPC64 and s390x have no semop
-            "semop": [("semtimedop", lambda a: a + [0]), ("semtimedop_time64", lambda a: a + [0])],
+            "semop": [
+                ("semtimedop", lambda a: a + [0]),
+                ("semtimedop_time64", lambda a: a + [0]),
+                ("ipc", lambda a: ipc(1, a[0], a[2], 0, a[1])),
+            ],
             "nanosleep": [("clock_nanosleep_time64", lambda a: [0, 0, time64(a[0]), time64(a[1])])],
             "clock_gettime": [("clock_gettime64", lambda a: [a[0], time64(a[1])])],
             "clock_getres": [("clock_getres_time64", lambda a: [a[0], time64(a[1])])],
@@ -238019,6 +238244,36 @@ class KmallocAllocatedByCommand(GenericCommand):
                 ("sync_file_range2", lambda a: [a[0], a[3], a[1], a[2]]),
                 ("sync_file_range2", lambda a: [a[0], a[3]] + lo_hi(a[1]) + lo_hi(a[2])),
             ],
+            # x86_32, PPC, s390x and SPARC32 have only ipc before v5.1 (ksys_ipc of ipc/syscall.c)
+            "msgget": [("ipc", lambda a: ipc(13, a[0], a[1]))],
+            "msgsnd": [("ipc", lambda a: ipc(11, a[0], a[2], a[3], a[1]))],
+            # MSGRCV of version 0 takes msgp and msgtyp in struct ipc_kludge
+            "msgrcv": [("ipc", lambda a: ipc(12, a[0], a[2], a[4], [a[1], a[3]]))],
+            "msgctl": [("ipc", lambda a: ipc(14, a[0], a[1], 0, a[2]))],
+            "shmget": [("ipc", lambda a: ipc(23, a[0], a[1], a[2]))],
+            # SHMAT writes the attached address to third
+            "shmat": [("ipc", lambda a: ipc(21, a[0], a[2], plong(0), a[1]))],
+            "shmdt": [("ipc", lambda a: ipc(22, 0, 0, 0, a[0]))],
+            "shmctl": [("ipc", lambda a: ipc(24, a[0], a[1], 0, a[2]))],
+            "semget": [("ipc", lambda a: ipc(2, a[0], a[1], a[2]))],
+            # SEMCTL reads arg from ptr
+            "semctl": [("ipc", lambda a: ipc(3, a[0], a[1], a[2], plong(a[3])))],
+            # x86_32 and s390x (before v4.3) and SPARC32 (before v4.4) have only socketcall, which takes the arguments
+            # in an array (sys_socketcall of net/socket.c)
+            "socket": [("socketcall", lambda a: [1, a])],
+            "bind": [("socketcall", lambda a: [2, a])],
+            "connect": [("socketcall", lambda a: [3, a])],
+            "listen": [("socketcall", lambda a: [4, a])],
+            "getsockname": [("socketcall", lambda a: [6, a])],
+            "getpeername": [("socketcall", lambda a: [7, a])],
+            "socketpair": [("socketcall", lambda a: [8, a])],
+            "sendto": [("socketcall", lambda a: [11, a])],
+            "recvfrom": [("socketcall", lambda a: [12, a])],
+            "shutdown": [("socketcall", lambda a: [13, a])],
+            "setsockopt": [("socketcall", lambda a: [14, a])],
+            "getsockopt": [("socketcall", lambda a: [15, a])],
+            "sendmsg": [("socketcall", lambda a: [16, a])],
+            "recvmsg": [("socketcall", lambda a: [17, a])],
         }
 
         # The *32 variants of x86_32, ARM32 and SPARC32 take the 32-bit UIDs, which libc uses instead of the 16-bit ones
@@ -238027,14 +238282,23 @@ class KmallocAllocatedByCommand(GenericCommand):
             "getgid", "setgid", "setregid", "setfsgid", "getegid", "getresgid", "setresgid", "getgroups",
         ]
 
+        valid_syscall = self.get_valid_syscall()
+
         def resolve(name, args):
             candidates = [(name, args)] + [(alt, convert(args)) for alt, convert in alternatives.get(name, [])]
             if name in uid32_syscalls:
                 candidates.insert(0, (name + "32", args))
+            matched = []
             for alt, alt_args in candidates:
                 entry = self.syscall_table.get(alt)
                 if entry and len(entry.args_full) == len(alt_args):
+                    matched.append((alt, alt_args))
+            # the table of the ABI has the syscalls of the latest kernel, so the one that the kernel has is preferred
+            for alt, alt_args in matched:
+                if valid_syscall is not None and alt in valid_syscall:
                     return alt, alt_args
+            if matched:
+                return matched[0]
             if any(alt in self.syscall_table for alt, _ in candidates):
                 # setup_syscall reports the mismatch
                 return name, args
@@ -238064,29 +238328,42 @@ class KmallocAllocatedByCommand(GenericCommand):
             msg = plong(1) + b"A" * msgsize
             if u2i(ret_history[-1]) >= 0:
                 msqid = ret_history[-1]
+                # cleanup removes what an interruption leaves
+                left = "msqid {:d}".format(msqid)
+                self.leftovers[left] = resolve("msgctl", [msqid, 0, 0])
                 yield ("msgsnd(msqid, &msg, msgsize, IPC_NOWAIT)", "msgsnd", [msqid, msg, msgsize, 0o4000])
                 yield ("msgrcv(msqid, &msg, msgsize, 0, IPC_NOWAIT)", "msgrcv", [msqid, msg, msgsize, 0, 0o4000])
                 yield ("msgctl(msqid, IPC_RMID, 0)", "msgctl", [msqid, 0, 0])
+                del self.leftovers[left]
 
             yield "shmget -> shmat -> shmdt -> shmctl"
             yield ("shmid = shmget(IPC_PRIVATE, 1024, IPC_CREAT|0666)", "shmget", [0, 0x400, 0o1000 | 0o666])
             if u2i(ret_history[-1]) >= 0:
                 shmid = ret_history[-1]
+                left = "shmid {:d}".format(shmid)
+                self.leftovers[left] = resolve("shmctl", [shmid, 0, 0])
                 yield ("addr = shmat(shmid, NULL, 0)", "shmat", [shmid, 0, 0])
                 addr = ret_history[-1]
+                # ipc(SHMAT) returns 0
+                if addr == 0:
+                    addr = read_int_from_memory(bufbase)
                 yield ("shmdt(addr)", "shmdt", [addr])
                 yield ("shmctl(shmid, IPC_RMID, 0)", "shmctl", [shmid, 0, 0])
+                del self.leftovers[left]
 
             yield "semget -> semop -> semctl"
             yield ("semid = semget(IPC_PRIVATE, 1, IPC_CREAT|0666)", "semget", [0, 1, 0o1000 | 0o666])
             if u2i(ret_history[-1]) >= 0:
                 semid = ret_history[-1]
+                left = "semid {:d}".format(semid)
+                self.leftovers[left] = resolve("semctl", [semid, 0, 0, 0])
                 sembuf = p16(0)  # sem_num
                 sembuf += p16(2) # sem_op
                 sembuf += p16(0) # sem_flg
                 yield ("semop(semid, &sembuf, 1)", "semop", [semid, sembuf, 1])
                 self.skipped_syscall.add("semtimedop")
                 yield ("semctl(semid, 0, IPC_RMID)", "semctl", [semid, 0, 0, 0])
+                del self.leftovers[left]
 
             yield "mq_open -> mq_timedsend -> mq_timedreceive -> mq_notify -> mq_getsetattr -> mq_unlink -> close"
             MQ_NAME = "gef_mq_{:x}\0".format(bufbase)
@@ -238696,6 +238973,7 @@ class KmallocAllocatedByCommand(GenericCommand):
             yield ('mkdir("{:s}", 0700)'.format(test_dir), "mkdir", [test_dir + "\0", 0o700])
             if u2i(ret_history[-1]) < 0:
                 raise gdb.GdbError("Could not create the private syscall test directory")
+            self.leftovers[test_dir] = resolve("rmdir", [test_dir + "\0"])
 
             yield "open -> fallocate -> write -> fdatasync -> fsync -> syncfs -> fadvise64 -> close"
             TMP_XXX = test_dir + "/xxx\0"
@@ -238704,7 +238982,9 @@ class KmallocAllocatedByCommand(GenericCommand):
             )
             if u2i(ret_history[-1]) < 0:
                 yield ('rmdir("{:s}")'.format(test_dir), "rmdir", [test_dir + "\0"])
+                del self.leftovers[test_dir]
                 raise gdb.GdbError("Could not create the private syscall test file")
+            self.leftovers[TMP_XXX[:-1]] = resolve("unlink", [TMP_XXX])
             self.skipped_syscall.add("creat")
             self.skipped_syscall.add("openat")
             self.skipped_syscall.add("openat2")
@@ -239099,6 +239379,7 @@ class KmallocAllocatedByCommand(GenericCommand):
                 "name_to_handle_at", [0, TMP_XXX, handle, mntid, 0],
             )
             yield ('unlink("/tmp/xxx")', "unlink", [TMP_XXX])
+            del self.leftovers[TMP_XXX[:-1]]
 
             yield "mkdir -> open_tree -> close -> chdir -> rmdir"
             TMP_YYY = test_dir + "/yyy\0"
@@ -239118,6 +239399,7 @@ class KmallocAllocatedByCommand(GenericCommand):
             yield "chdir -> rmdir"
             yield ('chdir("/")', "chdir", ["/\0"])
             yield ('rmdir("{:s}")'.format(test_dir), "rmdir", [test_dir + "\0"])
+            del self.leftovers[test_dir]
 
             yield "statfs"
             buf = p64(0)      # f_type
@@ -239386,11 +239668,35 @@ class KmallocAllocatedByCommand(GenericCommand):
         return
 
     def cleanup(self, hwbp, option_info):
-        for bp in gdb.breakpoints() or ():
-            if bp != hwbp and getattr(bp, "option", None) is not option_info:
-                continue
-            if bp.is_valid():
-                bp.delete()
+        GefUtil.delete_breakpoints(option_info, report_pending=True)
+        if hwbp is None:
+            return
+        try:
+            # After the first stop, `sleep` runs with the changed registers and stack. At the syscall return (or at the
+            # syscall instruction, if interrupted in setup_syscall), what an interruption leaves is removed
+            # and `sleep` is made to exit.
+            if self.syscall_pc is not None:
+                pc = get_register("$pc")
+                ret_pc = self.syscall_pc + len(self.syscall_insn)
+                if pc in (self.syscall_pc, ret_pc) and current_arch.sp == self.scratch_start:
+                    if pc == self.syscall_pc:
+                        # setup_syscall expects the return address
+                        with ContextManager.arm32_aapcs():
+                            gdb.execute("set $pc={:#x}".format(ret_pc), to_string=True)
+                            if is_sparc32():
+                                gdb.execute("set $npc={:#x}".format(ret_pc + 4), to_string=True)
+                    for left, (name, args) in reversed(list(self.leftovers.items())):
+                        self.setup_syscall(name, args)
+                        if u2i(self.continue_syscall(name), current_arch.bit_length) >= 0:
+                            del self.leftovers[left]
+                    self.setup_syscall("exit", [0])
+                else:
+                    warn("`sleep` is interrupted out of the syscall return, and resumes with the changed registers")
+        finally:
+            if self.leftovers:
+                warn("Left in the guest: {:s}".format(", ".join(self.leftovers)))
+            if hwbp.is_valid():
+                hwbp.delete()
         return
 
     @Decorator.parse_args
@@ -239443,7 +239749,10 @@ class KmallocAllocatedByCommand(GenericCommand):
                 func(line)
             err("Could not resolve the tasks, unable to continue")
             return
-        sleeps = ktask.get_tasks(comm_filter=[re.compile("sleep")])
+        # not `usleep` and so on
+        sleeps = ktask.get_tasks(comm_filter=[re.compile("^sleep$")])
+        if args.pid is not None:
+            sleeps = [x for x in sleeps if x["pid"] == args.pid]
         if not sleeps:
             err("Could not find `sleep` process, unable to continue")
             info("Do `/bin/sleep 5` in the guest (use full path), then `{:s}` again".format(
@@ -239451,7 +239760,8 @@ class KmallocAllocatedByCommand(GenericCommand):
             ))
             return
         if len(sleeps) != 1:
-            err("Multiple sleep processes are found, unable to continue")
+            pids = ", ".join(str(x["pid"]) for x in sleeps)
+            err("Multiple sleep processes are found; select one with `--pid`: {:s}".format(pids))
             return
         target_task = sleeps[0]["task"]
         info("The task of `sleep`: {:#x}".format(target_task))
@@ -239483,6 +239793,13 @@ class KmallocAllocatedByCommand(GenericCommand):
         if not regs:
             err("Failed to get {:s} and {:s}".format(pc_name, sp_name))
             return
+        # a compat task uses the 32-bit table and registers (the gdbstub of QEMU tells no nRW of AArch32)
+        if is_x86_64() and regs["cs"] & 0xffff == 0x23: # __USER32_CS
+            err("Unsupported 32-bit (ia32) `sleep`, which calls the compat syscalls")
+            return
+        if is_arm64() and regs["pstate"] & 0x10: # PSR_MODE32_BIT
+            err("Unsupported 32-bit (AArch32) `sleep`, which calls the compat syscalls")
+            return
         rip_of_sleep = regs[pc_name]
         rsp_of_sleep = regs[sp_name]
         info("The sleep's ${:s}: {:#x}, ${:s}: {:#x} (at the return of the syscall in progress)".format(
@@ -239503,6 +239820,10 @@ class KmallocAllocatedByCommand(GenericCommand):
         self.syscall_tables = Kernel.syscall().get_tables()
 
         self.ptrsize = current_arch.ptrsize
+        # set at the first stop, after which `sleep` runs the syscalls of this command
+        self.syscall_pc = None
+        # what to remove if interrupted: {description: (syscall_name, args)}
+        self.leftovers = {}
         hwbp = None
         with ContextManager.hidden_context():
             try:
@@ -239522,6 +239843,17 @@ class KmallocAllocatedByCommand(GenericCommand):
                 # PPC64 also enters by `scv 0` (e.g., busybox on POWER9)
                 if is_ppc64() and read_memory(rip_of_sleep - 4, 4) == p32(0x44000001):
                     insn = p32(0x44000001)
+                # `swi 0x900000+NR` of OABI and `svc NR` of s390x (e.g., nanosleep of glibc ~2.30) take the number
+                # from the instruction, which cannot call the other syscalls
+                prev_insn = read_memory(rip_of_sleep - len(insn), len(insn))
+                if is_arm32() and len(insn) == 4 and u32(prev_insn) >> 20 == 0xef9:
+                    raise gdb.GdbError("Unsupported `swi {:#x}` of OABI `sleep`, which has the syscall number in it".format(
+                        u32(prev_insn) & 0xff_ffff,
+                    ))
+                if is_s390x() and prev_insn[0] == 0x0a and prev_insn[1] != 0:
+                    raise gdb.GdbError("Unsupported `svc {:d}` of `sleep`, which has the syscall number in it".format(
+                        prev_insn[1],
+                    ))
                 self.syscall_insn = insn
                 self.syscall_pc = rip_of_sleep - len(insn)
                 self.scratch_start = current_arch.sp
@@ -239570,7 +239902,6 @@ class KmallocAllocatedByCommand(GenericCommand):
 
                 self.test_syscall(breakpoints)
                 info("Syscall test is complete, cleaning up...")
-                self.setup_syscall("exit", [0])
             finally:
                 self.cleanup(hwbp, option_info)
         info("Exiting `sleep` process... (Please issue Ctrl+C)")
@@ -239593,12 +239924,21 @@ class KernelWatchBreakpoint(gdb.Breakpoint):
 class KuafWatchAllocBreakpoint(KernelWatchBreakpoint):
     """Create a breakpoint at an allocator entry for kuaf-watch."""
 
+    def __init__(self, loc, sym, index_of_size_arg, watcher):
+        super().__init__(loc, sym, watcher)
+        self.index_of_size_arg = index_of_size_arg
+        return
+
     def stop(self):
         Cache.reset_gef_caches()
         # fast return if nested break (e.g., krealloc -> __kmalloc_track_caller before v6.1)
         task_addr, task_name = KernelAllocTracer.get_task()
         if GefUtil.is_nested_call(self.watcher, ["KuafWatchAllocRetBreakpoint"], task_addr):
             return False
+        # -1 means the first argument is `struct kmem_cache*`, so the other caches need no return breakpoint
+        if self.index_of_size_arg == -1 and self.watcher.kmem_caches:
+            if Kernel.get_ith_parameter(0)[1] not in self.watcher.kmem_caches:
+                return False
         # Capture the caller and execution context before the function can schedule.
         try:
             ret_addr = Kernel.get_return_address()
@@ -239799,7 +240139,7 @@ class KuafWatchCommand(GenericCommand):
             caller = Symbol.format(caller_pc, bracket="", missing="?")
         else:
             caller = Symbol.format(caller_pc, bracket="", missing="{:#x}".format(caller_pc))
-        if tag in ("FREE", "RCU"):
+        if tag in ("FREE", "RCU", "DFREE"):
             theme = "theme.heap_chunk_address_freed"
         else:
             theme = "theme.heap_chunk_address_used"
@@ -239829,12 +240169,18 @@ class KuafWatchCommand(GenericCommand):
             cache = self.lookup_cache(allocated)
             if cache != self.cache_name:
                 return False
+        # an allocator never returns an object in use, so the free of it was missed (e.g., an unhooked function)
+        missed_free = allocated in self.used_slots
         reuse = allocated in self.freed_slots
         self.freed_slots.discard(allocated)
+        self.rcu_slots.discard(allocated)
+        self.used_slots.add(allocated)
         if reuse:
             self.emit_event("REUSE", allocated, cache, caller_pc, sym)
         else:
             self.emit_event("ALLOC", allocated, cache, caller_pc, sym)
+        if missed_free:
+            warn("The free of {:#x} was not observed".format(allocated))
         return self.stop_on_reuse and reuse
 
     def handle_free(self, to_free, sym, caller_pc, tag="FREE"):
@@ -239847,7 +240193,17 @@ class KuafWatchCommand(GenericCommand):
             cache = self.lookup_cache(to_free)
             if cache != self.cache_name:
                 return False
+        # a freed object is freed again by a double free (or the allocation of it was missed),
+        # but an RCU request (v6.18~) is followed by the actual free
+        if to_free in self.freed_slots:
+            if to_free in self.rcu_slots and tag == "FREE":
+                self.rcu_slots.discard(to_free)
+            else:
+                tag = "DFREE"
+        elif tag == "RCU":
+            self.rcu_slots.add(to_free)
         self.freed_slots.add(to_free)
+        self.used_slots.discard(to_free)
         self.emit_event(tag, to_free, cache, caller_pc, sym)
         return False
 
@@ -239887,6 +240243,9 @@ class KuafWatchCommand(GenericCommand):
         self.backtrace = args.backtrace
         self.watched = {}
         self.freed_slots = set()
+        self.used_slots = set()
+        self.rcu_slots = set()
+        self.kmem_caches = set() # empty if unknown
 
         if args.cache is not None:
             self.cache_name = args.cache
@@ -239903,6 +240262,8 @@ class KuafWatchCommand(GenericCommand):
                     return
                 self.cache_name = groups[args.cache]["slab_cache_name"]
                 info("{:s} is merged into {:s}".format(args.cache, self.cache_name))
+            elif kmem_caches:
+                self.kmem_caches = {kmem_cache["address"] for kmem_cache in kmem_caches}
             info("Watching cache: {:s}".format(Color.colorify(self.cache_name, Config.get("theme.heap_chunk_label"))))
         else:
             self.cache_name = None
@@ -239911,13 +240272,16 @@ class KuafWatchCommand(GenericCommand):
                 if resolved is None:
                     err("{:#x} is not a slab object".format(address))
                     continue
-                base, cache, object_size, state = resolved
+                base, cache, object_size, state, kmem_cache = resolved
                 if base in self.watched:
                     # several interior pointers can designate the same object
                     continue
                 self.watched[base] = cache
                 if state == "freed":
                     self.freed_slots.add(base)
+                elif state == "allocated":
+                    self.used_slots.add(base)
+                self.kmem_caches.add(kmem_cache)
                 gef_print("[{:5s}] {:s}  cache={:s}  object_size={:#x}  state={:s}".format(
                     "WATCH",
                     Color.colorify_hex(base, Config.get("theme.heap_chunk_address_used")),
@@ -239927,6 +240291,9 @@ class KuafWatchCommand(GenericCommand):
             if not self.watched:
                 err("No slab object to watch")
                 return
+            # the memcg caches before v5.9 (e.g., `kmalloc-64(4:sh)`) are passed as the root cache
+            if None in self.kmem_caches or any("(" in cache for cache in self.watched.values()):
+                self.kmem_caches = set()
 
         try:
             # set breakpoints (reuse kmalloc-tracer's allocator symbol tables)
@@ -239941,11 +240308,14 @@ class KuafWatchCommand(GenericCommand):
                 kfree_syms = kfree_syms + [["kvfree_call_rcu", 1]]
                 kmalloc_syms = kmalloc_syms + [["kmem_cache_alloc_from_sheaf_noprof", -1]]
             breakpoints = []
-            for sym, _index_of_size_arg in kmalloc_syms:
+            missing = []
+            for sym, index_of_size_arg in kmalloc_syms:
                 func_addr = Ksym.get_addr(sym)
                 if func_addr:
                     gef_print(sym + ": ", end="")
-                    breakpoints.append(KuafWatchAllocBreakpoint(func_addr, sym, self))
+                    breakpoints.append(KuafWatchAllocBreakpoint(func_addr, sym, index_of_size_arg, self))
+                else:
+                    missing.append(sym)
             for sym in ("kmem_cache_alloc_bulk", "kmem_cache_alloc_bulk_noprof"):
                 func_addr = Ksym.get_addr(sym)
                 if func_addr:
@@ -239954,6 +240324,7 @@ class KuafWatchCommand(GenericCommand):
             for sym, index_of_addr_arg in kfree_syms:
                 func_addr = Ksym.get_addr(sym)
                 if not func_addr:
+                    missing.append(sym)
                     continue
                 gef_print(sym + ": ", end="")
                 # RCU requests leave the object accessible until the grace period ends.
@@ -239966,6 +240337,8 @@ class KuafWatchCommand(GenericCommand):
             if func_addr:
                 gef_print(bulk_free_sym + ": ", end="")
                 breakpoints.append(KuafWatchBulkFreeBreakpoint(func_addr, bulk_free_sym, self))
+            if missing:
+                warn("Unresolved hooks: {:s}".format(", ".join(missing)))
             if not breakpoints:
                 warn("No allocator hooks resolved; nothing will be observed")
                 return
@@ -241822,6 +242195,9 @@ class KernelWalkCommand(GenericCommand, BufferingOutput):
         "",
         "`kwalk list` and `kwalk rbtree` work on any version, and also outside the kernel.",
         "",
+        "`[N]` of `kwalk list` and `kwalk rbtree` is the sequence number. `[0xN]` of `kwalk radix` and `kwalk xarray`",
+        "is the index in the tree, and `[0xN-0xM]` of `kwalk maple` is the range of the indices.",
+        "",
         "Simplified structures:",
         "",
         "+-list_head---+              +-rb_root-------------+",
@@ -241876,18 +242252,19 @@ class KernelWalkCommand(GenericCommand, BufferingOutput):
         parser.add_argument("-q", "--quiet", action="store_true", help="show result only.")
         return parser
 
-    def add_entry_out(self, idx, entry):
-        """Append the resolved entry to self.out."""
+    def add_entry_out(self, label, entry, is_node=True):
+        """Append the resolved entry to self.out. The container is not shown for what is not a node (e.g., NULL)."""
         la = ProcessMap.lookup(entry)
-        if self.args.container_of:
+        if self.args.container_of and is_node:
             la_container = ProcessMap.lookup(entry - self.args.container_of)
-            self.out.append("[{:d}] -> {!s} (container: {!s})".format(idx, la, la_container))
+            self.out.append("[{!s}] -> {!s} (container: {!s})".format(label, la, la_container))
         else:
-            self.out.append("[{:d}] -> {!s}".format(idx, la))
+            self.out.append("[{!s}] -> {!s}".format(label, la))
         return
 
-    def dump_entries(self, entries, broken=None):
-        """Append the resolved entries to self.out."""
+    def dump_entries(self, entries, broken=None, num_values=0):
+        """Append the resolved entries to self.out. `entries` is [(label, entry), ...], where the label is the sequence
+        number, or the index (or the range of the indices) in the tree."""
         entries = list(entries)
         if broken:
             for node, reason in broken.items():
@@ -241895,11 +242272,12 @@ class KernelWalkCommand(GenericCommand, BufferingOutput):
             self.info_add_out("Partial entries: {:d}".format(len(entries)))
         elif not entries:
             self.info_add_out("No entry was found")
-            return
         else:
             self.quiet_info_add_out("Num of entries: {:d}".format(len(entries)))
-        for idx, entry in enumerate(entries, start=1):
-            self.add_entry_out(idx, entry)
+        if num_values:
+            self.quiet_info_add_out("Num of value entries (not shown): {:d}".format(num_values))
+        for label, entry in entries:
+            self.add_entry_out(label, entry)
         return
 
     @Decorator.parse_args
@@ -241942,6 +242320,7 @@ class KernelWalkListCommand(KernelWalkCommand):
         "ADDRESS is the starting node or head; the first displayed entry is the pointer",
         "read from ADDRESS+OFFSET, not ADDRESS itself. NULL and a returning sentinel head",
         "are therefore also shown as the final entry.",
+        "The end of hlist_nulls (an odd value) and LIST_POISON1/2 of list_del() also stop the walk.",
     ])
 
     def __init__(self):
@@ -241956,7 +242335,7 @@ class KernelWalkListCommand(KernelWalkCommand):
         while True:
             flink = read_int_from_memory(AddressUtil.normalize_address(current + offset), safe=True)
             if flink is None:
-                self.err_add_out("memory corrupted")
+                self.err_add_out("{:#x} is unreadable".format(AddressUtil.normalize_address(current + offset)))
                 return
             for start, size in (
                 (current - self.args.dump_bytes_before, self.args.dump_bytes_before),
@@ -241972,11 +242351,20 @@ class KernelWalkListCommand(KernelWalkCommand):
                 dump = hexdump(source, base=start, unit=current_arch.ptrsize)
                 for line in dump.splitlines():
                     self.out.append(indent + line)
-            self.add_entry_out(idx, flink)
+            # NULL, the head, the end of hlist_nulls (`(nulls << 1) | 1`, e.g., the ehash of TCP) and LIST_POISON1/2
+            # (0x100/0x122 + POISON_POINTER_DELTA) end the walk, and they are not a node
+            end = None
             if flink == 0:
-                break
-            if flink == head:
-                self.out[-1] += " (head)"
+                end = ""
+            elif flink == head:
+                end = " (head)"
+            elif flink & 1:
+                end = " (the end of hlist_nulls: {:#x})".format(flink >> 1)
+            elif flink & ~0xfff in (0, 0xdead_0000_0000_0000, 0x5dea_dbee_f000_0000) and flink & 0xfff in (0x100, 0x122):
+                end = " (LIST_POISON: deleted by list_del())"
+            self.add_entry_out(idx, flink, is_node=end is None)
+            if end is not None:
+                self.out[-1] += end
                 break
             if flink in seen:
                 self.err_add_out("loop detected")
@@ -242013,16 +242401,20 @@ class KernelWalkRbtreeCommand(KernelWalkCommand):
                         help="the address of the struct rb_root (or rb_root_cached).")
     parser.add_argument("-r", "--rb-node", action="store_true",
                         help="treat ADDRESS as a struct rb_node instead of a struct rb_root.")
+    parser.add_argument("-s", "--sorted", action="store_true",
+                        help="dump in the order of the key (in-order, as rb_first() and rb_next()).")
     KernelWalkCommand.add_common_arguments(parser)
     _syntax_ = parser.format_help()
 
     _example_ = "\n".join([
         "{0:s} 0xffff9c6081b3d7a0        # dump the rb_nodes under the rb_root",
         "{0:s} -r 0xffff9c6081b3d7a8     # dump the rb_nodes under the rb_node",
+        "{0:s} -s 0xffff9c6081b3d7a0     # dump the rb_nodes in the order of the key",
     ]).format(_cmdline_)
 
     _note_ = "\n".join([
         "struct rb_root_cached starts with a struct rb_root, so pass its address as is.",
+        "The default order is the node, the right and the left sub-tree.",
     ])
 
     def __init__(self):
@@ -242037,21 +242429,17 @@ class KernelWalkRbtreeCommand(KernelWalkCommand):
             return
 
         rb = KernelRBTree(args.address)
-        try:
-            if args.rb_node:
-                nodes = rb.parse_node(args.address)
-            else:
-                nodes = rb.parse()
-        except gdb.MemoryError:
-            err("Memory error while walking the tree")
-            return
+        if args.rb_node:
+            nodes = rb.parse_node(args.address, args.sorted)
+        else:
+            nodes = rb.parse(args.sorted)
 
         self.out = []
         if args.rb_node:
-            self.quiet_info_add_out("rb_{:s}: {:#x}".format("node", args.address))
+            self.quiet_info_add_out("rb_node: {:#x}".format(args.address))
         else:
-            self.quiet_info_add_out("rb_{:s}: {:#x}".format("root", args.address))
-        self.dump_entries(nodes, rb.broken)
+            self.quiet_info_add_out("rb_root: {:#x}".format(args.address))
+        self.dump_entries(enumerate(nodes, start=1), rb.broken)
         self.print_output(check_terminal_size=True)
         return
 
@@ -242080,7 +242468,7 @@ class KernelWalkRadixTreeCommand(KernelWalkCommand):
     ]).format(_cmdline_)
 
     _note_ = "\n".join([
-        "A tree holding only one item cannot be auto-detected; pass `--rnode-offset` for it.",
+        "A tree holding no item or only one item cannot be auto-detected; pass `--rnode-offset` for it.",
     ])
 
     def __init__(self):
@@ -242112,9 +242500,10 @@ class KernelWalkRadixTreeCommand(KernelWalkCommand):
         rt = KernelRadixTree(args.address, args.rnode_offset)
         try:
             if rt.find_rnode_offset(max_offset) is None:
-                err("Could not find rnode. (maybe uninitialized?)")
+                err("Could not find rnode. Pass --rnode-offset (required for an empty or single-entry tree) "
+                    "or a larger --max-offset.")
                 return
-            entries = rt.parse()
+            entries = [("{:#x}".format(index), entry) for index, entry in rt.parse_indexed()]
         except gdb.MemoryError:
             err("Memory error while walking the tree")
             return
@@ -242128,7 +242517,7 @@ class KernelWalkRadixTreeCommand(KernelWalkCommand):
             self.quiet_info_add_out("offsetof(radix_tree_node, count): {:#x}".format(rt.offset_count))
             self.quiet_info_add_out("offsetof(radix_tree_node, slots): {:#x}".format(rt.offset_slots))
             self.quiet_info_add_out("RADIX_TREE_MAP_SIZE: {:d}".format(rt.num_slots))
-        self.dump_entries(entries, rt.broken)
+        self.dump_entries(entries, rt.broken, rt.num_values)
         self.print_output(check_terminal_size=True)
         return
 
@@ -242193,14 +242582,14 @@ class KernelWalkXArrayCommand(KernelWalkCommand):
                 err("Could not find xa_head. Pass --head-offset (required for an empty or single-entry tree) "
                     "or a larger --max-offset.")
                 return
-            entries = xa.parse()
+            entries = [("{:#x}".format(index), entry) for index, entry in xa.parse_indexed()]
         except gdb.MemoryError:
             err("Memory error while walking the tree")
             return
 
         self.out = []
         self.quiet_info_add_out("offsetof(the struct, xa_head): {:#x}".format(xa.head_offset))
-        self.dump_entries(entries, xa.broken)
+        self.dump_entries(entries, xa.broken, xa.num_values)
         self.print_output(check_terminal_size=True)
         return
 
@@ -242261,9 +242650,10 @@ class KernelWalkMapleTreeCommand(KernelWalkCommand):
         mt = KernelMapleTree(args.address, args.root_offset)
         try:
             if mt.find_root_offset(max_offset) is None:
-                err("Could not find ma_root. Pass --root-offset (required for an empty or single-entry tree).")
+                err("Could not find ma_root. Pass --root-offset (required for an empty or single-entry tree) "
+                    "or a larger --max-offset.")
                 return
-            entries = mt.parse()
+            entries = [("{:#x}-{:#x}".format(first, last), entry) for first, last, entry in mt.parse_indexed()]
         except gdb.MemoryError:
             err("Memory error while walking the tree")
             return
@@ -242274,7 +242664,7 @@ class KernelWalkMapleTreeCommand(KernelWalkCommand):
             self.quiet_info_add_out("ma_root: {:#x}, ma_flags: {:#x}, max_depth: {:d}".format(
                 mt.ma_root, mt.ma_flags, mt.max_depth,
             ))
-        self.dump_entries(entries, mt.broken)
+        self.dump_entries(entries, mt.broken, mt.num_values)
         self.print_output(check_terminal_size=True)
         return
 
@@ -242311,7 +242701,14 @@ class KernelPerCpuCommand(GenericCommand, BufferingOutput):
 
     _note_ = "\n".join([
         "Looking up a variable by name requires CONFIG_KALLSYMS_ALL=y.",
+        "`<- selected` marks the cpu of the selected thread (a vCPU of qemu-system, or a CPU shadow thread of KGDB).",
     ])
+
+    def cpu_tag(self, pc, cpu):
+        """Return the tag of `cpu` from the cpu masks, with the mark if it is the cpu of the selected thread."""
+        if cpu == self.selected_cpu:
+            return pc.cpu_state(cpu) + "  <- selected"
+        return pc.cpu_state(cpu)
 
     def dump_meta(self, pc):
         if pc.per_cpu_offset is not None:
@@ -242387,16 +242784,16 @@ class KernelPerCpuCommand(GenericCommand, BufferingOutput):
                 base = pc.get_base(cpu)
                 if base is None:
                     self.out.append("CPU{:<4d} offset: {:s}{:s}".format(
-                        cpu, AddressUtil.format_address(pc.get_offset(cpu)), pc.cpu_state(cpu),
+                        cpu, AddressUtil.format_address(pc.get_offset(cpu)), self.cpu_tag(pc, cpu),
                     ))
                 else:
                     self.out.append("CPU{:<4d} offset: {:s}  unit: {:#x}- (end unknown){:s}".format(
-                        cpu, AddressUtil.format_address(pc.get_offset(cpu)), base, pc.cpu_state(cpu),
+                        cpu, AddressUtil.format_address(pc.get_offset(cpu)), base, self.cpu_tag(pc, cpu),
                     ))
                     self.add_dump_out(base)
                 continue
             self.out.append("CPU{:<4d} offset: {:s}  unit: {:#x}-{:#x}{:s}".format(
-                cpu, AddressUtil.format_address(pc.get_offset(cpu)), rng[0], rng[1], pc.cpu_state(cpu),
+                cpu, AddressUtil.format_address(pc.get_offset(cpu)), rng[0], rng[1], self.cpu_tag(pc, cpu),
             ))
             self.add_dump_out(rng[0])
         return
@@ -242436,6 +242833,9 @@ class KernelPerCpuCommand(GenericCommand, BufferingOutput):
                 ))
                 return
             self.warn_add_out("The end of the static per-cpu section is unknown; `{:s}` could not be verified".format(name))
+        elif pc.start is None and not pc.is_up:
+            # e.g., CONFIG_KALLSYMS_ALL=n leaves only the text symbols, which are no per-cpu variable
+            self.warn_add_out("The static per-cpu section is unknown; `{:s}` could not be verified".format(name))
 
         static_addr += self.args.offset
         if pc.start is not None and pc.end is not None and not pc.is_static(static_addr):
@@ -242448,7 +242848,7 @@ class KernelPerCpuCommand(GenericCommand, BufferingOutput):
 
         for cpu in self.target_cpus(pc):
             addr = pc.addr_of(static_addr, cpu)
-            self.out.append("CPU{:<4d} {:s}".format(cpu, AddressUtil.format_address(addr)))
+            self.out.append("CPU{:<4d} {:s}{:s}".format(cpu, AddressUtil.format_address(addr), self.cpu_tag(pc, cpu)))
             self.add_dump_out(addr)
         return
 
@@ -242474,7 +242874,7 @@ class KernelPerCpuCommand(GenericCommand, BufferingOutput):
             return
         cpu, static_addr, sym = ret
         self.out.append("{:<10s}{:s}".format("Address", AddressUtil.format_address(addr)))
-        self.out.append("{:<10s}{:d}".format("CPU", cpu))
+        self.out.append("{:<10s}{:d}{:s}".format("CPU", cpu, self.cpu_tag(pc, cpu)))
         if sym is None:
             self.out.append("{:<10s}{:s}".format("Symbol", "Not found (dynamic per-cpu area?)"))
         else:
@@ -242498,6 +242898,20 @@ class KernelPerCpuCommand(GenericCommand, BufferingOutput):
             err("Dump size must be >= 0")
             return
 
+        # each option works only in some modes
+        is_symbol = args.target is not None and re.fullmatch(r"[A-Za-z_.][\w.$]*", args.target) # `$reg` is an address
+        if args.list:
+            if args.target is not None or args.cpu or args.online or args.offset or args.dump:
+                err("`-l` cannot be used with SYMBOL|ADDRESS, `-c`, `--online`, `-o` or `-x`")
+                return
+        elif args.target is not None and not is_symbol:
+            if args.cpu or args.online:
+                err("`-c` and `--online` cannot be used with ADDRESS")
+                return
+        if args.offset and not is_symbol:
+            err("`-o` can be used only with SYMBOL")
+            return
+
         self.quiet_info("Wait for memory scan")
 
         if Kernel.version() is None:
@@ -242506,6 +242920,7 @@ class KernelPerCpuCommand(GenericCommand, BufferingOutput):
 
         pc = Kernel.per_cpu()
         self.cpu_masks = pc.get_cpu_masks()
+        self.selected_cpu = KernelPerCpu.get_cpu_index(gdb.selected_thread())
         self.out = []
         self.dump_meta(pc)
         # the number of cpus is 0 when `__per_cpu_offset[]` is unknown, which dump_meta() tells
@@ -242518,7 +242933,7 @@ class KernelPerCpuCommand(GenericCommand, BufferingOutput):
             self.dump_symbol_list(pc)
         elif args.target is None:
             self.dump_area(pc)
-        elif re.fullmatch(r"[A-Za-z_.][\w.$]*", args.target): # `$reg` is an address expression
+        elif is_symbol:
             self.dump_symbol(pc, args.target)
         else:
             try:
