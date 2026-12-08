@@ -17169,7 +17169,8 @@ def is_in_kernel():
         priv = get_register("priv")
         if priv is None:
             return False
-        return priv == 1
+        # bit 2 is V of the H extension (e.g., 5 for VS-mode where the guest kernel runs)
+        return (priv & 0b11) == 1
     elif is_mips():
         sr = get_register("$sr")
         if sr is None:
@@ -84940,6 +84941,17 @@ class KernelAddressHeuristicFinderUtil:
         `load_mnemonic` selects a load width and also includes gp-relative loads.
         `follow_index` ignores a variable array index added to a known base.
         `include_lui` also accepts absolute addresses constructed with `lui`."""
+        # A relocatable kernel (PIE, 64-bit only) loads the address of a global from .got by `ld`, not by `addi`.
+        # .got follows .sdata, which starts at __global_pointer$ - 0x800, so a variable in .data is not taken as an entry
+        # (e.g., prb, which points to printk_rb_static). The image is at the top of the address space, so an entry above
+        # _text points into it (not a pointer variable to a heap object). The image range of Kernel.layout() is not used,
+        # since it may lead to this function again.
+        got_start = got_text_base = None
+        if Ksym.get_addr("dump_kernel_offset"): # CONFIG_RANDOMIZE_BASE
+            gp = Ksym.get_addr("__global_pointer$") or get_register("$gp")
+            if gp and KernelAddressHeuristicFinderUtil.is_kernel_space(gp):
+                got_start = gp - 0x800
+                got_text_base = Ksym.get_text_base()
         bases = {}
         for line in res.splitlines():
             m = re.match(r"\s*(?:=>\s*)?(0x[0-9a-f]+)(?:\s+<[^>]*>)?:\s*(\S+)\s*(.*)", line)
@@ -84964,7 +84976,22 @@ class KernelAddressHeuristicFinderUtil:
             if follow_index and mnemonic == "add" and len(ops) == 3 and ops[1] in bases and ops[2] not in bases:
                 bases[ops[0]] = bases[ops[1]]
                 continue
-            if mnemonic == "addi" and len(ops) == 3 and ops[1] in bases:
+            got = None
+            if got_text_base is not None and mnemonic == "ld" and len(ops) == 2:
+                mm = re.fullmatch(r"(-?\d+)\((\w+)\)", ops[1])
+                if mm and mm.group(2) in bases:
+                    slot = AddressUtil.normalize_address(bases[mm.group(2)] + int(mm.group(1)))
+                    if slot >= got_start:
+                        got = read_int_from_memory(slot, safe=True)
+                    if got is not None and got < got_text_base:
+                        got = None
+            if got is not None:
+                # the same as `addi` of the address
+                if use_addi:
+                    w = got
+                if follow_addi:
+                    bases[ops[0]] = got
+            elif mnemonic == "addi" and len(ops) == 3 and ops[1] in bases:
                 try:
                     offset = int(ops[2], 0)
                 except ValueError:
@@ -84991,7 +85018,7 @@ class KernelAddressHeuristicFinderUtil:
                     bases = {k: v for k, v in bases.items() if re.fullmatch(r"s\d+|fp", k)}
                 else:
                     bases.clear()
-            elif follow_addi and mnemonic == "addi" and len(ops) == 3 and ops[1] in bases:
+            elif follow_addi and ((mnemonic == "addi" and len(ops) == 3 and ops[1] in bases) or got is not None):
                 pass
             elif not re.fullmatch(r"(?:c\.)?(?:f?s[bhwdq]|b\w+|j|jr|ret|fence\S*|nop|wfi)", mnemonic):
                 bases.pop(ops[0], None)
@@ -85730,6 +85757,10 @@ class KernelConstsBase:
                     v = read_int_from_memory(x, safe=True)
                     if v and v not in values:
                         values.append(v)
+            # The bounds are page aligned, while the code may read other variables. e.g., s390x v5.4 `__vmalloc`
+            # reads _totalram_pages (a count) for the size check of the inlined __vmalloc_node_range.
+            if len(values) > 2:
+                values = [v for v in values if v % get_pagesize() == 0]
             if len(values) == 2:
                 return values
         return None
@@ -89064,6 +89095,10 @@ class KernelAddressHeuristicFinder:
             # The kernel keeps the current task in tp, and in sscratch while the hart is in U-mode. # codespell:ignore
             # Around the swap at the exception entry, either of them may hold the user tp or 0.
             priv = get_register("priv")
+            if priv is None:
+                return None
+            # bit 2 is V of the H extension; QEMU swaps sscratch with vsscratch while V=1
+            priv &= 0b11
             if priv == 1:
                 candidates = [get_register("$tp"), get_register("$sscratch")]
             elif priv == 0:
@@ -89648,6 +89683,45 @@ class KernelAddressHeuristicFinder:
                     g = KernelAddressHeuristicFinderUtil.sparc32_sethi_use(res)
                 for x in g:
                     return x
+
+        # plan 3 (from init_task->cred->user_ns; e.g., kernel/capability.c is not built without CONFIG_MULTIUSER)
+        ktask = Kernel.task()
+        if ktask.initialize():
+            return ktask.kcred.get_user_ns(read_int_from_memory(ktask.init_task + ktask.offset_cred))
+        return None
+
+    @staticmethod
+    def get_init_nsproxy():
+        # plan 1 (directly)
+        if KernelAddressHeuristicFinder.USE_DIRECTLY:
+            x = Ksym.get_addr("init_nsproxy")
+            if x:
+                return x
+
+        kversion = Kernel.version()
+
+        # plan 2 (available v3.8 or later)
+        # init_task.nsproxy is init_nsproxy, whose uts, ipc and pid namespaces are all in the kernel image,
+        # and the initial uts namespace has the fixed inode number.
+        # The ipc namespace is NULL without CONFIG_SYSVIPC and CONFIG_POSIX_MQUEUE.
+        if kversion and "3.8" <= kversion:
+            init_task = KernelAddressHeuristicFinder.get_init_task()
+        else:
+            init_task = None
+        if init_task:
+            is_in_kernel_image = KernelAddressHeuristicFinderUtil.is_in_kernel_image
+            members = dict(KernelTask.get_nsproxy_members())
+            data = KernelNamespace.read_object(init_task, 0x4000)
+            for x in KernelAddressHeuristicFinderUtil.filter_in_kernel_image(slice_unpack(data, current_arch.ptrsize)):
+                uts_ns, ipc_ns, pid_ns = [
+                    read_int_from_memory(x + members[name], safe=True) for name in ["uts_ns", "ipc_ns", "pid_ns_for_children"]
+                ]
+                if not all(ns and is_in_kernel_image(ns) for ns in [uts_ns, pid_ns]):
+                    continue
+                if ipc_ns and not is_in_kernel_image(ipc_ns):
+                    continue
+                if KernelNamespace.INIT_INUMS["uts"] in slice_unpack(KernelNamespace.read_object(uts_ns, 0x1000), 4):
+                    return x
         return None
 
     @staticmethod
@@ -89658,28 +89732,24 @@ class KernelAddressHeuristicFinder:
             if x:
                 return x
 
-        kversion = Kernel.version()
+        # plan 2 (from init_nsproxy.ipc_ns, which is NULL without CONFIG_SYSVIPC and CONFIG_POSIX_MQUEUE)
+        init_nsproxy = KernelAddressHeuristicFinder.get_init_nsproxy()
+        if init_nsproxy:
+            return read_int_from_memory(init_nsproxy + dict(KernelTask.get_nsproxy_members())["ipc_ns"]) or None
+        return None
 
-        # plan 2 (available v3.8 or later)
-        # init_task.nsproxy is init_nsproxy, whose uts, ipc and pid namespaces are all in the kernel image,
-        # and the initial ipc namespace has the fixed inode number.
-        if kversion and "3.8" <= kversion:
-            init_task = KernelAddressHeuristicFinder.get_init_task()
-        else:
-            init_task = None
-        if init_task:
-            is_in_kernel_image = KernelAddressHeuristicFinderUtil.is_in_kernel_image
-            members = dict(KernelTask.get_nsproxy_members())
-            data = KernelNamespace.read_object(init_task, 0x4000)
-            for x in KernelAddressHeuristicFinderUtil.filter_in_kernel_image(slice_unpack(data, current_arch.ptrsize)):
-                namespaces = [
-                    read_int_from_memory(x + members[name], safe=True) for name in ["uts_ns", "ipc_ns", "pid_ns_for_children"]
-                ]
-                if not all(ns and is_in_kernel_image(ns) for ns in namespaces):
-                    continue
-                ipc_ns = namespaces[1]
-                if KernelNamespace.INIT_INUMS["ipc"] in slice_unpack(KernelNamespace.read_object(ipc_ns, 0x1000), 4):
-                    return ipc_ns
+    @staticmethod
+    def get_init_pid_ns():
+        # plan 1 (directly)
+        if KernelAddressHeuristicFinder.USE_DIRECTLY:
+            x = Ksym.get_addr("init_pid_ns")
+            if x:
+                return x
+
+        # plan 2 (from init_nsproxy.pid_ns_for_children)
+        init_nsproxy = KernelAddressHeuristicFinder.get_init_nsproxy()
+        if init_nsproxy:
+            return read_int_from_memory(init_nsproxy + dict(KernelTask.get_nsproxy_members())["pid_ns_for_children"])
         return None
 
     @staticmethod
@@ -91335,7 +91405,10 @@ class KernelAddressHeuristicFinder:
     @staticmethod
     @Decorator.switch_to_intel_syntax
     def get_PAGE_OFFSET():
-        return KernelAddressHeuristicFinder.consts().PAGE_OFFSET
+        consts = KernelAddressHeuristicFinder.consts()
+        if consts is None:
+            return None
+        return consts.PAGE_OFFSET
 
     @staticmethod
     @Decorator.switch_to_intel_syntax
@@ -91362,12 +91435,18 @@ class KernelAddressHeuristicFinder:
     @staticmethod
     @Decorator.switch_to_intel_syntax
     def get_PAGE_OFFSET_END():
-        return KernelAddressHeuristicFinder.consts().PAGE_OFFSET_END
+        consts = KernelAddressHeuristicFinder.consts()
+        if consts is None:
+            return None
+        return consts.PAGE_OFFSET_END
 
     @staticmethod
     @Decorator.switch_to_intel_syntax
     def get_VMALLOC_START():
-        return KernelAddressHeuristicFinder.consts().VMALLOC_START
+        consts = KernelAddressHeuristicFinder.consts()
+        if consts is None:
+            return None
+        return consts.VMALLOC_START
 
     @staticmethod
     @Decorator.switch_to_intel_syntax
@@ -91487,15 +91566,21 @@ class KernelAddressHeuristicFinder:
     @staticmethod
     @Decorator.switch_to_intel_syntax
     def get_VMALLOC_END():
-        return KernelAddressHeuristicFinder.consts().VMALLOC_END
+        consts = KernelAddressHeuristicFinder.consts()
+        if consts is None:
+            return None
+        return consts.VMALLOC_END
 
     @staticmethod
     @Decorator.switch_to_intel_syntax
     def get_VMEMMAP_START():
+        consts = KernelAddressHeuristicFinder.consts()
+        if consts is None:
+            return None
         if is_x86_64() or is_arm64() or is_riscv():
-            return KernelAddressHeuristicFinder.consts().VMEMMAP_START
+            return consts.VMEMMAP_START
         if is_mips() or is_ppc() or is_s390x() or is_loongarch64() or is_sparc32():
-            return KernelAddressHeuristicFinder.consts().VMEMMAP_START
+            return consts.VMEMMAP_START
         return None
 
     @staticmethod
@@ -91564,10 +91649,13 @@ class KernelAddressHeuristicFinder:
     @staticmethod
     @Decorator.switch_to_intel_syntax
     def get_VMEMMAP_END():
+        consts = KernelAddressHeuristicFinder.consts()
+        if consts is None:
+            return None
         if is_x86_64() or is_arm64() or is_riscv():
-            return KernelAddressHeuristicFinder.consts().VMEMMAP_END
+            return consts.VMEMMAP_END
         if is_mips() or is_ppc() or is_s390x() or is_loongarch64() or is_sparc32():
-            return KernelAddressHeuristicFinder.consts().VMEMMAP_END
+            return consts.VMEMMAP_END
         return None
 
     @staticmethod
@@ -91848,7 +91936,7 @@ class KernelAddressHeuristicFinder:
     @Decorator.switch_to_intel_syntax
     def get_mem_section():
         # Since mem_map and mem_section are mutually exclusive, make sure that mem_map is not being used
-        if KernelAddressHeuristicFinder.get_mem_map() is not None:
+        if KernelAddressHeuristicFinder.get_mem_map():
             return None
 
         # plan 1 (directly)
@@ -91911,7 +91999,8 @@ class KernelAddressHeuristicFinder:
 
         # the following plans are for x86_32 and ARM32
         if not is_x86_32() and not is_arm32():
-            return None
+            # explicitly unsupported (e.g., ks-selftest does not compare it); the users see it by bool()
+            return False
 
         kversion = Kernel.version()
 
@@ -105251,6 +105340,12 @@ class KernelMM:
             seen.add(value)
             if not is_valid_addr(value):
                 continue
+            # A VMA of the task (e.g., mm->mmap before v6.1) is not walked. Its pointers walked as tables map
+            # hundreds of thousands of pages, which takes minutes and gigabytes (780,000 maps on mips64el).
+            vm_start = read_int_from_memory(value + self.offset_vm_start)
+            vm_end = read_int_from_memory(value + self.offset_vm_end)
+            if (vm_start, vm_end) in vmas:
+                continue
             phys = AddrMap.v2p(value)
             if phys is None:
                 continue
@@ -110524,6 +110619,8 @@ class KernelModule:
     MOD_MEM_TYPES = ["text", "data", "rodata", "ro_after_init", "init_text", "init_data", "init_rodata"]
     # not a limit of the kernel, only to reject garbage
     MAX_MODULE_SIZE = 0x4000_0000
+    # enum module_state; the module is in its init function, and kallsyms points to the init area
+    MODULE_STATE_COMING = 1
     # enum module_state; the module is linked to the list, but kallsyms is not set yet (e.g., during the relocation)
     MODULE_STATE_UNFORMED = 3
     # KSYM_NAME_LEN (128 until v6.0)
@@ -110642,6 +110739,10 @@ class KernelModule:
         module_addrs = [x for x in module_addrs if read_int32_from_memory(x) != self.MODULE_STATE_UNFORMED]
         if not module_addrs:
             return True
+        # the init area may be unreadable yet (e.g., no HPTE of PPC32 hash MMU), so a coming module is the last resort
+        formed_addrs = [x for x in module_addrs if read_int32_from_memory(x) != self.MODULE_STATE_COMING]
+        if formed_addrs:
+            module_addrs = formed_addrs
         # the kernel version only decides which layout is tried first, because distributions
         # backport the change of v4.5 (struct mod_kallsyms)
         if Kernel.version() < "4.5":
@@ -110845,7 +110946,12 @@ class KernelModule:
             strtab = read_int_from_memory(module + self.offset_symtab + current_arch.ptrsize * 2 + 4 * 2)
         else:
             kallsyms = read_int_from_memory(module + self.offset_kallsyms)
+            # a coming module points it and symtab to the init area, which may be unreadable yet (see initialize_kallsyms())
+            if not is_valid_addr(kallsyms):
+                return []
             symtab = read_int_from_memory(kallsyms + current_arch.ptrsize * 0)
+            if not is_valid_addr(symtab):
+                return []
             num_symtab = read_int32_from_memory(kallsyms + current_arch.ptrsize * 1)
             strtab = read_int_from_memory(kallsyms + current_arch.ptrsize * 2)
             if "5.2" <= kversion:
@@ -111180,7 +111286,10 @@ class KernelModule:
                     break
                 # ro_after_init_size check; it does not exist under v4.8, then the read hits
                 # the tail padding (or init_layout.base of an already initialized module),
-                # or mtn.mod (the module itself) of CONFIG_MODULES_TREE_LOOKUP on 32-bit
+                # or mtn.mod (the module itself) of CONFIG_MODULES_TREE_LOOKUP on 32-bit.
+                # init_layout.base of a coming module is not NULL, so it is not checked.
+                if read_int32_from_memory(module) == self.MODULE_STATE_COMING:
+                    continue
                 cand_ro_after_init_size = read_int32_from_memory(core_layout_ptr + current_arch.ptrsize + 4 * 3)
                 if cand_ro_after_init_size not in (0, module & 0xffff_ffff):
                     if cand_ro_after_init_size < cand_ro_size or cand_ro_after_init_size > cand_size:
@@ -112433,8 +112542,8 @@ class KernelSysctl:
                 self.add_set(ctset, "ipc:{:#018x}".format(init_ipc_ns))
 
         # kernel.pid_max is of the pid namespace since v6.14, which added pid_table_root (kernel/pid.c)
-        init_pid_ns = Ksym.get_addr("init_pid_ns")
-        if init_pid_ns and Ksym.get_addr("pid_table_root"):
+        init_pid_ns = KernelAddressHeuristicFinder.get_init_pid_ns()
+        if init_pid_ns and "6.14" <= Kernel.version():
             if not self.add_set(self.find_set(init_pid_ns, set_is_seen), "pid:{:#018x}".format(init_pid_ns)):
                 self.sets_missing = True
         return
@@ -113015,7 +113124,14 @@ class KernelNftables:
         if tail_meta is not None:
             lines.append(tail_meta)
 
-        lines += [self.member_meta("struct nft_chain", member) for member in ("list", "name", "blob_gen_0", "blob_gen_1")]
+        # the generations of the rules that the datapath evaluates (see KernelNftablesRule.chain_rules())
+        if self.kversion >= "5.17" or GefUtil.offsetof("struct nft_chain", "blob_gen_0") is not None:
+            members = ("list", "name", "blob_gen_0", "blob_gen_1")
+        elif self.kversion >= "5.0":
+            members = ("list", "name", "rules_gen_0", "rules_gen_1")
+        else:
+            members = ("list", "name")
+        lines += [self.member_meta("struct nft_chain", member) for member in members]
 
         chains = table["kinds"].get("chains", {}).get("entries", [])
         if chains:
@@ -114078,20 +114194,22 @@ class KernelNftables:
             self.bitfield_meta("struct nft_rule", "genmask", (offset_header * 8 + handle_bits, 2)),
             self.bitfield_meta("struct nft_rule", "dlen", (offset_header * 8 + dlen_shift, dlen_bits)),
             self.member_meta("struct nft_rule", "data", offset_header + 8),
-            self.member_meta("struct nft_rule_blob", "size", 0),
         ]
-        if GefUtil.offsetof("struct nft_rule_blob", "data") is None:
-            if is_arm32():
-                blob_offsets = [8, current_arch.ptrsize]
+        # the datapath evaluates the rule blob since v5.17 (see KernelNftablesRule.get_chain_rule_blob())
+        if self.kversion >= "5.17" or GefUtil.offsetof("struct nft_chain", "blob_gen_0") is not None:
+            lines.append(self.member_meta("struct nft_rule_blob", "size", 0))
+            if GefUtil.offsetof("struct nft_rule_blob", "data") is None:
+                if is_arm32():
+                    blob_offsets = [8, current_arch.ptrsize]
+                else:
+                    blob_offsets = [current_arch.ptrsize, align(current_arch.ptrsize, 8)]
+                candidates = "/".join("+{:#x}".format(offset) for offset in dict.fromkeys(blob_offsets))
+                lines.append("  {:<28s} {:<12s} [heuristic]".format("nft_rule_blob.data", candidates))
             else:
-                blob_offsets = [current_arch.ptrsize, align(current_arch.ptrsize, 8)]
-            candidates = "/".join("+{:#x}".format(offset) for offset in dict.fromkeys(blob_offsets))
-            lines.append("  {:<28s} {:<20s} [heuristic]".format("nft_rule_blob.data", candidates))
-        else:
-            lines.append(self.member_meta("struct nft_rule_blob", "data"))
-        for member, shift, bits in (("is_last", 0, 1), ("dlen", 1, 12), ("handle", 13, 42)):
-            lines.append(self.bitfield_meta("struct nft_rule_dp", member, (shift, bits)))
-        lines.append(self.member_meta("struct nft_rule_dp", "data", 8))
+                lines.append(self.member_meta("struct nft_rule_blob", "data"))
+            for member, shift, bits in (("is_last", 0, 1), ("dlen", 1, 12), ("handle", 13, 42)):
+                lines.append(self.bitfield_meta("struct nft_rule_dp", member, (shift, bits)))
+            lines.append(self.member_meta("struct nft_rule_dp", "data", 8))
 
         if self.kversion < "4.1":
             lines.append("  nft_set_ext               not available [kernel ABI]")
@@ -116294,6 +116412,10 @@ class KernelCurrentCommand(GenericCommand):
             Cache.reset_gef_caches(all=True)
 
         self.quiet_info("Wait for memory scan")
+
+        if Kernel.version() is None:
+            self.quiet_err("Could not find Linux kernel")
+            return
 
         tasks = KernelTask.get_current_tasks()
         if not tasks:
@@ -121456,6 +121578,9 @@ class KernelModuleCommand(GenericCommand, BufferingOutput):
 
             if self.args.resolve_symbol:
                 entries = self.kmod.parse_kallsyms(module, progress=progress)
+                if not entries:
+                    # e.g., a module being loaded, whose kallsyms is not set or is in the unreadable init area
+                    self.quiet_warn("{:s}: Could not read the kallsyms".format(name_string))
                 self.print_symbol(entries, self.args.symbol_unsort)
 
             elif self.args.apply_symbol:
@@ -129216,7 +129341,16 @@ class KernelWorkqueue:
             pending = bool(parsed["data"] & 1)
             if not pending and not linked:
                 continue
-            if not pending:
+            if pending and parsed["data"] & 4:
+                # A queued work holds its pool_workqueue (WORK_STRUCT_PWQ). An odd word before pointers also looks
+                # pending (e.g., `type` of the previous struct static_call_key, or a Thumb function pointer).
+                if owner is None and self.units_by_address:
+                    continue
+            else:
+                # A pending work off the queue (a delayed_work on its timer, or an rcu_work waiting for RCU) also
+                # keeps the linked entry and the off-queue data with WORK_STRUCT_PENDING.
+                if not linked:
+                    continue
                 # An idle work holds the off-queue data, unlike the word before an unused kthread_work (whose node
                 # also links to itself, followed by func): the ID of the last pool or WORK_OFFQ_POOL_NONE (the cpu or
                 # WORK_CPU_NONE before v3.9) above the flags. (shift, flags) of each version, where WORK_STRUCT_STATIC
@@ -129228,7 +129362,7 @@ class KernelWorkqueue:
                 bits = current_arch.ptrsize * 8
                 layouts = ((8, 0), (9, 0x10), (9, 0x100), (10, 0x210), (5, 0x10), (6, 0x30), (21, 0x10), (22, 0x30))
                 for shift, flags in layouts:
-                    if parsed["data"] & ((1 << shift) - 1) & ~flags:
+                    if parsed["data"] & ((1 << shift) - 1) & ~(flags | pending):
                         continue
                     pool_id = parsed["data"] >> shift
                     if pool_id < 0x10_0000 or pool_id == (1 << min(bits - shift, 31)) - 1:
@@ -181838,10 +181972,12 @@ class KernelSlub(KernelSlabAllocator):
         self.percpu = Kernel.per_cpu()
         if self.percpu.per_cpu_offset is None:
             self.meta.append(("info", "__per_cpu_offset: Not found"))
-            self.ncpus = 1
         else:
             self.meta.append(("info", "__per_cpu_offset: {:#x}".format(self.percpu.per_cpu_offset)))
-            self.ncpus = len(self.percpu.offsets)
+        # 1 for CONFIG_SMP=n, and 0 for an SMP kernel whose __per_cpu_offset[] is unknown
+        self.ncpus = self.percpu.nr_cpus
+        if self.ncpus == 0:
+            self.meta.append(("warn", "The per-cpu areas are unknown, so the per-cpu slabs are not read"))
 
         # offsetof(kmem_cache, list)
         self.resolve_kmem_cache_offset_list()
@@ -184666,6 +184802,9 @@ class SlubDumpCommand(GenericCommand, BufferingOutput, SlabDumpCommandMixin):
         elif cpu is None:
             target_cpus = list(range(self.kslub.ncpus))
         else:
+            if self.kslub.ncpus == 0:
+                self.quiet_err("The per-cpu areas are unknown")
+                return
             if not 0 <= cpu < self.kslub.ncpus:
                 self.quiet_err("CPU number is invalid (valid range: {:d}-{:d})".format(0, self.kslub.ncpus - 1))
                 return
@@ -185827,10 +185966,16 @@ class KernelSlab(KernelSlabAllocator):
         self.percpu = Kernel.per_cpu()
         if self.percpu.per_cpu_offset is None:
             self.meta.append(("info", "__per_cpu_offset: Not found"))
-            self.ncpus = 1
         else:
             self.meta.append(("info", "__per_cpu_offset: {:#x}".format(self.percpu.per_cpu_offset)))
-            self.ncpus = len(self.percpu.offsets)
+        # 1 for CONFIG_SMP=n, and 0 for an SMP kernel whose __per_cpu_offset[] is unknown
+        self.ncpus = self.percpu.nr_cpus
+        if self.ncpus == 0:
+            if kversion < "3.18":
+                # kmem_cache->array[] is not per-cpu, and cpu0 is there at least
+                self.ncpus = 1
+            else:
+                self.meta.append(("warn", "The per-cpu areas are unknown, so the per-cpu array caches are not read"))
 
         # offsetof(kmem_cache, size)
         self.kmem_cache_offset_size = GefUtil.offsetof("kmem_cache", "size")
@@ -186117,7 +186262,7 @@ class KernelSlab(KernelSlabAllocator):
             base = consts.VMEMMAP_START
         else:
             base = consts.mem_map
-        if base is None or consts.PAGE_OFFSET is None:
+        if not base or consts.PAGE_OFFSET is None:
             return None
         caches = self.walk_caches(["size-256", "kmalloc-256"], [], simple=True)
         samples = []
@@ -186959,6 +187104,9 @@ class SlabDumpCommand(GenericCommand, BufferingOutput, SlabDumpCommandMixin):
         elif cpu is None:
             target_cpus = list(range(self.kslab.ncpus))
         else:
+            if self.kslab.ncpus == 0:
+                self.quiet_err("The per-cpu areas are unknown")
+                return
             if not 0 <= cpu < self.kslab.ncpus:
                 self.quiet_err("CPU number is invalid (valid range: {:d}-{:d})".format(0, self.kslab.ncpus - 1))
                 return
@@ -187943,7 +188091,13 @@ class KernelSlabContains:
             # Every kmem_cache has a non-empty printable name. Anything else means that `slab_cache`
             # aliases another field of a non-slab page (e.g. `ptdesc->pt_list` of a page-table page).
             if not slab_cache_name:
-                obj["error"] = 'This address is not managed by slab (slab_cache_name="")'
+                if self.slab_virtual_enabled:
+                    obj["error"] = 'This address is not managed by slab (slab_cache_name="")'
+                else:
+                    # The slab page keeps a freed kmem_cache. e.g., v3.0 `kmem_cache_bootstrap_fixup()` does not fix
+                    # the full slabs of the boot caches (on no list without SLUB_DEBUG), which keep the boot one.
+                    slab_cache = "{:s}->slab_cache".format(Kernel.slab_page_str())
+                    obj["error"] = "{:s} ({:#x}) is not in slab_caches".format(slab_cache, kmem_cache)
                 return obj
 
             slab_cache_size = read_int32_from_memory(kmem_cache + self.kmem_cache_offset_size)
@@ -226535,9 +226689,14 @@ class PageTable(BufferingOutput):
             if self.has_wildcard:
                 va_text = self.vaddr_pattern
                 vend_text = "{:016x}".format(vend)
-                for match in re.finditer(r"\*", va_text):
-                    start, end = match.span()
-                    vend_text = vend_text[:start] + "*" + vend_text[end:]
+                positions = [match.start() for match in re.finditer(r"\*", va_text)]
+                if any(vend_text[position] != "0" for position in positions):
+                    # The carry reaches a wildcard, where the end of each alias has another digit than its start
+                    # (e.g., 0x...33*000 of 16 pages ends at 0x...331000, ..., 0x...340000), so the end of the last one is shown
+                    vend_text = "{:016x}".format(int(va_text.replace("*", "f"), 16) + self.total_size)
+                else:
+                    for position in positions:
+                        vend_text = vend_text[:position] + "*" + vend_text[position + 1:]
                 if simple:
                     return "0x{:16s}-0x{:16s}  {:37s}  {:<#12x} {:<11s} {:<6s} [{:s}]".format(
                         va_text, vend_text, "-", self.page_size, "-", "-", self.flags,
@@ -226794,8 +226953,11 @@ class PageTable(BufferingOutput):
                 if not self.args.include_aliased_pages and not self.args.ept:
                     mappings = []
                     for entry in self.mappings:
+                        # keep the aliases in the user half (e.g., a region that is only read maps the zero page)
+                        if not entry.has_wildcard or entry.vaddr >> 63 == 0:
+                            mappings.append(entry)
                         # keep the aliases of an address of -t or -v
-                        if not entry.has_wildcard or any(entry.contains_virtual(address) for address in self.vrange):
+                        elif any(entry.contains_virtual(address) for address in self.vrange):
                             mappings.append(entry)
                     self.quiet_info_add_out("Aliased pages (skipped): {:d}".format(len(self.mappings) - len(mappings)))
                     self.mappings = mappings
@@ -227994,18 +228156,20 @@ class PageTableMips(PageTable):
         self.kseg0_cca = config0 & 0b111
 
         # qemu-system-mips64 can run a MIPS32 CPU, which raises an exception at dmfc0.
-        # Loongson-2E and 2F are MIPS III, whose Config0 has neither AT nor AR. Their refill handler is at the base
-        # even on mips64, where both Linux (CPU_LOONGSON2EF) and qemu-system put it.
-        is_loongson2ef = False
+        # The 64-bit CPUs of MIPS III and IV (e.g., R4000, VR5432, Loongson-2E and 2F) have the company ID 0 in PRId,
+        # and their Config0 has neither AT nor AR.
+        is_legacy = is_loongson2ef = False
         if is_mips64() and ((config0 >> 13) & 0b11) == 0:
             prid = self.read_cp0(0x401a_7800) # mfc0 k0, $15, 0
-            if prid is None or (prid & 0xff00) != 0x6300 or (prid & 0xff) not in (2, 3):
+            if prid is None or (prid >> 16) & 0xff:
                 return False
-            is_loongson2ef = True
+            is_legacy = True
+            if (prid & 0xff00) == 0x6300 and (prid & 0xff) in (2, 3):
+                is_loongson2ef = True
 
         # EBase exists since Release 2
         ebase = self.kseg0_base()
-        if (config0 >> 10) & 0b111 and not is_loongson2ef:
+        if (config0 >> 10) & 0b111 and not is_legacy:
             if is_mips64():
                 ebase = self.read_cp0(0x403a_7801) # dmfc0 k0, $15, 1
             else:
@@ -228021,7 +228185,9 @@ class PageTableMips(PageTable):
             return False
 
         vector = ebase
-        if is_mips64() and not is_loongson2ef:
+        # The XTLB refill vector is used with Status.KX, which a 64-bit kernel sets.
+        # Loongson-2E and 2F use the base even then, where both Linux (CPU_LOONGSON2EF) and qemu-system put the handler.
+        if is_mips64() and not is_loongson2ef and (get_register("$sr") >> 7) & 1:
             vector += 0x80
         if not self.run_refill_handler(code, ebase, vector):
             return False
@@ -229460,7 +229626,8 @@ class PageTableLoongarch(PageTable):
         level = len(self.levels) - depth
         va_start = va | (first << shift)
         va_end = (va | (last << shift)) + size
-        is_traced = any(va_start <= address < va_end for address in self.args.trace)
+        # keep the table of an address of -t or -v
+        is_traced = any(va_start <= address < va_end for address in self.vrange)
         if table in self.aliased_tables and not is_traced:
             self.aliased_count += 1
             return 0
@@ -229732,6 +229899,9 @@ class PageTableX64(PageTable):
     def is_aliased_table(self, va_base, entries, bit_shift):
         if self.args.include_aliased_pages or self.args.ept or not self.LMA:
             return False
+        # espfix and the KASAN shadow are in the kernel half, while a user region that is only read maps the zero page
+        if va_base >> 63 == 0:
+            return False
         if len({entry & 0x000f_ffff_ffff_f001 for entry in entries}) != 1 or not entries[0] & 1:
             return False
         va_end = va_base + (len(entries) << bit_shift)
@@ -229979,6 +230149,10 @@ class PageTableX64(PageTable):
                 # PS flag (the entry maps a page)
                 PS = is_bit_set(entry, 7)
 
+                # the bits 29:13 of a 1GB page and those above MAXPHYADDR are reserved, and bit 7 of PAE is reserved
+                if PS and (not is_64bit or entry & (self.reserved_high_bits | 0x3fff_e000)):
+                    continue
+
                 # calc flags
                 flags = parent_flags.copy()
                 if is_64bit:
@@ -230093,6 +230267,10 @@ class PageTableX64(PageTable):
 
                 # PS flag (the entry maps a page), which non-PAE paging ignores without CR4.PSE
                 PS = is_bit_set(entry, 7) and (self.PAE or self.PSE)
+
+                # the bits 20:13 of a 2MB page and those above MAXPHYADDR are reserved
+                if PS and self.PAE and entry & (self.reserved_high_bits | 0x1f_e000):
+                    continue
 
                 # calc flags
                 flags = parent_flags.copy()
@@ -230327,6 +230505,12 @@ class PageTableX64(PageTable):
         # protection keys are only in 4-level and 5-level paging
         self.PKE = self.LMA and bool(cr4 & (1 << 22))
         self.PKS = self.LMA and bool(cr4 & (1 << 24))
+        # The bits from MAXPHYADDR (QEMU 5.1 and later tell it) are reserved, up to bit 51 of 64-bit and up to bit 62 of PAE
+        maxphyaddr = QemuMonitor.get_cpu_property("phys-bits") or 52
+        if self.args.ept or self.LMA:
+            self.reserved_high_bits = (1 << 52) - (1 << maxphyaddr)
+        else:
+            self.reserved_high_bits = (1 << 63) - (1 << maxphyaddr)
 
         cr0 = None
         if self.args.user_specified_cr3 is None and not self.args.ept:
@@ -235112,7 +235296,9 @@ class KernelVMMapCommand(GenericCommand, BufferingOutput):
                 continue
 
             # add region
-            if entry.has_wildcard:
+            # the aliases in the user half (e.g., a region that is only read maps the zero page) are split by the VMAs,
+            # so they are added one by one as userland
+            if entry.has_wildcard and entry.is_kernel():
                 vstart = int(entry.vstart_text.replace("*", "0"), 16)
                 if vstart not in regions:
                     regions[vstart] = self.Region(
@@ -244988,6 +245174,11 @@ class KmallocAllocatedByCommand(GenericCommand):
     @Decorator.only_if_kvm_disabled
     @Decorator.only_if_smp_disabled
     def do_invoke(self, args):
+        # the breakpoint on the user-land of `sleep`, which another task may run now, must be a hardware one
+        if not hasattr(gdb, "BP_HARDWARE_BREAKPOINT"): # gdb 12+
+            err("Hardware breakpoint requires gdb 12 or later")
+            return
+
         info("Wait for memory scan")
 
         kversion = Kernel.version()
