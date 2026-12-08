@@ -740,6 +740,7 @@ unless the stepped instruction intentionally modified DAIF.I/CPSR.I or entered a
 On ARM32, GDB steps by temporary breakpoints, which a pending IRQ handler may hit first.
 On ARM32, Thumb code is stepped without the mask.
 On AArch64, DAIF.D masks the step, so the step is refused where it is set.
+GDB steps an LDXR/STXR (LDREX/STREX) sequence at once; on AArch64, the step also stops where a branch leaves it.
 ```
 
 ## `stepi-for-qemu-user`
@@ -6871,6 +6872,14 @@ usage: pac-keys [-h]
 
 options:
   -h, --help  show this help message and exit
+```
+
+### Notes
+
+```text
+The Linux kernel with in-kernel PAC (CONFIG_ARM64_PTR_AUTH_KERNEL=y) switches only APIAKEY at the kernel entry
+and exit. So in the kernel, APIAKEY is the key of the kernel, and the others are the keys of the user of current.
+The keys of the user are in current->thread.keys_user.
 ```
 
 ## `sse`

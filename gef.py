@@ -18876,6 +18876,8 @@ class EventHandler:
     @staticmethod
     def get_handlers():
         handlers = [
+            # before the others, which may run the commands of a breakpoint at the stop by gdb.execute
+            ("stop", StepiForKGDBCommand.restore_at_stop),
             ("stop", EventHandler.hook_stop_handler),
             ("new_objfile", EventHandler.new_objfile_handler),
             ("free_objfile", EventHandler.del_objfile_handler),
@@ -22102,6 +22104,7 @@ class StepiForKGDBCommand(GenericCommand):
     _category_ = "01-c. Debugging Support - Basic Command Extension"
     _repeat_ = True
     irq_mask_bit = 0x80 # DAIF.I on AArch64, CPSR.I on ARM32
+    pending_restore = None # (command, state, irq) of `step`, which restore_at_stop applies
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("count", metavar="COUNT", nargs="*",
@@ -22115,6 +22118,7 @@ class StepiForKGDBCommand(GenericCommand):
         "On ARM32, GDB steps by temporary breakpoints, which a pending IRQ handler may hit first.",
         "On ARM32, Thumb code is stepped without the mask.",
         "On AArch64, DAIF.D masks the step, so the step is refused where it is set.",
+        "GDB steps an LDXR/STXR (LDREX/STREX) sequence at once; on AArch64, the step also stops where a branch leaves it.",
     ])
 
     @staticmethod
@@ -22228,9 +22232,31 @@ class StepiForKGDBCommand(GenericCommand):
             return True
         if instruction in (0xd65f_0bff, 0xd65f_0fff): # RETAA/RETAB
             return True
-        if (instruction & 0x3fc0_0000) == 0x0840_0000: # LDXR and its family, from which gdb steps the whole sequence
+        # LDXR, LDAR and their family, from which gdb steps the whole sequence
+        if StepiForKGDBCommand.get_exclusive_type(instruction) == "load":
             return True
         return False
+
+    @staticmethod
+    def get_exclusive_type(instruction):
+        """Return "load" or "store" for the instruction that gdb takes as the start or the end of an exclusive sequence,
+        or None."""
+        if is_arm64():
+            # the ldstexcl class of opcodes (also LDAR/STLR), except CAS (o2 and o1 set) and CASP (o1 set without o2 and
+            # bit 31) of lse_atomic. gdb takes the one with L (bit 22) as the start, and the others as the end.
+            if (instruction & 0x3f00_0000) != 0x0800_0000:
+                return None
+            if (instruction & 0x00a0_0000) == 0x00a0_0000 or (instruction & 0x80a0_0000) == 0x0020_0000:
+                return None
+            if instruction & 0x40_0000:
+                return "load"
+            return "store"
+        elif is_arm32():
+            if (instruction & 0xff90_00f0) == 0xe190_0090: # LDREX/LDREXB/LDREXH/LDREXD
+                return "load"
+            if (instruction & 0xff90_00f0) == 0xe180_0090: # STREX/STREXB/STREXH/STREXD
+                return "store"
+        return None
 
     @staticmethod
     def exception_state_changed(state, pc, cpsr, did_not_advance):
@@ -22286,6 +22312,23 @@ class StepiForKGDBCommand(GenericCommand):
         elif current_cpsr != cpsr:
             warn("CPSR was left {:#x}, not the original {:#x}".format(current_cpsr, cpsr))
         raise gdb.GdbError(message)
+
+    @staticmethod
+    def set_register(name, value):
+        """Write a register without gdb.execute, which runs the commands of a breakpoint at the stop in a stop handler."""
+        register = gdb.parse_and_eval(name)
+        # The handler of register_changed resets the caches by gdb.execute, which the stop handler of GEF does later.
+        gdb.events.register_changed.disconnect(EventHandler.state_changed_handler)
+        try:
+            # `=` of some languages (e.g., Ada) compares, but gdb.Value.assign() of GDB 14 or later does not depend on them.
+            # GDB 17 cannot cast an integer to a flags type (e.g., cpsr_flags of AArch64), so the value is made of that type.
+            if hasattr(register, "assign"):
+                register.assign(gdb.Value(value.to_bytes(register.type.sizeof, Endian.endian_str()), register.type))
+            else:
+                gdb.parse_and_eval("{:s} = {:#x}".format(name, value))
+        finally:
+            gdb.events.register_changed.connect(EventHandler.state_changed_handler)
+        return
 
     def restore_irq(self, state, irq, event, step_succeeded):
         """Apply the IRQ policy to the original CPU, preserving the selected thread."""
@@ -22370,7 +22413,7 @@ class StepiForKGDBCommand(GenericCommand):
                     read_value &= 0x3c0 # DAIF
                 if value == read_value:
                     try:
-                        gdb.execute("set {:s} = {:#x}".format(reader, value & ~self.irq_mask_bit), to_string=True)
+                        self.set_register(reader, value & ~self.irq_mask_bit)
                     except gdb.error as e:
                         # the CPSR is restored anyway
                         warn("Could not restore {:s}, which keeps {:#x}: {}".format(reader, value, e))
@@ -22386,7 +22429,7 @@ class StepiForKGDBCommand(GenericCommand):
             if restored_cpsr == cpsr:
                 return
             try:
-                gdb.execute("set $cpsr = {:#x}".format(restored_cpsr), to_string=True)
+                self.set_register("$cpsr", restored_cpsr)
                 verified_cpsr = get_register("$cpsr")
                 if verified_cpsr is None or (verified_cpsr & mask) != (restored_cpsr & mask):
                     warn("The target did not confirm the restored CPSR value")
@@ -22399,6 +22442,19 @@ class StepiForKGDBCommand(GenericCommand):
                         result_thread.switch()
                 except gdb.error:
                     pass
+        return
+
+    @staticmethod
+    def restore_at_stop(event):
+        """Restore the mask at the stop of `step`, which EventHandler connects first.
+        The commands of a breakpoint at the stop run at the first gdb.execute of the stop handlers (e.g., in
+        hook_stop_handler), and may write the CPSR or resume (e.g., `continue`, which stops again).
+        So restore it before them, which then keep their CPSR and run without the mask."""
+        if StepiForKGDBCommand.pending_restore is None:
+            return
+        command, state, irq = StepiForKGDBCommand.pending_restore
+        StepiForKGDBCommand.pending_restore = None
+        command.restore_irq(state, irq, event, True)
         return
 
     def step(self, events):
@@ -22436,6 +22492,7 @@ class StepiForKGDBCommand(GenericCommand):
         }
         irq = None
         unknown = None
+        exits = []
         if not (cpsr & self.irq_mask_bit):
             try:
                 instruction = int.from_bytes(gdb.selected_inferior().read_memory(pc, 4), "little")
@@ -22480,15 +22537,21 @@ class StepiForKGDBCommand(GenericCommand):
 
                 # gdb steps a whole LDREX/STREX (LDXR/STXR) sequence of up to 16 instructions at once,
                 # but only its first one is decoded above.
-                if is_arm64():
-                    exclusive_mask, load_exclusive, store_exclusive = 0x3fc0_0000, 0x0840_0000, 0x0800_0000
-                elif is_arm32():
-                    exclusive_mask, load_exclusive, store_exclusive = 0xff90_00f0, 0xe190_0090, 0xe180_0090
-                if (instruction & exclusive_mask) == load_exclusive:
-                    sequence = gdb.selected_inferior().read_memory(pc + 4, 16 * 4)
-                    for i in range(0, 16 * 4, 4):
-                        sequence_instruction = int.from_bytes(sequence[i:i + 4], "little")
-                        if (sequence_instruction & exclusive_mask) == store_exclusive:
+                if self.get_exclusive_type(instruction) == "load":
+                    branch_targets = []
+                    for sequence_pc in range(pc + 4, pc + 4 + 16 * 4, 4):
+                        # gdb reads them one by one up to the closing one, and fails on ARM32 if it cannot,
+                        # but steps only the first one on ARM64 (e.g., near the end of the text of a module)
+                        try:
+                            sequence_instruction = int.from_bytes(gdb.selected_inferior().read_memory(sequence_pc, 4), "little")
+                        except gdb.MemoryError:
+                            if is_arm32():
+                                raise
+                            break
+                        if self.get_exclusive_type(sequence_instruction) == "store":
+                            # gdb puts breakpoints after it and at the target of B.cond, but the other branches of ARM64
+                            # may leave the sequence (ARM32 steps only the first one then), so end the step also there
+                            exits = [x for x in branch_targets if not pc <= x <= sequence_pc + 4]
                             break
                         if is_arm64():
                             sequence_action, _ = self.get_daif_update(sequence_instruction)
@@ -22497,6 +22560,19 @@ class StepiForKGDBCommand(GenericCommand):
                         if sequence_action or self.get_mask_reader(sequence_instruction):
                             unknown = "The exclusive sequence reads or writes {:s}".format(self.irq_mask_name)
                             break
+                        if is_arm64():
+                            if (sequence_instruction & 0x7c00_0000) == 0x1400_0000: # B/BL
+                                offset = ((sequence_instruction & 0x3ff_ffff) ^ 0x200_0000) - 0x200_0000
+                                branch_targets.append(sequence_pc + offset * 4)
+                            elif (sequence_instruction & 0x7e00_0000) == 0x3400_0000: # CBZ/CBNZ
+                                offset = (((sequence_instruction >> 5) & 0x7_ffff) ^ 0x4_0000) - 0x4_0000
+                                branch_targets.append(sequence_pc + offset * 4)
+                            elif (sequence_instruction & 0x7e00_0000) == 0x3600_0000: # TBZ/TBNZ
+                                offset = (((sequence_instruction >> 5) & 0x3fff) ^ 0x2000) - 0x2000
+                                branch_targets.append(sequence_pc + offset * 4)
+                            elif (sequence_instruction & 0xfe00_0000) == 0xd600_0000: # BR/BLR/RET and their family
+                                unknown = "The exclusive sequence has a branch to a register"
+                                break
 
                 state.update({
                     "pc": pc, "instruction": instruction, "action": action, "mask_reader": mask_reader,
@@ -22511,30 +22587,24 @@ class StepiForKGDBCommand(GenericCommand):
         with ContextManager.gdb_parameter("language", "c"):
             self.prepare_step(cpsr, step_mask)
 
+        group = QemuUserStepBreakpointGroup()
+        StepiForKGDBCommand.pending_restore = (self, state, irq)
         step_succeeded = False
         try:
+            for target in exits:
+                SimpleInternalTemporaryBreakpoint(loc=target, group=group)
             gdb.execute("stepi", from_tty=True)
             step_succeeded = True
         finally:
-            event = None
+            group.delete()
             if events:
-                event, _ = events[-1]
                 # The continue hook recorded the temporary CPSR value.
                 ContextRegistersCommand.old_registers["$cpsr"] = cpsr
-            # The commands of a breakpoint at the stop have already run at the end of `stepi`, so the CPSR that they write
-            # or the run that they resume (e.g., `continue`, which stops again) must not be undone.
-            breakpoints = []
-            if events and isinstance(events[0][0], gdb.BreakpointEvent):
-                breakpoints = events[0][0].breakpoints
-            assignment = r"\$cpsr\s*(?:[-+*/%&|^]|<<|>>)?=(?!=)" # e.g., `set $cpsr = ...`, `p $cpsr |= 0x80`
-            # a temporary breakpoint has been deleted at the stop
-            breakpoints = [bp for bp in breakpoints if bp.is_valid()]
-            if len(events) > 1 or any(re.search(assignment, bp.commands or "") for bp in breakpoints):
-                if not state["cpsr"] & self.irq_mask_bit:
-                    warn("The commands of the breakpoint ran after `stepi`; {:s} was not restored".format(self.irq_mask_name))
-            else:
+            # e.g., `stepi` failed before the stop
+            if StepiForKGDBCommand.pending_restore is not None:
+                StepiForKGDBCommand.pending_restore = None
                 with ContextManager.gdb_parameter("language", "c"):
-                    self.restore_irq(state, irq, event, step_succeeded)
+                    self.restore_irq(state, irq, None, step_succeeded)
         return
 
     @Decorator.parse_args
@@ -22544,8 +22614,9 @@ class StepiForKGDBCommand(GenericCommand):
     def do_invoke(self, args):
 
         def remember_stop(event):
+            nonlocal show_context
             show_context = not ContextManager.stop_handler_suspended and EventHandler.should_show_stop_context(event)
-            events.append((event, show_context))
+            events.append(event)
             return
 
         count = 1
@@ -22560,23 +22631,27 @@ class StepiForKGDBCommand(GenericCommand):
                 count -= 1 << 64
 
         events = []
+        # of the last stop, also if the next step is refused before `stepi` (e.g., by DAIF.D)
+        show_context = False
         # Like `stepi N`, show the context only at the last stop, and after restoring the mask.
         try:
             with ContextManager.hidden_context(), EventHooking.temporary("stop", remember_stop):
                 for _ in range(count):
                     events.clear()
                     self.step(events)
-                    # `stepi N` also stops early at a breakpoint or by a signal
                     stop = GefUtil.get_stop_reason(use_saved=False)
-                    if stop is None or not stop["stepped"]:
+                    if stop is None:
                         break
+                    # `stepi N` also stops early at a breakpoint or by a signal,
+                    # but not at the breakpoints of `step` for the exits of an exclusive sequence
+                    if not stop["stepped"]:
+                        if not events or ExecUntilCommand.is_user_stop(events[-1]):
+                            break
         except gdb.error as e:
             raise gdb.GdbError(str(e)) from None
         finally:
-            if events:
-                _, show_context = events[-1]
-                if show_context and not ContextCommand.is_hide():
-                    gdb.execute("context")
+            if show_context and not ContextCommand.is_hide():
+                gdb.execute("context")
         return
 
 
@@ -23991,6 +24066,7 @@ class LinuxSignal:
             (0x0000_0002, "SA_RESTART"),
             (0x0000_0004, "SA_RESETHAND"),
             (0x0000_0008, "SA_NOCLDSTOP"),
+            (0x0000_0010, "SA_INTERRUPT"), # of glibc
             (0x0000_0020, "SA_NODEFER"),
             (0x0000_0100, "SA_NOCLDWAIT"),
             (0x0000_0200, "SA_SIGINFO"),
@@ -46193,7 +46269,8 @@ class KernelChecksecCommand(GenericCommand):
                     )
                 except gdb.error:
                     ret = ""
-                r = re.findall(r"^0x[0-9a-f]+-0x[0-9a-f]+\s+.*\[(EL0/.*)\]$", ret, re.M)
+                # --disable-color does not stop the words of `highlight`
+                r = re.findall(r"^0x[0-9a-f]+-0x[0-9a-f]+\s+.*\[(EL0/.*)\]$", Color.remove_color(ret), re.M)
                 if r:
                     text_flags = r[-1].split()
             # kaslr_requires_kpti() sets arm64_use_ng_mappings (and nG) with a KASLR seed even if kpti=0 disables KPTI
@@ -89955,6 +90032,10 @@ class KernelAddressHeuristicFinder:
                     continue
                 if not KernelAddressHeuristicFinderUtil.is_kernel_space(task):
                     continue
+                # a pointer to just before the paca (e.g., `slb_shadow_ptr` on POWER8) is not a task,
+                # since its head overlaps the paca and may look like the pair
+                if is_ppc64() and paca - 8 * 0x40 < task < paca + 0x1000:
+                    continue
                 for kstack in words[i + 1:i + 3]:
                     if not kstack or kstack & 0x7 or not KernelAddressHeuristicFinderUtil.is_kernel_space(kstack):
                         continue
@@ -91239,7 +91320,7 @@ class KernelAddressHeuristicFinder:
         else:
             pack = p64
         for index, sequence in sequences:
-            addresses = [Ksym.get_addr(symbol) for symbol in sequence]
+            addresses = [Ksym.get_addr(symbol, descriptor=True) for symbol in sequence]
             if None in addresses:
                 continue
             pattern = b"".join(pack(address) for address in addresses)
@@ -93202,7 +93283,7 @@ class KernelAddressHeuristicFinder:
         # `hook` members instead. The head of the array is always these 3 entries.
         if kversion and "4.2" <= kversion:
             hooks = ["cap_capable", "cap_settime", "cap_ptrace_access_check"]
-            hooks = [Ksym.get_addr(x) for x in hooks]
+            hooks = [Ksym.get_addr(x, descriptor=True) for x in hooks]
             image_range = KernelAddressHeuristicFinderUtil.get_kernel_image_range()
             klayout = Kernel.layout(use_iomem=False)
             start = klayout.ro_base or klayout.text_base # `capability_hooks` is never in .text
@@ -96022,9 +96103,17 @@ class KernelAddressHeuristicFinder:
                         KernelAddressHeuristicFinderUtil.aarch64_adrp_add_add(res),
                         KernelAddressHeuristicFinderUtil.aarch64_adrp_add(res),
                     )
-                elif is_arm32() or is_riscv():
-                    # not confirmed yet (no environment of CONFIG_DEBUG_INFO_BTF_MODULES=y)
-                    g = ()
+                elif is_arm32():
+                    g = itertools.chain(
+                        KernelAddressHeuristicFinderUtil.arm32_movw_movt(res),
+                        KernelAddressHeuristicFinderUtil.arm32_ldr_pc_relative(res),
+                    )
+                elif is_riscv():
+                    # auipc/lui + addi, or a gp-relative addi after linker relaxation
+                    g = itertools.chain(
+                        KernelAddressHeuristicFinderUtil.riscv_auipc_addi(res, include_lui=is_riscv32()),
+                        KernelAddressHeuristicFinderUtil.riscv_gp_relative(res),
+                    )
                 elif is_mips():
                     g = KernelAddressHeuristicFinderUtil.mips_lui_use(res)
                 elif is_ppc():
@@ -98618,6 +98707,10 @@ class Kernel:
                 version = header[1]
                 header_len, type_off, type_len, str_off, str_len = header[3:]
                 payload_end = header_len + max(type_off + type_len, str_off + str_len)
+                # the header of 32 bytes (v7.x, `pahole --btf_features=layout`) adds layout_off and layout_len
+                if header_len >= header_size + 8 and pos + header_size + 8 <= len(kernel_img):
+                    layout_off, layout_len = struct.unpack_from(endian + "II", kernel_img, pos + header_size)
+                    payload_end = max(payload_end, header_len + layout_off + layout_len)
                 str_start = pos + header_len + str_off
                 # The BTF of BPF programs embedded in the kernel (e.g. bpf_preload) does not have task_struct.
                 if (
@@ -98760,10 +98853,7 @@ class Kernel:
                     return "SLUB_TINY"
             else: # kversion >= "7.0"
                 # If CONFIG_SLUB_TINY=y, calculate_sheaf_capacity is a small function that returns 0.
-                # PPC64 ELFv1 names the entry `.calculate_sheaf_capacity`, and the plain name is the descriptor in .opd.
-                calculate_sheaf_capacity_size = Ksym.get_func_size(".calculate_sheaf_capacity")
-                if calculate_sheaf_capacity_size is None:
-                    calculate_sheaf_capacity_size = Ksym.get_func_size("calculate_sheaf_capacity")
+                calculate_sheaf_capacity_size = Ksym.get_func_size("calculate_sheaf_capacity")
                 if calculate_sheaf_capacity_size is None:
                     # In newer builds, the constant result can eliminate this function entirely.
                     configs = Kernel.config().get_configs()
@@ -107719,7 +107809,11 @@ class KernelSocket:
         # sizeof(struct sk_buff_head) = next + prev + qlen(4) + spinlock, which grows with the lock debugging.
         min_size = align_to_ptrsize(ptr * 2 + 4)
         kversion = Kernel.version()
-        max_size = 0x80
+        if kversion and "PREEMPT_RT" in kversion.version_string:
+            # the spinlock of PREEMPT_RT is an rt_mutex (0xa8 with LOCK_STAT on arm64 v7.2)
+            max_size = 0x100
+        else:
+            max_size = 0x80
 
         def is_followed_by_backlog(offset, size):
             # the queue cannot contain another queue
@@ -109477,7 +109571,7 @@ class KernelDmabuf:
         ops = read_int_from_memory(dma_buf + self.offset_ops, safe=True)
         system_ops = Ksym.get_addr("system_heap_buf_ops")
         if not system_ops or ops != system_ops:
-            release = Ksym.get_addr("system_heap_dma_buf_release")
+            release = Ksym.get_addr("system_heap_dma_buf_release", descriptor=True)
             if not release or not ops or not is_valid_addr(ops):
                 return None
             if not any(read_int_from_memory(ops + current_arch.ptrsize * i, safe=True) == release for i in range(20)):
@@ -113251,14 +113345,14 @@ class KernelSysctl:
                     self.ctset_namespaces[root + self.offset_default_set] = "global"
 
         self.init_net = init_net = KernelAddressHeuristicFinder.get_init_net()
-        is_seen = Ksym.get_addr("is_seen")
+        is_seen = Ksym.get_addr("is_seen", descriptor=True)
         if init_net and is_seen:
             ctset = self.find_set(init_net, {is_seen}, self.offset_is_seen)
             if not self.add_set(ctset, "net:{:#018x}".format(init_net)):
                 self.sets_missing = True
 
         # the user, ipc and mqueue namespaces have their own `set_is_seen` and `set_lookup`
-        set_is_seen = Ksym.get_addrs("set_is_seen")
+        set_is_seen = Ksym.get_addrs("set_is_seen", descriptor=True)
         if not set_is_seen:
             return
         init_user_ns = KernelAddressHeuristicFinder.get_init_user_ns()
@@ -113305,7 +113399,7 @@ class KernelSysctl:
         self.handler_types = {}
         self.known_handlers = {}
         for name, handler_type in self.HANDLER_TYPES.items():
-            addr = Ksym.get_addr(name)
+            addr = Ksym.get_addr(name, descriptor=True)
             if addr:
                 self.handler_types[addr] = handler_type
                 if handler_type is not None:
@@ -121943,7 +122037,7 @@ class KernelLoadCommand(GenericCommand):
             samples = {}
         matched = compared = 0
         for name, value in samples.items():
-            addr = Ksym.get_addr(name)
+            addr = Ksym.get_addr(name, descriptor=True)
             if addr is None:
                 continue
             compared += 1
@@ -128938,8 +129032,8 @@ class KernelTimer:
 
             # A merge-window build names the previous release (`6.17.0-11846-g...`) but already has
             # the next layout, so look for `get_time` instead of deciding by version alone.
-            ktime_get = Ksym.get_addr("ktime_get")
-            ktime_get_real = Ksym.get_addr("ktime_get_real")
+            ktime_get = Ksym.get_addr("ktime_get", descriptor=True)
+            ktime_get_real = Ksym.get_addr("ktime_get_real", descriptor=True)
             ktime_get_ofs = None
             ktime_get_real_ofs = None
             if kversion < "6.18" and ktime_get and ktime_get_real:
@@ -130252,7 +130346,7 @@ class KernelWorkqueue:
                     value = "-"
                 self.meta.append(("info", "{:s}: {:s} ({:s})".format(label, value, source)))
         # the function descriptor of PPC64 ELFv1 is in kallsyms only with CONFIG_KALLSYMS_ALL=y
-        self.delayed_timer_functions = set(Ksym.get_addrs("delayed_work_timer_fn") or [])
+        self.delayed_timer_functions = set(Ksym.get_addrs("delayed_work_timer_fn", descriptor=True) or [])
         # timer_list.function of a Thumb function (CONFIG_THUMB2_KERNEL=y) has bit 0, which kallsyms drops like `nm`
         if is_arm32():
             self.delayed_timer_functions |= {address | 1 for address in self.delayed_timer_functions}
@@ -133422,7 +133516,7 @@ class KernelSyscall:
         }.get(abi, ["sys_ni_syscall"])
         ni_syscalls = {}
         for name in ni_syscall_names:
-            address = Ksym.get_addr(name)
+            address = Ksym.get_addr(name, descriptor=True)
             if address is not None:
                 ni_syscalls[address] = name
         return ni_syscalls
@@ -195475,9 +195569,15 @@ class KtypesCommand(GenericCommand, BufferingOutput):
             # struct btf { void *data; ... }; module->btf_data is freed after the initialization, but data is its copy
             btf = read_int_from_memory(btf_module + current_arch.ptrsize * 3)
             data = read_int_from_memory(btf)
-            header = struct.unpack(header_fmt, read_memory(data, struct.calcsize(header_fmt)))
+            header_size = struct.calcsize(header_fmt)
+            header = struct.unpack(header_fmt, read_memory(data, header_size))
             header_len, type_off, type_len, str_off, str_len = header[3:]
-            module_btfs[name] = read_memory(data, header_len + max(type_off + type_len, str_off + str_len))
+            btf_size = header_len + max(type_off + type_len, str_off + str_len)
+            # the header of 32 bytes (v7.x, `pahole --btf_features=layout`) adds layout_off and layout_len
+            if header_len >= header_size + 8:
+                layout_off, layout_len = struct.unpack(Endian.arrow_str() + "II", read_memory(data + header_size, 8))
+                btf_size = max(btf_size, header_len + layout_off + layout_len)
+            module_btfs[name] = read_memory(data, btf_size)
 
         for name in self.args.module:
             if name not in module_btfs:
@@ -197450,7 +197550,7 @@ class Ksym:
         return kallsyms[symbol_index][1], addr - symbol_addr
 
     @staticmethod
-    def get_addrs(name="", match="exact"):
+    def get_addrs(name="", match="exact", descriptor=False):
         """Return the addresses of the matching symbols, the exact name first.
 
         `match` selects how `name` is compared, and an empty `name` takes every symbol:
@@ -197459,13 +197559,18 @@ class Ksym:
                     The dot keeps an unrelated longer name (`free_vmap_area_noflush`) out, and
                     the type keeps the statics of `foo` (`foo.__key`, `foo.envp`) out. # codespell:ignore
           "prefix"  the name, then every longer name starting with it
-          "in"      every name containing it"""
+          "in"      every name containing it
+        PPC64 ELFv1 names the entry of a function `.foo`, and `foo` is its function descriptor in .opd, which only
+        CONFIG_KALLSYMS_ALL=y keeps. `foo` is taken as `.foo` then, unless `descriptor` asks for the value of
+        a function pointer."""
         ret = Ksym.get_kallsyms()
         if ret is None:
             return []
         kallsyms, kallsyms_map = ret
         if not name:
             return [addr for addr, _name, _typ in kallsyms]
+        if is_ppc64() and not descriptor and match != "in" and "." + name in kallsyms_map:
+            name = "." + name
         exact = list(kallsyms_map.get(name, []))
         if match == "exact":
             return exact
@@ -197490,9 +197595,9 @@ class Ksym:
         return exact + rest
 
     @staticmethod
-    def get_addr(name):
+    def get_addr(name, descriptor=False):
         """e.g., 'commit_creds' -> 0xffffffff9f6bd2a0"""
-        addrs = Ksym.get_addrs(name)
+        addrs = Ksym.get_addrs(name, descriptor=descriptor)
         if not addrs:
             return None
         return addrs[0]
@@ -225361,17 +225466,27 @@ class PacKeysCommand(GenericCommand):
     parser = argparse.ArgumentParser(prog=_cmdline_)
     _syntax_ = parser.format_help()
 
+    _note_ = "\n".join([
+        "The Linux kernel with in-kernel PAC (CONFIG_ARM64_PTR_AUTH_KERNEL=y) switches only APIAKEY at the kernel entry",
+        "and exit. So in the kernel, APIAKEY is the key of the kernel, and the others are the keys of the user of current.",
+        "The keys of the user are in current->thread.keys_user.",
+    ])
+
     @Decorator.parse_args
     @Decorator.only_if_gdb_running
     @Decorator.only_if_specific_gdb_mode(mode=("qemu-system",))
     @Decorator.only_if_specific_arch(arch=("ARM64",))
     def do_invoke(self, args):
+        in_kernel = is_in_kernel()
         for keyname in ["APIA", "APIB", "APDA", "APDB", "APGA"]:
             try:
                 lo = get_register("{:s}KEYLO_EL1".format(keyname))
                 hi = get_register("{:s}KEYHI_EL1".format(keyname))
                 bs = " ".join(slicer(p64(lo).hex() + p64(hi).hex(), 2))
-                gef_print("{:s}KEY: {:#018x} {:#018x} ({:s})".format(keyname, hi, lo, bs))
+                line = "{:s}KEY: {:#018x} {:#018x} ({:s})".format(keyname, hi, lo, bs)
+                if keyname == "APIA" and in_kernel:
+                    line += " (the key of the kernel with in-kernel PAC)"
+                gef_print(line)
             except Exception:
                 err("Failed to get the value of PAC keys")
                 break
@@ -230699,6 +230814,10 @@ class PageTableX64(PageTable):
                 if self.trace_only and self.is_not_trace_target(new_va, new_va_end):
                     continue
 
+                # the bits above MAXPHYADDR are reserved, so the table is not walked
+                if entry & self.reserved_high_bits:
+                    continue
+
                 # calc flags
                 flags = parent_flags.copy()
                 if self.args.ept:
@@ -230790,6 +230909,10 @@ class PageTableX64(PageTable):
                     new_va_end = new_va + (1 << bit_shift)
 
                 if self.trace_only and self.is_not_trace_target(new_va, new_va_end):
+                    continue
+
+                # the bits above MAXPHYADDR are reserved, so the table is not walked
+                if entry & self.reserved_high_bits:
                     continue
 
                 # calc flags
@@ -230884,6 +231007,9 @@ class PageTableX64(PageTable):
 
                 # the bits 29:13 of a 1GB page and those above MAXPHYADDR are reserved, and bit 7 of PAE is reserved
                 if PS and (not is_64bit or entry & (self.reserved_high_bits | 0x3fff_e000)):
+                    continue
+                # those of a table are reserved too, so the table is not walked
+                if entry & self.reserved_high_bits:
                     continue
 
                 # calc flags
@@ -231003,6 +231129,9 @@ class PageTableX64(PageTable):
 
                 # the bits 20:13 of a 2MB page and those above MAXPHYADDR are reserved
                 if PS and self.PAE and entry & (self.reserved_high_bits | 0x1f_e000):
+                    continue
+                # those of a table are reserved too (32-bit paging has no bits above 31), so the table is not walked
+                if entry & self.reserved_high_bits:
                     continue
 
                 # calc flags
@@ -250504,7 +250633,8 @@ class KernelLsm:
         return keys, list(dict.fromkeys(materialized))
 
     # the hook points whose dispatcher has another name, which the members of security_operations and
-    # security_hook_heads and the static call keys are named after
+    # security_hook_heads and the static call keys are named after. A wrapper that calls the hook point
+    # of another dispatcher (e.g. security_skb_classify_flow()) is named after it too.
     DISPATCHER_HOOK_NAMES = {
         "bprm_check": "bprm_check_security",
         "file_alloc": "file_alloc_security", "file_free": "file_free_security",
@@ -250525,6 +250655,7 @@ class KernelLsm:
         "xfrm_state_delete": "xfrm_state_delete_security",
         "bdev_alloc": "bdev_alloc_security", "bdev_free": "bdev_free_security",
         "bpf_map_alloc": "bpf_map_alloc_security", "bpf_prog_alloc": "bpf_prog_alloc_security",
+        "skb_classify_flow": "xfrm_decode_session", "old_inode_init_security": "inode_init_security",
     }
 
     def hook_name_of_dispatcher(self, hook):
@@ -250563,7 +250694,8 @@ class KernelLsm:
                     if not self.is_kernel_text(value):
                         if is_valid_addr(value):
                             table_refs.setdefault(hook, []).append(addr)
-            refs[hook] = keys
+            # a wrapper adds the keys to those of the dispatcher of the hook point
+            refs[hook] = list(dict.fromkeys(refs.get(hook, []) + keys))
 
         counts = collections.Counter(len(keys) for keys in refs.values() if keys)
         if not counts:
@@ -250752,7 +250884,9 @@ class KernelLsm:
         for hook, res in self.iter_dispatchers():
             candidates = self.extract_data_refs(res)
             if candidates:
-                refs[self.hook_name_of_dispatcher(hook)] = candidates
+                # a wrapper adds the candidates to those of the dispatcher of the hook point
+                hook = self.hook_name_of_dispatcher(hook)
+                refs[hook] = list(dict.fromkeys(refs.get(hook, []) + candidates))
         return refs
 
     def find_head_anchors(self, refs, offsets):
@@ -255399,7 +255533,7 @@ class KernelEpoll(KernelTaskFileScanner):
         # The hrtimer (alarm.timer for the alarm clocks) is in the union before tintv, and _softexpires is right
         # before its function. The function is NULL until timerfd_settime() (~v6.x), so the window must not reach
         # the previous object (e.g., kmalloc-192 of 32-bit). It starts at the head of ctx, which is the union.
-        functions = [Ksym.get_addr("timerfd_tmrproc"), Ksym.get_addr("alarmtimer_fired")]
+        functions = [Ksym.get_addr("timerfd_tmrproc", descriptor=True), Ksym.get_addr("alarmtimer_fired", descriptor=True)]
         ptr = current_arch.ptrsize
         start = interval - 0x100
         if offset_wqh is not None:
@@ -256617,9 +256751,11 @@ class KernelProcfs(KernelLayoutReader):
         # and proc_root_readdir; a rootkit may replace some of them, so the majority decides
         # inode_operations has lookup first, and file_operations has readdir/iterate/iterate_shared in the first 10
         # members; reading further reaches the next table (e.g., proc_root_operations after proc_root_inode_operations)
+        lookups = {Ksym.get_addr(name, descriptor=True) for name in ("proc_lookup", "proc_root_lookup")} - {None}
+        readdirs = {Ksym.get_addr(name, descriptor=True) for name in ("proc_readdir", "proc_root_readdir")} - {None}
         functions = {
-            "proc_iops": (slice(0, 1), {Ksym.get_addr("proc_lookup"), Ksym.get_addr("proc_root_lookup")} - {None}),
-            "proc_ops": (slice(1, 10), {Ksym.get_addr("proc_readdir"), Ksym.get_addr("proc_root_readdir")} - {None}),
+            "proc_iops": (slice(0, 1), lookups),
+            "proc_ops": (slice(1, 10), readdirs),
         }
         children, _ = self.read_children(self.proc_root)
         directories = [self.proc_root] + [child for child in children if (self.read_mode(child) or 0) & 0o170000 == 0o040000]
@@ -258716,7 +258852,7 @@ class KernelBinder(KernelLayoutReader):
         if self.kversion is None:
             self.meta.append(("err", "Could not find Linux kernel"))
             return None
-        self.binder_ioctl = Ksym.get_addr("binder_ioctl")
+        self.binder_ioctl = Ksym.get_addr("binder_ioctl", descriptor=True)
         if self.binder_ioctl is None:
             self.meta.append(("err", "binder is unavailable (CONFIG_ANDROID_BINDER_IPC=n)"))
             return None
@@ -260372,7 +260508,7 @@ class KernelPacket(KernelLayoutReader):
         receivers = {}
         for name in self.RECEIVERS:
             # CONFIG_CFI_CLANG of v5.13~v6.0 (e.g., Android 5.10 and 5.15 GKI) stores the jump table `foo.cfi_jt` instead
-            for address in Ksym.get_addrs(name, match="split"):
+            for address in Ksym.get_addrs(name, match="split", descriptor=True):
                 receivers[address] = name
         if not receivers:
             self.meta.append(("err", "Could not find packet_rcv (CONFIG_PACKET=m needs the symbols of af_packet)"))
@@ -261851,7 +261987,7 @@ class KernelRcu(KernelLayoutReader):
     @staticmethod
     def get_function_pointers(name):
         """Return the values of a pointer to the function `name`."""
-        addresses = Ksym.get_addrs(name)
+        addresses = Ksym.get_addrs(name, descriptor=True)
         # a Thumb function (CONFIG_THUMB2_KERNEL=y) has bit 0, which kallsyms drops like `nm`
         if is_arm32():
             addresses = addresses + [address | 1 for address in addresses]
@@ -262519,7 +262655,7 @@ class KernelRcu(KernelLayoutReader):
         """Add "sheaf_cache" and "sheaf_objects" to each callback of a full sheaf of the objects of kfree_rcu()."""
         callbacks = set()
         for name in self.SHEAF_CALLBACKS:
-            callbacks.update(Ksym.get_addrs(name))
+            callbacks.update(Ksym.get_addrs(name, descriptor=True))
         if not callbacks:
             return
         for queue in self.queues:
