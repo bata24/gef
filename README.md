@@ -859,7 +859,7 @@ For the supported architectures, see [docs/QEMU-USER-SUPPORTED-ARCH.md](docs/QEM
     - ![](images/break-rva.png)
 - `command-break`: sets a breakpoint which executes user defined command if hit.
     - ![](images/command-break.png)
-- `main-break`: sets a breakpoint at `main` with or without symbols, then continue.
+- `main-break`: sets a breakpoint at `main` with or without symbols, then continues.
     - This is useful when you just want to run to `main` using `qemu-user` or `pin`, or debugging no-symbol ELF.
 - `entry-break`: runs the program (kills it first if running) and stops at a suitable entry point.
 - `load-break`: breaks if something is loaded.
@@ -919,6 +919,7 @@ For the supported architectures, see [docs/QEMU-USER-SUPPORTED-ARCH.md](docs/QEM
 - `asm-list`: lists instructions. (x64/x86 only)
     - ![](images/asm-list.png)
     - This command uses x86data.js from https://github.com/asmjit/asmdb
+    - It reads `asmdb/x86data.js` next to `gef.py` (e.g., offline), or downloads it at the first use.
 
 </details>
 
@@ -966,7 +967,7 @@ For the supported architectures, see [docs/QEMU-USER-SUPPORTED-ARCH.md](docs/QEM
     - It supports a new mode to stop after executing N instructions (`-g`).
     - It shows changed memories.
         - ![](images/unicorn-emulate.png)
-    - It supports replacing the GOT of string functions using avx2 or NEON, which unicorn does not support, with slower original functions.
+    - It supports replacing the GOT of string functions using avx2, NEON or SVE, which unicorn does not support, with slower original functions.
 - `unicorn-emulate-script`: generates and runs a standalone script that emulates the binary by Unicorn-Engine.
 - `angr`: finds simple constraints by `angr`.
     - ![](images/angr.png)

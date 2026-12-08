@@ -239,7 +239,7 @@ To use these commands fully, you need to manually install the necessary packages
 |`vmlinux-to-elf-apply`|-|`vmlinux-to-elf`|-|
 |`vmlinux-to-elf-apply` (RISC-V)|`binutils` (`objcopy`)|-|-|
 |`ktypes`|`bpftool` (Debian/Ubuntu), `bpf` (Arch)|-|-|
-|`ktypes-load`|`bpftool`,`gcc` (Debian/Ubuntu), `bpf`,`gcc` (Arch)|-|-|
+|`ktypes-load`|`bpftool`,`gcc` (Debian/Ubuntu), `bpf`,`gcc` (Arch), and the cross compiler for a non-x86 target (e.g., `gcc-aarch64-linux-gnu`)|-|-|
 |`qemu-device-info`|`binutils` (`nm`)|-|-|
 |`rp`|-|-|`rp++`|
 |`rp --kernel`|`binutils` (`nm`), `grep`|`vmlinux-to-elf`|`rp++`|
@@ -263,6 +263,8 @@ To use these commands fully, you need to manually install the necessary packages
 |`dasm`|-|`capstone`|-|
 |`i8086` mode|-|`capstone`|-|
 |`unicorn-emulate`|-|`capstone`, `unicorn`, `setuptools`(python 3.12+)|-|
+|`unicorn-emulate-script`|-|`capstone`, `unicorn`, `setuptools`(python 3.12+)|-|
+|`future-calls`|-|`capstone`, `unicorn`, `setuptools`(python 3.12+)|-|
 |`heap try-free`|-|`capstone`, `unicorn`, `setuptools`(python 3.12+)|-|
 |`heap try-malloc`|-|`capstone`, `unicorn`, `setuptools`(python 3.12+)|-|
 |`heap try-realloc`|-|`capstone`, `unicorn`, `setuptools`(python 3.12+)|-|
@@ -279,6 +281,8 @@ Notes:
 - The GEF installer no longer installs `bpftool` when run inside a Docker container because `bpftool` is intended to run on the host.
 - The full installers prefer prebuilt `ceccomp` packages and never build it from source. Ubuntu 26.04 and Arch use their native package; APT systems without a native package and with glibc 2.38 or newer try Debian's binary package for the host architecture, skipping it if unavailable. On older systems, neither `ceccomp` nor `seccomp-tools` is installed.
 - The GEF installer no longer installs `vmlinux-to-elf` because in many cases you can use `ks-apply` instead.
+- `unicorn-emulate-script` runs the generated script by `venv-gef/bin/python` beside `gef.py`, or `python3` from `PATH`
+  if that environment is absent. That Python also needs `capstone` and `unicorn`.
 
 ## Is there a lighter version with fewer features?
 There is no such version. But you can adjust it yourself.

@@ -538,6 +538,12 @@ Set a breakpoint at the beginning of main with or without symbols, then continue
 usage: main-break
 ```
 
+### Notes
+
+```text
+For a stripped static binary, use it in _start (e.g., just after `starti` or `entry-break`).
+```
+
 ## `multi-break`
 
 Set multiple breakpoints easily.
@@ -562,7 +568,8 @@ multi-break main 0x401000 a.c:10 $pc+0x10
 ```text
 This command is intended to improve the readability of history
 by allowing you to set multiple breakpoints on a single line.
-A number is an address (e.g., 10 is 0xa), unlike `break 10` of GDB. Use FILE:LINE for a line number.
+A number is an address (e.g., 10 is 0xa in `set input-radix 10`), unlike `break 10` of GDB.
+Use FILE:LINE for a line number.
 ```
 
 ## `regdump-break`
@@ -614,11 +621,14 @@ options:
 ```text
 GEF redirects `c` when it first stops in qemu-user, Intel Pin or Intel SDE.
 An independent process monitors SIGINT and sends a signal (SIGTRAP by default) until the program stops.
-It takes Ctrl+C on the terminal during `c` and `si`/`ni` of OpenRISC 1000 and CRIS,
-but not during `c &` or SIGINT sent only to GDB.
+It takes Ctrl+C on the terminal during `c` and the other resumes from the prompt (e.g., `ni 20` and `finish`),
+but not during `c &`, an inferior call or SIGINT sent only to GDB.
 Pin and SDE are given time to handle Ctrl+C before the monitor sends the signal.
 For qemu-user in a terminal, GEF enables GDB's disconnect confirmation during continue.
 GEF uses native continue when it cannot identify the local target or a monitor is already active.
+On OpenRISC 1000 and CRISv10 under qemu-user, GEF steps over the breakpoint at $pc by `si` and counts the hits
+ignored by `c N`, but GDB steps over the hits skipped by a false condition or `ignore` in its own way,
+which misses a taken branch at the breakpoint (or in its delay slot) on OpenRISC 1000 and fails on CRISv10.
 ```
 
 ## `down`
@@ -1423,6 +1433,8 @@ asm-list -a X86 -m 16
 ### Notes
 
 ```text
+The instruction data (asmdb/x86data.js of GEF) is downloaded at the first use if it is not next to gef.py.
+
 - F0 (LOCK prefix) is ignored
 - F2/F3 (REPNE/REP prefix) are ignored
 - 2E/36/3E/26/64/65 (CS/SS/DS/ES/FS/GS override prefix) are ignored
@@ -1486,6 +1498,7 @@ Available architectures and modes:
  - LOONGARCH  32 / 64
  - ALPHA      64
  - HPPA       32 / 64
+LOONGARCH, ALPHA, HPPA need capstone v6.x~.
 ```
 
 ## `dasm`
@@ -1562,6 +1575,7 @@ Available architectures and modes:
  - LOONGARCH  32 / 64
  - ALPHA      64
  - HPPA       32 / 64
+LOONGARCH, ALPHA, HPPA need capstone v6.x~.
 Other modes of capstone can be added with `+` (e.g., `-m ARM+V8`).
 ```
 
@@ -2055,7 +2069,7 @@ options:
 
 ## `call-syscall`
 
-A wrapper for calling syscall easily.
+A wrapper for calling a syscall easily.
 
 ### Syntax
 
@@ -2063,8 +2077,8 @@ A wrapper for calling syscall easily.
 usage: call-syscall [-h] SYSCALL_NAME [SYSCALL_ARG ...]
 
 positional arguments:
-  SYSCALL_NAME  system call name to invoke.
-  SYSCALL_ARG   arguments of system call.
+  SYSCALL_NAME  the name of the system call to invoke, or its number if it is not in the table.
+  SYSCALL_ARG   the arguments of the system call.
 
 options:
   -h, --help    show this help message and exit
@@ -2074,6 +2088,7 @@ options:
 
 ```gdb
 call-syscall write 1 "*(void**)($rsp+0x18)" 15
+call-syscall 39                     # the syscall number 39, whose arguments are passed one per register
 ```
 
 ### Notes
@@ -2081,6 +2096,7 @@ call-syscall write 1 "*(void**)($rsp+0x18)" 15
 ```text
 The child of fork, vfork, clone and clone3 is not usable, since it continues from the injected code
 with the modified registers.
+execve and execveat replace the program, so the original state is not restored.
 ```
 
 ## `hijack-fd`
@@ -2134,7 +2150,7 @@ positional arguments:
 
 options:
   -h, --help            show this help message and exit
-  -a, --all             kill all threads except current thread.
+  -a, --all             kill all threads except the current thread.
   -e, --exclude EXCLUDE
                         the thread id not to kill.
   -c, --commit          actually perform the kill.
@@ -2143,8 +2159,8 @@ options:
 ### Examples
 
 ```gdb
-kill-threads 2 3            # show threads that `Thread Id` is 2 or 3 without killing them
-kill-threads 2 3 --commit   # kill threads that `Thread Id` is 2 or 3
+kill-threads 2 3            # show threads whose `Thread Id` is 2 or 3 without killing them
+kill-threads 2 3 --commit   # kill threads whose `Thread Id` is 2 or 3
 ```
 
 ### Notes
@@ -2311,13 +2327,14 @@ Tap read/write syscalls on specific file descriptors and hexdump the transferred
 ### Syntax
 
 ```text
-usage: xtap [-h] [--max MAXLEN] FD [FD ...]
+usage: xtap [-h] [-a] [--max MAXLEN] [FD ...]
 
 positional arguments:
   FD            the file descriptor(s) to tap.
 
 options:
   -h, --help    show this help message and exit
+  -a, --all     tap all file descriptors.
   --max MAXLEN  limit the number of bytes to hexdump per transfer. (default: xtap.max_default)
 ```
 
@@ -2327,6 +2344,7 @@ options:
 xtap 0               # tap stdin
 xtap 4               # tap fd 4 (e.g. a socket)
 xtap 0 1 2           # tap stdin/stdout/stderr
+xtap -a              # tap all fds (e.g. the sockets that accept returns)
 xtap 4 --max 0x40    # tap fd 4, dump at most 0x40 bytes per transfer
 ```
 
@@ -2355,14 +2373,14 @@ usage: angr [-h] [-f FIND] [-a AVOID] [-s LOCATION SIZE] [-t TYPE] [-S] [-H]
 
 options:
   -h, --help            show this help message and exit
-  -f, --find FIND       to find addresses.
-  -a, --avoid AVOID     to avoid addresses.
+  -f, --find FIND       addresses to find.
+  -a, --avoid AVOID     addresses to avoid.
   -s, --sym LOCATION SIZE
                         make memory symbolic.
   -t, --type TYPE       symbolic variable type. (A:A-Z, a:a-z, 0:0-9, s:0x20-0x7e, ?:0x00-0xff, z:0x00)
   -S, --skip-execution  do not execute, just save the script.
   -H, --hook-stack-chk-fail-by-direct-return
-                        hook `__stack_chk_fail@plt` by just `return`.
+                        hook `__stack_chk_fail@plt` (or `__stack_chk_fail` without the PLT) by just `return`.
 ```
 
 ### Examples
@@ -2429,7 +2447,7 @@ future-calls --debug                 # show Unicorn fault details
 
 ```text
 This command is a best-effort concrete preview based on Unicorn emulation.
-Only x86, x86-64, ARM32, and ARM64 are supported.
+Only x86, x86-64, ARM32, ARM64, RISC-V, and MIPS32 are supported (big endian is not supported).
 A loop is cut only when the registers and written memory repeat; other loops run until --nb-insn.
 The left column is the address of each call or ret instruction.
 -a reads up to 6 arguments by the calling convention and the return register at each ret; both are guesses.
@@ -2437,8 +2455,8 @@ A call tagged [not run: ...], [failed: ...] or [stopped: loop detected] is skipp
 to those before the call, so its return value and memory writes are lost, and the path after it is a guess.
 Only mmap, munmap, mremap, brk, mprotect (to read-write) and madvise are emulated among syscalls;
 a call that issues another syscall fails at it.
-unicorn does not support some instructions. (e.g., xsavec, xrstor, AVX-512, vldr, etc.)
-The AVX2 instructions used by the glibc string functions are emulated in gef.
+Unicorn does not support some instructions (e.g., AVX-512, SVE).
+The AVX2 instructions used by the glibc string functions and xsavec of the lazy binding are emulated in gef.
 ```
 
 ## `unicorn-emulate`
@@ -2464,9 +2482,9 @@ options:
                         the number of instructions from `FROM_LOCATION`.
   -i, --only-insns      show only instructions (no registers, memories, etc).
   -v, --verbose         displays the register values for each executed instruction.
-  -S, --add-sse         initialize and display XMM registers (x64/x86 only).
+  -S, --add-sse         initialize and display the SIMD registers (XMM of x86, D of ARM32, and Q of ARM64).
   -A, --avoid-avx-neon-opt-func
-                        patch GOT to replace (e.g., __XXX_avx2 with XXX), as Unicorn does not support them.
+                        patch the GOT to replace the AVX/EVEX/NEON/SVE versions with the plain ones (e.g., __XXX_avx2 -> __XXX_sse2), as Unicorn does not support them.
   -E, --emulate-mmap    emulate mmap/munmap/mremap/brk/mprotect/madvise on a best-effort basis (e.g., heap expansion).
   -q, --quiet           quiet execution.
 ```
@@ -2475,7 +2493,7 @@ options:
 
 ```gdb
 unicorn-emulate -g 10               # from $pc to the point where 10 instructions are executed
-unicorn-emulate -n 5                # from $pc to 5 later instructions (assume it is no branch)
+unicorn-emulate -n 5                # from $pc to 5 instructions later (assuming there is no branch)
 unicorn-emulate -t 0x805678a4       # from $pc to specified address
 ```
 
@@ -2486,10 +2504,11 @@ This command emulates entirely inside gef, without generating an external script
 Memory is mapped on demand from the inferior, so Linux kernel emulation is supported (like future-calls).
 Kernel emulation is only supported on x86, x86-64, ARM32, and ARM64.
 Big endian is not supported.
-unicorn does not support emulating syscall. (use -E to emulate mmap/munmap/mremap/brk/mprotect/madvise)
-unicorn does not support some instructions. (e.g., xsavec, xrstor, AVX-512, vldr, etc.)
-The AVX2 instructions used by the glibc string functions are emulated in gef.
-unicorn does not emulate ARM kernel-provided-user-helpers like $pc=0xffff0fe0, 0xffff0fc0, etc.
+MIPS16e and microMIPS are not supported.
+Unicorn does not emulate syscalls (use -E to emulate mmap/munmap/mremap/brk/mprotect/madvise).
+Unicorn does not support some instructions (e.g., AVX-512, SVE).
+The AVX2 instructions used by the glibc string functions and xsavec of the lazy binding are emulated in gef.
+Unicorn does not emulate the ARM kernel-provided user helpers (e.g., $pc=0xffff0fe0, 0xffff0fc0).
 see: https://www.kernel.org/doc/Documentation/arm/kernel_user_helpers.txt
 ```
 
@@ -2516,9 +2535,9 @@ options:
   -s, --skip-emulation, --save
                         do not run, just save the script.
   -v, --verbose         displays the register values for each executed instruction.
-  -S, --add-sse         initialize and display XMM registers (x64/x86 only).
+  -S, --add-sse         initialize and display the SIMD registers (XMM of x86, D of ARM32, and Q of ARM64).
   -A, --avoid-avx-neon-opt-func
-                        patch GOT to replace (e.g., __XXX_avx2 with XXX), as Unicorn does not support them.
+                        patch the GOT to replace the AVX/EVEX/NEON/SVE versions with the plain ones (e.g., __XXX_avx2 -> __XXX_sse2), as Unicorn does not support them.
   -E, --emulate-mmap    emulate mmap/munmap/brk on a best-effort basis (e.g., for main_arena expansion).
   --region-size-threshold REGION_SIZE_THRESHOLD
                         threshold for the size of anonymous maps to skip dumping (0: no skip). (default: 0x40000000)
@@ -2529,16 +2548,17 @@ options:
 
 ```gdb
 unicorn-emulate-script -g 10               # from $pc to the point where 10 instructions are executed
-unicorn-emulate-script -n 5                # from $pc to 5 later instructions (assume it is no branch)
+unicorn-emulate-script -n 5                # from $pc to 5 instructions later (assuming there is no branch)
 unicorn-emulate-script -t 0x805678a4 -s    # from $pc to specified address with saving script
 ```
 
 ### Notes
 
 ```text
-unicorn does not support emulating syscall. (use -E for a best-effort mmap/munmap/brk emulation)
-unicorn does not support some instructions. (e.g., xsavec, xrstor, vpbroadcastb, vldr, etc.)
-unicorn does not emulate ARM kernel-provided-user-helpers like $pc=0xffff0fe0, 0xffff0fc0, etc.
+MIPS16e and microMIPS are not supported.
+Unicorn does not emulate syscalls (use -E for a best-effort mmap/munmap/brk emulation).
+Unicorn does not support some instructions (e.g., xsavec, vpbroadcastb, AVX-512, SVE).
+Unicorn does not emulate the ARM kernel-provided user helpers (e.g., $pc=0xffff0fe0, 0xffff0fc0).
 see: https://www.kernel.org/doc/Documentation/arm/kernel_user_helpers.txt
 ```
 
@@ -7752,6 +7772,7 @@ It may be detected as a failure even though it actually succeeded.
   - Any system call was called
   - Any interrupt was raised
   - An instruction that unicorn does not support was executed
+  - The number of the emulated instructions reached the limit
 They are emulated to the best extent possible, but the emulation may be incomplete.
   - The address returned by mmap or mremap can differ from the actual one; this is an emulation limitation.
 The failure message may not be detected because it is searched for heuristically.
@@ -7798,6 +7819,7 @@ It may be detected as a failure even though it actually succeeded.
   - Any system call was called
   - Any interrupt was raised
   - An instruction that unicorn does not support was executed
+  - The number of the emulated instructions reached the limit
 They are emulated to the best extent possible, but the emulation may be incomplete.
   - The address returned by mmap or mremap can differ from the actual one; this is an emulation limitation.
 The failure message may not be detected because it is searched for heuristically.
@@ -7844,6 +7866,7 @@ It may be detected as a failure even though it actually succeeded.
   - Any system call was called
   - Any interrupt was raised
   - An instruction that unicorn does not support was executed
+  - The number of the emulated instructions reached the limit
 They are emulated to the best extent possible, but the emulation may be incomplete.
   - The address returned by mmap or mremap can differ from the actual one; this is an emulation limitation.
 The failure message may not be detected because it is searched for heuristically.
@@ -7891,6 +7914,7 @@ It may be detected as a failure even though it actually succeeded.
   - Any system call was called
   - Any interrupt was raised
   - An instruction that unicorn does not support was executed
+  - The number of the emulated instructions reached the limit
 They are emulated to the best extent possible, but the emulation may be incomplete.
   - The address returned by mmap or mremap can differ from the actual one; this is an emulation limitation.
 The failure message may not be detected because it is searched for heuristically.
