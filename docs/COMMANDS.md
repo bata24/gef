@@ -2433,7 +2433,8 @@ The left column is the address of each call or ret instruction.
 -a reads up to 6 arguments by the calling convention and the return register at each ret; both are guesses.
 A call tagged [not run: ...], [failed: ...] or [stopped: loop detected] is skipped by restoring the registers
 to those before the call, so its return value and memory writes are lost, and the path after it is a guess.
-Only mmap, munmap, mremap and brk are emulated among syscalls; a call that issues another syscall fails at it.
+Only mmap, munmap, mremap, brk and mprotect (to read-write) are emulated among syscalls;
+a call that issues another syscall fails at it.
 unicorn does not support some instructions. (e.g., xsavec, xrstor, AVX-512, vldr, etc.)
 The AVX2 instructions used by the glibc string functions are emulated in gef.
 ```
@@ -2464,7 +2465,7 @@ options:
   -S, --add-sse         initialize and display XMM registers (x64/x86 only).
   -A, --avoid-avx-neon-opt-func
                         patch GOT to replace (e.g., __XXX_avx2 with XXX), as Unicorn does not support them.
-  -E, --emulate-mmap    emulate mmap/munmap/mremap/brk on a best-effort basis (e.g., for main_arena expansion).
+  -E, --emulate-mmap    emulate mmap/munmap/mremap/brk/mprotect on a best-effort basis (e.g., for heap expansion).
   -q, --quiet           quiet execution.
 ```
 
@@ -2483,7 +2484,7 @@ This command emulates entirely inside gef, without generating an external script
 Memory is mapped on demand from the inferior, so Linux kernel emulation is supported (like future-calls).
 Kernel emulation is only supported on x86, x86-64, ARM32, and ARM64.
 Big endian is not supported.
-unicorn does not support emulating syscall. (use -E for a best-effort mmap/munmap/mremap/brk emulation)
+unicorn does not support emulating syscall. (use -E for a best-effort mmap/munmap/mremap/brk/mprotect emulation)
 unicorn does not support some instructions. (e.g., xsavec, xrstor, AVX-512, vldr, etc.)
 The AVX2 instructions used by the glibc string functions are emulated in gef.
 unicorn does not emulate ARM kernel-provided-user-helpers like $pc=0xffff0fe0, 0xffff0fc0, etc.
