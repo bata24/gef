@@ -4590,7 +4590,9 @@ class GenericType:
         return AddressUtil.dereference(addr).cast(size_t_array)
 
     def get_int_t(self, addr):
-        return AddressUtil.dereference(addr).cast(self.int_t)
+        # AddressUtil.dereference reads a pointer-sized word, and its cast keeps the wrong half on 64-bit big-endian.
+        int_t_pointer = self.int_t.pointer()
+        return gdb.Value(addr).cast(int_t_pointer).dereference()
 
     def get_int_t_array(self, addr, length):
         int_t_array = self.int_t.array(length - 1)
@@ -4857,14 +4859,18 @@ class GlibcHeap:
 
         @property
         def addrof_tcache_unsorted_limit(self):
-            if get_libc_version() >= (2, 26):
+            if get_libc_version() >= (2, 44):
+                return None
+            elif get_libc_version() >= (2, 26):
                 return self.addrof_tcache_count + self.size_t.sizeof
             else:
                 return None
 
         @property
         def sizeof(self):
-            if get_libc_version() >= (2, 26):
+            if get_libc_version() >= (2, 44):
+                end = self.addrof_tcache_count + self.size_t.sizeof
+            elif get_libc_version() >= (2, 26):
                 end = self.addrof_tcache_unsorted_limit + self.size_t.sizeof
             else:
                 end = self.addrof_sbrk_base + self.char_t.pointer().sizeof
@@ -4984,7 +4990,9 @@ class GlibcHeap:
 
         @property
         def tcache_unsorted_limit(self):
-            if get_libc_version() >= (2, 26):
+            if get_libc_version() >= (2, 44):
+                return None
+            elif get_libc_version() >= (2, 26):
                 return self.get_size_t(self.addrof_tcache_unsorted_limit)
             else:
                 return None
@@ -5048,6 +5056,23 @@ class GlibcHeap:
             # sysmalloc aligns the first chunk so that its user data is aligned to MALLOC_ALIGNMENT
             return align(sbrk_base + current_arch.ptrsize * 2, MALLOC_ALIGNMENT) - current_arch.ptrsize * 2
         return None
+
+    @staticmethod
+    def get_heap_mapping_end(start, limit):
+        """Return the end of the mapping including `start`, followed by the next mappings up to the one including `limit`,
+        or None if the mapping is unknown. A heap may be split into several mappings (e.g., mprotect by the program,
+        glibc.mem.decorate_maps, and qemu-user does not merge the mappings that grow_heap made rw one by one)."""
+        section = ProcessMap.process_lookup_address(start)
+        if section is None:
+            return None
+        end = section.page_end
+        while end <= limit:
+            section = ProcessMap.process_lookup_address(end)
+            # the reserved area of a thread arena (---p) is not followed
+            if section is None or not section.is_readable():
+                break
+            end = section.page_end
+        return end
 
     class MallocStateStruct(GenericType):
         """GEF representation of malloc_state."""
@@ -5126,10 +5151,10 @@ class GlibcHeap:
 
         @property
         def addrof_next_free(self):
-            if get_libc_version() >= (2, 19):
+            if get_libc_version() >= (2, 15):
                 return self.addrof_next + self.size_t.sizeof
             else:
-                # Before glibc 2.19, the presence of next_free depends on the environment.
+                # Before glibc 2.15, the presence of next_free depends on the build (PER_THREAD).
                 # However, it appears to be more likely absent, so None is returned.
                 return None
 
@@ -5144,7 +5169,7 @@ class GlibcHeap:
         def addrof_system_mem(self):
             if get_libc_version() >= (2, 23):
                 return self.addrof_attached_threads + self.size_t.sizeof
-            elif get_libc_version() >= (2, 19):
+            elif get_libc_version() >= (2, 15):
                 return self.addrof_next_free + self.size_t.sizeof
             else:
                 return self.addrof_next + self.size_t.sizeof
@@ -5204,7 +5229,7 @@ class GlibcHeap:
 
         @property
         def next_free(self):
-            if get_libc_version() >= (2, 19):
+            if get_libc_version() >= (2, 15):
                 return self.get_size_t_pointer(self.addrof_next_free)
             else:
                 return None
@@ -5313,11 +5338,13 @@ class GlibcHeap:
             if tls is None:
                 continue
 
-            for i in range(1, 500):
-                addr = tls + (current_arch.ptrsize * i) * direction
+            # m68k aligns a pointer to 2 bytes, so &thread_arena may be at 4n or 4n+2 (it depends on the TLS variables)
+            step = current_arch.ptrsize
+            if is_m68k():
+                step = 2
 
-                if is_m68k():
-                    addr += 2
+            for i in range(1, 500 * current_arch.ptrsize // step):
+                addr = tls + (step * i) * direction
 
                 if not is_valid_addr(addr):
                     break
@@ -5382,9 +5409,9 @@ class GlibcHeap:
         return True
 
     @staticmethod
-    @Cache.cache_this_session(cache_None=False)
+    @Cache.cache_this_session(cache_None=False, until_new_objfile=True)
     def search_for_main_arena():
-        """Search for the address of main_arena using multiple strategies and caches the result."""
+        """Search for the address of main_arena using multiple strategies and cache the result."""
         if is_arm64() and GlibcHeap.can_eval_tls_variable():
             # For some reason, native gdb (at least v10.1) on ARM64 has a bug where evaluating main_arena
             # destroys tcache symbols. See issues #95
@@ -5480,6 +5507,11 @@ class GlibcHeap:
         ----- TLS
         """
 
+        # m68k aligns a pointer to 2 bytes, so a TLS variable may be at 4n or 4n+2 (it depends on the TLS variables)
+        step = current_arch.ptrsize
+        if is_m68k():
+            step = 2
+
         def get_all_tls():
             if thread_tls is not None:
                 return [thread_tls]
@@ -5499,16 +5531,41 @@ class GlibcHeap:
             tls_list = get_all_tls()
             if not tls_list:
                 return []
+            ptrsize = current_arch.ptrsize
+            count = 500 * ptrsize // step
+            unpack = GefUtil.get_unpack(ptrsize)
             matches = []
             for tls in tls_list:
+                # Reading the words one by one takes long with many threads and arenas, so each 4KB is read at once
+                start = (tls - step * count) & ~0xfff
+                mem = b""
+                readable = set()
+                for block in range(start, tls + step * count + ptrsize, 0x1000):
+                    data = None
+                    # is_valid_addr is cached, but a read of an unreadable block (e.g., a guard page) is tried every time
+                    if is_valid_addr(block):
+                        data = read_memory(block, 0x1000, safe=True)
+                    if data is None:
+                        data = b"\0" * 0x1000
+                    else:
+                        readable.add(block)
+                    mem += data
+                # most arenas are not in the TLS of a thread
+                if arena_addr.to_bytes(ptrsize, Endian.endian_str()) not in mem:
+                    continue
+
                 found = None
-                for i in range(1, 500):
+                for i in range(1, count):
                     for direction in [1, -1]:
-                        tls_addr_i = tls + (current_arch.ptrsize * i) * direction
-                        if not is_valid_addr(tls_addr_i):
+                        tls_addr_i = tls + (step * i) * direction
+                        # a word may be across two blocks (e.g., m68k)
+                        if (tls_addr_i & ~0xfff) not in readable:
                             continue
-                        x = read_int_from_memory(tls_addr_i)
-                        if is_valid_addr(x) and x == arena_addr:
+                        if ((tls_addr_i + ptrsize - 1) & ~0xfff) not in readable:
+                            continue
+                        offset = tls_addr_i - start
+                        x = unpack(mem[offset:offset + ptrsize])
+                        if x == arena_addr and is_valid_addr(x):
                             found = tls_addr_i
                             break
                     if found is not None:
@@ -5521,9 +5578,9 @@ class GlibcHeap:
             tcache_perthread_struct_sizes = GlibcHeap.get_tcache_perthread_struct_sizes()
             if not tcache_perthread_struct_sizes:
                 return None
-            for i in range(1, 20): # "20" has no special meaning
+            for i in range(1, 20 * current_arch.ptrsize // step): # "20" has no special meaning
                 for direction in [1, -1]:
-                    tls_addr_i = tls + (current_arch.ptrsize * i) * direction
+                    tls_addr_i = tls + (step * i) * direction
                     if not is_valid_addr(tls_addr_i):
                         continue
                     x = read_int_from_memory(tls_addr_i)
@@ -5553,6 +5610,26 @@ class GlibcHeap:
             return False
         # `inactive` is at +0, and `disabled` is after `char pad` (at +alignof(tcache_perthread_struct)).
         return dummy <= tcache <= dummy + current_arch.ptrsize
+
+    @staticmethod
+    def is_tcache_not_initialized():
+        """Return True if the tcaches of all threads are `__tcache_dummy` (2.43+ makes a tcache at the first free).
+        Without the symbol of tcache, it is unknown, so False is returned."""
+        if get_libc_version() < (2, 43):
+            return False
+        if not GlibcHeap.can_eval_tls_variable():
+            return False
+        if not gdb.selected_thread(): # selected_thread may be None if under winedbg
+            return False
+        with ContextManager.threads() as threads:
+            for _thread in threads:
+                try:
+                    tcache = AddressUtil.parse_address("(void*) tcache")
+                except gdb.error:
+                    return False
+                if not GlibcHeap.is_tcache_dummy(tcache):
+                    return False
+        return True
 
     @staticmethod
     def get_selected_thread_tcaches(arenas, tls=None):
@@ -5597,10 +5674,14 @@ class GlibcHeap:
         seen = set()
         with ContextManager.threads() as threads:
             for thread in threads:
-                # A running thread cannot be read nor execute ExecAsm (e.g., all threads in the stop() of a breakpoint)
+                # A running thread cannot be read nor execute ExecAsm (e.g., all threads in the stop() of a breakpoint),
+                # but its memory can be read with the TLS read while it was stopped (e.g., heap timeline)
+                tls = None
                 if not thread.is_stopped():
-                    continue
-                for arena, tcache in GlibcHeap.get_selected_thread_tcaches(arenas):
+                    tls = GlibcHeap.known_tls.get(thread.global_num)
+                    if tls is None:
+                        continue
+                for arena, tcache in GlibcHeap.get_selected_thread_tcaches(arenas, tls):
                     if tcache in seen:
                         continue
                     seen.add(tcache)
@@ -5770,6 +5851,9 @@ class GlibcHeap:
                             if tcache_candidate <= self.heap_base:
                                 continue
                             if GlibcHeap.is_tcache_dummy(tcache_candidate):
+                                continue
+                            # skip the tcache of a thread using another arena, which may be above self.heap_base
+                            if not self.get_heaps(tcache_candidate - current_arch.ptrsize * 2):
                                 continue
                             if tcache is None or tcache > tcache_candidate:
                                 tcache = tcache_candidate
@@ -5967,7 +6051,7 @@ class GlibcHeap:
             else:
                 count = read_int16_from_memory(counts_i_addr)
 
-            if get_libc_version() >= (2, 42): # num_slot -> count
+            if get_libc_version() >= (2, 42): # num_slots -> count
                 count = self.TCACHE_FILL_COUNT() - count
             return count
 
@@ -6065,7 +6149,8 @@ class GlibcHeap:
                 addr_next = int(self.next)
                 if addr_next == 0:
                     return None
-                if addr_next == GlibcHeap.get_main_arena().addr:
+                # not GlibcHeap.get_main_arena(), since creating an arena clears all caches (see __init__)
+                if addr_next == GlibcHeap.search_for_main_arena():
                     return None
                 if not is_valid_addr(addr_next):
                     warn("Cannot read next arena at {:#x}".format(addr_next))
@@ -6123,7 +6208,8 @@ class GlibcHeap:
                     pass
 
             if regions is None:
-                if dump_start is None:
+                # LOCATION of heap_base (e.g., the value of $heapbase) is walked from the first chunk, as omitted
+                if dump_start is None or dump_start == self.heap_base:
                     dump_start = self.heap_base
                     # specific pattern
                     if self.is_main_arena:
@@ -6336,7 +6422,11 @@ class GlibcHeap:
             # tcache is per-thread, and free() puts a chunk of any arena into the tcache of the calling thread.
             # So the tcaches of all threads are used (e.g., a chunk of a thread arena freed by the main thread).
             tcache_lists_all = [self.get_tcache_list()]
-            for _, _, tcache in GlibcHeap.get_thread_tcaches(GlibcHeap.get_all_arenas()):
+            # The arenas of get_all_arenas() are reused if this is one of them, since creating an arena clears all caches.
+            all_arenas = getattr(self, "all_arenas", None)
+            if all_arenas is None:
+                all_arenas = GlibcHeap.get_all_arenas()
+            for _, _, tcache in GlibcHeap.get_thread_tcaches(all_arenas):
                 if tcache != self.tcache_perthread_struct:
                     tcache_lists_all.append(self.get_tcache_list(tcache))
             fastbins_lists = self.get_fastbins_list()
@@ -6372,7 +6462,7 @@ class GlibcHeap:
                     position_table = GefUtil.make_position_table(tcache_list)
                     for address in set(tcache_list):
                         pos = position_table[address]
-                        if "size" in  GlibcHeap.get_binsize_table()["tcache"][tcache_idx]:
+                        if "size" in GlibcHeap.get_binsize_table()["tcache"][tcache_idx]:
                             sz = GlibcHeap.get_binsize_table()["tcache"][tcache_idx]["size"]
                             m = "tcache[idx={:d},sz={:#x}][{:s}/{:d}]".format(tcache_idx, sz, pos, len(tcache_list))
                         else:
@@ -6420,8 +6510,10 @@ class GlibcHeap:
                 position_table = GefUtil.make_position_table(largebin_list)
                 for base_address in set(largebin_list):
                     pos = position_table[base_address]
-                    bin_size = GlibcHeap.get_binsize_table()["large_bins"][largebin_idx]
-                    if "size_max" in bin_size:
+                    bin_size = GlibcHeap.get_binsize_table()["large_bins"].get(largebin_idx)
+                    if bin_size is None:
+                        sz = "unused" # e.g., large_bins[94] of 32-bit with MALLOC_ALIGNMENT 16, but it may be corrupted
+                    elif "size_max" in bin_size:
                         sz = "{:#x}-{:#x}".format(bin_size["size_min"], bin_size["size_max"])
                     else:
                         sz = "{:#x}-".format(bin_size["size_min"])
@@ -6527,6 +6619,9 @@ class GlibcHeap:
         while arena and arena.addr not in [a.addr for a in arenas]:
             arenas.append(arena)
             arena = arena.get_next()
+        # for GlibcArena.get_freelist_cache
+        for arena in arenas:
+            arena.all_arenas = arenas
         return arenas
 
     @staticmethod
@@ -6573,7 +6668,11 @@ class GlibcHeap:
             x = ProcessMap.lookup(address)
             if x and x.section and x.section.path != loader:
                 return address
-        return None
+        # With the DWARF of libc, it lists only the one of ld.so (e.g., malloc of glibc 2.31 is an alias of __libc_malloc)
+        address = Symbol.resolve_libc_address(name, func_address)
+        if address == func_address:
+            return None
+        return address
 
     class GlibcChunk:
         """Glibc chunk class."""
@@ -6717,7 +6816,7 @@ class GlibcHeap:
 
         def is_real_used(self):
             # Even if a chunk has been freed, if it is in tcache or fastbin,
-            # the PREV_IN_USE bit of the chunk directly below it will be set.
+            # the PREV_INUSE bit of the chunk directly below it will be set.
             # This bit will be ignored and we will determine whether it is on the free list.
             if self.arena.top == self.chunk_base_address:
                 return False
@@ -6742,7 +6841,7 @@ class GlibcHeap:
                 msg.append("  NON_MAIN_ARENA flag: {}".format(Color.redify("Off")))
             return "\n".join(msg)
 
-        def _str_sizes(self):
+        def str_sizes(self):
             msg = []
             failed = False
 
@@ -6751,7 +6850,8 @@ class GlibcHeap:
                 msg.append("  Usable size: {:#x}".format(self.get_usable_size()))
             except gdb.MemoryError:
                 msg.append("  Chunk size: Cannot read at {:#x} (Corrupted?)".format(self.size_addr))
-                failed = True
+                # PREV_INUSE flag is in the same word, so it is unknown whether the previous chunk size is valid
+                return "\n".join(msg)
 
             if self.has_p_bit():
                 msg.append("  Previous chunk size: ??? (PREV_INUSE flag: On)")
@@ -6767,28 +6867,31 @@ class GlibcHeap:
 
             return "\n".join(msg)
 
-        def _str_pointers(self):
+        def str_pointers(self):
             fwd = self.address
             bkw = self.address + self.ptrsize
 
+            # get_fwd_ptr() and get_bkw_ptr() return None for gdb.MemoryError
             msg = []
-            try:
-                msg.append("  Forward pointer: {:#x}".format(self.get_fwd_ptr(False)))
-            except gdb.MemoryError:
-                msg.append("  Forward pointer: {:#x} (Corrupted?)".format(fwd))
+            fwd_ptr = self.get_fwd_ptr(False)
+            if fwd_ptr is None:
+                msg.append("  Forward pointer: Cannot read at {:#x} (Corrupted?)".format(fwd))
+            else:
+                msg.append("  Forward pointer: {:#x}".format(fwd_ptr))
 
-            try:
-                msg.append("  Backward pointer: {:#x}".format(self.get_bkw_ptr()))
-            except gdb.MemoryError:
-                msg.append("  Backward pointer: {:#x} (Corrupted?)".format(bkw))
+            bkw_ptr = self.get_bkw_ptr()
+            if bkw_ptr is None:
+                msg.append("  Backward pointer: Cannot read at {:#x} (Corrupted?)".format(bkw))
+            else:
+                msg.append("  Backward pointer: {:#x}".format(bkw_ptr))
 
             return "\n".join(msg)
 
         def str_as_alloced(self):
-            return self._str_sizes()
+            return self.str_sizes()
 
         def str_as_freed(self):
-            return "{}\n\n{}".format(self._str_sizes(), self._str_pointers())
+            return "{}\n\n{}".format(self.str_sizes(), self.str_pointers())
 
         def flags_as_string(self):
             flags = []
@@ -6915,8 +7018,17 @@ class GlibcHeap:
             showing both its summary and allocation state."""
             msg = []
             msg.append(str(self))
-            # top is not in any free list, so its fd/bk are just user data
-            if self.is_top() or self.is_used():
+            try:
+                # top is not in any free list, so its fd/bk are just user data
+                used = self.is_top() or self.is_used()
+            except gdb.MemoryError:
+                # is_used() reads PREV_INUSE flag of the next chunk, which is unreadable if the size is broken
+                msg.append(self.str_as_alloced())
+                next_chunk = self.get_next_chunk()
+                msg.append("  Next chunk: Cannot read at {:#x} (Corrupted?)".format(next_chunk.size_addr))
+                return "\n".join(msg)
+
+            if used:
                 msg.append(self.str_as_alloced())
             else:
                 msg.append(self.str_as_freed())
@@ -6959,6 +7071,20 @@ class GlibcHeap:
                 table["tcache"][73] = {"size_min": 0x80000, "size_max": 0x100000}
                 table["tcache"][74] = {"size_min": 0x100000, "size_max": 0x200000}
                 table["tcache"][75] = {"size_min": 0x200000, "size_max": 0x400000}
+            elif MALLOC_ALIGNMENT == 0x10 and get_libc_version() < (2, 43): # x86_32, ppc32, mipsn32, riscv32
+                # 2.42 uses tidx2usize(63) (= 0x3fc) as MAX_TCACHE_SMALL_SIZE, so large_csize2tidx(0x410) is 65
+                table["tcache"][64] = {"size_min": 0x0, "size_max": 0x0} # unused
+                table["tcache"][65] = {"size_min": 0x410, "size_max": 0x800}
+                table["tcache"][66] = {"size_min": 0x800, "size_max": 0x1000}
+                table["tcache"][67] = {"size_min": 0x1000, "size_max": 0x2000}
+                table["tcache"][68] = {"size_min": 0x2000, "size_max": 0x4000}
+                table["tcache"][69] = {"size_min": 0x4000, "size_max": 0x8000}
+                table["tcache"][70] = {"size_min": 0x8000, "size_max": 0x10000}
+                table["tcache"][71] = {"size_min": 0x10000, "size_max": 0x20000}
+                table["tcache"][72] = {"size_min": 0x20000, "size_max": 0x40000}
+                table["tcache"][73] = {"size_min": 0x40000, "size_max": 0x80000}
+                table["tcache"][74] = {"size_min": 0x80000, "size_max": 0x100000}
+                table["tcache"][75] = {"size_min": 0x100000, "size_max": 0x200000}
             elif MALLOC_ALIGNMENT == 0x10: # x86_32, ppc32, mipsn32, riscv32
                 table["tcache"][64] = {"size_min": 0x410, "size_max": 0x800}
                 table["tcache"][65] = {"size_min": 0x800, "size_max": 0x1000}
@@ -9694,6 +9820,9 @@ class ARM(Architecture):
 
         if is_rr() or is_qiling(): # unsupported ExecAsm when rr; the mrc kills qiling
             return None
+        # ExecAsm refuses in the stop() of a breakpoint (e.g., heap tracer)
+        if ExecAsm.in_bp_stop:
+            return None
         # One element, since check_complete takes the end of the first one as the end of the step.
         # The element is reversed for big-endian, which keeps the order of the halfwords of Thumb-2.
         if self.is_thumb() and Endian.is_little_endian():
@@ -9887,6 +10016,9 @@ class AARCH64(ARM):
             ret = libc.ptrace(PTRACE_GETREGSET, lwpid, ctypes.c_void_p(NT_ARM_TLS), iovec)
             if ret == 0: # success
                 return value.value
+        # ExecAsm refuses in the stop() of a breakpoint (e.g., heap tracer)
+        if ExecAsm.in_bp_stop:
+            return None
         codes = [b"\x40\xd0\x3b\xd5"] # mrs x0, tpidr_el0
         ret = ExecAsm(codes).exec_code(check_complete=True)
         if ret is None:
@@ -11685,6 +11817,9 @@ class MIPS(Architecture):
                 return x
             return x - TLS_TCB_OFFSET
 
+        # ExecAsm refuses in the stop() of a breakpoint (e.g., heap tracer)
+        if ExecAsm.in_bp_stop:
+            return None
         codes = [b"\x3b\xe8\x03\x7c"] # rdhwr v1, $29
         ret = ExecAsm(codes).exec_code(check_complete=True)
         if ret is None:
@@ -12808,6 +12943,9 @@ class ALPHA(Architecture):
         if tls is not None:
             return tls
 
+        # ExecAsm refuses in the stop() of a breakpoint (e.g., heap tracer)
+        if ExecAsm.in_bp_stop:
+            return None
         codes = [b"\x9e\x00\x00\x00"] # rduniq
         ret = ExecAsm(codes).exec_code(check_complete=True)
         if ret is None:
@@ -13166,6 +13304,9 @@ class HPPA(Architecture):
         if tls is not None:
             return tls
 
+        # ExecAsm refuses in the stop() of a breakpoint (e.g., heap tracer)
+        if ExecAsm.in_bp_stop:
+            return None
         codes = [b"\xbc\x08\x60\x03"] # mfctl tr3, ret0
         ret = ExecAsm(codes).exec_code(check_complete=True)
         if ret is None:
@@ -17842,17 +17983,21 @@ class Pid:
         return ptid[1] or ptid[2]
 
     @staticmethod
-    def get_nspid(pid, tid=None):
+    def get_nspid(pid, tid=None, remote=False):
         """Return NSpid (Linux 4.1+), from the PID namespace of procfs to that of the process, or []."""
         if tid is None:
             path = "/proc/{:d}/status".format(pid)
         else:
             path = "/proc/{:d}/task/{:d}/status".format(pid, tid)
-        try:
-            with open(path, errors="backslashreplace") as f:
-                status = f.read()
-        except OSError:
-            return [] # the process is already gone, or it is not ours
+        # e.g., gdbserver out of the PID namespace of the process, which sends the PID and the TIDs of its own namespace
+        if remote:
+            status = Path.read_remote_file(path, as_byte=False)
+        else:
+            try:
+                with open(path, errors="backslashreplace") as f:
+                    status = f.read()
+            except OSError:
+                return [] # the process is already gone, or it is not ours
         m = re.search(r"^NSpid:\s+(.+)$", status, re.MULTILINE)
         if not m:
             return []
@@ -33711,6 +33856,7 @@ class UnicornEmulator:
             self.count = 0
             self.changed_mem = {}
             self.synthetic_pages = set()
+            self.zeroed_pages = set() # set by emulate_madvise(): the cleared pages, which are not in changed_mem
             self.end_mark = None      # set by run(): the end address without any mapping, which is mapped when fetched
             self.mem_write_callback = kwargs.get("mem_write_callback")
             self.failed = None        # set by run(): the reason string when emulation stops abnormally (else None)
@@ -34584,7 +34730,8 @@ class UnicornEmulator:
             if is_arm64():
                 return mnemonic == "svc"
             if is_arm32():
-                return mnemonic in ("svc", "swi")
+                # also a conditional one of ARM (e.g., `svcne`), which Unicorn stops at with UC_ERR_EXCEPTION if it is run
+                return re.fullmatch(r"(?:svc|swi)(?:eq|ne|hs|cs|lo|cc|mi|pl|vs|vc|hi|ls|ge|lt|gt|le)?", mnemonic) is not None
             # ecall and syscall stop Unicorn with UC_ERR_EXCEPTION
             if is_mips() or is_riscv():
                 return current_arch.is_syscall(insn)
@@ -34592,6 +34739,26 @@ class UnicornEmulator:
 
         def handle_syscall(self, insn):
             """Emulate (or report) a syscall; return None to continue or a reason to stop."""
+            # ARM32: a conditional one (e.g., `svcne` of ARM, and svc in an IT block of Thumb, which capstone decodes alone
+            # without the condition) is skipped if the condition is false. ITSTATE advances in both cases
+            itstate = 0
+            if is_arm32():
+                itstate = self.get_arm32_itstate()
+                if self.emu.reg_read(self.regs["$cpsr"]) & 0x20:
+                    if itstate & 0xf:
+                        cond = itstate >> 4
+                    else:
+                        cond = 0xe
+                elif hasattr(insn, "op_str"):
+                    cond = insn.bytes[3] >> 4
+                else:
+                    # future-calls passes a gef Instruction, which has opcodes instead of bytes
+                    cond = insn.opcodes[3] >> 4
+                if not self.check_arm32_condition(cond):
+                    if itstate & 0xf:
+                        self.advance_arm32_itstate(itstate)
+                    self.write_pc(insn.address + insn.size)
+                    return None
             syscall_register = current_arch.syscall_register
             if syscall_register in self.regs:
                 sysno = self.emu.reg_read(self.regs[syscall_register])
@@ -34608,11 +34775,16 @@ class UnicornEmulator:
                         # MIPS returns 0 in $a3 on success (1 on error, with the errno in $v0)
                         if is_mips():
                             self.emu.reg_write(self.regs["$a3"], 0)
+                        if itstate & 0xf:
+                            self.advance_arm32_itstate(itstate)
                         self.write_pc(insn.address + insn.size)
                         return None
             if not self.kwargs["quiet"]:
                 gef_print("  --> syscall={!s} (not emulated)".format(sysno))
             self.failed_syscall = sysno
+            # brk(0) cannot run in some modes (e.g., a core file and Qiling), and then brk fails (see emulate_brk)
+            if self.brk_entry is not None and sysno == self.brk_entry.nr and self.current_brk is None:
+                return "syscall {!s} not emulated (brk(0) to get the break cannot run in the process)".format(sysno)
             return "syscall {!s} not emulated".format(sysno)
 
         def emulate_mmap(self, sysno):
@@ -34879,6 +35051,7 @@ class UnicornEmulator:
                     except Exception:
                         return False
                     self.mapped.add(page)
+                    self.zeroed_pages.add(page)
             elif a3 not in (14, 15):
                 return False
 
@@ -35107,13 +35280,14 @@ class UnicornEmulator:
                 return str(e)
 
         def is_arm64_pac(self, mnemonic):
-            """Return True for an AArch64 instruction that authenticates or strips the PAC of an instruction address."""
-            # e.g., autiasp and retaa of pac-ret, autia1716, xpaclri
-            return re.match(r"^(?:autiz?[ab](?:sp|z|1716)?|xpac(?:i|lri)|reta[ab])$", mnemonic) is not None
+            """Return True for an AArch64 instruction that authenticates or strips the PAC of a pointer."""
+            # e.g., autiasp and retaa of pac-ret, autia1716, xpaclri, autda and xpacd of the data keys, braa and blraa
+            return re.match(r"^(?:aut[id]z?[ab](?:sp|z|1716)?|xpac(?:i|d|lri)|reta[ab]|bl?ra[ab]z?)$", mnemonic) is not None
 
         def emulate_arm64_pac(self, insn):
             """Strip the PAC instead of authenticating it, since the key of the real CPU is unknown (e.g., the saved LR
-            signed before the run). Unicorn runs them as NOPs, which keep the PAC, and `ret` goes to a broken address."""
+            signed before the run). Unicorn runs them as NOPs, which keep the PAC, and `ret` goes to a broken address.
+            Also xpac* of Unicorn keeps it, and braa and blraa go to the address with it."""
             mnemonic = insn.mnemonic.lower()
             if hasattr(insn, "op_str"):
                 operands = insn.op_str
@@ -35121,8 +35295,8 @@ class UnicornEmulator:
                 operands = ", ".join(insn.operands)
             if mnemonic.endswith("1716"):
                 reg = "$x17"
-            elif re.match(r"^(?:autiz?[ab]|xpaci)$", mnemonic):
-                # aut* Xd, Xn|SP, autiz* Xd, xpaci Xd
+            elif re.match(r"^(?:aut[id]z?[ab]|xpac[id]|bl?ra[ab]z?)$", mnemonic):
+                # aut* Xd, Xn|SP, aut[id]z* Xd, xpac[id] Xd, br* Xn, Xm|SP, br*z Xn, blr* Xn, Xm|SP, blr*z Xn
                 match = re.match(r"(x\d+)", operands.lower())
                 if not match:
                     return "unsupported {:s} operand".format(insn.mnemonic)
@@ -35139,8 +35313,11 @@ class UnicornEmulator:
                     value |= 0xffff_ffff_ffff_ffff & ~mask
                 else:
                     value &= mask
-                if mnemonic.startswith("ret"):
-                    # retaa/retab do not write x30
+                # the target is read before blr* writes x30 (e.g., `blraa x30, x0`)
+                if mnemonic.startswith("blr"):
+                    self.write_reg("$x30", insn.address + 4)
+                if mnemonic.startswith(("ret", "br", "blr")):
+                    # retaa/retab do not write x30, and the others do not write the register of the target
                     self.write_pc(value)
                 else:
                     self.write_reg(reg, value)
@@ -35163,6 +35340,33 @@ class UnicornEmulator:
             cpsr = self.emu.reg_read(self.regs["$cpsr"]) & ~0x0600_fc00
             self.emu.reg_write(self.regs["$cpsr"], cpsr | ((itstate & 0x3) << 25) | ((itstate >> 2) << 10))
             return
+
+        def check_arm32_condition(self, cond):
+            """Return whether the condition of ARM32 is true by NZCV, where 0xf (e.g., mrc2) is always true."""
+            cpsr = self.emu.reg_read(self.regs["$cpsr"])
+            n = (cpsr >> 31) & 1
+            z = (cpsr >> 30) & 1
+            c = (cpsr >> 29) & 1
+            v = (cpsr >> 28) & 1
+            if cond >> 1 == 0:
+                passed = z == 1
+            elif cond >> 1 == 1:
+                passed = c == 1
+            elif cond >> 1 == 2:
+                passed = n == 1
+            elif cond >> 1 == 3:
+                passed = v == 1
+            elif cond >> 1 == 4:
+                passed = c == 1 and z == 0
+            elif cond >> 1 == 5:
+                passed = n == v
+            elif cond >> 1 == 6:
+                passed = n == v and z == 0
+            else:
+                passed = True
+            if cond & 1 and cond != 0xf:
+                passed = not passed
+            return passed
 
         def emulate_arm32_mrc(self, insn):
             """Proactively emulate `mrc p15, 0, Rt, c13, c0, {2,3,4}` (TLS); used for kernel too.
@@ -35205,28 +35409,7 @@ class UnicornEmulator:
                 dst = "$r{:d}".format(rt)
 
             # the condition by NZCV (e.g., `mrcne`), where 0xf (mrc2) is always true
-            n = (cpsr >> 31) & 1
-            z = (cpsr >> 30) & 1
-            c = (cpsr >> 29) & 1
-            v = (cpsr >> 28) & 1
-            if cond >> 1 == 0:
-                passed = z == 1
-            elif cond >> 1 == 1:
-                passed = c == 1
-            elif cond >> 1 == 2:
-                passed = n == 1
-            elif cond >> 1 == 3:
-                passed = v == 1
-            elif cond >> 1 == 4:
-                passed = c == 1 and z == 0
-            elif cond >> 1 == 5:
-                passed = n == v
-            elif cond >> 1 == 6:
-                passed = n == v and z == 0
-            else:
-                passed = True
-            if cond & 1 and cond != 0xf:
-                passed = not passed
+            passed = self.check_arm32_condition(cond)
 
             value = self.arm32_c13_c0.get(opc2)
             if passed and value is None:
@@ -38153,9 +38336,9 @@ class GlibcHeapCommand(GenericCommand):
     _syntax_ = parser.format_help()
 
     _note_ = "\n".join([
-        "Supports up to glibc 2.43.",
+        "Supports up to glibc 2.44.",
         "- 2.15+: GEF treats malloc_par.pagesize as absent (always None).",
-        "- 2.19+: malloc_state.next_free is handled.",
+        "- 2.15+: malloc_state.next_free is handled.",
         "- 2.23+: malloc_state.attached_threads is handled.",
         "- 2.24+: GEF treats malloc_par.max_total_mem as absent (always None).",
         "- 2.24+: MALLOC_ALIGNMENT changes for ppc32/mipsn32/riscv32 affect NFASTBINS and bin-size tables.",
@@ -38171,6 +38354,7 @@ class GlibcHeapCommand(GenericCommand):
         "- 2.42: tcache_perthread_struct.counts changes to num_slots.",
         "- 2.43: fastbins are removed.",
         "- 2.43: TCACHE_FILL_COUNT 7->16.",
+        "- 2.44: malloc_par.tcache_unsorted_limit is removed.",
         "",
         "Under qemu-user, multi-threaded mips/mipsn32/mips64/m68k targets may produce unreliable TLS/heap results",
         "because ExecAsm/ExecSyscall can fail after thread switches.",
@@ -38213,7 +38397,8 @@ class GlibcHeapTopCommand(GenericCommand):
             err("No valid arena")
             return
 
-        if arena.heap_base is None or not is_valid_addr(arena.heap_base):
+        # system_mem is 0 until the first malloc, even if [heap] exists (e.g., sbrk by the program)
+        if arena.heap_base is None or not is_valid_addr(arena.heap_base) or arena.system_mem == 0:
             err("Heap is not initialized")
             return
 
@@ -38254,8 +38439,9 @@ class GlibcHeapArenasCommand(GenericCommand):
             err("Could not find glibc main arena")
             return
 
+        # [N] is the number for `-a` of the other commands (the index of GlibcHeap.get_all_arenas)
         gef_print(titlify("main_arena"))
-        gef_print("{}".format(arena))
+        gef_print("[0] {}".format(arena))
 
         # thread arena
         gef_print(titlify("thread_arena"))
@@ -38269,7 +38455,7 @@ class GlibcHeapArenasCommand(GenericCommand):
                 gef_print(Color.colorify("{:#x} [Loop detected]".format(arena.addr), corrupted_msg_color))
                 break
             seen.add(arena.addr)
-            gef_print("{}".format(arena))
+            gef_print("[{:d}] {}".format(len(seen) - 1, arena))
             arena = arena.get_next()
         return
 
@@ -38299,10 +38485,14 @@ class GlibcHeapArenaCommand(GenericCommand, BufferingOutput):
                 raise gdb.error("Invalid malloc_state layout")
             cmd = "p ((struct malloc_state*) {:#x})[0]".format(arena.addr)
             title = titlify("[arena - parsed via debuginfo] --- {:s}".format(cmd))
-            result = gdb.execute(cmd, to_string=True)
+            # The cast is C syntax, which fails in other languages (e.g., Go, D, Fortran, Ada)
+            with ContextManager.gdb_parameter("language", "c"):
+                result = gdb.execute(cmd, to_string=True)
             self.out.append(title)
             self.out.extend(result.splitlines())
         except gdb.error:
+            # GlibcArena may have the gdb.Value of the debuginfo type, which has no num_bins etc.
+            arena = GlibcHeap.MallocStateStruct(arena.addr)
             title = titlify("[arena - parsed heuristically] --- {:#x}".format(arena.addr))
             self.out.append(title)
             self.out.append("$1 = {")
@@ -38326,7 +38516,7 @@ class GlibcHeapArenaCommand(GenericCommand, BufferingOutput):
                 self.out.append("    [{:#x}] = {:#x},".format(i, int(arena.binmap[i])))
             self.out.append("  },")
             self.out.append("  next = {:#x},".format(int(arena.next)))
-            if get_libc_version() >= (2, 19):
+            if get_libc_version() >= (2, 15):
                 self.out.append("  next_free = {:#x},".format(int(arena.next_free)))
             if get_libc_version() >= (2, 23):
                 self.out.append("  attached_threads = {:#x},".format(int(arena.attached_threads)))
@@ -38354,7 +38544,8 @@ class GlibcHeapArenaCommand(GenericCommand, BufferingOutput):
                 raise gdb.error("Invalid malloc_par layout")
             cmd = "p ((struct malloc_par*) {:#x})[0]".format(mp)
             title = titlify("[mp_ - parsed via debuginfo] --- {:s}".format(cmd))
-            result = gdb.execute(cmd, to_string=True)
+            with ContextManager.gdb_parameter("language", "c"):
+                result = gdb.execute(cmd, to_string=True)
             self.out.append(title)
             self.out.extend(result.splitlines())
         except gdb.error:
@@ -38390,41 +38581,50 @@ class GlibcHeapArenaCommand(GenericCommand, BufferingOutput):
                     self.out.append("  tcache_small_bins = {:#x},".format(int(mp.tcache_bins)))
                 self.out.append("  tcache_max_bytes = {:#x},".format(int(mp.tcache_max_bytes)))
                 self.out.append("  tcache_count = {:#x},".format(int(mp.tcache_count)))
-                self.out.append("  tcache_unsorted_limit = {:#x},".format(int(mp.tcache_unsorted_limit)))
+                if get_libc_version() < (2, 44):
+                    self.out.append("  tcache_unsorted_limit = {:#x},".format(int(mp.tcache_unsorted_limit)))
             self.out.append("}")
         return
 
     def parse_heap_info(self, arena):
-        """Parse and append a formatted representation of the _heap_info structure
+        """Parse and append a formatted representation of the _heap_info structures
         for the given arena to the output list."""
         if arena.is_main_arena:
             self.out.append(titlify("[heap_info]"))
             self.out.append("Not thread arena")
             return
 
-        heap_info = arena.addr & get_pagesize_mask_high()
-
+        # A thread arena has a heap_info for each heap (a new heap is made when the heap reaches HEAP_MAX_SIZE)
+        heap_infos = [arena.addr & get_pagesize_mask_high()]
         try:
-            layout = GlibcHeap.HeapInfo(0)
-            if GlibcHeap.valid_debug_type("struct _heap_info", layout, ("ar_ptr", "prev", "size", "mprotect_size")) is None:
-                raise gdb.error("Invalid heap_info layout")
-            cmd = "p ((struct _heap_info*) {:#x})[0]".format(heap_info)
-            title = titlify("[heap_info - parsed via debuginfo] --- {:s}".format(cmd))
-            result = gdb.execute(cmd, to_string=True)
-            self.out.append(title)
-            self.out.extend(result.splitlines())
-        except gdb.error:
-            heap_info = GlibcHeap.HeapInfo(heap_info)
-            self.out.append(titlify("[heap_info - parsed heuristically] --- {:#x}".format(heap_info.addr)))
-            self.out.append("$1 = {")
-            self.out.append("  ar_ptr = {:#x},".format(int(heap_info.ar_ptr)))
-            self.out.append("  prev = {:#x},".format(int(heap_info.prev)))
-            self.out.append("  size = {:#x},".format(int(heap_info.size)))
-            self.out.append("  mprotect_size = {:#x},".format(int(heap_info.mprotect_size)))
-            if get_libc_version() >= (2, 35):
-                self.out.append("  pagesize = {:#x},".format(int(heap_info.pagesize)))
-            self.out.append("  pad = {},".format(heap_info.pad))
-            self.out.append("}")
+            regions = GlibcHeapTimelineCommand.heap_regions(arena, arena.top)
+            heap_infos = [region["base"] for region in reversed(regions)] # from the first heap
+        except (OSError, gdb.MemoryError):
+            pass # the heap_info chain or top is broken, so only the heap_info of the arena is shown
+
+        for heap_info in heap_infos:
+            try:
+                layout = GlibcHeap.HeapInfo(0)
+                if GlibcHeap.valid_debug_type("struct _heap_info", layout, ("ar_ptr", "prev", "size", "mprotect_size")) is None:
+                    raise gdb.error("Invalid heap_info layout")
+                cmd = "p ((struct _heap_info*) {:#x})[0]".format(heap_info)
+                title = titlify("[heap_info - parsed via debuginfo] --- {:s}".format(cmd))
+                with ContextManager.gdb_parameter("language", "c"):
+                    result = gdb.execute(cmd, to_string=True)
+                self.out.append(title)
+                self.out.extend(result.splitlines())
+            except gdb.error:
+                heap_info = GlibcHeap.HeapInfo(heap_info)
+                self.out.append(titlify("[heap_info - parsed heuristically] --- {:#x}".format(heap_info.addr)))
+                self.out.append("$1 = {")
+                self.out.append("  ar_ptr = {:#x},".format(int(heap_info.ar_ptr)))
+                self.out.append("  prev = {:#x},".format(int(heap_info.prev)))
+                self.out.append("  size = {:#x},".format(int(heap_info.size)))
+                self.out.append("  mprotect_size = {:#x},".format(int(heap_info.mprotect_size)))
+                if get_libc_version() >= (2, 35):
+                    self.out.append("  pagesize = {:#x},".format(int(heap_info.pagesize)))
+                self.out.append("  pad = {},".format(heap_info.pad))
+                self.out.append("}")
         return
 
     @Decorator.parse_args
@@ -38483,6 +38683,10 @@ class GlibcHeapChunkCommand(GenericCommand):
     @Decorator.exclude_specific_arch(arch=("x86_16", "ARM32M"))
     @Decorator.require_arch_set
     def do_invoke(self, args):
+        # ARM64 ignores the top byte (TBI), where glibc puts the tag of MTE (e.g., glibc.mem.tagging)
+        if is_arm64():
+            args.location &= 0x00ff_ffff_ffff_ffff
+
         chunk = GlibcHeap.GlibcChunk(None, args.location, from_base=args.as_base)
         try:
             has_m_bit = chunk.has_m_bit()
@@ -38545,7 +38749,7 @@ class GlibcHeapChunksCommand(GenericCommand, BufferingOutput):
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("location", metavar="LOCATION", nargs="?", type=AddressUtil.parse_address,
-                        help="the address interpreted as the beginning of a contiguous chunk. (default: arena.heap_base)")
+                        help="the address interpreted as the beginning of contiguous chunks. (default: arena.heap_base)")
     parser.add_argument("-a", "--arena-addr", type=AddressUtil.parse_address,
                         help="the address or number to interpret as an arena. (default: the arena of LOCATION or main_arena)")
     parser.add_argument("-b", "--nb-byte", type=AddressUtil.parse_address,
@@ -38580,7 +38784,7 @@ class GlibcHeapChunksCommand(GenericCommand, BufferingOutput):
     def __init__(self):
         super().__init__(complete=gdb.COMPLETE_LOCATION)
         self.add_setting("peek_nb_byte", 0, "Hexdump N first byte(s) from the chunk base (0 to disable)")
-        self.add_setting("peek_offset", 0, "the offset to start dumping from when using peek_nb_byte")
+        self.add_setting("peek_offset", 0, "The offset to start dumping from when using peek_nb_byte")
         return
 
     def print_heap_chunks(self, arena, heaps, peek_nb, peek_offset):
@@ -38599,29 +38803,34 @@ class GlibcHeapChunksCommand(GenericCommand, BufferingOutput):
         elif is_64bit() and arena.last_remainder % 0x10:
             self.warn_add_out("arena.last_remainder is corrupted")
 
+        # A non-contiguous main_arena (e.g., brk failed) ends a region with 2 fenceposts of CHUNKHDRSZ,
+        # and the next region is not known from the chunks.
+        noncontiguous = arena.is_main_arena and arena.flags & 2 # NONCONTIGUOUS_BIT
+
         freelist_hint_color = Config.get("theme.heap_freelist_hint")
         for dump_start, dump_end, top in heaps:
             current_chunk = GlibcHeap.GlibcChunk(arena, dump_start, from_base=True)
             pbar = ProgressBar(total=max(dump_end - dump_start, 0))
+            fenceposts = 0
 
             while True:
-                if current_chunk.chunk_base_address == top:
-                    top_str = Color.colorify(" <-  top", freelist_hint_color)
-                    self.out.append("{!s} {:s}".format(current_chunk, top_str))
-                    break
-                if current_chunk.chunk_base_address > dump_end:
+                is_top = current_chunk.chunk_base_address == top
+                if not is_top and current_chunk.chunk_base_address > dump_end:
                     if top is None:
                         self.err_add_out("Corrupted: chunk > end of heap")
                     else:
                         self.err_add_out("Corrupted: chunk > top")
                     break
-                if current_chunk.size == 0:
-                    # EOF (or the last fencepost of an old heap)
+                if not is_top and current_chunk.size == 0:
+                    # EOF (or the last fencepost of an old heap or a mapping), but the walk to top must reach top
+                    if top is not None:
+                        self.out.append(str(current_chunk))
+                        self.err_add_out("Corrupted: chunk size is 0")
                     break
 
                 line = str(current_chunk)
 
-                # in or not in free-list
+                # in or not in free-list (or top)
                 bins_info = arena.get_bins_info(current_chunk)
                 if bins_info:
                     freelist_hint = Color.colorify("  <-  {:s}".format(", ".join(bins_info)), freelist_hint_color)
@@ -38638,12 +38847,26 @@ class GlibcHeapChunksCommand(GenericCommand, BufferingOutput):
                     else:
                         self.out.append(hexdump(peeked_data, 0x10, base=peek_addr))
 
+                if is_top:
+                    break
+
+                # the end of a region of a non-contiguous main_arena
+                if noncontiguous and current_chunk.size == current_arch.ptrsize * 2:
+                    fenceposts += 1
+                else:
+                    fenceposts = 0
+                if fenceposts == 2 and top is not None:
+                    self.info_add_out("main_arena is non-contiguous, so the chunks in the next regions are not shown")
+                    current_chunk = GlibcHeap.GlibcChunk(arena, top, from_base=True)
+                    continue
+
                 # goto next
                 pbar.update(current_chunk.size)
                 next_chunk = current_chunk.get_next_chunk()
                 if next_chunk is None:
                     break
-                if not is_valid_addr(next_chunk.address):
+                # the address of the last fencepost of an old heap reaching HEAP_MAX_SIZE is the end of the heap
+                if not is_valid_addr(next_chunk.size_addr):
                     self.err_add_out("Corrupted: next_chunk_address is invalid")
                     break
                 current_chunk = next_chunk
@@ -38664,6 +38887,10 @@ class GlibcHeapChunksCommand(GenericCommand, BufferingOutput):
             err("Invalid number of bytes to peek")
             return
 
+        # ARM64 ignores the top byte (TBI), where glibc puts the tag of MTE (e.g., glibc.mem.tagging)
+        if is_arm64() and args.location is not None:
+            args.location &= 0x00ff_ffff_ffff_ffff
+
         # parse arena
         if args.arena_addr is None and args.location is not None:
             arena = GlibcHeap.get_arena_for_chunk(args.location)
@@ -38674,7 +38901,8 @@ class GlibcHeapChunksCommand(GenericCommand, BufferingOutput):
             err("No valid arena")
             return
 
-        if arena.heap_base is None or not is_valid_addr(arena.heap_base):
+        # system_mem is 0 until the first malloc, even if [heap] exists (e.g., sbrk by the program)
+        if arena.heap_base is None or not is_valid_addr(arena.heap_base) or arena.system_mem == 0:
             err("Heap is not initialized")
             return
 
@@ -38684,8 +38912,13 @@ class GlibcHeapChunksCommand(GenericCommand, BufferingOutput):
 
         heaps = arena.get_heaps(args.location)
         if not heaps:
-            # LOCATION is outside the heaps (e.g., fake chunks), so it is walked to top.
-            heaps = [(args.location, arena.top, arena.top)]
+            # LOCATION is outside the heaps (e.g., fake chunks), so it is walked to the end of the mapping,
+            # since it may be above top (e.g., the stack, mmapped chunks).
+            section = ProcessMap.lookup(args.location).section
+            if section is None:
+                heaps = [(args.location, arena.top, arena.top)] # the mapping is unknown
+            else:
+                heaps = [(args.location, section.page_end, None)]
 
         if args.peek_offset is not None:
             peek_offset = args.peek_offset
@@ -38700,7 +38933,7 @@ class GlibcHeapChunksCommand(GenericCommand, BufferingOutput):
 
 @register_command
 class GlibcHeapParseCommand(GenericCommand, BufferingOutput):
-    """Display information on all heap chunks as Pwngdb style."""
+    """Display information on all heap chunks in Pwngdb style."""
 
     _cmdline_ = "heap parse"
     _category_ = "05-a. Heap - Glibc"
@@ -38721,8 +38954,9 @@ class GlibcHeapParseCommand(GenericCommand, BufferingOutput):
     _note_ = GlibcHeapChunksCommand._note_
 
     def make_line(self, arena, chunk):
+        # 64-bit needs 18 columns for a corrupted value (e.g., overwritten size or fd), not only for 48-bit addresses
         if is_64bit():
-            width = 14
+            width = 18
             prev_width = 20
         else:
             width = 10
@@ -38787,7 +39021,7 @@ class GlibcHeapParseCommand(GenericCommand, BufferingOutput):
             self.warn_add_out("arena.last_remainder is corrupted")
 
         if is_64bit():
-            width = 14
+            width = 18
             prev_width = 20
         else:
             width = 10
@@ -38796,9 +39030,14 @@ class GlibcHeapParseCommand(GenericCommand, BufferingOutput):
         legend = ["addr", width, "prev_size", prev_width, "size", width, "status", width, "fd", width, "bk", width, "hint"]
         self.out.append(GefUtil.make_legend(fmt.format(*legend)))
 
+        # A non-contiguous main_arena (e.g., brk failed) ends a region with 2 fenceposts of CHUNKHDRSZ,
+        # and the next region is not known from the chunks.
+        noncontiguous = arena.is_main_arena and arena.flags & 2 # NONCONTIGUOUS_BIT
+
         for dump_start, dump_end, top in heaps:
             current_chunk = GlibcHeap.GlibcChunk(arena, dump_start, from_base=True)
             pbar = ProgressBar(total=max(dump_end - dump_start, 0))
+            fenceposts = 0
             while True:
                 if current_chunk.chunk_base_address == top:
                     self.out.append(self.make_line(arena, current_chunk))
@@ -38810,18 +39049,32 @@ class GlibcHeapParseCommand(GenericCommand, BufferingOutput):
                         self.err_add_out("Corrupted: chunk > top")
                     break
                 if current_chunk.size == 0:
-                    # EOF (or the last fencepost of an old heap)
+                    # EOF (or the last fencepost of an old heap), but the walk to top must reach top
+                    if top is not None:
+                        self.out.append(self.make_line(arena, current_chunk))
+                        self.err_add_out("Corrupted: chunk size is 0")
                     break
 
                 line = self.make_line(arena, current_chunk)
                 self.out.append(line)
+
+                # the end of a region of a non-contiguous main_arena
+                if noncontiguous and current_chunk.size == current_arch.ptrsize * 2:
+                    fenceposts += 1
+                else:
+                    fenceposts = 0
+                if fenceposts == 2 and top is not None:
+                    self.info_add_out("main_arena is non-contiguous, so the chunks in the next regions are not shown")
+                    current_chunk = GlibcHeap.GlibcChunk(arena, top, from_base=True)
+                    continue
 
                 # goto next
                 pbar.update(current_chunk.size)
                 next_chunk = current_chunk.get_next_chunk()
                 if next_chunk is None:
                     break
-                if not is_valid_addr(next_chunk.address):
+                # the address of the last fencepost of an old heap reaching HEAP_MAX_SIZE is the end of the heap
+                if not is_valid_addr(next_chunk.size_addr):
                     self.err_add_out("Corrupted: next_chunk_address is invalid")
                     break
                 current_chunk = next_chunk
@@ -38841,7 +39094,8 @@ class GlibcHeapParseCommand(GenericCommand, BufferingOutput):
             err("No valid arena")
             return
 
-        if arena.heap_base is None or not is_valid_addr(arena.heap_base):
+        # system_mem is 0 until the first malloc, even if [heap] exists (e.g., sbrk by the program)
+        if arena.heap_base is None or not is_valid_addr(arena.heap_base) or arena.system_mem == 0:
             err("Heap is not initialized")
             return
 
@@ -38860,11 +39114,12 @@ class GlibcHeapBinsSimpleCommand(GenericCommand):
     _aliases_ = ["bs", "heapinfo"]
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
-    parser.add_argument("-a", "--arena-addr", type=AddressUtil.parse_address,
-                        help="the address or number to interpret as an arena. (default: main_arena)")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("-a", "--arena-addr", type=AddressUtil.parse_address,
+                       help="the address or number to interpret as an arena. (default: main_arena)")
     parser.add_argument("-s", "--skip-size", action="store_true", help="skip size information.")
     parser.add_argument("-v", "--verbose", action="store_true", help="display empty bins.")
-    parser.add_argument("--all", action="store_true", help="dump all arenas.")
+    group.add_argument("--all", action="store_true", help="dump all arenas.")
     _syntax_ = parser.format_help()
 
     _example_ = "\n".join([
@@ -38878,6 +39133,8 @@ class GlibcHeapBinsSimpleCommand(GenericCommand):
         "  e.g.: 0x70 [5] (7/7): 0x55555557e480",
         "    0x70: size; [5]: tcache index;",
         "    (7/7): tcache_perthread_struct.counts[i] / mp_.tcache_count (2.42+: mp_.tcache_count - num_slots[i])",
+        "",
+        "The addresses in tcache are the user addresses (as tcache_entry points to), and the others are the chunk bases.",
     ])
 
     def bins_simple(self, arenas):
@@ -38895,6 +39152,11 @@ class GlibcHeapBinsSimpleCommand(GenericCommand):
         libc_version = get_libc_version()
         MALLOC_ALIGN_MASK = GlibcHeap.HeapInfo.MALLOC_ALIGNMENT() - 1
 
+        # tcache is per thread, and several threads may share an arena (e.g., glibc.malloc.arena_max=1)
+        thread_tcaches = []
+        if self.args.all and libc_version >= (2, 26):
+            thread_tcaches = GlibcHeap.get_thread_tcaches(arenas)
+
         # iterate arena ------------------------------------------------------------------------------------------------------
         for arena in arenas:
             gef_print(titlify("arena: {:s}".format(
@@ -38906,42 +39168,61 @@ class GlibcHeapBinsSimpleCommand(GenericCommand):
             TCACHE_SMALL_BINS = arena.TCACHE_SMALL_BINS()
             TCACHE_FILL_COUNT = arena.TCACHE_FILL_COUNT()
 
-            gef_print(titlify("tcache"))
-            if libc_version < (2, 26):
-                info("No tcache in this version of libc")
-            else:
-                if arena.tcache_perthread_struct is None:
-                    err("Not found tcache_perthread_struct")
-                    tcache_lists = {}
+            # (thread number, &tcache_perthread_struct) of the threads using this arena for --all
+            tcaches = [(thread_num, tcache) for thread_num, tcache_arena, tcache in thread_tcaches if tcache_arena is arena]
+            if not tcaches:
+                tcaches = [(None, None)]
+
+            for thread_num, tcache in tcaches:
+                if thread_num is None:
+                    gef_print(titlify("tcache"))
                 else:
-                    tcache_lists = arena.get_tcache_list()
-                for i, chunks in tcache_lists.items():
-                    m = []
-                    for c in chunks:
-                        if isinstance(c, str):
-                            m.append(Color.colorify(c, corrupted_msg_color))
-                        elif libc_version < (2, 42) or i < TCACHE_SMALL_BINS:
-                            m.append(Symbol.format(c, show_address=True))
+                    gef_print(titlify("tcache (thread {:d})".format(thread_num)))
+                    arena.tcache_override = tcache
+                try:
+                    if libc_version < (2, 26):
+                        info("No tcache in this version of libc")
+                    else:
+                        if arena.tcache_perthread_struct is None:
+                            if GlibcHeap.is_tcache_not_initialized():
+                                info("tcache is not initialized yet")
+                            elif libc_version >= (2, 43):
+                                err("Not found tcache_perthread_struct (or not initialized yet)")
+                            else:
+                                err("Not found tcache_perthread_struct")
+                            tcache_lists = {}
                         else:
-                            m.append("{:s}{:s}".format(
-                                Symbol.format(c, show_address=True), get_size(arena, c, from_base=False),
-                            ))
-                        # 2.32+ aborts with "malloc(): unaligned tcache chunk detected" when it takes this chunk
-                        if isinstance(c, int) and libc_version >= (2, 32) and c & MALLOC_ALIGN_MASK:
-                            m[-1] += Color.colorify(" [Misaligned]", corrupted_msg_color)
-                    if m or self.args.verbose:
-                        count = arena.tcachebins_i_count(i)
-                        if "size" in GlibcHeap.get_binsize_table()["tcache"][i]:
-                            size = GlibcHeap.get_binsize_table()["tcache"][i]["size"]
-                            gef_print("{:#x} [{:d}] ({:d}/{:d}): {:s}".format(
-                                size, i, count, TCACHE_FILL_COUNT, " -> ".join(m),
-                            ).rstrip())
-                        else:
-                            size_min = GlibcHeap.get_binsize_table()["tcache"][i]["size_min"]
-                            size_max = GlibcHeap.get_binsize_table()["tcache"][i]["size_max"]
-                            gef_print("{:#x}-{:#x} [{:d}] ({:d}/{:d}): {:s}".format(
-                                size_min, size_max, i, count, TCACHE_FILL_COUNT, " -> ".join(m),
-                            ).rstrip())
+                            tcache_lists = arena.get_tcache_list()
+                        for i, chunks in tcache_lists.items():
+                            m = []
+                            for c in chunks:
+                                if isinstance(c, str):
+                                    m.append(Color.colorify(c, corrupted_msg_color))
+                                elif libc_version < (2, 42) or i < TCACHE_SMALL_BINS:
+                                    m.append(Symbol.format(c, show_address=True))
+                                else:
+                                    m.append("{:s}{:s}".format(
+                                        Symbol.format(c, show_address=True), get_size(arena, c, from_base=False),
+                                    ))
+                                # 2.32+ aborts with "malloc(): unaligned tcache chunk detected" when it takes this chunk
+                                if isinstance(c, int) and libc_version >= (2, 32) and c & MALLOC_ALIGN_MASK:
+                                    m[-1] += Color.colorify(" [Misaligned]", corrupted_msg_color)
+                            if m or self.args.verbose:
+                                count = arena.tcachebins_i_count(i)
+                                if "size" in GlibcHeap.get_binsize_table()["tcache"][i]:
+                                    size = GlibcHeap.get_binsize_table()["tcache"][i]["size"]
+                                    gef_print("{:#x} [{:d}] ({:d}/{:d}): {:s}".format(
+                                        size, i, count, TCACHE_FILL_COUNT, " -> ".join(m),
+                                    ).rstrip())
+                                else:
+                                    size_min = GlibcHeap.get_binsize_table()["tcache"][i]["size_min"]
+                                    size_max = GlibcHeap.get_binsize_table()["tcache"][i]["size_max"]
+                                    gef_print("{:#x}-{:#x} [{:d}] ({:d}/{:d}): {:s}".format(
+                                        size_min, size_max, i, count, TCACHE_FILL_COUNT, " -> ".join(m),
+                                    ).rstrip())
+                finally:
+                    if thread_num is not None:
+                        del arena.tcache_override
 
             # fastbins -------------------------------------------------------------------------------------------------------
             gef_print(titlify("fastbins"))
@@ -38952,7 +39233,8 @@ class GlibcHeapBinsSimpleCommand(GenericCommand):
                         if isinstance(c, str):
                             m.append(Color.colorify(c, corrupted_msg_color))
                         else:
-                            m.append(Symbol.format(c, show_address=True))
+                            # the user address (for the free list lookup) is returned, but fd points to the chunk base
+                            m.append(Symbol.format(c - current_arch.ptrsize * 2, show_address=True))
                         # 2.32+ aborts with "malloc(): unaligned fastbin chunk detected" when it takes this chunk
                         if isinstance(c, int) and libc_version >= (2, 32) and c & MALLOC_ALIGN_MASK:
                             m[-1] += Color.colorify(" [Misaligned]", corrupted_msg_color)
@@ -39016,7 +39298,11 @@ class GlibcHeapBinsSimpleCommand(GenericCommand):
 
             # last_remainder -------------------------------------------------------------------------------------------------
             lm = arena.last_remainder
-            gef_print("last_remainder: {:s}{:s}".format(Symbol.format(lm, show_address=True), get_size(arena, lm)))
+            if lm == 0:
+                # qemu-hppa maps the gateway page at 0, so the size of NULL is readable
+                gef_print("last_remainder: {:s}".format(Symbol.format(lm, show_address=True)))
+            else:
+                gef_print("last_remainder: {:s}{:s}".format(Symbol.format(lm, show_address=True), get_size(arena, lm)))
         return
 
     @Decorator.parse_args
@@ -39032,7 +39318,8 @@ class GlibcHeapBinsSimpleCommand(GenericCommand):
             err("No valid arena")
             return
 
-        if arena.heap_base is None or not is_valid_addr(arena.heap_base):
+        # system_mem is 0 until the first malloc, even if [heap] exists (e.g., sbrk by the program)
+        if arena.heap_base is None or not is_valid_addr(arena.heap_base) or arena.system_mem == 0:
             err("Heap is not initialized")
             return
 
@@ -39048,7 +39335,7 @@ class GlibcHeapBinsSimpleCommand(GenericCommand):
 class GlibcHeapBinsDump:
     """Manage glibc heap bins dumper."""
 
-    def print_tcache(self, arena, verbose=False, index_filter=None):
+    def print_tcache(self, arena, verbose=False, index_filter=None, thread_num=None):
         """Pretty-print tcache bins for the given arena, detecting loops and chunk corruption."""
         if get_libc_version() < (2, 26):
             self.out.append(titlify("tcache"))
@@ -39057,12 +39344,22 @@ class GlibcHeapBinsDump:
 
         if arena.tcache_perthread_struct is None:
             self.out.append(titlify("tcache"))
-            self.err_add_out("Not found tcache_perthread_struct")
+            if GlibcHeap.is_tcache_not_initialized():
+                self.info_add_out("tcache is not initialized yet")
+            elif get_libc_version() >= (2, 43):
+                self.err_add_out("Not found tcache_perthread_struct (or not initialized yet)")
+            else:
+                self.err_add_out("Not found tcache_perthread_struct")
             return
 
-        self.out.append(titlify("tcache (&tcache_perthread_struct: {:#x})".format(
-            arena.tcache_perthread_struct,
-        )))
+        if thread_num is None:
+            self.out.append(titlify("tcache (&tcache_perthread_struct: {:#x})".format(
+                arena.tcache_perthread_struct,
+            )))
+        else:
+            self.out.append(titlify("tcache (thread {:d}, &tcache_perthread_struct: {:#x})".format(
+                thread_num, arena.tcache_perthread_struct,
+            )))
 
         corrupted_msg_color = Config.get("theme.heap_corrupted_msg")
         MALLOC_ALIGN_MASK = GlibcHeap.HeapInfo.MALLOC_ALIGNMENT() - 1
@@ -39082,6 +39379,9 @@ class GlibcHeapBinsDump:
                 if chunk is None:
                     break
                 try:
+                    # str(chunk) formats fd, which is None if it is unreadable (e.g., at the end of the mapping)
+                    if chunk.fwd is None:
+                        raise gdb.MemoryError("Cannot access the link")
                     m.append(" -> {!s}".format(chunk))
                     if chunk.address in chunk_addresses:
                         m.append(Color.colorify(
@@ -39167,6 +39467,9 @@ class GlibcHeapBinsDump:
                     break
 
                 try:
+                    # str(chunk) formats fd, which is None if it is unreadable (e.g., at the end of the mapping)
+                    if chunk.fwd is None:
+                        raise gdb.MemoryError("Cannot access the link")
                     m.append(" -> {!s}".format(chunk))
                     if chunk.address in chunk_addresses:
                         m.append(Color.colorify(
@@ -39229,12 +39532,11 @@ class GlibcHeapBinsDump:
         if fw == head and bk == head and not verbose:
             return 0
 
-        bin_table = GlibcHeap.get_binsize_table()[bin_name]
-        if index not in bin_table:
-            return 0
-
-        bin_info = bin_table[index]
-        if "size" in bin_info:
+        # A bin glibc does not use (e.g., large_bins[94] of 32-bit with MALLOC_ALIGNMENT 16) is shown if it is corrupted
+        bin_info = GlibcHeap.get_binsize_table()[bin_name].get(index)
+        if bin_info is None:
+            size_str = "unused"
+        elif "size" in bin_info:
             size_str = "{:#x}".format(bin_info["size"])
         elif "size_min" in bin_info and "size_max" in bin_info:
             size_str = "{:#x}-{:#x}".format(bin_info["size_min"], bin_info["size_max"])
@@ -39244,6 +39546,8 @@ class GlibcHeapBinsDump:
             size_str = "any"
 
         def in_bin_range(size):
+            if bin_info is None:
+                return False # unused bin
             if "size" in bin_info:
                 return size == bin_info["size"]
             if "size_max" in bin_info:
@@ -39375,7 +39679,8 @@ class GlibcHeapBinsDump:
             err("No valid arena")
             return
 
-        if arena.heap_base is None or not is_valid_addr(arena.heap_base):
+        # system_mem is 0 until the first malloc, even if [heap] exists (e.g., sbrk by the program)
+        if arena.heap_base is None or not is_valid_addr(arena.heap_base) or arena.system_mem == 0:
             err("Heap is not initialized")
             return
 
@@ -39419,10 +39724,18 @@ class GlibcHeapBinsCommand(GenericCommand, GlibcHeapBinsDump, BufferingOutput):
     _aliases_ = ["bins"]
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
-    parser.add_argument("-a", "--arena-addr", type=AddressUtil.parse_address,
-                        help="the address or number to interpret as an arena. (default: main_arena)")
+    # not required, since `heap bins` alone dumps all bins
+    subparsers = parser.add_subparsers(title="command")
+    subparsers.add_parser("tcache")
+    subparsers.add_parser("fast")
+    subparsers.add_parser("unsorted")
+    subparsers.add_parser("small")
+    subparsers.add_parser("large")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("-a", "--arena-addr", type=AddressUtil.parse_address,
+                       help="the address or number to interpret as an arena. (default: main_arena)")
     parser.add_argument("-v", "--verbose", action="store_true", help="display empty bins.")
-    parser.add_argument("--all", action="store_true", help="dump all arenas.")
+    group.add_argument("--all", action="store_true", help="dump all arenas.")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     _syntax_ = parser.format_help()
 
@@ -39449,7 +39762,8 @@ class GlibcHeapBinsCommand(GenericCommand, GlibcHeapBinsDump, BufferingOutput):
             err("No valid arena")
             return
 
-        if arena.heap_base is None or not is_valid_addr(arena.heap_base):
+        # system_mem is 0 until the first malloc, even if [heap] exists (e.g., sbrk by the program)
+        if arena.heap_base is None or not is_valid_addr(arena.heap_base) or arena.system_mem == 0:
             err("Heap is not initialized")
             return
 
@@ -39457,6 +39771,11 @@ class GlibcHeapBinsCommand(GenericCommand, GlibcHeapBinsDump, BufferingOutput):
             arenas = GlibcHeap.get_all_arenas()
         else:
             arenas = [arena]
+
+        # tcache is per thread, and several threads may share an arena (e.g., glibc.malloc.arena_max=1)
+        thread_tcaches = []
+        if args.all and get_libc_version() >= (2, 26):
+            thread_tcaches = GlibcHeap.get_thread_tcaches(arenas)
 
         # doit
         self.out = []
@@ -39467,7 +39786,15 @@ class GlibcHeapBinsCommand(GenericCommand, GlibcHeapBinsDump, BufferingOutput):
             ))
 
             # tcache
-            self.print_tcache(arena, args.verbose)
+            tcaches = [(thread_num, tcache) for thread_num, tcache_arena, tcache in thread_tcaches if tcache_arena is arena]
+            if not tcaches:
+                self.print_tcache(arena, args.verbose)
+            for thread_num, tcache in tcaches:
+                arena.tcache_override = tcache
+                try:
+                    self.print_tcache(arena, args.verbose, thread_num=thread_num)
+                finally:
+                    del arena.tcache_override
 
             # fastbins
             self.print_fastbin(arena, args.verbose)
@@ -39511,12 +39838,13 @@ class GlibcHeapTcachebinsCommand(GenericCommand, GlibcHeapBinsDump, BufferingOut
     _aliases_ = ["tcachebins"]
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
-    parser.add_argument("-a", "--arena-addr", type=AddressUtil.parse_address,
-                        help="the address or number to interpret as an arena. (default: main_arena)")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("-a", "--arena-addr", type=AddressUtil.parse_address,
+                       help="the address or number to interpret as an arena. (default: main_arena)")
     parser.add_argument("-i", "--index-filter", type=AddressUtil.parse_address,
-                        help="filter by tcache index.")
+                        help="filter by tcache index 0 to TCACHE_MAX_BINS - 1 (`i` means `entries[i]`).")
     parser.add_argument("-v", "--verbose", action="store_true", help="display empty bins.")
-    parser.add_argument("--all", action="store_true", help="dump all arenas.")
+    group.add_argument("--all", action="store_true", help="dump the tcaches of all threads.")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     _syntax_ = parser.format_help()
 
@@ -39540,6 +39868,11 @@ class GlibcHeapTcachebinsCommand(GenericCommand, GlibcHeapBinsDump, BufferingOut
         # Determine if we are using libc with tcache built in (2.26+)
         if get_libc_version() < (2, 26):
             info("No tcache in this version of libc")
+            return
+
+        tcache_max_bins = arena.TCACHE_MAX_BINS()
+        if args.index_filter is not None and not 0 <= args.index_filter < tcache_max_bins:
+            err("Invalid index: {:d} (0-{:d})".format(args.index_filter, tcache_max_bins - 1))
             return
 
         if arena.heap_base is None or not is_valid_addr(arena.heap_base):
@@ -39567,7 +39900,12 @@ class GlibcHeapTcachebinsCommand(GenericCommand, GlibcHeapBinsDump, BufferingOut
                 finally:
                     del arena.tcache_override
             if not tcaches:
-                self.err_add_out("Not found tcache_perthread_struct in any thread")
+                if GlibcHeap.is_tcache_not_initialized():
+                    self.info_add_out("tcache is not initialized yet in any thread")
+                elif get_libc_version() >= (2, 43):
+                    self.err_add_out("Not found tcache_perthread_struct in any thread (or not initialized yet)")
+                else:
+                    self.err_add_out("Not found tcache_perthread_struct in any thread")
         else:
             self.out.append(titlify("arena: {:s}".format(
                 Symbol.format(arena.addr, show_address=True, nocolor=True)),
@@ -39587,12 +39925,13 @@ class GlibcHeapFastbinsYCommand(GenericCommand, GlibcHeapBinsDump, BufferingOutp
     _aliases_ = ["fastbins"]
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
-    parser.add_argument("-a", "--arena-addr", type=AddressUtil.parse_address,
-                        help="the address or number to interpret as an arena. (default: main_arena)")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("-a", "--arena-addr", type=AddressUtil.parse_address,
+                       help="the address or number to interpret as an arena. (default: main_arena)")
     parser.add_argument("-i", "--index-filter", type=AddressUtil.parse_address,
                         help="filter by fastbins index 0 to NFASTBINS - 1 (`i` means `fastbinsY[i]`).")
     parser.add_argument("-v", "--verbose", action="store_true", help="display empty bins.")
-    parser.add_argument("--all", action="store_true", help="dump all arenas.")
+    group.add_argument("--all", action="store_true", help="dump all arenas.")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     _syntax_ = parser.format_help()
 
@@ -39652,10 +39991,11 @@ class GlibcHeapUnsortedBinsCommand(GenericCommand, GlibcHeapBinsDump, BufferingO
     _aliases_ = ["unsortedbin"]
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
-    parser.add_argument("-a", "--arena-addr", type=AddressUtil.parse_address,
-                        help="the address or number to interpret as an arena. (default: main_arena)")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("-a", "--arena-addr", type=AddressUtil.parse_address,
+                       help="the address or number to interpret as an arena. (default: main_arena)")
     parser.add_argument("-v", "--verbose", action="store_true", help="display empty bins.")
-    parser.add_argument("--all", action="store_true", help="dump all arenas.")
+    group.add_argument("--all", action="store_true", help="dump all arenas.")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     _syntax_ = parser.format_help()
 
@@ -39676,7 +40016,8 @@ class GlibcHeapUnsortedBinsCommand(GenericCommand, GlibcHeapBinsDump, BufferingO
             err("No valid arena")
             return
 
-        if arena.heap_base is None or not is_valid_addr(arena.heap_base):
+        # system_mem is 0 until the first malloc, even if [heap] exists (e.g., sbrk by the program)
+        if arena.heap_base is None or not is_valid_addr(arena.heap_base) or arena.system_mem == 0:
             err("Heap is not initialized")
             return
 
@@ -39708,12 +40049,13 @@ class GlibcHeapSmallBinsCommand(GenericCommand, GlibcHeapBinsDump, BufferingOutp
     _aliases_ = ["smallbins"]
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
-    parser.add_argument("-a", "--arena-addr", type=AddressUtil.parse_address,
-                        help="the address or number to interpret as an arena. (default: main_arena)")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("-a", "--arena-addr", type=AddressUtil.parse_address,
+                       help="the address or number to interpret as an arena. (default: main_arena)")
     parser.add_argument("-i", "--index-filter", type=AddressUtil.parse_address,
                         help="filter by smallbins index 1-62 (`i` means `bins[i*2 : (i+1)*2]`, glibc's bin_index - 1).")
     parser.add_argument("-v", "--verbose", action="store_true", help="display empty bins.")
-    parser.add_argument("--all", action="store_true", help="dump all arenas.")
+    group.add_argument("--all", action="store_true", help="dump all arenas.")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     _syntax_ = parser.format_help()
 
@@ -39740,12 +40082,13 @@ class GlibcHeapLargeBinsCommand(GenericCommand, GlibcHeapBinsDump, BufferingOutp
     _aliases_ = ["largebins"]
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
-    parser.add_argument("-a", "--arena-addr", type=AddressUtil.parse_address,
-                        help="the address or number to interpret as an arena. (default: main_arena)")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("-a", "--arena-addr", type=AddressUtil.parse_address,
+                       help="the address or number to interpret as an arena. (default: main_arena)")
     parser.add_argument("-i", "--index-filter", type=AddressUtil.parse_address,
                         help="filter by largebins index 63-125 (`i` means `bins[i*2 : (i+1)*2]`, glibc's bin_index - 1).")
     parser.add_argument("-v", "--verbose", action="store_true", help="display empty bins.")
-    parser.add_argument("--all", action="store_true", help="dump all arenas.")
+    group.add_argument("--all", action="store_true", help="dump all arenas.")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     _syntax_ = parser.format_help()
 
@@ -40020,6 +40363,9 @@ class GlibcHeapTryFreeCommand(GenericCommand):
         """Coalesce the bytes the emulation modified into {address: bytes} patches."""
         changed = {}
         for addr, change in emulator.changed_mem.items():
+            # the pages cleared by madvise are written as a whole below
+            if (addr & emulator.page_mask) in emulator.zeroed_pages:
+                continue
             if change["after"] != change["before"]:
                 changed[emulator.from_emu(addr)] = change["after"]
         patches = {}
@@ -40034,6 +40380,11 @@ class GlibcHeapTryFreeCommand(GenericCommand):
                 start, buf = addr, bytearray([changed[addr]])
         if start is not None:
             patches[start] = bytes(buf)
+        # madvise (e.g., shrink_heap of a thread arena) clears them without the write hook, and the later writes may
+        # overwrite them, so their last contents are written (unless munmap dropped them)
+        for page in sorted(emulator.zeroed_pages):
+            if page in emulator.mapped:
+                patches[emulator.from_emu(page)] = bytes(emulator.emu.mem_read(page, emulator.page_size))
         return patches
 
     def doit(self, name, arg1, arg2):
@@ -40053,15 +40404,17 @@ class GlibcHeapTryFreeCommand(GenericCommand):
             err("Argument exceeds the pointer width")
             return
 
-        # The emulator gets the break by brk(0) in the process, which cannot be executed in a core file and rr.
-        # So the end of top of main_arena is given instead, as heap timeline gives it.
+        # The emulator gets the break by brk(0) in the process, which cannot be executed in a core file, rr and Qiling.
+        # So the end of top of main_arena is given instead, as heap timeline gives it. Qiling runs also without it
+        # (e.g., the libc mapped as `[mmap] libc.so.6` is not detected), where only brk fails
         initial_brk = getattr(self.args, "initial_brk", None)
-        if initial_brk is None and (is_rr() or is_core_file()):
+        if initial_brk is None and (is_rr() or is_core_file() or is_qiling()):
             arena = GlibcHeap.get_main_arena()
-            if arena is None:
+            if arena is not None:
+                initial_brk = arena.top + GlibcHeap.GlibcChunk(arena, arena.top, from_base=True).size
+            elif is_rr() or is_core_file():
                 err("Could not find glibc main arena")
                 return
-            initial_brk = arena.top + GlibcHeap.GlibcChunk(arena, arena.top, from_base=True).size
 
         # The registers are read and emulated in the innermost frame also after `up`, since an outer frame has other values
         orig_frame = gdb.selected_frame()
@@ -40591,7 +40944,7 @@ class GlibcHeapFindFakeFastCommand(GenericCommand, BufferingOutput):
 
 @register_command
 class GlibcHeapExtractHeapAddrCommand(GenericCommand):
-    """Extract heap address from protected `fd` pointer of single linked-list (glibc 2.32~)."""
+    """Extract heap address from protected `fd` pointer of a singly linked list (glibc 2.32~)."""
 
     _cmdline_ = "heap extract-heap-addr"
     _category_ = "05-a. Heap - Glibc"
@@ -40616,8 +40969,8 @@ class GlibcHeapExtractHeapAddrCommand(GenericCommand):
             ptr ^= fd >> shift
         return ptr & ~0xfff
 
+    # The decode needs no process (e.g., a leaked value), so it is not only_if_gdb_running
     @Decorator.parse_args
-    @Decorator.only_if_gdb_running
     @Decorator.exclude_specific_gdb_mode(mode=("qemu-system", "kgdb", "vmware", "wine"))
     @Decorator.exclude_specific_arch(arch=("x86_16", "ARM32M"))
     @Decorator.require_arch_set
@@ -40643,14 +40996,15 @@ class GlibcHeapExtractHeapAddrCommand(GenericCommand):
         gef_print("Protected fd pointer: {:#x}".format(value))
         gef_print(" -> Extracted heap address: {!s} (={:s})".format(ProcessMap.lookup(extracted_ptr), note))
         # e.g., the fd points to another region (libc or another arena), where the upper bits differ
-        if not is_valid_addr(extracted_ptr):
+        # Without a process, the mappings are unknown, so only the decoded value is shown.
+        if is_alive() and not is_valid_addr(extracted_ptr):
             warn("Neither the decoded address nor VALUE << 12 is mapped")
         return
 
 
 @register_command
 class GlibcHeapCalcProtectedFdCommand(GenericCommand):
-    """Calculate a valid value as protected `fd` pointer of single linked-list (glibc 2.32~)."""
+    """Calculate a valid value as protected `fd` pointer of a singly linked list (glibc 2.32~)."""
 
     _cmdline_ = "heap calc-protected-fd"
     _category_ = "05-a. Heap - Glibc"
@@ -40669,8 +41023,8 @@ class GlibcHeapCalcProtectedFdCommand(GenericCommand):
         "{0:s} 0 0x5555555594e0 -b",
     ]).format(_cmdline_)
 
+    # The calculation needs no process (e.g., a leaked value), so it is not only_if_gdb_running
     @Decorator.parse_args
-    @Decorator.only_if_gdb_running
     @Decorator.exclude_specific_gdb_mode(mode=("qemu-system", "kgdb", "vmware", "wine"))
     @Decorator.exclude_specific_arch(arch=("x86_16", "ARM32M"))
     @Decorator.require_arch_set
@@ -40698,7 +41052,7 @@ class GlibcHeapVisualHeapCommand(GenericCommand, BufferingOutput):
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("location", metavar="LOCATION", nargs="?", type=AddressUtil.parse_address,
-                        help="the address interpreted as the beginning of a contiguous chunk. (default: arena.heap_base)")
+                        help="the address interpreted as the beginning of contiguous chunks. (default: arena.heap_base)")
     parser.add_argument("-a", "--arena-addr", type=AddressUtil.parse_address,
                         help="the address or number to interpret as an arena. (default: main_arena)")
     parser.add_argument("-c", dest="max_count", type=AddressUtil.parse_address,
@@ -40829,14 +41183,18 @@ class GlibcHeapVisualHeapCommand(GenericCommand, BufferingOutput):
             self.out.append(Color.boldify("..."))
         return
 
-    def generate_visual_heap(self, arena, dump_start, top, max_count):
+    def generate_visual_heap(self, arena, dump_start, heap_end, top, max_count):
         """Generate a visual representation of the heap by iterating over chunks,
-        handling corruption and optional progress display."""
-        sect = ProcessMap.process_lookup_address(dump_start)
-        if sect:
-            end = sect.page_end
-            end_name = "sect.page_end"
+        handling corruption and optional progress display. Return the number of the chunks before top."""
+        if top is None:
+            # an old heap of a thread arena ends at the end from get_heaps, since the next heap may follow it
+            end = heap_end
+            end_name = "the end of the heap"
         else:
+            # the heap may be split into several mappings (e.g., mprotect by the program), so they are followed to top
+            end = GlibcHeap.get_heap_mapping_end(dump_start, top)
+            end_name = "sect.page_end"
+        if end is None:
             # If qemu-user 8.1 or higher, the `process_lookup_address` to obtain the section list
             # uses `info proc mappings` internally.
             # This is fast, but does not return an accurate list in some cases.
@@ -40846,7 +41204,7 @@ class GlibcHeapVisualHeapCommand(GenericCommand, BufferingOutput):
             end_name = "the end of top"
 
         # An old heap of a thread arena ends with the fencepost of size 0 instead of top,
-        # so the data of a corrupted chunk is shown up to the end of the mapping.
+        # so the data of a corrupted chunk is shown up to the end of the heap.
         # top may be outside the mapping (e.g., a corrupted top), so the data is also limited to the mapping.
         if top is None:
             data_end = end
@@ -40863,6 +41221,8 @@ class GlibcHeapVisualHeapCommand(GenericCommand, BufferingOutput):
             self.offset_width = max(self.offset_width, len("{:+#x}".format(offset)))
 
         pbar = ProgressBar(total=end - dump_start)
+        noncontiguous = arena.is_main_arena and arena.flags & 2 # NONCONTIGUOUS_BIT
+        fenceposts = 0
 
         addr = dump_start
         i = 0
@@ -40918,8 +41278,19 @@ class GlibcHeapVisualHeapCommand(GenericCommand, BufferingOutput):
             if max_count and max_count <= i:
                 break
 
+            # the end of a region of a non-contiguous main_arena
+            if noncontiguous and chunk.size == current_arch.ptrsize * 2:
+                fenceposts += 1
+            else:
+                fenceposts = 0
+            if fenceposts == 2 and top is not None:
+                self.info_add_out("main_arena is non-contiguous, so the chunks in the next regions are not shown")
+                addr = top
+                end = GlibcHeap.get_heap_mapping_end(top, top) or end
+                data_end = min(top + 0x10, end)
+
         pbar.close()
-        return
+        return i
 
     @Decorator.parse_args
     @Decorator.only_if_gdb_running
@@ -40938,7 +41309,8 @@ class GlibcHeapVisualHeapCommand(GenericCommand, BufferingOutput):
             err("No valid arena")
             return
 
-        if arena.heap_base is None or not is_valid_addr(arena.heap_base):
+        # system_mem is 0 until the first malloc, even if [heap] exists (e.g., sbrk by the program)
+        if arena.heap_base is None or not is_valid_addr(arena.heap_base) or arena.system_mem == 0:
             err("Heap is not initialized")
             return
 
@@ -40950,15 +41322,22 @@ class GlibcHeapVisualHeapCommand(GenericCommand, BufferingOutput):
                 return
 
         self.out = []
-        for dump_start, _, top in heaps:
-            self.generate_visual_heap(arena, dump_start, top, args.max_count)
+        count = 0
+        for dump_start, end, top in heaps:
+            # -c is the number of the chunks of all heaps
+            max_count = args.max_count
+            if max_count is not None:
+                max_count -= count
+                if max_count <= 0:
+                    break
+            count += self.generate_visual_heap(arena, dump_start, end, top, max_count)
         self.print_output()
         return
 
 
 @register_command
 class GlibcHeapDumpImageCommand(GenericCommand):
-    """Visualize chunks on a heap as composition image."""
+    """Visualize chunks on a heap as a composition image."""
 
     _cmdline_ = "heap dump-image"
     _category_ = "05-a. Heap - Glibc"
@@ -40966,12 +41345,12 @@ class GlibcHeapDumpImageCommand(GenericCommand):
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("location", metavar="LOCATION", nargs="?", type=AddressUtil.parse_address,
-                        help="the address interpreted as the beginning of a contiguous chunk. (default: arena.heap_base)")
+                        help="the address interpreted as the beginning of contiguous chunks. (default: arena.heap_base)")
     parser.add_argument("-a", "--arena-addr", type=AddressUtil.parse_address,
                         help="the address or number to interpret as an arena. (default: main_arena)")
     parser.add_argument("-c", dest="max_count", type=AddressUtil.parse_address,
                         help="maximum number of chunks to parse; use when the number of chunks is very large.")
-    parser.add_argument("-t", "--include-top", action="store_true", help="include top chunk.")
+    parser.add_argument("-t", "--include-top", action="store_true", help="include the top chunk.")
     parser.add_argument("-s", "--save-as-png", action="store_true", help="save as png.")
     parser.add_argument("-S", "--scale", type=float, default=1.0, help="magnification to enlarge or reduce the image.")
     _syntax_ = parser.format_help()
@@ -40994,20 +41373,23 @@ class GlibcHeapDumpImageCommand(GenericCommand):
         Color.colorify("muted blue", "hyacinth") + ".",
         Color.colorify("Corrupted chunks", "underline") + " are displayed in " + Color.colorify("red", "red") + ".",
         "",
-        "The image is made with 16000px height (the limit of ImageMagick 6 on Ubuntu 22.04 and older),",
-        "and then resized to the terminal; small chunks may disappear.",
+        "Small chunks may disappear; narrow the range by LOCATION and -c.",
     ])
 
     def __init__(self):
         super().__init__(complete=gdb.COMPLETE_LOCATION)
         return
 
-    def collect_chunks(self, arena, dump_start, top, max_count):
-        sect = ProcessMap.process_lookup_address(dump_start)
-        if sect:
-            end = sect.page_end
-            end_name = "sect.page_end"
+    def collect_chunks(self, arena, dump_start, heap_end, top, max_count):
+        if top is None:
+            # an old heap of a thread arena ends at the end from get_heaps, since the next heap may follow it
+            end = heap_end
+            end_name = "the end of the heap"
         else:
+            # the heap may be split into several mappings (e.g., mprotect by the program), so they are followed to top
+            end = GlibcHeap.get_heap_mapping_end(dump_start, top)
+            end_name = "sect.page_end"
+        if end is None:
             # If qemu-user 8.1 or higher, the `process_lookup_address` to obtain the section list
             # uses `info proc mappings` internally.
             # This is fast, but does not return an accurate list in some cases.
@@ -41017,6 +41399,8 @@ class GlibcHeapDumpImageCommand(GenericCommand):
             end_name = "the end of top"
 
         pbar = ProgressBar(total=end - dump_start)
+        noncontiguous = arena.is_main_arena and arena.flags & 2 # NONCONTIGUOUS_BIT
+        fenceposts = 0
 
         # The data of chunks is not read, since only the size and whether it is used are drawn.
         # A corrupted chunk is drawn up to the limit (e.g., top) with `corrupted_size`,
@@ -41067,16 +41451,26 @@ class GlibcHeapDumpImageCommand(GenericCommand):
             if max_count and max_count <= i:
                 break
 
+            # the end of a region of a non-contiguous main_arena
+            if noncontiguous and chunk.size == current_arch.ptrsize * 2:
+                fenceposts += 1
+            else:
+                fenceposts = 0
+            if fenceposts == 2 and top is not None:
+                info("main_arena is non-contiguous, so the chunks in the next regions are not drawn")
+                addr = top
+                end = GlibcHeap.get_heap_mapping_end(top, top) or end
+
         pbar.close()
         return chunks, err_msg
 
     def generate_image(self, chunks):
-        MIN_SIZE = GlibcHeap.HeapInfo.MIN_SIZE()
         MALLOC_ALIGNMENT = GlibcHeap.HeapInfo.MALLOC_ALIGNMENT()
 
         def chunk_size_to_line_number(chunk):
             size = getattr(chunk, "corrupted_size", chunk.size)
-            line_num = ((size - MIN_SIZE) // MALLOC_ALIGNMENT) + 1
+            # in proportion to the size (make_raw_image divides by the total)
+            line_num = size // MALLOC_ALIGNMENT
             return max(line_num, 1)
 
         def chunk_state(chunk):
@@ -41223,7 +41617,8 @@ class GlibcHeapDumpImageCommand(GenericCommand):
             err("No valid arena")
             return
 
-        if arena.heap_base is None or not is_valid_addr(arena.heap_base):
+        # system_mem is 0 until the first malloc, even if [heap] exists (e.g., sbrk by the program)
+        if arena.heap_base is None or not is_valid_addr(arena.heap_base) or arena.system_mem == 0:
             err("Heap is not initialized")
             return
 
@@ -41237,8 +41632,14 @@ class GlibcHeapDumpImageCommand(GenericCommand):
         # parse chunks
         chunks = []
         err_msg = None
-        for dump_start, _, top in heaps:
-            heap_chunks, err_msg = self.collect_chunks(arena, dump_start, top, args.max_count)
+        for dump_start, end, top in heaps:
+            # -c is the number of the chunks of all heaps
+            max_count = args.max_count
+            if max_count is not None:
+                max_count -= len(chunks)
+                if max_count <= 0:
+                    break
+            heap_chunks, err_msg = self.collect_chunks(arena, dump_start, end, top, max_count)
             chunks.extend(heap_chunks)
             if err_msg:
                 break
@@ -41272,7 +41673,7 @@ class GlibcHeapDumpImageCommand(GenericCommand):
 
 @register_command
 class GlibcHeapSnapshotCommand(GenericCommand):
-    """Take a snapshot of heap."""
+    """Take a snapshot of the heap."""
 
     _cmdline_ = "heap snapshot"
     _category_ = "05-a. Heap - Glibc"
@@ -41305,35 +41706,22 @@ class GlibcHeapSnapshotCommand(GenericCommand):
         end = top = arena.top
         if heap is not None:
             heap_base, end, top = heap
-        try:
-            section = ProcessMap.lookup(heap_base).section
-            region_size = section.page_end - heap_base
-        except Exception:
+        # The lines of heap snapshot-compare start at heap_base, and a chunk is at a multiple of 2 words. heap_base from
+        # the symbol (x86) is mp_.sbrk_base, which is not aligned after the string of GLIBC_TUNABLES, so it is aligned.
+        heap_base &= ~(current_arch.ptrsize * 2 - 1)
+        # qemu-user does not merge the mappings that mprotect made rw one by one (grow_heap of a thread arena),
+        # so the following mappings are dumped to the one including top, as the merged mapping of native.
+        region_end = GlibcHeap.get_heap_mapping_end(heap_base, end)
+        if region_end is None:
             err("Failed to get memory range")
             return None
         if top is None:
             # an old heap is dumped to its end, since the next heap may be in the same mapping (e.g., full heaps)
-            region_size = end - heap_base
-        else:
-            # qemu-user does not merge the mappings that mprotect made rw one by one (grow_heap of a thread arena),
-            # so the following mappings are dumped to the one including top, as the merged mapping of native.
-            while heap_base + region_size <= end:
-                section = ProcessMap.process_lookup_address(heap_base + region_size)
-                if section is None or not section.is_writable():
-                    break
-                region_size = section.page_end - heap_base
+            region_end = end
 
-        raw = read_memory(heap_base, region_size, safe=True)
+        raw = read_memory(heap_base, region_end - heap_base, safe=True)
         if raw is None:
             err("Failed to dump memory")
-            return None
-
-        # heap snapshot-compare needs top in the dump. It may be outside of it, e.g., when a thread arena
-        # has a new heap below heap_base, or top is corrupted.
-        if not 0 <= end - heap_base <= len(raw):
-            err("The top chunk {:#x} is outside the dumped range {:#x}-{:#x}".format(
-                end, heap_base, heap_base + len(raw),
-            ))
             return None
 
         # info
@@ -41343,7 +41731,7 @@ class GlibcHeapSnapshotCommand(GenericCommand):
                 if current_arch.ptrsize == 4 and GlibcHeap.HeapInfo.MALLOC_ALIGNMENT() == 0x10:
                     dump_start += 8
                 # main-heap may start after the string of GLIBC_TUNABLES (see GlibcHeap.get_sbrk_base)
-                first_chunk = GlibcHeap.get_first_chunk_of_main_heap(heap_base)
+                first_chunk = GlibcHeap.get_first_chunk_of_main_heap(arena.heap_base)
                 if first_chunk is not None:
                     dump_start = first_chunk
 
@@ -41353,8 +41741,11 @@ class GlibcHeapSnapshotCommand(GenericCommand):
                 "ptrsize": current_arch.ptrsize,
                 "endian": Endian.endian_str(),
                 "arena": arena.addr,
+                "pid": gdb.selected_inferior().pid,
             }
 
+            noncontiguous = arena.is_main_arena and arena.flags & 2 # NONCONTIGUOUS_BIT
+            fenceposts = 0
             chunks = []
             current_chunk = GlibcHeap.GlibcChunk(arena, dump_start, from_base=True)
             while True:
@@ -41384,18 +41775,37 @@ class GlibcHeapSnapshotCommand(GenericCommand):
                 if current_chunk.chunk_base_address == top:
                     break
 
+                # A region of non-contiguous main_arena ends with 2 fenceposts, and the next one is not contiguous.
+                # The last fencepost is recorded as top, as an old heap.
+                if noncontiguous and current_chunk.size == current_arch.ptrsize * 2:
+                    fenceposts += 1
+                    if fenceposts == 2:
+                        info["top"] = current_chunk.chunk_base_address
+                        warn("main_arena is non-contiguous, so the next regions are not dumped")
+                        break
+                else:
+                    fenceposts = 0
+
                 next_chunk = current_chunk.get_next_chunk()
                 if next_chunk is None:
                     break
-                if not is_valid_addr(next_chunk.address):
+                # the address of the last fencepost of an old heap reaching HEAP_MAX_SIZE is the end of the heap
+                if not is_valid_addr(next_chunk.size_addr):
                     break
                 current_chunk = next_chunk
 
             info["chunks"] = chunks
-        except Exception as e:
+        except gdb.MemoryError as e:
             err("Failed to parse the chunks: {!s}".format(e))
             return None
 
+        # heap snapshot-compare needs top in the dump. It may be outside of it, e.g., when a thread arena
+        # has a new heap below heap_base, or top is corrupted.
+        if not 0 <= info["top"] - heap_base <= len(raw):
+            err("The top chunk {:#x} is outside the dumped range {:#x}-{:#x}".format(
+                info["top"], heap_base, heap_base + len(raw),
+            ))
+            return None
         return raw, info
 
     @staticmethod
@@ -41440,6 +41850,8 @@ class GlibcHeapSnapshotCommand(GenericCommand):
 
     @staticmethod
     def read_snapshot(filepath):
+        # the completion of a file name keeps `~`
+        filepath = os.path.expanduser(filepath)
         # a name without a directory is the one that heap snapshot shows
         if os.path.basename(filepath) == filepath:
             filepath = os.path.join(GEF_TEMP_DIR, filepath)
@@ -41504,7 +41916,8 @@ class GlibcHeapSnapshotCommand(GenericCommand):
             else:
                 arena_name = "arena-{:#x}".format(arena.addr)
             # with --all, the other arenas are dumped even if one is not initialized (e.g., main_arena)
-            if arena.heap_base is None or not is_valid_addr(arena.heap_base):
+            # system_mem is 0 until the first malloc, even if [heap] exists (e.g., sbrk by the program)
+            if arena.heap_base is None or not is_valid_addr(arena.heap_base) or arena.system_mem == 0:
                 err("Heap is not initialized ({:s})".format(arena_name))
                 continue
             # A thread arena with several heaps is saved as a snapshot for each heap.
@@ -41515,7 +41928,12 @@ class GlibcHeapSnapshotCommand(GenericCommand):
             for heap in heaps:
                 path = self.take_snapshot(arena, arena_name, heap)
                 if path:
-                    info("Snapshot successful: {:s}".format(path))
+                    if heap is None:
+                        info("Snapshot successful: {:s}".format(path))
+                    else:
+                        # tell which heap it is
+                        start, end, _ = heap
+                        info("Snapshot successful: {:s} (heap {:#x}-{:#x})".format(path, start, end))
                     paths.append(path)
             if paths:
                 GlibcHeapSnapshotCommand.last_dumped_filepaths[arena.addr] = paths
@@ -41670,9 +42088,13 @@ class GlibcHeapTimelineCommand(GenericCommand):
 
     def complete(self, text, word):
         words = text.split()
-        if not words or (len(words) == 1 and not text.endswith(" ")):
-            return [name for name in ("start", "stop", "clear", "status", "mark") if name.startswith(word or "")]
-        if words[0] == "start":
+        actions = [name for name in ("start", "stop", "clear", "status", "mark") if name.startswith(word or "")]
+        if not words:
+            return actions
+        # an option without the action is for start (e.g., `heap timeline --skip 5`)
+        if len(words) == 1 and not text.endswith(" ") and not words[0].startswith("-"):
+            return actions
+        if words[0] == "start" or words[0].startswith("-"):
             # every option takes a value
             if text.endswith(" ") and words[-1].startswith("--"):
                 return []
@@ -41835,7 +42257,10 @@ class GlibcHeapTimelineCommand(GenericCommand):
     <div class="timeline-tools"><input id="eventSearch" placeholder="Address or text">
     <select id="operationFilter"><option value="all">All operations</option><option value="malloc">malloc</option>
     <option value="calloc">calloc</option><option value="realloc">realloc</option><option value="free">free</option>
-    <option value="signal">Signals</option><option value="mark">Marks</option></select>
+    <option value="memalign">memalign</option><option value="aligned_alloc">aligned_alloc</option>
+    <option value="posix_memalign">posix_memalign</option><option value="valloc">valloc</option>
+    <option value="pvalloc">pvalloc</option><option value="signal">Signals</option><option value="mark">Marks</option>
+    <option value="baseline">Baselines</option></select>
     <button id="clearIdentity" hidden>Show all chunks</button><small id="timelineMessage" class="error"></small>
     </div><div id="timeline" tabindex="0" aria-label="Timeline events"></div>
     <div id="timelineResize" role="separator" tabindex="0" aria-label="Resize timeline"
@@ -42009,7 +42434,7 @@ class GlibcHeapTimelineCommand(GenericCommand):
           for(let j=Math.max(0,i-1);j<=Math.min(rows.length-1,i+1);j++)keep.add(j)}}
       let hidden=0;for(let i=0;i<rows.length;i++){
         if(!keep.has(i)){hidden++;continue}
-        if(hidden){const gap=add(output,'span',hidden+' words hidden (click to expand)','dump-line gap');
+        if(hidden){const gap=add(output,'span',hidden+' rows hidden (click to expand)','dump-line gap');
           gap.style.cursor='pointer';gap.onclick=()=>{expandedDumps.add(key);redraw()};hidden=0}
         const line=add(output,'span','','dump-line');
         const addressLabel=add(line,'span','0x'+rows[i].address.toString(16).padStart(wordHex,'0'),'dump-address');
@@ -42038,9 +42463,9 @@ class GlibcHeapTimelineCommand(GenericCommand):
           for(const word of rows[i].words)
             add(oldLine,'span',(word?word.oldValue:'').padEnd(wordHex+2)+'  ');
           add(oldLine,'span','|'+rows[i].oldAscii.padEnd(rowBytes,' ')+'|')}}
-      if(hidden){const gap=add(output,'span',hidden+' words hidden (click to expand)','dump-line gap');
+      if(hidden){const gap=add(output,'span',hidden+' rows hidden (click to expand)','dump-line gap');
         gap.style.cursor='pointer';gap.onclick=()=>{expandedDumps.add(key);redraw()}}
-      if(full&&rows.length>12){const button=add(output,'button','Collapse unchanged words');
+      if(full&&rows.length>12){const button=add(output,'button','Collapse unchanged rows');
         button.onclick=()=>{expandedDumps.delete(key);redraw()}}}
     async function showDump(event,focus=false){const version=++dumpVersion;clear('dumpData');
       const base=previous(event);const oldChunks=chunkMap(base);const targets=eventTargets(event);
@@ -42217,7 +42642,7 @@ class GlibcHeapTimelineCommand(GenericCommand):
         for(const target of targets){const index=event.chunks.findIndex(chunk=>
           event.heap_base+chunk.start_offset===target.address);
           if(index>=0)visible.add(index)}}
-      if(event.top===null&&!event.chunks.length){add(byId('chunks'),'p','Heap is not initialized','muted')}
+      if(event.heap_base===null){add(byId('chunks'),'p','Heap is not initialized','muted')}
       else{const table=byId('chunks').appendChild(document.createElement('table'));
         const head=table.appendChild(document.createElement('tr'));
         for(const name of ['Address','Offset','Size','State','Bin'])add(head,'th',name);
@@ -42493,10 +42918,7 @@ class GlibcHeapTimelineCommand(GenericCommand):
                 self.send_header("Cache-Control", "no-store")
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
-                try:
-                    self.wfile.write(body)
-                except BrokenPipeError:
-                    pass
+                self.wfile.write(body)
                 return
 
             def do_POST(self): # noqa: V105
@@ -42555,9 +42977,15 @@ class GlibcHeapTimelineCommand(GenericCommand):
                 self.send_header("Cache-Control", "no-store")
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
+                self.wfile.write(body)
+                return
+
+            def handle(self): # noqa: V105
+                # The viewer may close the connection (e.g., reloading the page while a long recording is sent), and
+                # socketserver prints the traceback of the reset while reading the request or sending the response.
                 try:
-                    self.wfile.write(body)
-                except BrokenPipeError:
+                    super().handle()
+                except ConnectionError:
                     pass
                 return
 
@@ -42599,6 +43027,19 @@ class GlibcHeapTimelineCommand(GenericCommand):
         state = GlibcHeapTimelineCommand.states.get(event.inferior)
         if state is not None:
             GlibcHeapTimelineCommand.stop_recording(state)
+        return
+
+    @staticmethod
+    def on_clear_objfiles(event):
+        # exec keeps the pid, but the breakpoints and the states are at the addresses of the old program
+        for inferior, state in GlibcHeapTimelineCommand.states.items():
+            if not inferior.is_valid() or inferior.progspace != event.progspace:
+                continue
+            if state["enabled"]:
+                warn("Heap timeline stopped since the program is replaced. Viewer: {:s}".format(state["url"]))
+            GlibcHeapTimelineCommand.stop_recording(state)
+            # the states are discarded as those of an exited process (see get_state), and cannot be emulated
+            state["pid"] = None
         return
 
     @staticmethod
@@ -42665,27 +43106,54 @@ class GlibcHeapTimelineCommand(GenericCommand):
                     return arena
         try:
             if tls is not None:
-                page_size = get_pagesize()
-                center = tls & ~(page_size - 1)
-                endian = "big" if Endian.is_big_endian() else "little"
-                best = None
-                for page in (center - page_size, center, center + page_size):
-                    if page < 0:
-                        continue
-                    raw = read_memory(page, page_size, safe=True) or b""
+                slot, _ = GlibcHeapTimelineCommand.find_tls_slots(tls, arenas)
+                if slot is not None:
+                    value = read_int_from_memory(slot)
                     for arena in arenas:
-                        needle = arena.addr.to_bytes(current_arch.ptrsize, endian)
-                        offset = raw.find(needle)
-                        while offset >= 0:
-                            distance = abs(page + offset - tls)
-                            if best is None or distance < best[0]:
-                                best = (distance, arena)
-                            offset = raw.find(needle, offset + 1)
-                if best is not None:
-                    return best[1]
+                        if arena.addr == value:
+                            return arena
         except (gdb.error, OSError, AttributeError, TypeError):
             pass
         return arenas[0]
+
+    @staticmethod
+    def find_tls_slots(tls, arenas):
+        """Return the addresses of `thread_arena` and `tcache` in the TLS of the selected thread (None if not found)."""
+        section = ProcessMap.process_lookup_address(tls)
+        if section is None:
+            return None, None
+        arena_slot = None
+        tcache_slot = None
+        if GlibcHeap.can_eval_tls_variable():
+            try:
+                arena_slot = AddressUtil.parse_address("(void*) &thread_arena")
+                tcache_slot = AddressUtil.parse_address("(void*) &tcache")
+            except gdb.error: # e.g., no symbols of libc, and no tcache before glibc 2.26
+                pass
+            # a symbol of the same name in the binary is not in the TLS
+            if arena_slot is not None and not section.page_start <= arena_slot < section.page_end:
+                arena_slot = None
+            if tcache_slot is not None and not section.page_start <= tcache_slot < section.page_end:
+                tcache_slot = None
+        if arena_slot is not None:
+            return arena_slot, tcache_slot
+        # The TLS of libc is after those of the modules loaded before it (e.g., 16KB of `__thread` in the binary),
+        # so the nearest pointer to an arena is searched in the mapping of the TLS, up to 64KB away.
+        ptrsize = current_arch.ptrsize
+        start = max(section.page_start, tls - 0x10000)
+        end = min(section.page_end, tls + 0x10000)
+        raw = read_memory(start, end - start, safe=True) or b""
+        for arena in arenas:
+            needle = arena.addr.to_bytes(ptrsize, Endian.endian_str())
+            offset = raw.find(needle)
+            while offset >= 0:
+                address = start + offset
+                offset = raw.find(needle, offset + 1)
+                if address % ptrsize:
+                    continue
+                if arena_slot is None or abs(address - tls) < abs(arena_slot - tls):
+                    arena_slot = address
+        return arena_slot, tcache_slot
 
     @staticmethod
     def heap_regions(arena, top):
@@ -42732,17 +43200,24 @@ class GlibcHeapTimelineCommand(GenericCommand):
             seen.add(address)
             info = GlibcHeap.HeapInfo(address)
             previous = int(info.prev)
-            start = arena.heap_base if previous == 0 else address + info.sizeof
+            # the first heap has the arena after heap_info
+            start = address + info.sizeof
+            if previous == 0:
+                start = arena.heap_base
             end = address + int(info.size)
             # qemu-user does not merge the mappings that mprotect made rw one by one, so a heap may be split.
             if int(info.ar_ptr) != arena.addr or not address < start < end or not is_valid_addr(end - 1):
                 raise OSError("Invalid heap_info at {:#x}".format(address))
-            regions.append({
-                "base": address, "start": start, "end": end,
-                "top": top if start <= top < end else None
-            })
+            # an old heap has no top
+            region_top = None
+            if start <= top < end:
+                region_top = top
+            regions.append({"base": address, "start": start, "end": end, "top": region_top})
             if previous == 0:
                 break
+            # The callers walk the arena to top as one heap for OSError (e.g., a corrupted heap_info.prev)
+            if not is_valid_addr(previous):
+                raise OSError("Invalid heap_info.prev at {:#x}".format(address))
             address = previous
         else:
             raise OSError("heap_info chain is too long")
@@ -42773,7 +43248,7 @@ class GlibcHeapTimelineCommand(GenericCommand):
         ptrsize = current_arch.ptrsize
         alignment = GlibcHeap.HeapInfo.MALLOC_ALIGNMENT()
         minimum = GlibcHeap.HeapInfo.MIN_SIZE()
-        endian = "big" if Endian.is_big_endian() else "little"
+        endian = Endian.endian_str()
         address = start
         covered = start
         while address < limit and len(chunks) < 100000:
@@ -42787,10 +43262,10 @@ class GlibcHeapTimelineCommand(GenericCommand):
                 break
             size = int.from_bytes(header[ptrsize:ptrsize * 2], endian) & ~7
             fencepost = top is None and size == ptrsize * 2 and address + size <= limit
-            chunk = {
-                "start_offset": address - start, "size": size, "used": True if fencepost else None,
-                "extra": "fencepost" if fencepost else "", "corrupt": False,
-            }
+            chunk = {"start_offset": address - start, "size": size, "used": None, "extra": "", "corrupt": False}
+            if fencepost:
+                chunk["used"] = True
+                chunk["extra"] = "fencepost"
             reason = None
             if size < minimum and not fencepost:
                 reason = "Chunk size is too small"
@@ -42806,7 +43281,9 @@ class GlibcHeapTimelineCommand(GenericCommand):
                 chunk["size_hex"] = "{:#x}".format(size)
                 errors.append("{:#x}: {:s}".format(address, reason))
             chunks.append(chunk)
-            covered = address + (ptrsize * 2 if reason is not None else size)
+            covered = address + size
+            if reason is not None:
+                covered = address + ptrsize * 2
             if reason is not None or address == top or fencepost:
                 break
             address += size
@@ -42890,7 +43367,9 @@ class GlibcHeapTimelineCommand(GenericCommand):
                 found = GlibcHeapTimelineCommand.find_pthread_tid(sp, section.page_end, Pid.get_tid())
                 if found:
                     tls = found[0] + state["tid_offset"]
-                    state["tls"][gdb.selected_thread().global_num] = tls
+        # the TLS of a thread made after the start is also kept, to read its tcache at the calls of the other threads
+        if tls is not None:
+            state["tls"][gdb.selected_thread().global_num] = tls
         try:
             arena = GlibcHeapTimelineCommand.select_arena(operation, arguments, result, tls)
             if arena is None:
@@ -42909,7 +43388,9 @@ class GlibcHeapTimelineCommand(GenericCommand):
             errors.append("Heap base is outside mapped memory")
         if not regions and arena is not None and arena.is_main_arena:
             heap_base = ProcessMap.get_section_base_address("[heap]")
-            mapping = ProcessMap.lookup(heap_base) if heap_base is not None else None
+            mapping = None
+            if heap_base is not None:
+                mapping = ProcessMap.lookup(heap_base)
             if mapping is not None and mapping.section is not None:
                 regions = [{
                     "base": heap_base, "start": heap_base,
@@ -42931,7 +43412,8 @@ class GlibcHeapTimelineCommand(GenericCommand):
             bin_valid = arena is not None
             if arena is not None:
                 # In the stop() of a breakpoint, no thread is stopped, and the other threads cannot be read nor execute
-                # ExecAsm. Then only the tcache of the selected thread (the caller of the allocator) is used.
+                # ExecAsm. Then the tcache of the selected thread (the caller of the allocator) is used as that of the
+                # arena, and those of the other threads are read with their TLS kept (see GlibcHeap.get_thread_tcaches).
                 # is_stopped() does not tell it, since it is True for a thread created after the start.
                 if in_bp_stop:
                     try:
@@ -42942,17 +43424,42 @@ class GlibcHeapTimelineCommand(GenericCommand):
                         _, arena.tcache_override = tcaches[0]
                     else:
                         arena.tcache_override = None
-                getters = (
-                    ("tcache", arena.get_tcache_list),
+                # free() puts a chunk of any arena into the tcache of the calling thread, so the chains are kept for each
+                # thread, not for the caller of each call. The main thread keeps the name `tcache`.
+                try:
+                    tcaches = GlibcHeap.get_thread_tcaches(GlibcHeap.get_all_arenas())
+                except (gdb.error, OSError, AttributeError):
+                    tcaches = []
+                tids = {}
+                for thread in gdb.selected_inferior().threads():
+                    tids[thread.num] = thread.ptid[1] or thread.ptid[2]
+                getters = []
+                for number, _, tcache in tcaches:
+                    name = "tcache"
+                    if tids[number] != state["pid"]:
+                        name = "tcache@{:d}".format(tids[number])
+                    getters.append((name, functools.partial(arena.get_tcache_list, tcache)))
+                if not getters:
+                    getters.append(("tcache", arena.get_tcache_list))
+                getters += [
                     ("fast", arena.get_fastbins_list),
                     ("unsorted", arena.get_unsortedbin_list),
                     ("small", arena.get_smallbins_list),
                     ("large", arena.get_largebins_list),
-                )
+                ]
                 for name, getter in getters:
                     try:
                         groups = getter()
-                        bins[name] = {index: tuple(chain) for index, chain in groups.items() if chain}
+                        bins[name] = {}
+                        for index, chain in groups.items():
+                            values = []
+                            for value in chain:
+                                # JavaScript reads a number of JSON as a double (e.g., a corrupted fd of 0x4141414141414141)
+                                if isinstance(value, int) and value >= 1 << 53:
+                                    value = "{:#x}".format(value)
+                                values.append(value)
+                            if values:
+                                bins[name][index] = tuple(values)
                         if any(isinstance(value, str) for chains in groups.values() for value in chains):
                             errors.append("{:s} bin chain is corrupted".format(name))
                             bin_valid = False
@@ -43017,7 +43524,8 @@ class GlibcHeapTimelineCommand(GenericCommand):
                 length = min(length, header_size)
             data = read_memory(address, length, safe=True) or b""
             chunk["captured_size"] = len(data)
-            if len(data) != length or chunk["corrupt"]:
+            # a corrupted chunk keeps its header, and the rest of the region is kept from covered_end below
+            if len(data) != length:
                 replay_ready = False
             digest = GlibcHeapTimelineCommand.store_blob(state, data)
             chunk["data_hash"] = None
@@ -43048,23 +43556,50 @@ class GlibcHeapTimelineCommand(GenericCommand):
                     replay_ready = False
                     continue
                 aux_data.append((start, GlibcHeapTimelineCommand.store_blob(state, raw)))
+        # The walk stops at a corrupted chunk (e.g., an overflowed size), and top may also be corrupted (e.g., House of
+        # Force), but all the bytes of the region are kept. Then the break is at the end of the main heap.
+        if heap_end is None and arena is not None and arena.is_main_arena and regions:
+            heap_end = regions[-1]["end"]
+        # no bytes are kept at top out of the regions (e.g., the heap grown by an emulated call is not written back)
+        if top is not None and not any(region["start"] <= top < region["end"] for region in regions):
+            replay_ready = False
         if arena is not None:
             try:
-                main_arena = arena if arena.is_main_arena else GlibcHeap.GlibcArena()
+                main_arena = arena
                 if not arena.is_main_arena:
+                    main_arena = GlibcHeap.GlibcArena()
                     main_top = main_arena.top
                     heap_end = main_top + GlibcHeap.GlibcChunk(main_arena, main_top, from_base=True).size
                 mapping = ProcessMap.lookup(main_arena.addr)
-                section = mapping.section if mapping is not None else None
+                section = None
+                if mapping is not None:
+                    section = mapping.section
                 if section is None or not section.is_writable():
                     replay_ready = False
                 else:
-                    start = section.page_start if section.size <= 0x100000 else main_arena.addr
-                    length = section.size if section.size <= 0x100000 else main_arena.sizeof
-                    raw = read_memory(start, length, safe=True)
-                    if raw is None or len(raw) != length:
-                        replay_ready = False
+                    if section.size > 0x100000:
+                        ranges = [(main_arena.addr, main_arena.addr + main_arena.sizeof)]
+                        # mp_ is also in .data (e.g., a static binary with large .data)
+                        mp = Symbol.resolve_address("mp_")
+                        if mp is None:
+                            mp = GlibcHeap.search_for_mp_()
+                        if mp is not None:
+                            ranges.append((mp, mp + GlibcHeap.MallocPar(mp).sizeof))
                     else:
+                        # The rest of the allocator state is in .bss of libc (e.g., __curbrk, __free_hook and tcache_key),
+                        # whose latter part is in the following anonymous mapping. It may be named as TLS (e.g., <tls-th1>).
+                        end = section.page_end
+                        while end < section.page_start + 0x100000:
+                            following = ProcessMap.process_lookup_address(end)
+                            if following is None or not following.is_writable() or following.path.startswith(("/", "[")):
+                                break
+                            end = min(following.page_end, section.page_start + 0x100000)
+                        ranges = [(section.page_start, end)]
+                    for start, end in ranges:
+                        raw = read_memory(start, end - start, safe=True)
+                        if raw is None or len(raw) != end - start:
+                            replay_ready = False
+                            continue
                         aux_data.append((start, GlibcHeapTimelineCommand.store_blob(state, raw)))
                 # the TLS read above, since get_tls may not work in the stop() of a breakpoint
                 if tls is None:
@@ -43072,12 +43607,21 @@ class GlibcHeapTimelineCommand(GenericCommand):
                 else:
                     page_size = get_pagesize()
                     center = tls & ~(page_size - 1)
-                    arena_bytes = arena.addr.to_bytes(current_arch.ptrsize, "big" if Endian.is_big_endian() else "little")
-                    has_arena = False
+                    pages = {center - page_size, center, center + page_size}
+                    # libc's TLS may be far from the TLS pointer (see find_tls_slots), and tcache is near thread_arena
+                    # (see GlibcHeap.search_for_tcache_from_tls)
+                    arena_slot, tcache_slot = GlibcHeapTimelineCommand.find_tls_slots(tls, GlibcHeap.get_all_arenas())
+                    if arena_slot is not None:
+                        pages.add((arena_slot - current_arch.ptrsize * 20) & ~(page_size - 1))
+                        pages.add((arena_slot + current_arch.ptrsize * 20) & ~(page_size - 1))
+                    if tcache_slot is not None:
+                        pages.add(tcache_slot & ~(page_size - 1))
                     has_center = False
-                    for page in (center - page_size, center, center + page_size):
+                    for page in sorted(pages):
                         mapping = ProcessMap.lookup(page)
-                        section = mapping.section if mapping is not None else None
+                        section = None
+                        if mapping is not None:
+                            section = mapping.section
                         if section is None or not section.is_writable() or page + page_size > section.page_end:
                             continue
                         raw = read_memory(page, page_size, safe=True)
@@ -43085,11 +43629,13 @@ class GlibcHeapTimelineCommand(GenericCommand):
                             continue
                         aux_data.append((page, GlibcHeapTimelineCommand.store_blob(state, raw)))
                         has_center = has_center or page == center
-                        has_arena = has_arena or arena_bytes in raw
+                    owner = None
+                    if arena_slot is not None:
+                        owner = read_int_from_memory(arena_slot)
                     if not has_center:
                         errors.append("Cannot capture thread-local allocator state")
                         replay_ready = False
-                    elif not has_arena:
+                    elif owner != arena.addr:
                         errors.append("Selected thread does not own this arena")
                         replay_ready = False
             except (gdb.error, OSError, AttributeError, TypeError):
@@ -43139,7 +43685,7 @@ class GlibcHeapTimelineCommand(GenericCommand):
             "heap_base": heap_base, "top": top, "chunks": chunks, "bins": bins,
             "arena_addr": arena_addr, "arena_name": arena_name,
             "regions": [{"base": region["base"], "start": region["start"], "end": region["end"]} for region in regions],
-            "ptrsize": current_arch.ptrsize, "endian": "big" if Endian.is_big_endian() else "little",
+            "ptrsize": current_arch.ptrsize, "endian": Endian.endian_str(),
             "thread_id": Pid.get_tid(),
             "parent": parent, "comparison_parent": prior_number, "error": "\n".join(errors) or None,
             "operation": operation, "result": result, "targets": targets,
@@ -43329,7 +43875,11 @@ class GlibcHeapTimelineCommand(GenericCommand):
     @staticmethod
     def emulate_from(state, source_number, name, arguments, assignment=None):
         """Replay one allocator call from a snapshot and restore live memory."""
-        if not is_alive() or gdb.selected_inferior() != state["inferior"]:
+        # heap try-* cannot write the emulated memory to the process to capture it
+        if is_core_file() or is_rr():
+            raise RuntimeError("Emulation is not supported in this gdb mode")
+        # the pid differs after exec (see on_clear_objfiles), and for the viewer of the previous run
+        if not is_alive() or gdb.selected_inferior() != state["inferior"] or state["pid"] != state["inferior"].pid:
             raise RuntimeError("The recorded process is not stopped")
         thread = gdb.selected_thread()
         if thread is None or not thread.is_stopped():
@@ -43528,8 +44078,9 @@ class GlibcHeapTimelineCommand(GenericCommand):
             status = "Stopped"
             if state["enabled"]:
                 status = "Recording"
+            # the deleted batches are not shown in the viewer
             info("{:s}. Viewer: {:s}  Events: {:d}  Skip remaining: {:d}".format(
-                status, state["url"], len(state["events"]), state["skip_remaining"],
+                status, state["url"], len(state["events"]) - len(state["deleted"]), state["skip_remaining"],
             ))
             return
         if action == "start":
@@ -43585,6 +44136,9 @@ class GlibcHeapTimelineCommand(GenericCommand):
                             if found:
                                 state["tid_offset"] = tls - min(found, key=lambda x: abs(tls - x))
             baseline = self.capture(state, "baseline", "observed", "baseline")
+            # a core file does not run, so the allocators are not traced (start and mark capture the states)
+            if is_core_file():
+                addresses = {}
             try:
                 for name, address in addresses.items():
                     state["breakpoints"].append(GlibcHeapTimelineEntryBreakpoint(name, address, state))
@@ -43592,17 +44146,23 @@ class GlibcHeapTimelineCommand(GenericCommand):
                 self.stop_recording(state)
                 err("Cannot set breakpoints: {!s}".format(e))
                 return
-            state["enabled"] = True
+            state["enabled"] = not is_core_file()
             try:
                 url = self.start_server(state)
-            except OSError as e:
+            except (OSError, OverflowError) as e: # OverflowError for a port out of the range
                 # Recording without the viewer cannot be seen (stop and status use the url)
                 self.stop_recording(state)
                 del self.states[state["inferior"]]
-                err("Cannot start the viewer: {!s}".format(e))
+                message = str(e)
+                # the fixed port may be used by another gdb or inferior
+                if getattr(e, "errno", None) == errno.EADDRINUSE:
+                    message += " (`gef config heap_timeline.listen_port 0` selects a free port)"
+                err("Cannot start the viewer: {:s}".format(message))
                 return
             if not self.exit_hook_installed:
                 EventHooking.gef_on_exit_hook(self.on_exit)
+                # exec replaces the program without the exit
+                gdb.events.clear_objfiles.connect(self.on_clear_objfiles)
                 # Python runs the gc over all objects several times when gdb exits, and the states may have many objects
                 # (e.g., the changed chunks of a long recording), so quitting took seconds (tens of seconds under the
                 # memory pressure). The process ends anyway, so the gc skips them.
@@ -43613,7 +44173,11 @@ class GlibcHeapTimelineCommand(GenericCommand):
             if not self.stop_hook_installed:
                 EventHooking.gef_on_stop_hook(self.on_stop)
                 GlibcHeapTimelineCommand.stop_hook_installed = True
-            info("Heap timeline started. Baseline [{:d}], viewer: {:s}".format(baseline["number"], url))
+            # the viewer names the states by display_id, not by the number including the deleted ones
+            if is_core_file():
+                info("Heap timeline captured Baseline {:s} of the core file, viewer: {:s}".format(baseline["display_id"], url))
+            else:
+                info("Heap timeline started. Baseline {:s}, viewer: {:s}".format(baseline["display_id"], url))
             if self.from_tty and (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
                 import webbrowser
                 webbrowser.open(url, new=2)
@@ -43637,7 +44201,7 @@ class GlibcHeapTimelineCommand(GenericCommand):
                 operation = state["preview_operation"]
                 arguments = state["preview_arguments"]
             event = self.capture(state, label, kind, operation, arguments)
-            info("Event [{:d}] recorded".format(event["number"]))
+            info("Event {:s} recorded".format(event["display_id"]))
             return
         return
 
@@ -43743,6 +44307,20 @@ class GlibcHeapSnapshotCompareCommand(GenericCommand, BufferingOutput):
         offset_width = max(8, len("{:+#x}".format(max_size)))
         line_width = max(6, len("{:+d}".format(max_size // double_ptrsize)))
 
+        used_dict1 = self.LightRangeDict()
+        used_dict1.setdefault(False)
+        used_dict2 = self.LightRangeDict()
+        used_dict2.setdefault(False)
+        # the same names as the legend (e.g., "Current memory"), and the warnings are shown before the legend
+        for name, info, used_dict in ((self.file_path1, info1, used_dict1), (self.file_path2, info2, used_dict2)):
+            for ch in info["chunks"]:
+                if ch["size"] == 0:
+                    self.warn_add_out("{:s}: zero-size chunk at {:#x} (offset {:+#x}); heap walk stopped".format(
+                        name, info["heap_base"] + ch["start_offset"], ch["start_offset"],
+                    ))
+                    continue
+                used_dict.add(ch["start_offset"], ch["start_offset"] + ch["size"], ch["used"])
+
         # legend
         fwidth = hex_width * 2 + 7 + double_ptrsize
         fmt = " {:{:d}s} {:{:d}s} {:{:d}s}  {:{:d}s} {:{:d}s}"
@@ -43781,20 +44359,6 @@ class GlibcHeapSnapshotCompareCommand(GenericCommand, BufferingOutput):
             extra_dict1 = {c["start_offset"]: c["extra"] for c in info1["chunks"]}
             extra_dict2 = {c["start_offset"]: c["extra"] for c in info2["chunks"]}
 
-        used_dict1 = self.LightRangeDict()
-        used_dict1.setdefault(False)
-        used_dict2 = self.LightRangeDict()
-        used_dict2.setdefault(False)
-        # the same names as the legend (e.g., "Current memory")
-        for name, info, used_dict in ((self.file_path1, info1, used_dict1), (self.file_path2, info2, used_dict2)):
-            for ch in info["chunks"]:
-                if ch["size"] == 0:
-                    self.warn_add_out("{:s}: zero-size chunk at {:#x} (offset {:+#x}); heap walk stopped".format(
-                        name, info["heap_base"] + ch["start_offset"], ch["start_offset"],
-                    ))
-                    continue
-                used_dict.add(ch["start_offset"], ch["start_offset"] + ch["size"], ch["used"])
-
         if self.compare_endian == "little":
             fmt = "<"
         else:
@@ -43803,7 +44367,6 @@ class GlibcHeapSnapshotCompareCommand(GenericCommand, BufferingOutput):
 
         # process block
         for pos in ProgressBar(range(0, max_size, double_ptrsize), disable=self.args.quiet):
-            # skip or not
             raw16_1 = raw1[pos : pos + double_ptrsize]
             raw16_2 = raw2[pos : pos + double_ptrsize]
 
@@ -44029,6 +44592,15 @@ class GlibcHeapSnapshotCompareCommand(GenericCommand, BufferingOutput):
                         continue
                     heaps.remove(heap)
                 ret1 = GlibcHeapSnapshotCommand.dump_heap(arena, heap)
+                # A snapshot of another arena or process is compared as well (e.g., a rerun), but it is told.
+                # A snapshot before 2026-12-09 has no pid.
+                if ret1 is not None and ret2 is not None and isinstance(ret2[1], dict):
+                    _, info1 = ret1
+                    _, info2 = ret2
+                    if info2.get("arena", info1["arena"]) != info1["arena"]:
+                        info("{:s} is a snapshot of another arena".format(os.path.basename(file_path)))
+                    if info2.get("pid", info1["pid"]) != info1["pid"]:
+                        info("{:s} is a snapshot of another process".format(os.path.basename(file_path)))
                 self.compare_snapshots(ret1, "Current memory", ret2, os.path.basename(file_path), True)
             if by_address:
                 for start, _, _ in heaps:
@@ -68232,6 +68804,9 @@ class TraceMallocBreakpoint(gdb.Breakpoint):
         if gdb.selected_inferior() != self.traced_inferior:
             return False
 
+        if GlibcHeapTracerCommand.is_reverse(self.state):
+            return False
+
         Cache.reset_gef_caches()
 
         # fast return if nested break
@@ -68240,38 +68815,45 @@ class TraceMallocBreakpoint(gdb.Breakpoint):
 
         # set bp to return address
         if self.name in ["malloc", "valloc", "pvalloc"]:
-            _, size = current_arch.get_ith_parameter(0)
+            size = GlibcHeapTracerCommand.get_argument(0)
             nmemb = 1
             memptr = None
             alignment = None
         elif self.name == "calloc":
-            _, nmemb = current_arch.get_ith_parameter(0)
-            _, size = current_arch.get_ith_parameter(1)
+            nmemb = GlibcHeapTracerCommand.get_argument(0)
+            size = GlibcHeapTracerCommand.get_argument(1)
             memptr = None
             alignment = None
         elif self.name in ["aligned_alloc", "memalign", "aligned_alloc/memalign"]:
-            _, alignment = current_arch.get_ith_parameter(0)
-            _, size = current_arch.get_ith_parameter(1)
+            alignment = GlibcHeapTracerCommand.get_argument(0)
+            size = GlibcHeapTracerCommand.get_argument(1)
             nmemb = 1
             memptr = None
         elif self.name == "posix_memalign":
-            _, memptr = current_arch.get_ith_parameter(0)
-            _, alignment = current_arch.get_ith_parameter(1)
-            _, size = current_arch.get_ith_parameter(2)
+            memptr = GlibcHeapTracerCommand.get_argument(0)
+            alignment = GlibcHeapTracerCommand.get_argument(1)
+            size = GlibcHeapTracerCommand.get_argument(2)
             nmemb = 1
 
-        TraceMallocRetBreakpoint(self.name, nmemb, size, memptr, alignment, self.output_filename)
+        ret_addr = GlibcHeapTracerCommand.get_return_address()
+        if ret_addr is None:
+            GlibcHeapTracerCommand.warn_once(self.state, "The return address is unknown, so {:s}() is not traced".format(
+                self.name,
+            ))
+            return False
+
+        TraceMallocRetBreakpoint(self.name, ret_addr, nmemb, size, memptr, alignment, self.output_filename)
         return False
 
 
 class TraceMallocRetBreakpoint(gdb.Breakpoint):
     """Internal breakpoint to retrieve the return value of malloc() etc."""
 
-    def __init__(self, name, nmemb, size, memptr, alignment, output_filename):
-        ret_addr = GlibcHeapTracerCommand.get_return_address()
+    def __init__(self, name, ret_addr, nmemb, size, memptr, alignment, output_filename):
         super().__init__("*{:#x}".format(ret_addr), gdb.BP_BREAKPOINT, internal=True)
         self.silent = True
         self.name = name
+        self.ret_addr = ret_addr
         self.nmemb = nmemb
         self.size = size
         self.memptr = memptr
@@ -68283,15 +68865,13 @@ class TraceMallocRetBreakpoint(gdb.Breakpoint):
         return
 
     def search_allocated_index(self, addr):
-        for idx, (_action_index, allocated, _size) in enumerate(self.state["allocated"]):
-            if allocated.value == addr.value:
-                return idx
+        if addr.value in self.state["allocated"]:
+            return addr.value
         return None
 
     def search_freed_index(self, addr):
-        for idx, (_action_index, freed, _size) in enumerate(self.state["freed"]):
-            if freed.value == addr.value:
-                return idx
+        if addr.value in self.state["freed"]:
+            return addr.value
         return None
 
     def show_information(self, allocated):
@@ -68299,14 +68879,10 @@ class TraceMallocRetBreakpoint(gdb.Breakpoint):
         def get_offset_str(v):
             if v == 0:
                 return ""
-            for arena in arenas:
-                if arena.heap_base is None:
-                    return ""
-                heap_base = arena.heap_base
-                size = to_unsigned_long(arena.system_mem)
-                if heap_base <= v < heap_base + size:
-                    return Color.colorify("${:+#x}".format(v - heap_base), "lilac")
-            return ""
+            heap_start = GlibcHeapTracerCommand.get_heap_start(self.state, v)
+            if heap_start is None:
+                return ""
+            return Color.colorify("${:+#x}".format(v - heap_start), "lilac")
 
         def get_result():
             text1 = "{!s}{:s}{:s}".format(
@@ -68340,21 +68916,27 @@ class TraceMallocRetBreakpoint(gdb.Breakpoint):
             return text2
 
         def get_caller():
+            # the return address is used instead of the pc, which has the LSB for Thumb
+            if self.ret_addr in self.state["callers"]:
+                return self.state["callers"][self.ret_addr]
             try:
-                caller = GlibcHeapTracerCommand.get_call_address(current_arch.pc)
-                return Symbol.format(caller, missing="NO_SYMBOL", show_address=True)
+                caller = GlibcHeapTracerCommand.get_call_address(self.ret_addr)
+                caller = Symbol.format(caller, missing="NO_SYMBOL", show_address=True)
             except Exception:
                 return ""
+            # disassembling and looking up the symbol for each call is slow
+            self.state["callers"][self.ret_addr] = caller
+            return caller
 
         # dump
-        arenas = GlibcHeapTracerCommand.get_arenas()
         line = "{:s} - {:s} = {:s} @ {:s}".format(
             Color.colorify("Heap-Analysis", "bold yellow"),
             get_result(),
             get_function_and_args(),
             get_caller(),
         )
-        gef_print(line)
+        if not self.state["quiet"]:
+            gef_print(line)
 
         if self.output_filename:
             open(self.output_filename, "a").write(Color.remove_color(line) + "\n")
@@ -68368,8 +68950,11 @@ class TraceMallocRetBreakpoint(gdb.Breakpoint):
         msg = []
         msg.append(Color.colorify("Heap-Analysis", "bold yellow"))
         msg.append("Heap inconsistency detected:")
-        msg.append("Attempting to allocate used address: {!s}".format(allocated))
-        ContextExtraCommand.push_context_message("warn", "\n".join(msg))
+        msg.append("Attempting to allocate an in-use address: {!s}".format(allocated))
+        if Config.get("heap_tracer.stop_on_inuse_alloc"):
+            ContextExtraCommand.push_context_message("warn", "\n".join(msg))
+        else:
+            warn(" ".join(msg))
         if self.output_filename:
             open(self.output_filename, "a").write(Color.remove_color(" ".join(msg)) + "\n")
         return True
@@ -68382,12 +68967,15 @@ class TraceMallocRetBreakpoint(gdb.Breakpoint):
 
         # add it to alloc-ed list
         item = (self.state["action_index"], allocated, self.nmemb * self.size)
-        self.state["allocated"].append(item)
+        self.state["allocated"][allocated.value] = item
         return
 
     def stop(self):
         # check if expected thread
         if gdb.selected_inferior() != self.traced_inferior or Pid.get_tid() != self.tid:
+            return False
+
+        if GlibcHeapTracerCommand.is_reverse(self.state):
             return False
 
         # invalidate
@@ -68418,7 +69006,8 @@ class TraceMallocRetBreakpoint(gdb.Breakpoint):
         # check inconsistency
         ret = self.check_inconsistency(allocated)
         if ret:
-            return True # break
+            # without the break, it is kept as tracked
+            return Config.get("heap_tracer.stop_on_inuse_alloc") # break
 
         # update list
         self.update_list(allocated)
@@ -68448,9 +69037,8 @@ class TraceReallocBreakpoint(gdb.Breakpoint):
         return False
 
     def search_freed_index(self, addr):
-        for idx, (_action_index, freed, _size) in enumerate(self.state["freed"]):
-            if freed.value == addr.value:
-                return idx
+        if addr.value in self.state["freed"]:
+            return addr.value
         return None
 
     def check_double_free(self, to_free):
@@ -68464,16 +69052,22 @@ class TraceReallocBreakpoint(gdb.Breakpoint):
         msg = []
         msg.append(Color.colorify("Heap-Analysis", "bold yellow"))
         msg.append("Double-free detected:")
-        msg.append("{!s} is freed but it is already in the freed list".format(
-            to_free,
+        msg.append("{!s} is passed to {:s}() but it is in the freed list".format(
+            to_free, self.name,
         ))
-        ContextExtraCommand.push_context_message("warn", "\n".join(msg))
+        if Config.get("heap_tracer.stop_on_double_free"):
+            ContextExtraCommand.push_context_message("warn", "\n".join(msg))
+        else:
+            warn(" ".join(msg))
         if self.output_filename:
             open(self.output_filename, "a").write(Color.remove_color(" ".join(msg)) + "\n")
         return True
 
     def stop(self):
         if gdb.selected_inferior() != self.traced_inferior:
+            return False
+
+        if GlibcHeapTracerCommand.is_reverse(self.state):
             return False
 
         Cache.reset_gef_caches()
@@ -68483,32 +69077,39 @@ class TraceReallocBreakpoint(gdb.Breakpoint):
             return False
 
         # set bp to return address
-        _, old_loc = current_arch.get_ith_parameter(0)
+        old_loc = GlibcHeapTracerCommand.get_argument(0)
         old_loc = ProcessMap.lookup(old_loc)
         if self.name == "realloc":
             nmemb = 1
-            _, size = current_arch.get_ith_parameter(1)
+            size = GlibcHeapTracerCommand.get_argument(1)
         elif self.name == "reallocarray":
-            _, nmemb = current_arch.get_ith_parameter(1)
-            _, size = current_arch.get_ith_parameter(2)
+            nmemb = GlibcHeapTracerCommand.get_argument(1)
+            size = GlibcHeapTracerCommand.get_argument(2)
 
         # check double free before realloc, since it may free the old chunk by free (e.g., uClibc-ng)
         ret = self.check_double_free(old_loc)
-        if ret:
+        if ret and Config.get("heap_tracer.stop_on_double_free"):
             return True # break
 
-        TraceReallocRetBreakpoint(self.name, old_loc, nmemb, size, self.output_filename)
+        ret_addr = GlibcHeapTracerCommand.get_return_address()
+        if ret_addr is None:
+            GlibcHeapTracerCommand.warn_once(self.state, "The return address is unknown, so {:s}() is not traced".format(
+                self.name,
+            ))
+            return False
+
+        TraceReallocRetBreakpoint(self.name, ret_addr, old_loc, nmemb, size, self.output_filename)
         return False
 
 
 class TraceReallocRetBreakpoint(gdb.Breakpoint):
     """Internal breakpoint to retrieve the return value of realloc() etc."""
 
-    def __init__(self, name, old_loc, nmemb, size, output_filename):
-        ret_addr = GlibcHeapTracerCommand.get_return_address()
+    def __init__(self, name, ret_addr, old_loc, nmemb, size, output_filename):
         super().__init__("*{:#x}".format(ret_addr), gdb.BP_BREAKPOINT, internal=True)
         self.silent = True
         self.name = name
+        self.ret_addr = ret_addr
         self.old_loc = old_loc
         self.nmemb = nmemb
         self.size = size
@@ -68519,15 +69120,13 @@ class TraceReallocRetBreakpoint(gdb.Breakpoint):
         return
 
     def search_allocated_index(self, addr):
-        for idx, (_action_index, allocated, _size) in enumerate(self.state["allocated"]):
-            if allocated.value == addr.value:
-                return idx
+        if addr.value in self.state["allocated"]:
+            return addr.value
         return None
 
     def search_freed_index(self, addr):
-        for idx, (_action_index, freed, _size) in enumerate(self.state["freed"]):
-            if freed.value == addr.value:
-                return idx
+        if addr.value in self.state["freed"]:
+            return addr.value
         return None
 
     def show_information(self, new_loc):
@@ -68535,14 +69134,10 @@ class TraceReallocRetBreakpoint(gdb.Breakpoint):
         def get_offset_str(v):
             if v == 0:
                 return ""
-            for arena in arenas:
-                if arena.heap_base is None:
-                    return ""
-                heap_base = arena.heap_base
-                size = to_unsigned_long(arena.system_mem)
-                if heap_base <= v < heap_base + size:
-                    return Color.colorify("${:+#x}".format(v - heap_base), "lilac")
-            return ""
+            heap_start = GlibcHeapTracerCommand.get_heap_start(self.state, v)
+            if heap_start is None:
+                return ""
+            return Color.colorify("${:+#x}".format(v - heap_start), "lilac")
 
         def get_result():
             text1 = "{!s}{:s}{:s}".format(
@@ -68580,7 +69175,10 @@ class TraceReallocRetBreakpoint(gdb.Breakpoint):
             return text2
 
         def get_result_type():
-            if self.old_loc.value == 0:
+            # a failure keeps the old chunk, and the size 0 frees it by free (glibc)
+            if new_loc.value == 0:
+                result_type = Color.colorify("return NULL", "bold magenta")
+            elif self.old_loc.value == 0:
                 result_type = Color.colorify("return new chunk", "bold yellow")
             elif self.old_loc.value != new_loc.value:
                 result_type = Color.colorify("return another chunk", "bold red")
@@ -68589,14 +69187,19 @@ class TraceReallocRetBreakpoint(gdb.Breakpoint):
             return result_type
 
         def get_caller():
+            # the return address is used instead of the pc, which has the LSB for Thumb
+            if self.ret_addr in self.state["callers"]:
+                return self.state["callers"][self.ret_addr]
             try:
-                caller = GlibcHeapTracerCommand.get_call_address(current_arch.pc)
-                return Symbol.format(caller, missing="NO_SYMBOL", show_address=True)
+                caller = GlibcHeapTracerCommand.get_call_address(self.ret_addr)
+                caller = Symbol.format(caller, missing="NO_SYMBOL", show_address=True)
             except Exception:
                 return ""
+            # disassembling and looking up the symbol for each call is slow
+            self.state["callers"][self.ret_addr] = caller
+            return caller
 
         # dump
-        arenas = GlibcHeapTracerCommand.get_arenas()
         line = "{:s} - {:s} = {:s} @ {:s} // {:s}".format(
             Color.colorify("Heap-Analysis", "bold yellow"),
             get_result(),
@@ -68604,7 +69207,8 @@ class TraceReallocRetBreakpoint(gdb.Breakpoint):
             get_caller(),
             get_result_type(),
         )
-        gef_print(line)
+        if not self.state["quiet"]:
+            gef_print(line)
 
         if self.output_filename:
             open(self.output_filename, "a").write(Color.remove_color(line) + "\n")
@@ -68621,8 +69225,11 @@ class TraceReallocRetBreakpoint(gdb.Breakpoint):
         msg = []
         msg.append(Color.colorify("Heap-Analysis", "bold yellow"))
         msg.append("Heap inconsistency detected:")
-        msg.append("Attempting to allocate used address: {!s}".format(new_loc))
-        ContextExtraCommand.push_context_message("warn", "\n".join(msg))
+        msg.append("Attempting to allocate an in-use address: {!s}".format(new_loc))
+        if Config.get("heap_tracer.stop_on_inuse_alloc"):
+            ContextExtraCommand.push_context_message("warn", "\n".join(msg))
+        else:
+            warn(" ".join(msg))
         if self.output_filename:
             open(self.output_filename, "a").write(Color.remove_color(" ".join(msg)) + "\n")
         return True
@@ -68639,7 +69246,7 @@ class TraceReallocRetBreakpoint(gdb.Breakpoint):
             if idx is not None:
                 item = self.state["allocated"].pop(idx)
                 item = (self.state["action_index"], item[1], item[2])
-                self.state["freed"].append(item)
+                self.state["freed"][self.old_loc.value] = item
             # pop from freed list if it was in it
             idx = self.search_freed_index(new_loc)
             if idx is not None:
@@ -68652,12 +69259,15 @@ class TraceReallocRetBreakpoint(gdb.Breakpoint):
 
         # add new item to alloc-ed list
         item = (self.state["action_index"], new_loc, self.nmemb * self.size)
-        self.state["allocated"].append(item)
+        self.state["allocated"][new_loc.value] = item
         return
 
     def stop(self):
         # check if expected thread
         if gdb.selected_inferior() != self.traced_inferior or Pid.get_tid() != self.tid:
+            return False
+
+        if GlibcHeapTracerCommand.is_reverse(self.state):
             return False
 
         # invalidate
@@ -68681,7 +69291,8 @@ class TraceReallocRetBreakpoint(gdb.Breakpoint):
         # check inconsistency
         ret = self.check_inconsistency(new_loc)
         if ret:
-            return True # break
+            # without the break, they are kept as tracked
+            return Config.get("heap_tracer.stop_on_inuse_alloc") # break
 
         # update list
         self.update_list(new_loc)
@@ -68704,6 +69315,11 @@ class TraceFreeBreakpoint(gdb.Breakpoint):
     def check_nested(self, to_free):
         tid = Pid.get_tid()
         for bp in self.state["breakpoints"]:
+            # an allocator may free the rest of the chunk (e.g., memalign of uClibc-ng), unlike the old chunk of realloc
+            if isinstance(bp, TraceMallocRetBreakpoint):
+                if bp.is_valid() and bp.enabled and bp.tid == tid:
+                    return True
+                continue
             if not isinstance(bp, TraceFreeRetBreakpoint):
                 continue
             if bp.is_valid() and bp.enabled and bp.tid == tid and bp.to_free == to_free.value:
@@ -68714,15 +69330,13 @@ class TraceFreeBreakpoint(gdb.Breakpoint):
         if addr.value == 0:
             return None
 
-        for idx, (_action_index, allocated, _size) in enumerate(self.state["allocated"]):
-            if allocated.value == addr.value:
-                return idx
+        if addr.value in self.state["allocated"]:
+            return addr.value
         return None
 
     def search_freed_index(self, addr):
-        for idx, (_action_index, freed, _size) in enumerate(self.state["freed"]):
-            if freed.value == addr.value:
-                return idx
+        if addr.value in self.state["freed"]:
+            return addr.value
         return None
 
     def show_information(self, to_free):
@@ -68730,14 +69344,10 @@ class TraceFreeBreakpoint(gdb.Breakpoint):
         def get_offset_str(v):
             if v == 0:
                 return ""
-            for arena in arenas:
-                if arena.heap_base is None:
-                    return ""
-                heap_base = arena.heap_base
-                size = to_unsigned_long(arena.system_mem)
-                if heap_base <= v < heap_base + size:
-                    return Color.colorify("${:+#x}".format(v - heap_base), "lilac")
-            return ""
+            heap_start = GlibcHeapTracerCommand.get_heap_start(self.state, v)
+            if heap_start is None:
+                return ""
+            return Color.colorify("${:+#x}".format(v - heap_start), "lilac")
 
         def get_result():
             # free also takes an action index, which `heap tracer -d` shows for the freed chunks
@@ -68763,21 +69373,29 @@ class TraceFreeBreakpoint(gdb.Breakpoint):
             return text2
 
         def get_caller():
+            ret_addr = GlibcHeapTracerCommand.get_return_address()
+            if ret_addr is None:
+                return ""
+            if ret_addr in self.state["callers"]:
+                return self.state["callers"][ret_addr]
             try:
-                caller = GlibcHeapTracerCommand.get_call_address(GlibcHeapTracerCommand.get_return_address())
-                return Symbol.format(caller, missing="NO_SYMBOL", show_address=True)
+                caller = GlibcHeapTracerCommand.get_call_address(ret_addr)
+                caller = Symbol.format(caller, missing="NO_SYMBOL", show_address=True)
             except Exception:
                 return ""
+            # disassembling and looking up the symbol for each call is slow
+            self.state["callers"][ret_addr] = caller
+            return caller
 
         # dump
-        arenas = GlibcHeapTracerCommand.get_arenas()
         line = "{:s} - {:s} = {:s} @ {:s}".format(
             Color.colorify("Heap-Analysis", "bold yellow"),
             get_result(),
             get_function_and_args(),
             get_caller(),
         )
-        gef_print(line)
+        if not self.state["quiet"]:
+            gef_print(line)
 
         if self.output_filename:
             open(self.output_filename, "a").write(Color.remove_color(line) + "\n")
@@ -68797,7 +69415,10 @@ class TraceFreeBreakpoint(gdb.Breakpoint):
         msg.append("{!s} is freed but it is already in the freed list".format(
             to_free,
         ))
-        ContextExtraCommand.push_context_message("warn", "\n".join(msg))
+        if Config.get("heap_tracer.stop_on_double_free"):
+            ContextExtraCommand.push_context_message("warn", "\n".join(msg))
+        else:
+            warn(" ".join(msg))
         if self.output_filename:
             open(self.output_filename, "a").write(Color.remove_color(" ".join(msg)) + "\n")
         return True
@@ -68811,7 +69432,10 @@ class TraceFreeBreakpoint(gdb.Breakpoint):
         msg.append(Color.colorify("Heap-Analysis", "bold yellow"))
         msg.append("Heap inconsistency detected:")
         msg.append("Attempting to free an unknown value: {!s}".format(to_free))
-        ContextExtraCommand.push_context_message("warn", "\n".join(msg))
+        if Config.get("heap_tracer.stop_on_unknown_free"):
+            ContextExtraCommand.push_context_message("warn", "\n".join(msg))
+        else:
+            warn(" ".join(msg))
         if self.output_filename:
             open(self.output_filename, "a").write(Color.remove_color(" ".join(msg)) + "\n")
         return True
@@ -68843,17 +69467,20 @@ class TraceFreeBreakpoint(gdb.Breakpoint):
         idx = self.search_allocated_index(to_free)
         item = self.state["allocated"].pop(idx)
         item = (self.state["action_index"], item[1], item[2])
-        self.state["freed"].append(item)
+        self.state["freed"][to_free.value] = item
         return
 
     def stop(self):
         if gdb.selected_inferior() != self.traced_inferior:
             return False
 
+        if GlibcHeapTracerCommand.is_reverse(self.state):
+            return False
+
         Cache.reset_gef_caches()
 
         # get the address to free
-        _, to_free = current_arch.get_ith_parameter(0)
+        to_free = GlibcHeapTracerCommand.get_argument(0)
         to_free = ProcessMap.lookup(to_free)
 
         if self.check_nested(to_free):
@@ -68870,41 +69497,54 @@ class TraceFreeBreakpoint(gdb.Breakpoint):
             return False
 
         # glibc 2.26-2.42 frees the tcache (allocated by _int_malloc, not by malloc) and its entries (freed already)
-        # by tcache_thread_shutdown at the thread exit, so do not check what libc frees by itself
+        # by tcache_thread_shutdown at the thread exit, so do not check them
+        ret_addr = GlibcHeapTracerCommand.get_return_address()
         if self.search_allocated_index(to_free) is None:
+            # tcache_thread_shutdown may be inlined
+            location = Symbol.lookup(ret_addr, ksym="off")
+            if location is not None:
+                caller_name, _ = location
+                if caller_name in ("tcache_thread_shutdown", "__malloc_arena_thread_freeres"):
+                    return False
+            # what libc frees by itself without the symbols (e.g., the tcache), except for a double free (e.g., fclose)
             libc = gdb.solib_name(self.loc.value)
-            if libc is not None and libc == gdb.solib_name(GlibcHeapTracerCommand.get_return_address()):
-                return False
+            if libc is not None and ret_addr is not None and libc == gdb.solib_name(ret_addr):
+                if self.search_freed_index(to_free) is None:
+                    return False
             # the callers in a static binary are not told from libc
             if self.is_drained_tcache(to_free):
                 return False
 
+        # free may enter itself again with the same arguments (e.g., tcache_free_init of glibc 2.43),
+        # so check_nested skips it until free returns, even after a detection.
+        # a call from gdb (e.g., `call (void)free(p)`) returns to a dummy frame, where no breakpoint is set.
+        frame = gdb.newest_frame().older()
+        if frame is None or frame.type() != gdb.DUMMY_FRAME:
+            if ret_addr is not None:
+                TraceFreeRetBreakpoint(ret_addr, to_free)
+
         # check double free
         ret = self.check_double_free(to_free)
         if ret:
-            return True # break
+            # without the break, it is kept as tracked
+            return Config.get("heap_tracer.stop_on_double_free") # break
 
         # check free(unknown address)
         ret = self.check_inconsistency(to_free)
         if ret:
-            return True # break
+            return Config.get("heap_tracer.stop_on_unknown_free") # break
 
         # update list
         self.update_list(to_free)
-
-        # FinishBreakpoint cannot be set on a dummy frame (e.g., `call (void)free(p)` from gdb), nor without the caller
-        frame = gdb.newest_frame().older()
-        if frame is not None and frame.type() != gdb.DUMMY_FRAME:
-            TraceFreeRetBreakpoint(to_free)
-
         return False
 
 
-class TraceFreeRetBreakpoint(gdb.FinishBreakpoint):
+class TraceFreeRetBreakpoint(gdb.Breakpoint):
     """Track the lifetime of a free() call."""
 
-    def __init__(self, to_free):
-        super().__init__(gdb.newest_frame(), internal=True)
+    def __init__(self, ret_addr, to_free):
+        # not gdb.FinishBreakpoint, whose unwinder may give a wrong frame without the symbols (e.g., AArch64)
+        super().__init__("*{:#x}".format(ret_addr), gdb.BP_BREAKPOINT, internal=True)
         self.silent = True
         self.tid = Pid.get_tid()
         self.to_free = to_free.value
@@ -68913,12 +69553,12 @@ class TraceFreeRetBreakpoint(gdb.FinishBreakpoint):
         return
 
     def stop(self):
+        # check if expected thread
+        if gdb.selected_inferior() != self.traced_inferior or Pid.get_tid() != self.tid:
+            return False
+
         self.enabled = False
         return False
-
-    def out_of_scope(self): # noqa: V105
-        self.enabled = False
-        return
 
 
 @register_command
@@ -68930,13 +69570,24 @@ class GlibcHeapTracerCommand(GenericCommand):
     _aliases_ = ["heap-analysis-helper"]
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
-    parser.add_argument("-d", "--dump-current-list", action="store_true", help="show the tracked allocations.")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("-d", "--dump-current-list", action="store_true", help="show the tracked allocations.")
     parser.add_argument("-o", "--output", action="store_true", help="also dump to file.")
-    parser.add_argument("-r", "--reset", action="store_true", help="remove breakpoints etc.")
+    parser.add_argument("-q", "--quiet", action="store_true", help="show only the detections.")
+    group.add_argument("-r", "--reset", action="store_true", help="remove breakpoints etc.")
     parser.add_argument("--malloc-addr", type=AddressUtil.parse_address, help="the memory address of malloc().")
     parser.add_argument("--free-addr", type=AddressUtil.parse_address, help="the memory address of free().")
     parser.add_argument("--calloc-addr", type=AddressUtil.parse_address, help="the memory address of calloc().")
     parser.add_argument("--realloc-addr", type=AddressUtil.parse_address, help="the memory address of realloc().")
+    parser.add_argument("--reallocarray-addr", type=AddressUtil.parse_address,
+                        help="the memory address of reallocarray().")
+    parser.add_argument("--aligned-alloc-addr", type=AddressUtil.parse_address,
+                        help="the memory address of aligned_alloc().")
+    parser.add_argument("--memalign-addr", type=AddressUtil.parse_address, help="the memory address of memalign().")
+    parser.add_argument("--posix-memalign-addr", type=AddressUtil.parse_address,
+                        help="the memory address of posix_memalign().")
+    parser.add_argument("--valloc-addr", type=AddressUtil.parse_address, help="the memory address of valloc().")
+    parser.add_argument("--pvalloc-addr", type=AddressUtil.parse_address, help="the memory address of pvalloc().")
     _syntax_ = parser.format_help()
 
     _example_ = "\n".join([
@@ -68951,25 +69602,41 @@ class GlibcHeapTracerCommand(GenericCommand):
         "Without the symbols (e.g., a stripped static binary), specify the addresses by --malloc-addr and others.",
         "",
         "It stops the process when it detects one of the following, and shows the reason in `context extra`",
-        "(and in the log with -o).",
+        "(and in the log with -o). With `heap_tracer.stop_on_*` set to False, it shows the reason without stopping.",
         "  - double free",
         "  - free of an address that is not tracked as in-use",
         "  - allocation of an address that is tracked as in-use",
         "The chunks allocated before the tracing starts are not tracked, so it also stops when they are freed.",
         "Use-after-free is not detected.",
+        "The reverse execution (e.g., `record full` and rr) is not traced, and the tracked chunks are not rewound.",
         "",
         "Note that splits and consolidates (which are performed inside `malloc` and `free`) are not tracked.",
         "So this is not a strict trace.",
     ])
 
+    # the order of the options (aligned_alloc before memalign)
+    traced_functions = (
+        "malloc", "free", "calloc", "realloc", "reallocarray", "aligned_alloc", "memalign", "posix_memalign", "valloc",
+        "pvalloc",
+    )
+
     heap_states = {}
+
+    def __init__(self):
+        super().__init__()
+        self.add_setting("stop_on_double_free", True, "Stop at a double free (or only show it)")
+        self.add_setting("stop_on_unknown_free", True, "Stop at a free of an address not tracked as in-use (or only show it)")
+        self.add_setting("stop_on_inuse_alloc", True, "Stop at an allocation of an address tracked as in-use (or only show it)")
+        return
 
     @staticmethod
     def get_state(inferior=None):
         if inferior is None:
             inferior = gdb.selected_inferior()
+        # the tracked chunks are keyed by the address, since searching a list for each call is slow
         return GlibcHeapTracerCommand.heap_states.get(inferior, {
-            "allocated": [], "freed": [], "breakpoints": [], "action_index": 0, "result_width": 28, "caller_addresses": {},
+            "allocated": {}, "freed": {}, "breakpoints": [], "action_index": 0, "result_width": 28, "caller_addresses": {},
+            "output_filename": "", "quiet": False, "callers": {}, "heaps": [], "warned": set(),
         })
 
     @staticmethod
@@ -69002,19 +69669,79 @@ class GlibcHeapTracerCommand(GenericCommand):
         # other libcs (e.g., musl) and glibc of an unknown version have no arena, and get_arena shows errors for them
         if get_libc_version(silent=True) is None:
             return []
+        # it is called in the stop() of a breakpoint, where ExecAsm cannot read the TLS (e.g., of the other threads)
+        ExecAsm.in_bp_stop = True
         try:
             GlibcHeap.search_for_main_arena()
         except OSError:
             return []
+        finally:
+            ExecAsm.in_bp_stop = False
         return GlibcHeap.get_all_arenas()
 
     @staticmethod
+    def get_heap_start(state, address):
+        # getting the arenas for each call is slow, so they are got again only for an address out of the known heaps
+        # (and a heap unmapped later is kept until then)
+        if not any(start <= address < end for start, end in state["heaps"]):
+            state["heaps"] = []
+            for arena in GlibcHeapTracerCommand.get_arenas():
+                if arena.heap_base is None:
+                    continue
+                regions = [{"start": arena.heap_base, "end": arena.heap_base + to_unsigned_long(arena.system_mem)}]
+                # a thread arena makes the next heap at another address, and system_mem is the sum of the heaps
+                if not arena.is_main_arena:
+                    try:
+                        regions = GlibcHeapTimelineCommand.heap_regions(arena, arena.top)
+                    except (OSError, gdb.MemoryError):
+                        # the mapping is unknown, or heap_info or top is broken (see GlibcArena.get_heaps)
+                        pass
+                for region in regions:
+                    state["heaps"].append((region["start"], region["end"]))
+
+        for start, end in state["heaps"]:
+            if start <= address < end:
+                return start
+        return None
+
+    @staticmethod
+    def warn_once(state, msg):
+        # the breakpoints hit many times
+        if msg in state["warned"]:
+            return
+        state["warned"].add(msg)
+        warn("{:s} - {:s}".format(Color.colorify("Heap-Analysis", "bold yellow"), msg))
+        return
+
+    @staticmethod
+    def is_reverse(state):
+        # the tracked chunks are not rewound, so nothing is traced in the reverse execution (e.g., `record full` and rr).
+        # reverse-* commands reverse it only while they run, which gdb.parameter("exec-direction") does not tell.
+        if "Reverse" not in gdb.execute("show exec-direction", to_string=True):
+            return False
+        GlibcHeapTracerCommand.warn_once(state, "The reverse execution is not traced, so the tracked chunks may be wrong")
+        return True
+
+    @staticmethod
     def get_return_address():
+        # the breakpoints are at the entry, where the return address is still in the register or at the stack top.
+        # gdb may unwind wrongly without the symbols and CFI (e.g., AArch64), or not at all (e.g., MicroBlaze).
+        ret_addr = Kernel.get_return_address()
+        if ret_addr is not None:
+            return ret_addr
         frame = gdb.newest_frame().older()
-        # gdb may not unwind at the entry (e.g., __libc_malloc of MicroBlaze)
         if frame is None:
-            return Kernel.get_return_address()
+            return None
         return frame.pc()
+
+    @staticmethod
+    def get_argument(i):
+        # the breakpoints are at the entry, which is before `save` of SPARC, but gdb tells it only with the caller frame
+        if is_sparc():
+            _, value = current_arch.get_ith_parameter(i, in_func=False)
+            return value
+        _, value = current_arch.get_ith_parameter(i)
+        return value
 
     @staticmethod
     def get_call_address(ret_addr):
@@ -69041,14 +69768,14 @@ class GlibcHeapTracerCommand(GenericCommand):
         state = self.get_state()
         if state["allocated"]:
             ok("Tracked as in-use chunks:")
-            for action_idx, addr, sz in state["allocated"]:
+            for action_idx, addr, sz in state["allocated"].values():
                 gef_print("{:d}: {!s} = allocate({:#x})".format(action_idx, addr, sz))
         else:
             ok("No allocated chunk tracked")
 
         if state["freed"]:
             ok("Tracked as freed chunks:")
-            for action_idx, addr, _sz in state["freed"]:
+            for action_idx, addr, _sz in state["freed"].values():
                 gef_print("{:d}: free({!s})".format(action_idx, addr))
         else:
             ok("No freed chunk tracked")
@@ -69070,7 +69797,7 @@ class GlibcHeapTracerCommand(GenericCommand):
                 if isinstance(bp, bp_class) and bp.loc.value == address.value:
                     bp.name += "/" + name
                     return
-            bp_class(name, address, self.output_filename)
+            bp_class(name, address, state["output_filename"])
             return
 
         # a new objfile may change the resolved functions (e.g., libc loaded after `starti`), so set them again
@@ -69082,6 +69809,8 @@ class GlibcHeapTracerCommand(GenericCommand):
             if bp.is_valid():
                 bp.delete()
             state["breakpoints"].remove(bp)
+        # also the symbols of the callers
+        state["callers"] = {}
 
         setup_breakpoints(TraceMallocBreakpoint, "malloc")
 
@@ -69100,12 +69829,14 @@ class GlibcHeapTracerCommand(GenericCommand):
 
         return names
 
-    def setup(self, caller_addresses):
+    def setup(self, caller_addresses, output_filename, quiet):
         self.clean(None)
         inferior = gdb.selected_inferior()
         state = self.get_state(inferior)
-        # kept to set the breakpoints again on a new objfile
+        # kept to set the breakpoints again on a new objfile (for each inferior)
         state["caller_addresses"] = caller_addresses
+        state["output_filename"] = output_filename
+        state["quiet"] = quiet
         GlibcHeapTracerCommand.heap_states[inferior] = state
         names = self.set_breakpoints()
         if names:
@@ -69155,9 +69886,19 @@ class GlibcHeapTracerCommand(GenericCommand):
 
     @Decorator.parse_args
     @Decorator.only_if_gdb_running
-    @Decorator.exclude_specific_gdb_mode(mode=("qemu-system", "kgdb", "vmware", "wine"))
+    @Decorator.exclude_specific_gdb_mode(mode=("qemu-system", "kgdb", "vmware", "wine", "core"))
     @Decorator.exclude_specific_arch(arch=("x86_16", "ARM32M"))
     def do_invoke(self, args):
+        # they do not start the tracing
+        if args.dump_current_list or args.reset:
+            if args.output or args.quiet:
+                err("-d and -r cannot be used with -o or -q")
+                return
+            for name in self.traced_functions:
+                if getattr(args, "{:s}_addr".format(name)) is not None:
+                    err("-d and -r cannot be used with --{:s}-addr".format(name.replace("_", "-")))
+                    return
+
         if args.dump_current_list:
             self.dump_tracked_allocations()
             return
@@ -69168,7 +69909,7 @@ class GlibcHeapTracerCommand(GenericCommand):
 
         # the addresses without the symbols, like -a of heap try-*
         caller_addresses = {}
-        for name in ("malloc", "free", "calloc", "realloc"):
+        for name in self.traced_functions:
             address = getattr(args, "{:s}_addr".format(name))
             if address is None:
                 continue
@@ -69177,24 +69918,26 @@ class GlibcHeapTracerCommand(GenericCommand):
                 return
             # a breakpoint traces one function, except for the aliases of memalign
             if address in caller_addresses.values():
-                err("Invalid address for {:s}: {:#x} is given to another function".format(name, address))
-                return
+                # aligned_alloc of glibc 2.37 and earlier is an alias of memalign
+                if name != "memalign" or caller_addresses.get("aligned_alloc") != address:
+                    err("Invalid address for {:s}: {:#x} is given to another function".format(name, address))
+                    return
             caller_addresses[name] = address
 
         if args.output:
             tmp_fd, tmp_path = GefUtil.mkstemp(prefix="heap-tracer", suffix=".log")
             os.fdopen(tmp_fd, "w").write("")
-            self.output_filename = tmp_path
+            output_filename = tmp_path
         else:
-            self.output_filename = ""
+            output_filename = ""
 
-        if not self.setup(caller_addresses):
+        if not self.setup(caller_addresses, output_filename, args.quiet):
             # nothing is traced, so the log is not needed
-            if self.output_filename:
-                os.unlink(self.output_filename)
+            if output_filename:
+                os.unlink(output_filename)
             return
-        if self.output_filename:
-            info("Heap trace log: {:s}".format(os.path.abspath(self.output_filename)))
+        if output_filename:
+            info("Heap trace log: {:s}".format(os.path.abspath(output_filename)))
         return
 
 
@@ -100209,7 +100952,7 @@ class Kernel:
             return get_register("$r14")
         if is_loongarch64():
             return get_register("$r1") # ra
-        if is_sparc32():
+        if is_sparc():
             # `call` writes its own address to %o7, and `retl` returns after the delay slot
             o7 = get_register("$o7")
             if o7 is not None:
@@ -100221,6 +100964,32 @@ class Kernel:
             if r15 is not None:
                 return r15 + 8
             return None
+        if is_sh4():
+            return get_register("$pr")
+        if is_m68k():
+            return read_int_from_memory(current_arch.sp)
+        if is_alpha():
+            return get_register("$ra")
+        if is_hppa32():
+            # the lower 2 bits are the privilege level
+            rp = get_register("$rp")
+            if rp is not None:
+                return rp & ~0b11
+            return None
+        if is_or1k():
+            return get_register("$r9")
+        if is_nios2():
+            return get_register("$ra")
+        if is_cris():
+            srp = get_register("$srp")
+            # CRISv32 drops the LSB of a special register as the target (dec_jump_p of QEMU)
+            if srp is not None and current_arch.is_v32():
+                return srp & ~1
+            return srp
+        if is_arc32() or is_arc64():
+            return get_register("$blink")
+        if is_csky():
+            return get_register("$r15")
         return None
 
     @staticmethod
@@ -207729,8 +208498,8 @@ class PartitionAllocDumpCommand(GenericCommand, BufferingOutput):
                 pid, lwp, _ = thread.ptid
                 if lwp > 0:
                     tids.add(lwp)
-                    if not is_core_file() and not is_remote_debug():
-                        tids.update(Pid.get_nspid(pid, lwp)[-1:])
+                    if not is_core_file():
+                        tids.update(Pid.get_nspid(pid, lwp, remote=is_remote_debug())[-1:])
             heads = {}
             checked = set()
             for start, end in chromium_rw_ranges:
@@ -222156,7 +222925,7 @@ class UclibcNgVisualHeapCommand(UclibcNgHeapDumpCommand, BufferingOutput):
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("location", metavar="LOCATION", nargs="?", type=AddressUtil.parse_address,
-                        help="the address interpreted as the beginning of a contiguous chunk. (default: heap base)")
+                        help="the address interpreted as the beginning of contiguous chunks. (default: heap base)")
     parser.add_argument("--malloc_state", type=AddressUtil.parse_address,
                         help="use specific address for malloc_state.")
     parser.add_argument("-c", dest="max_count", type=AddressUtil.parse_address,
@@ -222514,7 +223283,7 @@ class UclibcNgChunksCommand(UclibcNgHeapDumpCommand, BufferingOutput):
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("location", metavar="LOCATION", nargs="?", type=AddressUtil.parse_address,
-                        help="the address interpreted as the beginning of a contiguous chunk. (default: heap base)")
+                        help="the address interpreted as the beginning of contiguous chunks. (default: heap base)")
     parser.add_argument("--malloc_state", type=AddressUtil.parse_address,
                         help="use specific address for malloc_state.")
     parser.add_argument("-b", "--nb-byte", type=AddressUtil.parse_address, default=0,
@@ -222597,7 +223366,7 @@ class UclibcNgChunksCommand(UclibcNgHeapDumpCommand, BufferingOutput):
 
 @register_command
 class UclibcNgParseCommand(UclibcNgHeapDumpCommand, BufferingOutput):
-    """Display information on all heap chunks as Pwngdb style for uClibc-ng."""
+    """Display information on all heap chunks in Pwngdb style for uClibc-ng."""
 
     _cmdline_ = "uclibc-ng-parse"
     _category_ = "05-b. Heap - uClibc-ng"
@@ -222918,7 +223687,7 @@ class UclibcNgArenaCommand(UclibcNgHeapDumpCommand, BufferingOutput):
 
 @register_command
 class UclibcNgSnapshotCommand(UclibcNgHeapDumpCommand):
-    """Take a snapshot of heap for uClibc-ng."""
+    """Take a snapshot of the heap for uClibc-ng."""
 
     _cmdline_ = "uclibc-ng-snapshot"
     _category_ = "05-b. Heap - uClibc-ng"
@@ -223117,7 +223886,7 @@ class UclibcNgSnapshotCompareCommand(UclibcNgSnapshotCommand, GlibcHeapSnapshotC
 
 @register_command
 class UclibcNgDumpImageCommand(UclibcNgHeapDumpCommand, GlibcHeapDumpImageCommand):
-    """Visualize chunks on a heap as composition image for uClibc-ng."""
+    """Visualize chunks on a heap as a composition image for uClibc-ng."""
 
     _cmdline_ = "uclibc-ng-dump-image"
     _category_ = "05-b. Heap - uClibc-ng"
@@ -223125,12 +223894,12 @@ class UclibcNgDumpImageCommand(UclibcNgHeapDumpCommand, GlibcHeapDumpImageComman
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("location", metavar="LOCATION", nargs="?", type=AddressUtil.parse_address,
-                        help="the address interpreted as the beginning of a contiguous chunk. (default: heap base)")
+                        help="the address interpreted as the beginning of contiguous chunks. (default: heap base)")
     parser.add_argument("--malloc_state", type=AddressUtil.parse_address,
                         help="use specific address for malloc_state.")
     parser.add_argument("-c", dest="max_count", type=AddressUtil.parse_address,
                         help="maximum number of chunks to parse; use when the number of chunks is very large.")
-    parser.add_argument("-t", "--include-top", action="store_true", help="include top chunk.")
+    parser.add_argument("-t", "--include-top", action="store_true", help="include the top chunk.")
     parser.add_argument("-p", "--save-as-png", action="store_true", help="save as png.")
     parser.add_argument("-S", "--scale", type=float, default=1.0, help="magnification to enlarge or reduce the image.")
     parser.add_argument("-s", "--safe-linking-decode", action="store_true",
@@ -223195,7 +223964,8 @@ class UclibcNgDumpImageCommand(UclibcNgHeapDumpCommand, GlibcHeapDumpImageComman
                 used_or_freed.append("top")
             else:
                 used_or_freed.append(addr not in self.bins_dict_for_address)
-            line_nums.append(max((size - current_arch.ptrsize * 4) // (current_arch.ptrsize * 2) + 1, 1))
+            # in proportion to the size (make_raw_image divides by the total)
+            line_nums.append(max(size // (current_arch.ptrsize * 2), 1))
             if args.max_count and args.max_count <= len(line_nums):
                 break
 
@@ -272277,7 +273047,10 @@ class ContextManager:
     def local_elf(filepath=None, remote=False, prefix="", error=err):
         """Yield local and remote ELF paths, removing any downloaded copy on exit."""
         remote_filepath = None
-        local_filepath = filepath or None
+        local_filepath = None
+        if filepath:
+            # the completion of a file name keeps `~` (e.g., `checksec -f ~/a.out`)
+            local_filepath = os.path.expanduser(filepath)
 
         if remote:
             if not is_remote_debug():
@@ -272365,8 +273138,7 @@ class GefUtil:
                     ptid = gdb.selected_thread().ptid
                     tids = [ptid[1]]
                     # the process in another PID namespace (e.g., a container) has its own TID, the last of NSpid
-                    if not is_remote_debug():
-                        tids += Pid.get_nspid(ptid[0], ptid[1])[-1:]
+                    tids += Pid.get_nspid(ptid[0], ptid[1], remote=is_remote_debug())[-1:]
                     for addr in selves:
                         # `int tid` is followed by `int errno_val`
                         tid = u32(read_memory(addr + tid_offset, 4))

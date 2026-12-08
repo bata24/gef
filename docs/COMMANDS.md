@@ -7047,9 +7047,9 @@ command:
 ### Notes
 
 ```text
-Supports up to glibc 2.43.
+Supports up to glibc 2.44.
 - 2.15+: GEF treats malloc_par.pagesize as absent (always None).
-- 2.19+: malloc_state.next_free is handled.
+- 2.15+: malloc_state.next_free is handled.
 - 2.23+: malloc_state.attached_threads is handled.
 - 2.24+: GEF treats malloc_par.max_total_mem as absent (always None).
 - 2.24+: MALLOC_ALIGNMENT changes for ppc32/mipsn32/riscv32 affect NFASTBINS and bin-size tables.
@@ -7065,6 +7065,7 @@ Supports up to glibc 2.43.
 - 2.42: tcache_perthread_struct.counts changes to num_slots.
 - 2.43: fastbins are removed.
 - 2.43: TCACHE_FILL_COUNT 7->16.
+- 2.44: malloc_par.tcache_unsorted_limit is removed.
 
 Under qemu-user, multi-threaded mips/mipsn32/mips64/m68k targets may produce unreliable TLS/heap results
 because ExecAsm/ExecSyscall can fail after thread switches.
@@ -7112,7 +7113,7 @@ Display information about the bins of an arena.
 ### Syntax
 
 ```text
-usage: heap bins [-h] [-a ARENA_ADDR] [-v] [--all] [-n]
+usage: heap bins [-h] [-a ARENA_ADDR | --all] [-v] [-n] {tcache,fast,unsorted,small,large} ...
 
 options:
   -h, --help            show this help message and exit
@@ -7121,6 +7122,9 @@ options:
   -v, --verbose         display empty bins.
   --all                 dump all arenas.
   -n, --no-pager        do not use the pager.
+
+command:
+  {tcache,fast,unsorted,small,large}
 ```
 
 ### Examples
@@ -7140,7 +7144,7 @@ Display information about the fastbinsY of an arena.
 ### Syntax
 
 ```text
-usage: heap bins fast [-h] [-a ARENA_ADDR] [-i INDEX_FILTER] [-v] [--all] [-n]
+usage: heap bins fast [-h] [-a ARENA_ADDR | --all] [-i INDEX_FILTER] [-v] [-n]
 
 options:
   -h, --help            show this help message and exit
@@ -7162,7 +7166,7 @@ Display information about the Large Bins of an arena.
 ### Syntax
 
 ```text
-usage: heap bins large [-h] [-a ARENA_ADDR] [-i INDEX_FILTER] [-v] [--all] [-n]
+usage: heap bins large [-h] [-a ARENA_ADDR | --all] [-i INDEX_FILTER] [-v] [-n]
 
 options:
   -h, --help            show this help message and exit
@@ -7184,7 +7188,7 @@ Display information about the Small Bins of an arena.
 ### Syntax
 
 ```text
-usage: heap bins small [-h] [-a ARENA_ADDR] [-i INDEX_FILTER] [-v] [--all] [-n]
+usage: heap bins small [-h] [-a ARENA_ADDR | --all] [-i INDEX_FILTER] [-v] [-n]
 
 options:
   -h, --help            show this help message and exit
@@ -7206,16 +7210,16 @@ Display information about the Tcache of an arena.
 ### Syntax
 
 ```text
-usage: heap bins tcache [-h] [-a ARENA_ADDR] [-i INDEX_FILTER] [-v] [--all] [-n]
+usage: heap bins tcache [-h] [-a ARENA_ADDR | --all] [-i INDEX_FILTER] [-v] [-n]
 
 options:
   -h, --help            show this help message and exit
   -a, --arena-addr ARENA_ADDR
                         the address or number to interpret as an arena. (default: main_arena)
   -i, --index-filter INDEX_FILTER
-                        filter by tcache index.
+                        filter by tcache index 0 to TCACHE_MAX_BINS - 1 (`i` means `entries[i]`).
   -v, --verbose         display empty bins.
-  --all                 dump all arenas.
+  --all                 dump the tcaches of all threads.
   -n, --no-pager        do not use the pager.
 ```
 
@@ -7228,7 +7232,7 @@ Display information about the Unsorted Bins of an arena.
 ### Syntax
 
 ```text
-usage: heap bins unsorted [-h] [-a ARENA_ADDR] [-v] [--all] [-n]
+usage: heap bins unsorted [-h] [-a ARENA_ADDR | --all] [-v] [-n]
 
 options:
   -h, --help            show this help message and exit
@@ -7248,7 +7252,7 @@ Simply display information on the bins of an arena.
 ### Syntax
 
 ```text
-usage: heap bins-simple [-h] [-a ARENA_ADDR] [-s] [-v] [--all]
+usage: heap bins-simple [-h] [-a ARENA_ADDR | --all] [-s] [-v]
 
 options:
   -h, --help            show this help message and exit
@@ -7274,11 +7278,13 @@ The meaning of the tcache expression:
   e.g.: 0x70 [5] (7/7): 0x55555557e480
     0x70: size; [5]: tcache index;
     (7/7): tcache_perthread_struct.counts[i] / mp_.tcache_count (2.42+: mp_.tcache_count - num_slots[i])
+
+The addresses in tcache are the user addresses (as tcache_entry points to), and the others are the chunk bases.
 ```
 
 ## `heap calc-protected-fd`
 
-Calculate a valid value as protected `fd` pointer of single linked-list (glibc 2.32~).
+Calculate a valid value as protected `fd` pointer of a singly linked list (glibc 2.32~).
 
 ### Syntax
 
@@ -7334,7 +7340,7 @@ Display information on all heap chunks.
 usage: heap chunks [-h] [-a ARENA_ADDR] [-b NB_BYTE] [-o PEEK_OFFSET] [-n] [LOCATION]
 
 positional arguments:
-  LOCATION              the address interpreted as the beginning of a contiguous chunk. (default: arena.heap_base)
+  LOCATION              the address interpreted as the beginning of contiguous chunks. (default: arena.heap_base)
 
 options:
   -h, --help            show this help message and exit
@@ -7375,7 +7381,7 @@ about the annotation:
 
 ## `heap dump-image`
 
-Visualize chunks on a heap as composition image.
+Visualize chunks on a heap as a composition image.
 
 - Alias: `dump-image`
 
@@ -7385,14 +7391,14 @@ Visualize chunks on a heap as composition image.
 usage: heap dump-image [-h] [-a ARENA_ADDR] [-c MAX_COUNT] [-t] [-s] [-S SCALE] [LOCATION]
 
 positional arguments:
-  LOCATION              the address interpreted as the beginning of a contiguous chunk. (default: arena.heap_base)
+  LOCATION              the address interpreted as the beginning of contiguous chunks. (default: arena.heap_base)
 
 options:
   -h, --help            show this help message and exit
   -a, --arena-addr ARENA_ADDR
                         the address or number to interpret as an arena. (default: main_arena)
   -c MAX_COUNT          maximum number of chunks to parse; use when the number of chunks is very large.
-  -t, --include-top     include top chunk.
+  -t, --include-top     include the top chunk.
   -s, --save-as-png     save as png.
   -S, --scale SCALE     magnification to enlarge or reduce the image.
 ```
@@ -7415,13 +7421,12 @@ is odd-numbered or even-numbered.
 The top chunk (-t) is displayed in muted blue.
 Corrupted chunks are displayed in red.
 
-The image is made with 16000px height (the limit of ImageMagick 6 on Ubuntu 22.04 and older),
-and then resized to the terminal; small chunks may disappear.
+Small chunks may disappear; narrow the range by LOCATION and -c.
 ```
 
 ## `heap extract-heap-addr`
 
-Extract heap address from protected `fd` pointer of single linked-list (glibc 2.32~).
+Extract heap address from protected `fd` pointer of a singly linked list (glibc 2.32~).
 
 ### Syntax
 
@@ -7472,7 +7477,7 @@ It is not possible to find candidates that straddle the two regions.
 
 ## `heap parse`
 
-Display information on all heap chunks as Pwngdb style.
+Display information on all heap chunks in Pwngdb style.
 
 - Alias: `parseheap`
 
@@ -7516,7 +7521,7 @@ about the annotation:
 
 ## `heap snapshot`
 
-Take a snapshot of heap.
+Take a snapshot of the heap.
 
 ### Syntax
 
@@ -7685,13 +7690,14 @@ Trace malloc/free to check heap integrity for double free etc.
 ### Syntax
 
 ```text
-usage: heap tracer [-h] [-d] [-o] [-r] [--malloc-addr MALLOC_ADDR] [--free-addr FREE_ADDR] [--calloc-addr CALLOC_ADDR] [--realloc-addr REALLOC_ADDR]
+usage: heap tracer [-h] [-d | -r] [-o] [-q] [--malloc-addr MALLOC_ADDR] [--free-addr FREE_ADDR] [--calloc-addr CALLOC_ADDR] [--realloc-addr REALLOC_ADDR] [--reallocarray-addr REALLOCARRAY_ADDR] [--aligned-alloc-addr ALIGNED_ALLOC_ADDR] [--memalign-addr MEMALIGN_ADDR] [--posix-memalign-addr POSIX_MEMALIGN_ADDR] [--valloc-addr VALLOC_ADDR] [--pvalloc-addr PVALLOC_ADDR]
 
 options:
   -h, --help            show this help message and exit
   -d, --dump-current-list
                         show the tracked allocations.
   -o, --output          also dump to file.
+  -q, --quiet           show only the detections.
   -r, --reset           remove breakpoints etc.
   --malloc-addr MALLOC_ADDR
                         the memory address of malloc().
@@ -7701,6 +7707,18 @@ options:
                         the memory address of calloc().
   --realloc-addr REALLOC_ADDR
                         the memory address of realloc().
+  --reallocarray-addr REALLOCARRAY_ADDR
+                        the memory address of reallocarray().
+  --aligned-alloc-addr ALIGNED_ALLOC_ADDR
+                        the memory address of aligned_alloc().
+  --memalign-addr MEMALIGN_ADDR
+                        the memory address of memalign().
+  --posix-memalign-addr POSIX_MEMALIGN_ADDR
+                        the memory address of posix_memalign().
+  --valloc-addr VALLOC_ADDR
+                        the memory address of valloc().
+  --pvalloc-addr PVALLOC_ADDR
+                        the memory address of pvalloc().
 ```
 
 ### Examples
@@ -7719,12 +7737,13 @@ pvalloc and free.
 Without the symbols (e.g., a stripped static binary), specify the addresses by --malloc-addr and others.
 
 It stops the process when it detects one of the following, and shows the reason in `context extra`
-(and in the log with -o).
+(and in the log with -o). With `heap_tracer.stop_on_*` set to False, it shows the reason without stopping.
   - double free
   - free of an address that is not tracked as in-use
   - allocation of an address that is tracked as in-use
 The chunks allocated before the tracing starts are not tracked, so it also stops when they are freed.
 Use-after-free is not detected.
+The reverse execution (e.g., `record full` and rr) is not traced, and the tracked chunks are not rewound.
 
 Note that splits and consolidates (which are performed inside `malloc` and `free`) are not tracked.
 So this is not a strict trace.
@@ -7932,7 +7951,7 @@ Visualize chunks on a heap.
 usage: heap visual-heap [-h] [-a ARENA_ADDR] [-c MAX_COUNT] [-f] [-d] [-s] [-n] [LOCATION]
 
 positional arguments:
-  LOCATION              the address interpreted as the beginning of a contiguous chunk. (default: arena.heap_base)
+  LOCATION              the address interpreted as the beginning of contiguous chunks. (default: arena.heap_base)
 
 options:
   -h, --help            show this help message and exit
@@ -8044,7 +8063,7 @@ Display information on all heap chunks for uClibc-ng.
 usage: uclibc-ng-chunks [-h] [--malloc_state MALLOC_STATE] [-b NB_BYTE] [-o PEEK_OFFSET] [-s] [-n] [LOCATION]
 
 positional arguments:
-  LOCATION              the address interpreted as the beginning of a contiguous chunk. (default: heap base)
+  LOCATION              the address interpreted as the beginning of contiguous chunks. (default: heap base)
 
 options:
   -h, --help            show this help message and exit
@@ -8075,7 +8094,7 @@ about the annotation:
 
 ## `uclibc-ng-dump-image`
 
-Visualize chunks on a heap as composition image for uClibc-ng.
+Visualize chunks on a heap as a composition image for uClibc-ng.
 
 ### Syntax
 
@@ -8083,14 +8102,14 @@ Visualize chunks on a heap as composition image for uClibc-ng.
 usage: uclibc-ng-dump-image [-h] [--malloc_state MALLOC_STATE] [-c MAX_COUNT] [-t] [-p] [-S SCALE] [-s] [LOCATION]
 
 positional arguments:
-  LOCATION              the address interpreted as the beginning of a contiguous chunk. (default: heap base)
+  LOCATION              the address interpreted as the beginning of contiguous chunks. (default: heap base)
 
 options:
   -h, --help            show this help message and exit
   --malloc_state MALLOC_STATE
                         use specific address for malloc_state.
   -c MAX_COUNT          maximum number of chunks to parse; use when the number of chunks is very large.
-  -t, --include-top     include top chunk.
+  -t, --include-top     include the top chunk.
   -p, --save-as-png     save as png.
   -S, --scale SCALE     magnification to enlarge or reduce the image.
   -s, --safe-linking-decode
@@ -8115,8 +8134,7 @@ is odd-numbered or even-numbered.
 The top chunk (-t) is displayed in muted blue.
 Corrupted chunks are displayed in red.
 
-The image is made with 16000px height (the limit of ImageMagick 6 on Ubuntu 22.04 and older),
-and then resized to the terminal; small chunks may disappear.
+Small chunks may disappear; narrow the range by LOCATION and -c.
 ```
 
 ## `uclibc-ng-heap-dump`
@@ -8156,7 +8174,7 @@ this command should also be usable with uclibc.
 
 ## `uclibc-ng-parse`
 
-Display information on all heap chunks as Pwngdb style for uClibc-ng.
+Display information on all heap chunks in Pwngdb style for uClibc-ng.
 
 ### Syntax
 
@@ -8195,7 +8213,7 @@ about the annotation:
 
 ## `uclibc-ng-snapshot`
 
-Take a snapshot of heap for uClibc-ng.
+Take a snapshot of the heap for uClibc-ng.
 
 ### Syntax
 
@@ -8287,7 +8305,7 @@ Visualize chunks on a heap for uClibc-ng.
 usage: uclibc-ng-visual-heap [-h] [--malloc_state MALLOC_STATE] [-c MAX_COUNT] [-f] [-d] [-s] [-n] [LOCATION]
 
 positional arguments:
-  LOCATION              the address interpreted as the beginning of a contiguous chunk. (default: heap base)
+  LOCATION              the address interpreted as the beginning of contiguous chunks. (default: heap base)
 
 options:
   -h, --help            show this help message and exit

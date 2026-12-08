@@ -504,7 +504,7 @@ For the usage and options of each command, see [docs/COMMANDS.md](docs/COMMANDS.
 <details>
 <summary><code>heap {arena,arenas,bins,bins-simple,calc-protected-fd,chunk,chunks,dump-image,extract-heap-addr,find-fake-fast,parse,snapshot,snapshot-compare,tcache-index-helper,timeline,top,tracer,try-calloc,try-free,try-malloc,try-realloc,visual-heap}</code></summary>
 
-- Glibc heap commands have been improved. Supports up to glibc 2.43.
+- Glibc heap commands have been improved. Supports up to glibc 2.44.
     - It changes the color and prints a symbol if it exists.
         - ![](images/heap-bins.png)
     - They print bins information if the chunk is in free-list.
@@ -520,7 +520,7 @@ For the usage and options of each command, see [docs/COMMANDS.md](docs/COMMANDS.
             - ![](images/heap-parse.png)
         - `heap calc-protected-fd`: calculates a valid value as protected fd.
             - ![](images/heap-calc-protected-fd.png)
-        - `heap dump-image`: visualizes chunks on a heap as composition image.
+        - `heap dump-image`: visualizes chunks on a heap as a composition image.
             - ![](images/heap-dump-image.png)
         - `heap extract-heap-addr`: analyzes tcache-protected-fd introduced from glibc-2.32.
             - ![](images/heap-extract-heap-addr.png)
