@@ -11893,7 +11893,6 @@ kbinder --pid 1337
 
 ```text
 This command requires CONFIG_RANDSTRUCT=n unless vmlinux with debug information is loaded.
-The buffers of binder_alloc are displayed only when vmlinux with debug information is loaded.
 The binder written in Rust (CONFIG_ANDROID_BINDER_IPC_RUST=y) is not supported.
 
 Simplified binder structure:
@@ -12097,13 +12096,13 @@ This command requires CONFIG_CFI=y (formerly CONFIG_CFI_CLANG=y).
 
 Simplified preamble structure:
 
-  kCFI (x86-64)               FineIBT (x86-64)            kCFI (ARM64)
+  kCFI (x86-64)               FineIBT (x86-64)            kCFI (ARM64, ARM32, RISC-V)
   +-__cfi_func-------+        +-__cfi_func-------+        +------------------+
   | movl $hash, %eax |--hash  | endbr64          |        | .word hash       |--hash
-  | nop * 11         |        | sub  $hash, reg  |--hash  +------------------+
-  +------------------+        | jne  func+N      |        | func: ...        |
-  | func: ...        |        +------------------+        +------------------+
-  +------------------+        | func: ...        |
+  | nop * 11         |        | sub  $hash, reg  |--hash  | nops (RISC-V)    |
+  +------------------+        | jne  func+N      |        +------------------+
+  | func: ...        |        +------------------+        | func: ...        |
+  +------------------+        | func: ...        |        +------------------+
                               +------------------+
 ```
 
@@ -12943,7 +12942,8 @@ klocks --file-locks                 # list the file locks
 ### Notes
 
 ```text
-This command requires CONFIG_LOCKDEP=y, or vmlinux with debug information for --file-locks.
+This command requires CONFIG_LOCKDEP=y, except for --file-locks.
+--file-locks requires CONFIG_RANDSTRUCT=n unless vmlinux with debug information is loaded.
 State: held=holding the lock, waiting=waiting to acquire it, ?=unknown.
 The file locks are shown like /proc/locks, where `->` marks a request blocked by the lock above.
 
@@ -13759,10 +13759,11 @@ state (GP: grace period):
   queue, check0/1     : the batches of SRCU before Tree SRCU, which are processed in this order.
   batch               : kvfree_rcu() has not requested a GP yet.
 object: the slab object that contains rcu_head, or the pointer that kfree_rcu() and kvfree_rcu() free.
-gp_seq: the GP that wait and next-ready wait for, which ends when gp_seq of rcu_state reaches it.
+gp_seq: the GP that wait and next-ready wait for, which ends when gp_seq of rcu_state reaches it
+        (srcu_gp_seq of srcu_struct for SRCU).
 
-The lists are searched in the first per-cpu chunk and .data/.bss of vmlinux, so the srcu_struct of the
-modules and the dynamic ones (e.g. kvm->srcu) are not displayed.
+Tiny SRCU and SRCU before v4.12 are searched in .data/.bss of vmlinux, so their srcu_struct of the modules
+and the dynamic ones (e.g. kvm->srcu) are not displayed. Neither is the dynamic srcu_data with CONFIG_SMP=n.
 
 Simplified callback list (rcu_data, srcu_data and rcu_tasks_percpu are per-cpu):
 

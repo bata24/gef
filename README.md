@@ -175,7 +175,7 @@ For the usage and options of each command, see [docs/COMMANDS.md](docs/COMMANDS.
 - `idtinfo`: pretty prints IDT entries. If userland, show sample entries.
     - ![](images/idtinfo.png)
 - `read-system-register-for-qemu-arm`: reads system register for old `qemu-system-arm`.
-- `read-system-register-for-kgdb`: reads system register for kgdb (x86/x64/ARM64/RISC-V only).
+- `read-system-register-for-kgdb`: reads system register for kgdb (x86/x64/ARM32 (ARM state)/ARM64/RISC-V only).
 - `switch-el`: switches EL (Exception Level).
     - Supported on ARM64.
 
