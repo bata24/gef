@@ -799,9 +799,10 @@ For the supported architectures, see [docs/QEMU-USER-SUPPORTED-ARCH.md](docs/QEM
     - On CRIS architecture, `stepi`/`nexti` commands don't work well, so GEF puts breakpoints and runs `c` instead.
     - If you want to use native `si`/`ni`, use the full form `stepi`/`nexti`.
 - `c` wraps GDB's continue command for `qemu-user`, `Intel Pin`, and `Intel SDE`.
-    - When you press Ctrl+C during `c` (not `c &`), GEF sends `SIGTRAP` to a local `qemu-user` process so GDB can interrupt it.
+    - When you press Ctrl+C during `c` (not `c &`) or `si`/`ni` of OpenRISC 1000 and CRIS, GEF sends `SIGTRAP` to a local `qemu-user` process so GDB can interrupt it.
     - GEF gives Pin and SDE time to handle Ctrl+C before sending `SIGTRAP`.
     - GEF uses native `continue` when it cannot identify the local target process.
+    - On OpenRISC 1000 and CRISv10, `c` from a breakpoint first runs `si`, since GDB does not step over it well.
     - If you want to use native `c`, use the full form `continue`.
 
 </details>
@@ -1177,15 +1178,18 @@ For the supported architectures, see [docs/QEMU-USER-SUPPORTED-ARCH.md](docs/QEM
     - This command is designed for several purposes.
         1. When displaying a very large struct, you may want to use a pager because the results will not fit on one screen.
            However, using a pager, the color information disappears. This command calls the pager while preserving colors.
-        2. When `ptype /ox TYPE`, expanding member types recursively often makes the result too long and difficult to read.
-           This command keeps the result compact by displaying only top-level members.
-        3. When `p ((TYPE*) ADDRESS)[0]` for a large struct, the setting of `max-value-size` is too small to display.
+        2. With `ptype /ox TYPE`, expanding member types recursively often makes the result too long and difficult to read.
+           This command keeps the result compact by displaying only top-level members (and those of anonymous members).
+        3. With `p ((TYPE*) ADDRESS)[0]` for a large struct, the GDB setting `max-value-size` is too small to display it.
            This command adjusts it automatically.
         4. When debugging a binary written in Go, the offset information of the type is not displayed.
            This command also displays the offset.
         5. When debugging a binary written in Go, the `p ((TYPE*) ADDRESS)[0]` command fails with a syntax error.
-           This is because the expression parser of gdb for Go does not accept the C-style cast.
+           This is because the expression parser of GDB for Go does not accept the C-style cast.
            This command creates the display results on the Python side, so we can display it without any problems.
+    - The offset of a bit-field is `byte:bit`, its size is that of the declared type, and `: N` is its width in bits.
+    - Unlike `p`, the value is not recorded in the value history (e.g., `$`).
+    - TYPE of a pointer or an array means its element, so ADDRESS is that of the struct, not of a pointer to it.
 
 </details>
 

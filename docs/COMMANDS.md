@@ -442,7 +442,7 @@ Set a breakpoint at a relative offset from the codebase.
 usage: break-rva [-h] OFFSET [OFFSET ...]
 
 positional arguments:
-  OFFSET      the offset in bytes from the codebase, which can be an expression.
+  OFFSET      the offset in bytes from the codebase. the words are evaluated as one expression.
 
 options:
   -h, --help  show this help message and exit
@@ -614,7 +614,8 @@ options:
 ```text
 GEF redirects `c` when it first stops in qemu-user, Intel Pin or Intel SDE.
 An independent process monitors SIGINT and sends a signal (SIGTRAP by default) until the program stops.
-It takes Ctrl+C on the terminal during `c`, but not during `c &` or SIGINT sent only to GDB.
+It takes Ctrl+C on the terminal during `c` and `si`/`ni` of OpenRISC 1000 and CRIS,
+but not during `c &` or SIGINT sent only to GDB.
 Pin and SDE are given time to handle Ctrl+C before the monitor sends the signal.
 For qemu-user in a terminal, GEF enables GDB's disconnect confirmation during continue.
 GEF uses native continue when it cannot identify the local target or a monitor is already active.
@@ -698,7 +699,7 @@ Step over machine instructions with delay-slot handling for OpenRISC 1000 and CR
 usage: nexti-for-qemu-user [-h] [COUNT ...]
 
 positional arguments:
-  COUNT       Instruction count. Omit in qemu-user on OpenRISC 1000 or CRIS.
+  COUNT       Instruction count. (default: 1)
 
 options:
   -h, --help  show this help message and exit
@@ -708,10 +709,10 @@ options:
 
 ```text
 GEF redirects `ni` when it first stops in OpenRISC 1000 or CRIS under qemu-user.
-On OpenRISC 1000, GEF puts breakpoints for the delay slot and runs native `nexti`.
+On OpenRISC 1000, GEF puts breakpoints for the delay slot and runs native `nexti`, or `c` over a call.
 On CRIS, GEF puts breakpoints for the next instructions and runs `c` instead.
 CRISv32 (the default CPU of qemu-cris) needs GDB which supports it (e.g., 17.1, but not gdb-multiarch 9.2).
-Run without COUNT on these targets. On other targets, COUNT is passed to GDB's `nexti` command.
+On other targets, COUNT is passed to GDB's `nexti` command.
 ```
 
 ## `stepi-for-kgdb`
@@ -751,7 +752,7 @@ Step into machine instructions with delay-slot handling for OpenRISC 1000 and CR
 usage: stepi-for-qemu-user [-h] [COUNT ...]
 
 positional arguments:
-  COUNT       Instruction count. Omit in qemu-user on OpenRISC 1000 or CRIS.
+  COUNT       Instruction count. (default: 1)
 
 options:
   -h, --help  show this help message and exit
@@ -764,7 +765,7 @@ GEF redirects `si` when it first stops in OpenRISC 1000 or CRIS under qemu-user.
 On OpenRISC 1000, GEF puts breakpoints for the delay slot and runs native `stepi`.
 On CRIS, GEF puts breakpoints for the next instructions and runs `c` instead.
 CRISv32 (the default CPU of qemu-cris) needs GDB which supports it (e.g., 17.1, but not gdb-multiarch 9.2).
-Run without COUNT on these targets. On other targets, COUNT is passed to GDB's `stepi` command.
+On other targets, COUNT is passed to GDB's `stepi` command.
 ```
 
 ## `time`
@@ -1871,7 +1872,7 @@ highlight add -- -h red                 # use `--` for MATCH starting with `-`
 ### Notes
 
 ```text
-Use `gef config highlight.regex true` to enable regex matching.
+Use `gef config highlight.regex true` to add MATCH as a regex. MATCH keeps the type when the config is changed.
 The regex is of Python `re`, where ^ and $ match at each line. An empty match (e.g., \b) colors nothing.
 Enclose MATCH in double quotes, and put a backslash before each backslash and double quote (e.g., "\\d+", "a\"b").
 Changing the color of an existing MATCH keeps its place in the applied order (see `highlight list`).
@@ -3671,12 +3672,14 @@ Display the canary value of the current process.
 ### Syntax
 
 ```text
-usage: canary [-h] [-m MAX_SCAN_SIZE]
+usage: canary [-h] [-m MAX_SCAN_SIZE] [--region-size-threshold REGION_SIZE_THRESHOLD]
 
 options:
   -h, --help            show this help message and exit
   -m, --max-scan-size MAX_SCAN_SIZE
                         maximum number of bytes to scan for canary copies (0: unlimited).
+  --region-size-threshold REGION_SIZE_THRESHOLD
+                        threshold for the size of anonymous maps to skip scanning (0: no skip). (default: 0x40000000)
 ```
 
 ### Notes
@@ -3685,7 +3688,6 @@ options:
 Canary copies are searched for at pointer-aligned addresses in the readable and writable maps.
 Each `Found at` is a candidate, since a value equal to the canary by chance is shown as well.
 The scan size counts the bytes of the maps in order, including the unreadable pages.
-A core file is not scanned.
 ```
 
 ## `capability`
@@ -3908,7 +3910,7 @@ Make it easier to use `ptype /ox TYPE` and `p ((TYPE*) ADDRESS)[0]`.
 usage: dt [-h] [-s] [-n] TYPE [ADDRESS]
 
 positional arguments:
-  TYPE            the type name.
+  TYPE            the type name, or an expression whose type is used like ptype.
   ADDRESS         the start address of the object to read as TYPE. (default: show the layout of TYPE)
 
 options:
@@ -17127,7 +17129,7 @@ Customize GEF appearance.
 ### Syntax
 
 ```text
-usage: theme [-h] [-c] [-n] [KEY] [VALUE ...]
+usage: theme [-h] [-c] [-r] [-n] [KEY] [VALUE ...]
 
 positional arguments:
   KEY                 color theme key.
@@ -17136,6 +17138,7 @@ positional arguments:
 options:
   -h, --help          show this help message and exit
   -c, --color-sample  print available color names.
+  -r, --reset         reset KEY (or all keys) to the default.
   -n, --no-pager      do not use the pager.
 ```
 
@@ -17146,6 +17149,7 @@ theme                         # show all theme settings
 theme address_code            # show specified theme setting
 theme address_code bold cyan  # set the color for code addresses
 theme address_code ""         # clear the color
+theme -r address_code         # reset the color to the default
 ```
 
 ### Notes
