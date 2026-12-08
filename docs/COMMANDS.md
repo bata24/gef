@@ -2435,7 +2435,7 @@ The left column is the address of each call or ret instruction.
 -a reads up to 6 arguments by the calling convention and the return register at each ret; both are guesses.
 A call tagged [not run: ...], [failed: ...] or [stopped: loop detected] is skipped by restoring the registers
 to those before the call, so its return value and memory writes are lost, and the path after it is a guess.
-Only mmap, munmap, mremap, brk and mprotect (to read-write) are emulated among syscalls;
+Only mmap, munmap, mremap, brk, mprotect (to read-write) and madvise are emulated among syscalls;
 a call that issues another syscall fails at it.
 unicorn does not support some instructions. (e.g., xsavec, xrstor, AVX-512, vldr, etc.)
 The AVX2 instructions used by the glibc string functions are emulated in gef.
@@ -2467,7 +2467,7 @@ options:
   -S, --add-sse         initialize and display XMM registers (x64/x86 only).
   -A, --avoid-avx-neon-opt-func
                         patch GOT to replace (e.g., __XXX_avx2 with XXX), as Unicorn does not support them.
-  -E, --emulate-mmap    emulate mmap/munmap/mremap/brk/mprotect on a best-effort basis (e.g., for heap expansion).
+  -E, --emulate-mmap    emulate mmap/munmap/mremap/brk/mprotect/madvise on a best-effort basis (e.g., heap expansion).
   -q, --quiet           quiet execution.
 ```
 
@@ -2486,7 +2486,7 @@ This command emulates entirely inside gef, without generating an external script
 Memory is mapped on demand from the inferior, so Linux kernel emulation is supported (like future-calls).
 Kernel emulation is only supported on x86, x86-64, ARM32, and ARM64.
 Big endian is not supported.
-unicorn does not support emulating syscall. (use -E for a best-effort mmap/munmap/mremap/brk/mprotect emulation)
+unicorn does not support emulating syscall. (use -E to emulate mmap/munmap/mremap/brk/mprotect/madvise)
 unicorn does not support some instructions. (e.g., xsavec, xrstor, AVX-512, vldr, etc.)
 The AVX2 instructions used by the glibc string functions are emulated in gef.
 unicorn does not emulate ARM kernel-provided-user-helpers like $pc=0xffff0fe0, 0xffff0fc0, etc.
@@ -2500,7 +2500,7 @@ Use Unicorn-Engine to emulate the behavior of the binary (generates and runs a s
 ### Syntax
 
 ```text
-usage: unicorn-emulate-script [-h] [-f FROM_LOCATION] [-g NB_GADGET | -t TO_LOCATION | -n NB_INSN] [-i] [-s] [-v] [-S] [-A] [-E] [-q]
+usage: unicorn-emulate-script [-h] [-f FROM_LOCATION] [-g NB_GADGET | -t TO_LOCATION | -n NB_INSN] [-i] [-s] [-v] [-S] [-A] [-E] [--region-size-threshold REGION_SIZE_THRESHOLD] [-q]
 
 options:
   -h, --help            show this help message and exit
@@ -2520,6 +2520,8 @@ options:
   -A, --avoid-avx-neon-opt-func
                         patch GOT to replace (e.g., __XXX_avx2 with XXX), as Unicorn does not support them.
   -E, --emulate-mmap    emulate mmap/munmap/brk on a best-effort basis (e.g., for main_arena expansion).
+  --region-size-threshold REGION_SIZE_THRESHOLD
+                        threshold for the size of anonymous maps to skip dumping (0: no skip). (default: 0x40000000)
   -q, --quiet           quiet execution.
 ```
 
@@ -3846,11 +3848,13 @@ Display the signal dispositions of the current process.
 ### Syntax
 
 ```text
-usage: sighands [-h] [-n]
+usage: sighands [-h] [-s] [-v] [-n]
 
 options:
-  -h, --help      show this help message and exit
-  -n, --no-pager  do not use the pager.
+  -h, --help          show this help message and exit
+  -s, --skip-default  skip the signals of SIG_DFL.
+  -v, --verbose       also show sa_restorer, and the blocked signals and the alternate stack of the thread.
+  -n, --no-pager      do not use the pager.
 ```
 
 ### Notes
