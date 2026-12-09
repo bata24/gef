@@ -1103,13 +1103,14 @@ For the supported architectures, see [docs/QEMU-USER-SUPPORTED-ARCH.md](docs/QEM
     - ![](images/link-map.png)
 - `dtor-dump`: dumps some destructor functions list.
     - ![](images/dtor-dump.png)
-- `iouring-dump`: dumps the area of iouring (x64 only).
-    - This area is mapped to userland, but cannot be accessed from gdb.
-    - Therefore, it executes the assembly code and retrieves the contents.
+- `iouring-dump`: dumps the userland io_uring rings.
+    - If gdb cannot read the rings, it copies them by running code in the inferior.
+    - It also searches writable memory for the rings set up with `IORING_SETUP_NO_MMAP` (`--no-scan` skips it).
+    - `--rings` and `--sqes` specify the address of those rings and their SQEs.
     - ![](images/iouring-dump.png)
 - `stdio-dump`: dumps members of stdin/stdout/stderr.
     - ![](images/stdio-dump.png)
-- `fpchain`: dumps chains from `__IO_list_all`.
+- `fpchain`: dumps chains from `_IO_list_all`.
     - ![](images/fpchain.png)
 - `unwind-info`: shows the effective DWARF unwind rules at the current or specified PC.
     - ![](images/unwind-info.png)
@@ -1136,7 +1137,7 @@ For the supported architectures, see [docs/QEMU-USER-SUPPORTED-ARCH.md](docs/QEM
     - It supports parsing remote binary (if download feature is available).
     - ![](images/checksec.png)
 - `aslr`: shows or changes GDB's ASLR setting.
-- `exploitable`: classifies the current crash using heuristics for x86/x64 user-space debugging.
+- `exploitable`: classifies the current crash using heuristics for user-space debugging.
 - `canary` *(improved)*
     - It displays the canary and the candidates of its copies in the writable memory.
         - ![](images/canary.png)

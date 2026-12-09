@@ -248,8 +248,6 @@ To use these commands fully, you need to manually install the necessary packages
 |`diffo git-diff`|`git`|-|-|
 |`tmux-setup`|`tmux`|-|-|
 |`ps`|`procps`|-|-|
-|`proc-info`|`procps`|-|-|
-|`proc-dump`|`bsdextrautils` (`hexdump`, `column`)|-|-|
 |`heap dump-image`|`imagemagick`|-|-|
 |`vdump`|`imagemagick`|-|-|
 |`sixel-memory`|`imagemagick`|-|-|
@@ -257,7 +255,7 @@ To use these commands fully, you need to manually install the necessary packages
 |`ktask -S`|-|-|`ceccomp` or `seccomp-tools`|
 |`seccomp`|-|-|`ceccomp` or `seccomp-tools`|
 |`onegadget`|-|-|`one_gadget`|
-|`angr`|-|`angr`|-|
+|`angr`|`binutils` (`objdump`, `readelf`)|`angr`|-|
 |`asm-list`|-|`capstone`|-|
 |`capstone-disassemble`|-|`capstone`|-|
 |`dasm`|-|`capstone`|-|

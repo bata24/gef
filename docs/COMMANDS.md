@@ -2354,7 +2354,7 @@ xtap 4 --max 0x40    # tap fd 4, dump at most 0x40 bytes per transfer
 Hooked syscalls:
   read-like: read, recv, recvfrom, recvmsg, recvmmsg, recvmmsg_time64, pread64, preadv, preadv2, readv
   write-like: write, send, sendto, sendmsg, sendmmsg, pwrite64, pwritev, pwritev2, writev
-  i386: socketcall suboperations for socket transfers
+  i386 (also `int 0x80` on x86_64): socketcall suboperations for socket transfers
 
 - Relies on `catch syscall`.
 - Auto-continues; stops on a user breakpoint, signal, or Ctrl+C.
@@ -2790,7 +2790,7 @@ options:
   -a, --address ADDRESS
                         the memory address to parse.
   -n, --no-pager        do not use the pager.
-  -v, --verbose         dump the content of each section.
+  -v, --verbose         dump the content of each section of 0x1000 bytes or less.
 ```
 
 ### Examples
@@ -2826,11 +2826,14 @@ Dump each file under `/proc/PID`.
 ### Syntax
 
 ```text
-usage: proc-dump [-h] [-n]
+usage: proc-dump [-h] [-f FILTER] [-e EXCLUDE] [-n]
 
 options:
-  -h, --help      show this help message and exit
-  -n, --no-pager  do not use the pager.
+  -h, --help            show this help message and exit
+  -f, --filter FILTER   REGEXP include filter of the path under /proc/PID (e.g., `status`, `net/tcp`).
+  -e, --exclude EXCLUDE
+                        REGEXP exclude filter of the path under /proc/PID.
+  -n, --no-pager        do not use the pager.
 ```
 
 ## `proc-info`
@@ -2885,7 +2888,7 @@ Display various base addresses.
 ### Syntax
 
 ```text
-usage: codebase [-h] [-s ADDR] [-r] [-q]
+usage: codebase [-h] [-s ADDR | -r] [-q]
 
 options:
   -h, --help      show this help message and exit
@@ -2937,7 +2940,7 @@ Display heap base address.
 ### Syntax
 
 ```text
-usage: heapbase [-h] [-s ADDR] [-r] [-q]
+usage: heapbase [-h] [-s ADDR | -r] [-q]
 
 options:
   -h, --help      show this help message and exit
@@ -2953,7 +2956,7 @@ Display ld base address.
 ### Syntax
 
 ```text
-usage: ld [-h] [-s ADDR] [-r] [-q]
+usage: ld [-h] [-s ADDR | -r] [-q]
 
 options:
   -h, --help      show this help message and exit
@@ -2969,7 +2972,7 @@ Display libc base address.
 ### Syntax
 
 ```text
-usage: libc [-h] [-s ADDR] [-r] [-q]
+usage: libc [-h] [-s ADDR | -r] [-q]
 
 options:
   -h, --help      show this help message and exit
@@ -3186,7 +3189,7 @@ Convert errno (or argument) to its string representation.
 usage: errno [-h] [-a] [-n] [ERRNO|NAME]
 
 positional arguments:
-  ERRNO|NAME      show specific errno definitions (e.g., 2, $rax, ENOENT).
+  ERRNO|NAME      show specific errno definitions (e.g., 2, $rax, ENOENT, -ENOENT).
 
 options:
   -h, --help      show this help message and exit
@@ -3487,7 +3490,7 @@ Dump chains from _IO_list_all.
 usage: fpchain [-h] [address]
 
 positional arguments:
-  address     the _IO_list_all address to parse.
+  address     the _IO_list_all (ofl_head of musl) address to parse.
 
 options:
   -h, --help  show this help message and exit
@@ -3569,7 +3572,7 @@ options:
   -h, --help         show this help message and exit
   -r, --rings RINGS  the address of the rings set up with IORING_SETUP_NO_MMAP (p->cq_off.user_addr).
   -s, --sqes SQES    the address of the SQEs set up with IORING_SETUP_NO_MMAP (p->sq_off.user_addr).
-  --no-scan          do not search writable memory for the rings set up with IORING_SETUP_NO_MMAP.
+  --no-scan          do not search writable memory for the rings set up with IORING_SETUP_NO_MMAP (the search of a remote process allocates its untouched shared memory).
   -n, --no-pager     do not use the pager.
 ```
 
@@ -3583,12 +3586,8 @@ iouring-dump -r 0x7ffff7fb2000 -s 0x7ffff7fb1000  # dump IORING_SETUP_NO_MMAP ri
 ### Notes
 
 ```text
-The layout of the rings is recognized from their metadata, not from the kernel version.
-  Linux v5.1-v5.3: IORING_OFF_SQ_RING and IORING_OFF_CQ_RING map struct io_sq_ring and struct io_cq_ring.
-  Linux v5.4-    : both offsets map the same struct io_rings (IORING_FEAT_SINGLE_MMAP).
-Linux v5.1-v6.9 (except some later v6.1.y/v6.6.y) maps the rings with remap_pfn_range(), so gdb cannot read them.
-Then, on x86/ARM/AArch64, they are copied to a temporary mapping in the inferior if the mapping is readable.
-The rings set up with IORING_SETUP_NO_MMAP (Linux v6.5-) are in user memory, not in an io_uring mapping.
+If gdb cannot read the rings, they are copied to a temporary mapping by running code in the inferior.
+The rings set up with IORING_SETUP_NO_MMAP are in user memory, not in an io_uring mapping.
 They are searched in writable memory. Their SQEs are guessed from the liburing layout, or specify --sqes.
 ```
 
@@ -3778,7 +3777,7 @@ exploitable
 Inspects the current stop (a fatal signal) and gives an MSEC !exploitable-style
 rating: EXPLOITABLE / PROBABLY_EXPLOITABLE / PROBABLY_NOT_EXPLOITABLE / UNKNOWN.
 It is a heuristic triage hint (signal, $_siginfo fault address, $pc mapping, and
-faulting instruction class), not a proof. Userland x86/x86-64 only.
+faulting instruction class), not a proof. Userland only.
 ```
 
 ## `mte-tags`
@@ -3812,9 +3811,9 @@ positional arguments:
 
 options:
   -h, --help            show this help message and exit
-  --source              shows the source instead of displaying demangled value.
+  --source              show the source instead of the demangled value.
   -f, --force-heuristic
-                        do not use symbols to detect PTR_MANGLE
+                        do not use symbols to detect PTR_MANGLE.
 ```
 
 ## `ptr-mangle`
@@ -3831,9 +3830,9 @@ positional arguments:
 
 options:
   -h, --help            show this help message and exit
-  --source              shows the source instead of displaying mangled value.
+  --source              show the source instead of the mangled value.
   -f, --force-heuristic
-                        do not use symbols to detect PTR_MANGLE
+                        do not use symbols to detect PTR_MANGLE.
 ```
 
 ## `search-mangled-ptr`
@@ -3850,7 +3849,7 @@ usage: search-mangled-ptr [-h] [-f] [-v] [-s START] [-l LENGTH] [-m MAX_RESULTS]
 options:
   -h, --help            show this help message and exit
   -f, --force-heuristic
-                        do not use symbols to detect PTR_MANGLE
+                        do not use symbols to detect PTR_MANGLE.
   -v, --verbose         shows the section currently being searched.
   -s, --start START     start address of the search.
   -l, --length LENGTH   length of the search.
@@ -3893,7 +3892,7 @@ Display useful userland addresses and offsets.
 ### Syntax
 
 ```text
-usage: magic [-h] [-s] [-j] [FILTER ...]
+usage: magic [-h] [-s | -j] [FILTER ...]
 
 positional arguments:
   FILTER                filter string.
@@ -4509,7 +4508,7 @@ positional arguments:
 options:
   -h, --help            show this help message and exit
   -f, --force-heuristic
-                        do not use symbols to detect PTR_MANGLE
+                        do not use symbols to detect PTR_MANGLE.
 ```
 
 ### Examples
@@ -7438,7 +7437,7 @@ positional arguments:
 
 options:
   -h, --help  show this help message and exit
-  --source    shows the source instead of displaying extracted value.
+  --source    show the source instead of the extracted value.
 ```
 
 ### Examples
