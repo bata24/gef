@@ -2035,15 +2035,6 @@ class Address:
         w = hasattr(self.section, "is_writable") and self.section.is_writable()
         return (not r) and (not w) and (not x)
 
-    def dereference(self):
-        # Even if the valid flag is not set, it still dereferences.
-        # This is because the valid flag is not set during kernel debugging.
-        value = AddressUtil.normalize_address(self.value)
-        derefed = AddressUtil.dereference(value)
-        if derefed is None:
-            return None
-        return int(derefed)
-
 
 class AddressUtil:
     """A collection of utility functions that operate on addresses."""
@@ -3708,23 +3699,52 @@ class Elf:
         ]
 
         # A stripped binary has no names, but the code of crt1.o, crti.o and crtbegin.o is linked before the user code,
-        # from _start (e_entry) to frame_dummy. crtbegin.o puts __do_global_dtors_aux first in .fini_array and
-        # frame_dummy, which follows it, first in .init_array (0 if the linker does not apply the relocations).
+        # from _start to frame_dummy. crtbegin.o puts __do_global_dtors_aux in .fini_array and frame_dummy, which
+        # follows it, in .init_array, after the prioritized constructors and destructors (SORT_BY_INIT_PRIORITY),
+        # whose code is laid out before _start (e.g., .text.startup) or after frame_dummy.
         crt_start = crt_end = 0
         size = self.get_bits() // 8
         fini_array = self.read_shdr(".fini_array") or b""
         init_array = self.read_shdr(".init_array") or b""
-        if len(fini_array) >= size and len(init_array) >= size:
+        text = self.get_shdr(".text")
+        if len(fini_array) >= size and len(init_array) >= size and text is not None:
             if self.e_endianness == Elf.LITTLE_ENDIAN:
                 endian = "<"
             else:
                 endian = ">"
             format_str = "{}{}".format(endian, AddressUtil.pack_str(size))
-            dtors_aux = struct.unpack(format_str, fini_array[:size])[0]
-            frame_dummy = struct.unpack(format_str, init_array[:size])[0]
-            # they are small, so the other code is not taken
-            if self.e_entry < dtors_aux < frame_dummy <= self.e_entry + 0x400:
-                crt_start, crt_end = self.e_entry, frame_dummy
+            fini_values = [value for value, in struct.iter_unpack(format_str, fini_array[:len(fini_array) // size * size])]
+            init_values = [value for value, in struct.iter_unpack(format_str, init_array[:len(init_array) // size * size])]
+            # a linker may not apply R_AARCH64_RELATIVE to them (e.g., lld for PIE), so they are 0 and the addend is used
+            if size == 8 and 0 in fini_values + init_values:
+                rela = self.read_shdr(".rela.dyn") or b""
+                addends = {}
+                for r_offset, r_info, r_addend in struct.iter_unpack(endian + "QQq", rela[:len(rela) - len(rela) % 24]):
+                    if r_info & 0xffff_ffff == 0x403: # R_AARCH64_RELATIVE
+                        addends[r_offset] = r_addend
+                fini_addr = self.get_shdr(".fini_array").sh_addr
+                init_addr = self.get_shdr(".init_array").sh_addr
+                fini_values = [value or addends.get(fini_addr + i * 8, 0) for i, value in enumerate(fini_values)]
+                init_values = [value or addends.get(init_addr + i * 8, 0) for i, value in enumerate(init_values)]
+            # _start of crt1.o first clears fp and lr (after `bti c`) as the ABI requires, so the last one before
+            # __do_global_dtors_aux is the start of crt, also with another entry point (e.g., `-e main`, which may be
+            # laid out before _start by .text.startup). The first value with it in the window is __do_global_dtors_aux.
+            for dtors_aux in sorted(fini_values):
+                window_start = max(text.sh_addr, dtors_aux - 0x400)
+                offset = self.vaddr_to_offset(window_start)
+                code = b""
+                if offset is not None and window_start < dtors_aux:
+                    code = self.read_file(offset, dtors_aux - window_start) or b""
+                for pos in range(len(code) - 8 - len(code) % 4, -1, -4):
+                    if code[pos:pos + 8] == b"\x1d\x00\x80\xd2\x1e\x00\x80\xd2": # mov x29, #0; mov x30, #0
+                        break
+                else:
+                    continue
+                # frame_dummy is the first value after __do_global_dtors_aux, and they are small, so the other code is not taken
+                frame_dummy = min([value for value in init_values if value > dtors_aux], default=0)
+                if dtors_aux < frame_dummy <= window_start + pos + 0x400:
+                    crt_start, crt_end = window_start + pos, frame_dummy
+                break
 
         # stderr is not read, so a pipe of it would block objdump by many warnings (e.g., broken sections)
         proc = subprocess.Popen(
@@ -11417,7 +11437,8 @@ class PPC(Architecture):
 
         def adjust_offset(x):
             TLS_TCB_OFFSET = 0x7000
-            if x == 0:
+            # None if the register is unavailable (e.g., a core file)
+            if x is None or x == 0:
                 return x
             return x - TLS_TCB_OFFSET
 
@@ -11515,7 +11536,8 @@ class PPC64(PPC):
 
         def adjust_offset(x):
             TLS_TCB_OFFSET = 0x7000
-            if x == 0:
+            # None if the register is unavailable (e.g., a core file)
+            if x is None or x == 0:
                 return x
             return x - TLS_TCB_OFFSET
 
@@ -13970,7 +13992,8 @@ class NIOS2(Architecture):
 
         def adjust_offset(x):
             TLS_TCB_OFFSET = 0x7000
-            if x == 0:
+            # None if the register is unavailable (e.g., a core file)
+            if x is None or x == 0:
                 return x
             return x - TLS_TCB_OFFSET
 
@@ -19932,13 +19955,19 @@ class EventHandler:
             # gdb 10 and earlier tell a catchpoint by gdb.StopEvent, and have no BP_CATCHPOINT
             catchpoint_type = getattr(gdb, "BP_CATCHPOINT", None)
             is_catchpoint = any(bp.is_valid() and bp.type == catchpoint_type for bp in event.breakpoints)
+        elif type(event) is gdb.StopEvent and is_qemu_user() and not hasattr(gdb, "BP_CATCHPOINT"):
+            # nor give it to gdb.breakpoints(), but `info program` tells its number
+            stop_reason = GefUtil.get_stop_reason(use_saved=False) or {}
+            numbers = [bp.number for bp in gdb.breakpoints()]
+            is_catchpoint = any(n is not None and n not in numbers for n in stop_reason.get("breakpoints", []))
         if reason == "syscall-entry":
             ContextRegistersCommand.no_syscall_result_thread = thread
         elif reason == "syscall-return" and is_qemu_user():
             ContextRegistersCommand.no_syscall_result_thread = thread
-        elif reason is None and is_catchpoint and not is_x86():
+        elif reason is None and is_catchpoint and (not is_x86() or is_qemu_user()):
             # The entry is unknown (GDB 15 and earlier, and gdbserver), where the return register has the first argument
-            # except x86, whose -ENOSYS context_regs_syscall_errno checks.
+            # except x86, whose -ENOSYS context_regs_syscall_errno checks. QEMU-user does not set -ENOSYS, and both of
+            # its stops have no result yet.
             ContextRegistersCommand.no_syscall_result_thread = thread
         else:
             ContextRegistersCommand.no_syscall_result_thread = None
@@ -24452,6 +24481,13 @@ class DisplayTypeCommand(GenericCommand, BufferingOutput):
                         tp = gdb.parse_and_eval("({:s} *) 0".format(type_name)).type.target()
                     except gdb.error:
                         pass
+                # a type without a name (e.g., `struct {...}` of C and Go) is only of the value, so evaluate the expression
+                # unless it may have a side effect (e.g., a call, an assignment and `$n++`)
+                if tp is None and not re.search(r"\(|=|\+\+|--", args.type):
+                    try:
+                        tp = gdb.parse_and_eval(args.type).type
+                    except gdb.error:
+                        pass
 
         if tp is None:
             raise gdb.GdbError("Could not find {:s}".format(args.type))
@@ -25357,9 +25393,13 @@ class SignalHandlersCommand(GenericCommand, BufferingOutput):
             args = [signal_number, 0, address, 0, sigsetsize] # the restorer precedes sigsetsize
         else:
             args = [signal_number, 0, address, sigsetsize]
-        state = ExecSyscall(syscall_number, args).exec_code(check_complete=True)
-        if state is None: # e.g., the page of $pc is not executable
-            return None
+        exec_syscall = ExecSyscall(syscall_number, args)
+        state = exec_syscall.exec_code(check_complete=True)
+        if state is None:
+            # ExecAsm has told the reason
+            if exec_syscall.refused:
+                raise gdb.GdbError("Failed to execute rt_sigaction")
+            return None # e.g., the page of $pc is not executable
         errno = ExecSyscall.get_errno(state)
         if errno is not None:
             return errno, None
@@ -25557,9 +25597,13 @@ class SignalHandlersCommand(GenericCommand, BufferingOutput):
             if loop is not None:
                 # not zeros, which look like SIG_DFL (see query)
                 write_memory(address, b"\xff" * length)
+                exec_asm = ExecAsm(loop, regs={base_reg: address}, step=len(loop), use_bp=True)
                 with ContextManager.gdb_parameter("suppress-cli-notifications", "on", ignore_error=True):
-                    state = ExecAsm(loop, regs={base_reg: address}, step=len(loop), use_bp=True).exec_code(check_complete=True)
+                    state = exec_asm.exec_code(check_complete=True)
                 if state is None:
+                    # ExecAsm has told the reason
+                    if exec_asm.refused:
+                        raise gdb.GdbError("Failed to execute rt_sigaction")
                     raise gdb.GdbError("Failed to execute rt_sigaction (e.g., the page of $pc is not executable)")
                 data = read_memory(address, length)
                 for signal_number in range(1, layout["nsig"] + 1):
@@ -27265,20 +27309,38 @@ class IouringDumpCommand(GenericCommand, BufferingOutput):
 
     def find_sq_array(self, data, layout):
         """IORING_SETUP_CQE32 leaves no trace in the rings, but older liburing fills sq_array with 0, 1, 2, ...,
-        so its position tells the size of CQE. Recent liburing sets IORING_SETUP_NO_SQARRAY, which has no sq_array."""
+        so its position tells the size of CQE and the cache line size, to which cqes[] is aligned.
+        Recent liburing sets IORING_SETUP_NO_SQARRAY, which has no sq_array."""
         n = layout["sq_entries"]
         if n < 2:
-            return None, None
+            return None, None, None
         identity = struct.pack("{:s}{:d}I".format(Endian.arrow_str(), n), *range(n))
         for cqe32 in [False, True]:
             for cacheline in self.SMP_CACHE_BYTES:
                 pos = self.sq_array_offset(layout, cqe32, cacheline)
                 if data[pos:pos + n * 4] == identity:
+                    cqes = align(layout["cacheline"] * 4 + 0x20, cacheline)
                     if cqe32:
-                        return pos, 0x20
+                        return pos, 0x20, cqes
                     else:
-                        return pos, 0x10
-        return None, None
+                        return pos, 0x10, cqes
+        return None, None, None
+
+    def get_cqe_lines(self, data, layout, cqes, cqe_size):
+        """Return the lines of the CQEs not reaped yet (from cq.head to cq.tail)."""
+        cacheline = layout["cacheline"]
+        cq_head = u32(data[cacheline * 2:cacheline * 2 + 4])
+        cq_tail = u32(data[cacheline * 3:cacheline * 3 + 4])
+        count = (cq_tail - cq_head) & 0xffff_ffff
+        lines = ["cqes[]: +{:#x}, {:d} not reaped (from cq.head to cq.tail)".format(cqes, count)]
+        for i in range(count):
+            index = (cq_head + i) & (layout["cq_entries"] - 1)
+            pos = cqes + index * cqe_size
+            if len(data) < pos + 0x10:
+                break
+            user_data, res, flags = struct.unpack_from(Endian.arrow_str() + "QiI", data, pos)
+            lines.append("  cqes[{:d}]: user_data={:#x}, res={:d}, flags={:#x}".format(index, user_data, res, flags))
+        return lines
 
     def guess_sqes(self, maps, rings, layout):
         """liburing puts the SQEs just before the rings in the same memory, or maps them separately if they fit in a page,
@@ -27349,6 +27411,12 @@ class IouringDumpCommand(GenericCommand, BufferingOutput):
             if layout:
                 name = layout["name"]
                 lines = layout["lines"]
+                # the size and the position of CQE are known only by sq_array (see find_sq_array)
+                if name == "struct io_rings":
+                    pos, cqe_size, cqes = self.find_sq_array(data, layout)
+                    if pos is not None:
+                        lines.append("sq_array: +{:#x}, so the size of CQE is {:d} bytes".format(pos, cqe_size))
+                        lines.extend(self.get_cqe_lines(data, layout, cqes, cqe_size))
             else:
                 if is_sq:
                     name = "SQ ring"
@@ -27505,7 +27573,7 @@ class IouringDumpCommand(GenericCommand, BufferingOutput):
             if layout:
                 data = self.read_user(maps, rings, self.rings_size(layout))
                 lines = list(layout["lines"])
-                pos, cqe_size = self.find_sq_array(data or b"", layout)
+                pos, cqe_size, cqes = self.find_sq_array(data or b"", layout)
                 if pos is None:
                     # rings_size() is the largest one, so dump only the rings with CQE of 16 bytes
                     if data is not None:
@@ -27515,6 +27583,7 @@ class IouringDumpCommand(GenericCommand, BufferingOutput):
                 else:
                     data = data[:align(pos + layout["sq_entries"] * 4, page_size)]
                     lines.append("sq_array: +{:#x}, so the size of CQE is {:d} bytes".format(pos, cqe_size))
+                    lines.extend(self.get_cqe_lines(data, layout, cqes, cqe_size))
                 self.dump("struct io_rings (IORING_SETUP_NO_MMAP, {:s})".format(how), rings, data, lines)
             elif data is None: # not recognized only if it is read
                 self.dump("struct io_rings (IORING_SETUP_NO_MMAP, {:s})".format(how), rings, data)
@@ -27524,8 +27593,13 @@ class IouringDumpCommand(GenericCommand, BufferingOutput):
         if sqes is None and layout:
             sqes, size = self.guess_sqes(maps, rings, layout)
             if sqes is None:
-                self.warn_add_out("struct io_uring_sqe[]: not found; try `{:s} --rings {:#x} --sqes ADDRESS`".format(
-                    self._cmdline_, rings,
+                # the content alone may take another mapping before the rings as the SQEs
+                if self.find_map(maps, rings) is None:
+                    reason = "not guessed without the maps (e.g., context.disable_vmmap)"
+                else:
+                    reason = "not found"
+                self.warn_add_out("struct io_uring_sqe[]: {:s}; try `{:s} --rings {:#x} --sqes ADDRESS`".format(
+                    reason, self._cmdline_, rings,
                 ))
                 return
             name = "struct io_uring_sqe[] (IORING_SETUP_NO_MMAP, guessed)"
@@ -27565,6 +27639,13 @@ class IouringDumpCommand(GenericCommand, BufferingOutput):
 
         # get map entry
         maps = ProcessMap.get_process_maps()
+        # the maps of a core file come from NT_FILE (only the files, all r--) if the core file cannot be read,
+        # so the writable load sections of the core are added to search the rings and to guess the SQEs
+        if is_core_file() and not any(entry.is_writable() for entry in maps):
+            maps = list(maps) # not to change the cached maps
+            perm = Permission(value=Permission.READ | Permission.WRITE)
+            for start, end in ProcessMap.get_core_writable_ranges():
+                maps.append(Section(page_start=start, page_end=end, offset=0, permission=perm, inode=None, path=""))
 
         self.out = []
 
@@ -28504,6 +28585,8 @@ class ProcDumpCommand(GenericCommand, BufferingOutput):
             elif 0x80 <= ord(char) <= 0xff:
                 # repr() shows it as \xNN, the same as a raw byte decoded with backslashreplace (e.g., in mountinfo)
                 chars.append("\\u{:04x}".format(ord(char)))
+            elif 0xdc80 <= ord(char) <= 0xdcff:
+                chars.append("\\x{:02x}".format(ord(char) - 0xdc00)) # a raw byte decoded with surrogateescape
             else:
                 chars.append(repr(char)[1:-1])
         return "".join(chars)
@@ -28585,8 +28668,17 @@ class ProcDumpCommand(GenericCommand, BufferingOutput):
                 self.out.append("{:2d} {:s}: {:s}".format(i + 1, elem_name, elem))
         return
 
+    def dump_comm(self, path):
+        # the kernel does not escape comm (unlike Name of status), so a raw byte 0xff is \xff and the literal "\xff" is \\xff
+        data = open(path, "rb").read().decode("utf-8", "surrogateescape").replace("\\", "\\\\")
+        if data.endswith("\n"):
+            data = data[:-1]
+        self.out.append(self.escape_unprintable(data))
+        return
+
     def dump_stat(self, path):
-        data = open(path, "rb").read().decode("utf-8", "backslashreplace")
+        # the same as comm
+        data = open(path, "rb").read().decode("utf-8", "surrogateescape").replace("\\", "\\\\")
         data = self.escape_unprintable(data.strip())
         self.out.append(data)
 
@@ -28796,7 +28888,7 @@ class ProcDumpCommand(GenericCommand, BufferingOutput):
             return
         parsers = {
             "environ": self.dump_environ, "cmdline": self.dump_cmdline,
-            "auxv": self.dump_auxv, "syscall": self.dump_syscall, "stat": self.dump_stat,
+            "auxv": self.dump_auxv, "syscall": self.dump_syscall, "stat": self.dump_stat, "comm": self.dump_comm,
             "statm": self.dump_statm, "net/rt_acct": self.dump_rt_acct, "status": self.dump_status,
         }
         parsers.update(dict.fromkeys(("mounts", "net/protocols"), self.dump_mounts))
@@ -47985,6 +48077,14 @@ class ElfInfoCommand(GenericCommand, BufferingOutput):
         elif elf.e_machine == Elf.EM_SPARCV9:
             if elf.e_flags & 0x100: # EF_SPARC_32PLUS
                 e_flags.append("v8+")
+            if elf.e_flags & 0x200: # EF_SPARC_SUN_US1
+                e_flags.append("ultrasparcI")
+            if elf.e_flags & 0x800: # EF_SPARC_SUN_US3
+                e_flags.append("ultrasparcIII")
+            if elf.e_flags & 0x400: # EF_SPARC_HAL_R1
+                e_flags.append("halr1")
+            if elf.e_flags & 0x80_0000: # EF_SPARC_LEDATA
+                e_flags.append("ledata")
             # EF_SPARCV9_MM, which readelf shows only with another flag, since TSO is 0
             memory_models = {0: "tso", 1: "pso", 2: "rmo"}
             if elf.e_flags and (elf.e_flags & 0x3) in memory_models:
@@ -47994,8 +48094,18 @@ class ElfInfoCommand(GenericCommand, BufferingOutput):
             archs = {0x20b: "PA-RISC 1.0", 0x210: "PA-RISC 1.1", 0x214: "PA-RISC 2.0"}
             if (elf.e_flags & 0xffff) in archs:
                 e_flags.append(archs[elf.e_flags & 0xffff])
+            if elf.e_flags & 0x1_0000: # EF_PARISC_TRAPNIL
+                e_flags.append("trapnil")
+            if elf.e_flags & 0x2_0000: # EF_PARISC_EXT
+                e_flags.append("ext")
+            if elf.e_flags & 0x4_0000: # EF_PARISC_LSB
+                e_flags.append("lsb")
             if elf.e_flags & 0x8_0000: # EF_PARISC_WIDE
                 e_flags.append("wide")
+            if elf.e_flags & 0x10_0000: # EF_PARISC_NO_KABP
+                e_flags.append("no kabp")
+            if elf.e_flags & 0x40_0000: # EF_PARISC_LAZYSWAP
+                e_flags.append("lazyswap")
         elif elf.e_machine == Elf.EM_SH:
             # EF_SH_MACH_MASK
             machs = {
@@ -48006,6 +48116,8 @@ class ElfInfoCommand(GenericCommand, BufferingOutput):
             }
             if (elf.e_flags & 0x1f) in machs:
                 e_flags.append(machs[elf.e_flags & 0x1f])
+            elif elf.e_flags: # readelf shows it for the other machines, only with any flag
+                e_flags.append("unknown ISA")
             if elf.e_flags & 0x100: # EF_SH_PIC
                 e_flags.append("pic")
             if elf.e_flags & 0x8000: # EF_SH_FDPIC
@@ -48015,10 +48127,17 @@ class ElfInfoCommand(GenericCommand, BufferingOutput):
             machs = {0x2: "ARC600", 0x3: "ARC700", 0x4: "ARC601", 0x5: "ARC EM", 0x6: "ARC HS"}
             if (elf.e_flags & 0xff) in machs:
                 e_flags.append(machs[elf.e_flags & 0xff])
+            elif elf.e_flags: # readelf names it by e_machine for the other machines, only with any flag
+                if elf.e_machine == Elf.EM_ARC_COMPACT:
+                    e_flags.append("Unknown ARCompact")
+                else:
+                    e_flags.append("Unknown ARC")
             # EF_ARC_OSABI_MSK, which readelf shows only with another flag, since the legacy one is 0
             abis = {0x0: "(ABI:legacy)", 0x200: "(ABI:v2)", 0x300: "v3 no-legacy-syscalls ABI", 0x400: "v4 ABI"}
             if elf.e_flags and (elf.e_flags & 0xf00) in abis:
                 e_flags.append(abis[elf.e_flags & 0xf00])
+            elif elf.e_flags:
+                e_flags.append("unrecognised ARC OSABI flag")
         elif elf.e_machine == Elf.EM_ARC_COMPACT3:
             if elf.e_flags: # readelf names it by e_machine for any flags
                 e_flags.append("HS5x")
@@ -51899,8 +52018,8 @@ class ExploitableCommand(GenericCommand):
                 r"|cmpxchg(?:8|16)b",
                 mnemonic,
             ))
-        # ARM and RISC-V tell it by the mnemonic, where an atomic read-modify-write (e.g., ldadd, cas, swp and amoadd) is
-        # taken as a write. The others are not judged (e.g., MIPS reports the branch at $pc for a fault in its delay slot)
+        # ARM, RISC-V, MIPS, PPC, SPARC and LoongArch tell it by the mnemonic, where an atomic read-modify-write
+        # (e.g., ldadd, cas, swp and amoadd) is taken as a write. The others are not judged
         mnemonic = insn.mnemonic.lower()
         if is_arm64():
             if re.match(r"ld(?:add|clr|eor|set|smax|smin|umax|umin)|cas|swp|rcw", mnemonic):
@@ -51920,6 +52039,46 @@ class ExploitableCommand(GenericCommand):
             if re.fullmatch(r"(?:c\.)?f?s[bhwdq](?:sp)?|sc\.[wd]\S*|amo\S+", mnemonic):
                 return True
             if re.fullmatch(r"(?:c\.)?f?l[bhwdq]u?(?:sp)?|lr\.[wd]\S*", mnemonic):
+                return False
+        elif is_mips():
+            # a fault in the delay slot reports the branch at $pc, which itself does not access the memory
+            if current_arch.is_jump(insn) or current_arch.is_call(insn) or current_arch.is_ret(insn):
+                insn = get_insn_next(insn.address)
+                if insn is None:
+                    return None
+                mnemonic = insn.mnemonic.lower()
+            # e.g., sw, swl, sc and sdc1
+            if re.fullmatch(r"s[bhwd]|s[wd][lr]|scd?|s[wd]c[123]|s[wdu]xc1", mnemonic):
+                return True
+            # e.g., lbu, lwl, ll and ldc1
+            if re.fullmatch(r"l[bhw]u?|l[wd][lr]|ld|lld?|l[wd]c[123]|l[wdu]xc1", mnemonic):
+                return False
+        elif is_ppc32() or is_ppc64():
+            # e.g., stwu, stdcx. and dcbz, which zeroes a cache line
+            if mnemonic.startswith(("st", "dcbz")):
+                return True
+            # they do not access the memory
+            if mnemonic in ("li", "lis", "la", "lwsync"):
+                return None
+            # e.g., lwz, lfd, lmw and lwarx
+            if mnemonic.startswith("l"):
+                return False
+        elif is_sparc():
+            # stbar is a barrier
+            if mnemonic == "stbar":
+                return None
+            # e.g., stx, std, swap, casx and ldstub
+            if mnemonic.startswith(("st", "swap", "cas", "ldstub")):
+                return True
+            # e.g., ldx, ldub and ldd
+            if mnemonic.startswith("ld"):
+                return False
+        elif is_loongarch64():
+            # e.g., st.d, stptr.w, fstx.d, sc.w and amswap.w
+            if re.match(r"f?st|sc\.|am", mnemonic):
+                return True
+            # e.g., ld.bu, ldptr.d, fldx.s and ll.w
+            if re.match(r"f?ld|ll\.", mnemonic):
                 return False
         return None
 
@@ -51948,7 +52107,8 @@ class ExploitableCommand(GenericCommand):
         sp = current_arch.sp
         if signame:
             try:
-                si_code = int(GefUtil.get_siginfo()["si_code"])
+                # MIPS puts si_code before si_errno, but the siginfo type of GDB does not swap them
+                si_code = int(GefUtil.get_siginfo()["si_errno" if is_mips() else "si_code"])
             except (gdb.error, TypeError):
                 si_code = None
         else:
@@ -56291,6 +56451,26 @@ class UnwindInfoCommand(GenericCommand):
                 candidate = Elf.get_elf(max(heads))
                 if candidate and candidate.is_valid() and candidate.get_shdr(".eh_frame"):
                     elf = candidate
+                # The section headers of a file are not loaded (e.g., a library replaced while running, whose map_files
+                # needs CAP_SYS_ADMIN), so put the loaded segments at their file offsets for PT_GNU_EH_FRAME (see read_section)
+                elif candidate and candidate.is_valid() and mapped_path.startswith("/"):
+                    image = bytearray()
+                    for phdr in candidate.phdrs:
+                        if phdr.p_type != Elf.Phdr.PT_LOAD:
+                            continue
+                        segment = read_memory(candidate.get_load_bias() + phdr.p_vaddr, phdr.p_filesz, safe=True)
+                        if segment is None:
+                            image = None
+                            break
+                        end = phdr.p_offset + phdr.p_filesz
+                        if len(image) < end:
+                            image.extend(bytes(end - len(image)))
+                        image[phdr.p_offset:end] = segment
+                    if image:
+                        filepath = stack.enter_context(
+                            ContextManager.temporary_file(bytes(image), prefix=self._cmdline_, suffix=".elf"),
+                        )
+                        elf = Elf.get_elf(filepath)
         if elf is None:
             if mapped_path.startswith("/"):
                 err("Could not read the ELF file of {:s}".format(section.path))
@@ -66209,6 +66389,10 @@ class PatternCreateCommand(GenericCommand):
             raise ValueError("Pattern length must not be negative")
         if period <= 0:
             raise ValueError("Period must be positive")
+        # de_bruijn nests the generators as deep as the period (RecursionError at about 1000),
+        # and a period much longer than a register does not make its value unique
+        if period > 64:
+            raise ValueError("Period must be 64 or less")
         if not charset or len(set(charset)) != len(charset):
             raise ValueError("Charset must contain distinct bytes and must not be empty")
         maximum = len(charset) ** period
@@ -66225,15 +66409,19 @@ class PatternCreateCommand(GenericCommand):
             size = Config.get("pattern.length")
         else:
             size = args.size
+        if args.period is None:
+            period = AddressUtil.get_memory_alignment()
+        else:
+            period = args.period
 
         try:
             pattern_str = PatternCreateCommand.generate_cyclic_pattern(
-                size, args.charset, period=args.period, truncate=args.size is None,
+                size, args.charset, period=period, truncate=args.size is None,
             )
         except ValueError as e:
             err(e)
             return
-        info("Generating a pattern of {:d} bytes".format(len(pattern_str)))
+        info("Generating a pattern of {:d} bytes (period {:d})".format(len(pattern_str), period))
         gef_print(pattern_str)
 
         # a value larger than `max-value-size` (64KB by default) is refused, and a string has the trailing NUL
@@ -66272,16 +66460,16 @@ class PatternSearchCommand(GenericCommand):
         "{0:s} 0x61616164                # on 32-bit",
         "{0:s} 0x6161616161616164        # on 64-bit",
         "{0:s} -n 4 0x61616164           # on 64-bit, with `pattern create -n 4`",
-        "{0:s} aaab",
+        "{0:s} aaab                      # on 32-bit",
     ]).format(_cmdline_)
 
     def search(self, tag, cyclic_pattern, pattern, only_matches=False, reverse=False):
         if only_matches and pattern not in cyclic_pattern:
-            return
+            return False
         gef_print(titlify(tag))
 
-        def search_pattern(pattern):
-            info("Searching for {}".format(pattern))
+        def search_pattern(pattern, note=""):
+            info("Searching for {}{:s}".format(pattern, note))
             found = 0
             off = 0
             while found < 10:
@@ -66302,11 +66490,11 @@ class PatternSearchCommand(GenericCommand):
 
         search_pattern(pattern)
 
-        # a string may be written in the reverse order (e.g., read from the value of a register)
+        # a string may be written in the reverse order (e.g., read from the value of a register on little-endian)
         inv_pattern = pattern[::-1]
         if reverse and pattern != inv_pattern:
-            search_pattern(inv_pattern)
-        return
+            search_pattern(inv_pattern, " (reversed)")
+        return True
 
     @Decorator.parse_args
     def do_invoke(self, args):
@@ -66332,10 +66520,14 @@ class PatternSearchCommand(GenericCommand):
             size = Config.get("pattern.length") * 64
         else:
             size = args.size
+        if args.period is None:
+            period = AddressUtil.get_memory_alignment()
+        else:
+            period = args.period
 
         try:
             cyclic_pattern = PatternCreateCommand.generate_cyclic_pattern(
-                size, args.charset, period=args.period, truncate=args.size is None,
+                size, args.charset, period=period, truncate=args.size is None,
             )
         except ValueError as e:
             err(e)
@@ -66344,69 +66536,107 @@ class PatternSearchCommand(GenericCommand):
         if args.width is None and args.period is not None:
             # a window as long as the period is unique (e.g., a 32-bit value with `-n 4` on 64-bit)
             width = min(width, args.period)
-        mask = (1 << (width * 8)) - 1
+        # a window shorter than the period appears more than once (e.g., `aaab` in the period 8 of 64-bit)
+        not_unique_msg = "{:d} bytes are shorter than the period {:d}, so the offset may not be unique (see -n)"
 
         def pack(value):
-            return (value & mask).to_bytes(width, Endian.endian_str())
+            # a value wider than the width (e.g., a 64-bit register with `-n 4`) is searched by its bytes first in
+            # memory, which are the upper ones on big-endian
+            value_size = width
+            while value >> (value_size * 8) > 0:
+                value_size *= 2
+            return (value & ((1 << (value_size * 8)) - 1)).to_bytes(value_size, Endian.endian_str())[:width]
 
         # a branch drops the low bits of the target on some architectures, so $pc may lack them
-        # (e.g., `ret` of RISC-V, `blr` of PPC, and `pop {pc}` of ARM, which takes bit 0 as the Thumb bit)
-        if is_arm32() or is_arm32_cortex_m() or is_riscv():
+        # (e.g., `ret` of RISC-V and Alpha, `blr` of PPC, `bv r0(rp)` of HPPA, `rts` of C-SKY, and `pop {pc}` of ARM,
+        # which takes bit 0 as the Thumb bit)
+        if is_arm32() or is_arm32_cortex_m() or is_riscv() or is_csky():
             pc_low_mask = 0b1
-        elif is_ppc():
+        elif is_ppc() or is_hppa32() or is_alpha():
             pc_low_mask = 0b11
         else:
             pc_low_mask = 0
+        # a return adds an offset to the target on some architectures (e.g., `retl` of SPARC, `rtsd r15, 8` of MicroBlaze)
+        if is_sparc() or is_microblaze():
+            pc_offset = 8
+        else:
+            pc_offset = 0
+        # all_registers of MicroBlaze has the PC as $rpc
+        pc_names = ("$pc", "$rpc")
 
         if args.detect:
+            if width < period:
+                warn(not_unique_msg.format(width, period))
+            found = False
             for regname in current_arch.all_registers:
-                regvalue = get_register(regname)
+                # a register wider than the pointer (e.g., `$ra` of MIPS n32) is not masked
+                regvalue = get_register(regname, full_width=True)
                 if regvalue is None:
                     continue
                 value = pack(regvalue)
-                self.search("As value (without dereference): {}".format(regname), cyclic_pattern, value, only_matches=True)
-                if regname == "$pc":
+                tag = "As value (without dereference): {}".format(regname)
+                found |= self.search(tag, cyclic_pattern, value, only_matches=True)
+                if regname in pc_names:
                     for low in range(1, pc_low_mask + 1):
                         tag = "As value (without dereference): $pc | {:#x} (low bits dropped by branch)".format(low)
-                        self.search(tag, cyclic_pattern, pack(regvalue | low), only_matches=True)
-                target = read_memory(regvalue, width, safe=True)
+                        found |= self.search(tag, cyclic_pattern, pack(regvalue | low), only_matches=True)
+                    if pc_offset:
+                        tag = "As value (without dereference): $pc - {:#x} (offset added by return)".format(pc_offset)
+                        found |= self.search(tag, cyclic_pattern, pack(regvalue - pc_offset), only_matches=True)
+                target = read_memory(regvalue & AddressUtil.get_vmem_end_mask(), width, safe=True)
                 if target is not None:
-                    self.search("As symbol (with dereference): {}".format(regname), cyclic_pattern, target, only_matches=True)
+                    tag = "As symbol (with dereference): {}".format(regname)
+                    found |= self.search(tag, cyclic_pattern, target, only_matches=True)
+            if not found:
+                err("No pattern found in the registers and their targets")
             return
 
+        # PATTERN is evaluated once, since an expression may change the state (e.g., `$n++`).
+        # The signed parse keeps a register wider than the pointer (e.g., `$ra` of MIPS n32), which pack() cuts.
+        try:
+            value = AddressUtil.parse_address(args.pattern, signed=True)
+        except (gdb.error, ValueError) as e:
+            if args.pattern.startswith("$"):
+                if not is_alive():
+                    # e.g., `$pc` before running
+                    err("No debugging session active")
+                    return
+                # e.g., a misspelled register (`$r1x`) or a vector register (`$xmm0`), which is not a string to search
+                raise gdb.GdbError("Invalid argument: {}".format(e)) from None
+            value = None
+
+        if value is not None and width < period:
+            warn(not_unique_msg.format(width, period))
+
         # 1. check if it's a symbol (like "$sp")
-        if is_alive():
-            try:
-                address = AddressUtil.parse_address(args.pattern)
+        if is_alive() and value is not None:
+            target = read_memory(value & AddressUtil.get_vmem_end_mask(), width, safe=True)
+            if target is not None:
                 # the bytes in memory are already in the order of the pattern
-                self.search("As symbol (with dereference)", cyclic_pattern, read_memory(address, width))
-            except gdb.error:
-                pass
+                self.search("As symbol (with dereference)", cyclic_pattern, target)
 
         # 2. check if it's a not symbol, but value (like "0x1337")
-        try:
-            value = AddressUtil.parse_address(args.pattern)
-        except (gdb.error, ValueError):
-            value = None
         if value is not None:
             self.search("As value (without dereference)", cyclic_pattern, pack(value))
-            if is_alive() and args.pattern == "$pc":
+            if is_alive() and args.pattern in pc_names:
                 for low in range(1, pc_low_mask + 1):
                     tag = "As value (without dereference): $pc | {:#x} (low bits dropped by branch)".format(low)
                     self.search(tag, cyclic_pattern, pack(value | low))
+                if pc_offset:
+                    tag = "As value (without dereference): $pc - {:#x} (offset added by return)".format(pc_offset)
+                    self.search(tag, cyclic_pattern, pack(value - pc_offset))
                 # the branch of AArch64 also clears the top byte by TBI, which cannot be restored
                 if is_arm64() and value >> 56 == 0 and (value >> 48) & 0xff:
                     warn("The top byte of $pc may be dropped by the branch, so search the value before it (e.g., $x30)")
 
         # 3. plain text
-        if value is None and not is_alive() and args.pattern.startswith("$"):
-            # e.g., `$pc` before running
-            err("No debugging session active")
-            return
         pattern = String.str2bytes(args.pattern)
         # a value (like "0x1337") is searched as a string only if all the characters are in the pattern
         if value is None or set(pattern) - set(cyclic_pattern) == set():
-            self.search("As string", cyclic_pattern, pattern, reverse=True)
+            if len(pattern) < period:
+                warn(not_unique_msg.format(len(pattern), period))
+            # the order of the characters is the order in memory on big-endian
+            self.search("As string", cyclic_pattern, pattern, reverse=Endian.is_little_endian())
         return
 
 
@@ -68012,7 +68242,8 @@ class SropHintCommand(GenericCommand):
             elif uc_offset:
                 fields.insert(0, (0, uc_offset, "frame prefix (siginfo/padding)", "padding"))
             if mode == "hppa":
-                values = {"uc.uc_mcontext.r0": 0x4000f, "uc.uc_stack.ss_flags": 2}
+                # sc_gr[0] holds PSW, which UcontextCommand.get_layout labels psw
+                values = {"uc.uc_mcontext.psw": 0x4000f, "uc.uc_stack.ss_flags": 2}
             elif mode == "ppc64":
                 # sigreturn takes only MSR_LE from msr (__unsafe_restore_sigcontext of arch/powerpc/kernel/signal_64.c)
                 if endian == "<":
@@ -69369,7 +69600,7 @@ class DestructorDumpCommand(GenericCommand):
     riscv64:     dynamic: linkmap-relative, static: directly, static stripped: unsupported
     riscv32:     dynamic: linkmap-relative, static: directly, static stripped: unsupported
     or1k:        dynamic: linkmap-relative, static: msymbols, static stripped: unsupported
-    m68k:        dynamic: linkmap-relative, static: not found (thread_arena), static stripped: unsupported
+    m68k:        dynamic: linkmap-relative, static: msymbols, static stripped: unsupported
     mips32:      dynamic: linkmap-relative, static: msymbols, static stripped: unsupported
     mipsn32:     dynamic: linkmap-relative, static: msymbols, static stripped: unsupported
     hppa32:      dynamic: linkmap-relative, static: msymbols, static stripped: unsupported
@@ -71207,12 +71438,14 @@ class GotCommand(GenericCommand, BufferingOutput):
                 reloc_arg = None
             elif section_name not in [".rel.plt", ".rela.plt"]:
                 reloc_arg = None
-            elif elf.e_machine == Elf.EM_X86_64:
+            # the PLT entry of C-SKY passes the index by `movi r13, N`, which the resolver multiplies by 12
+            # (sysdeps/csky/abiv2/dl-trampoline.S)
+            elif elf.e_machine in (Elf.EM_X86_64, Elf.EM_CSKY):
                 reloc_arg = reloc_index
             elif section and section.sh_entsize and elf.e_machine in (
                 Elf.EM_386, Elf.EM_ARM, Elf.EM_AARCH64, Elf.EM_RISCV, Elf.EM_PPC, Elf.EM_PPC64,
                 Elf.EM_SPARC, Elf.EM_SPARC32PLUS, Elf.EM_SPARCV9, Elf.EM_S390, Elf.EM_68K,
-                Elf.EM_SH, Elf.EM_ALPHA, Elf.EM_ALPHA_UNOFFICIAL, Elf.EM_LOONGARCH,
+                Elf.EM_SH, Elf.EM_ALPHA, Elf.EM_ALPHA_UNOFFICIAL, Elf.EM_LOONGARCH, Elf.EM_OPENRISC,
             ):
                 reloc_arg = reloc_index * section.sh_entsize
             else:
@@ -71652,17 +71885,25 @@ class GotCommand(GenericCommand, BufferingOutput):
             got_addresses = sorted(x[0] for x in jmpslots if x[2] == ".rela.plt")
             num = len(got_addresses)
             # (the header, the entry, the tail)
-            layouts = {
-                Elf.EM_OPENRISC: [(0x10, 0x10, 0)],
-                Elf.EM_MICROBLAZE: [(0x10, 0x10, 4)], # a nop follows the entries
-                Elf.EM_ARCV2: [(0x20, 0x10, 0)],
-                Elf.EM_ARC_COMPACT3: [(0x20, 0x10, 0)],
-                Elf.EM_ARC_COMPACT3_64: [(0x20, 0x10, 0)],
-                # the header of the executable has a branch to the resolver for each entry
-                Elf.EM_ALTERA_NIOS2: [(0x18, 12, 0), (0x1c + 4 * num, 12, 0)],
-                # .plt of the static one has no header, and the entry has `bti c` under BTI
-                Elf.EM_AARCH64: [(0, 0x10, 0), (0, 0x18, 0)],
-            }
+            if elf.is_static():
+                # .plt of the static one has no header (so the dynamic one may match by chance), and the entry has
+                # `bti c` under BTI
+                layouts = {
+                    Elf.EM_AARCH64: [(0, 0x10, 0), (0, 0x18, 0)],
+                }
+            else:
+                layouts = {
+                    Elf.EM_OPENRISC: [(0x10, 0x10, 0)],
+                    Elf.EM_MICROBLAZE: [(0x10, 0x10, 4)], # a nop follows the entries
+                    Elf.EM_ARC_COMPACT: [(0x18, 0xc, 0)], # ARC700
+                    Elf.EM_ARCV2: [(0x20, 0x10, 0)],
+                    Elf.EM_ARC_COMPACT3: [(0x20, 0x10, 0)],
+                    Elf.EM_ARC_COMPACT3_64: [(0x20, 0x10, 0)],
+                    # the header of the executable has a branch to the resolver for each entry
+                    Elf.EM_ALTERA_NIOS2: [(0x18, 12, 0), (0x1c + 4 * num, 12, 0)],
+                    # the header is zeros, and the code calls by the GOT entry, which has its PLT entry for the lazy binding
+                    Elf.EM_CSKY: [(0xc, 0xc, 0)],
+                }
             for header, entry_size, tail in layouts.get(elf.e_machine, []):
                 if header + entry_size * num + tail != plt.sh_size:
                     continue
@@ -71672,6 +71913,37 @@ class GotCommand(GenericCommand, BufferingOutput):
                         plt_address += self.load_bias
                     plts_by_got[got_address] = plt_address
                 break
+
+            # BFD of OR1K makes the entries 24 bytes from the one whose reloc offset (the index * 12) exceeds 0xffff
+            # (elf_or1k_plt_entry_size of bfd/elf32-or1k.c), so the size does not match the layout above
+            if elf.e_machine == Elf.EM_OPENRISC:
+                large_index = 0xffff // 12 + 1
+                if num > large_index and 0x10 + 0x10 * large_index + 24 * (num - large_index) == plt.sh_size:
+                    for i, got_address in enumerate(got_addresses):
+                        plt_address = plt.sh_addr + 0x10 + 0x10 * min(i, large_index) + 24 * max(i - large_index, 0)
+                        if elf.is_pie():
+                            plt_address += self.load_bias
+                        plts_by_got[got_address] = plt_address
+
+        # .iplt of ARM (also of the dynamic one) has the entries of IRELATIVE in the order of the GOT entries, and an
+        # entry has `bx pc` before the ARM code if a Thumb code branches to it (checked with the disassembly)
+        iplt = elf.get_shdr(".iplt")
+        if elf.e_machine == Elf.EM_ARM and iplt is not None:
+            data = elf.read_shdr(".iplt") or b""
+            got_addresses = sorted(x[0] for x in jmpslots if x[3] == "IRELATIVE")
+            plt_addresses = []
+            offset = 0
+            for _ in got_addresses:
+                plt_addresses.append(iplt.sh_addr + offset)
+                # the code is little-endian also on BE8
+                if data[offset:offset + 2] == b"\x78\x47": # bx pc
+                    offset += 4
+                offset += 12
+            if offset == iplt.sh_size:
+                for got_address, plt_address in zip(got_addresses, plt_addresses):
+                    if elf.is_pie():
+                        plt_address += self.load_bias
+                    plts_by_got[got_address] = plt_address
 
         # the call stubs of IRELATIVE of PPC64 are named after the IFUNC symbol (e.g., `plt_call.foo_b`), whose value is
         # the addend (e.g., `*ABS*+0x1001feb8`)
@@ -72162,7 +72434,7 @@ class GotAllCommand(GenericCommand, BufferingOutput):
                 if paths:
                     filepath = paths[0]
             # a deleted file (e.g., replaced by rebuilding, or memfd) is still read by the link of procfs.
-            # map_files requires CAP_SYS_ADMIN, while exe does not
+            # map_files requires CAP_SYS_ADMIN, while exe and fd (of the file still opened, e.g., memfd) do not
             if m.path.endswith(" (deleted)") and not args.remote:
                 if is_normal_run() or is_attach():
                     pid = Pid.get_pid()
@@ -72172,6 +72444,17 @@ class GotAllCommand(GenericCommand, BufferingOutput):
                         filepath = exe_path
                     elif os.access(map_files_path, os.R_OK):
                         filepath = map_files_path
+                    else:
+                        fd_dir = "/proc/{:d}/fd".format(pid)
+                        for fd in os.listdir(fd_dir):
+                            fd_path = os.path.join(fd_dir, fd)
+                            try:
+                                # the name may be shared (e.g., memfd_create of the same name), so the inode is compared
+                                if os.readlink(fd_path) == m.path and os.stat(fd_path).st_ino == m.inode:
+                                    filepath = fd_path
+                                    break
+                            except OSError:
+                                continue # closed by another running thread
 
             # the base is given, since the same file may be loaded twice (e.g., dlmopen)
             argv = ["-f", filepath, "-e", hex(m.page_start), "-n"] + extra_args
@@ -86905,6 +87188,16 @@ class MagicCommand(GenericCommand):
                 r = re.search(r" is at (0x[0-9a-f]+) in a file compiled without debugging", res)
                 if r:
                     descriptor = int(r.group(1), 16)
+            # the DWARF of a libc only on the remote target makes `info address` tell the entry, so find the minimal
+            # symbol in .opd whose first word is the entry
+            if descriptor is None:
+                if self.opd_msymbols is None:
+                    symbols = gdb.execute("maintenance print msymbols", to_string=True)
+                    self.opd_msymbols = re.findall(r"^\[\s*\d+\] [Dd] (0x[0-9a-f]+) (\S+) section \.opd\b", symbols, re.M)
+                for msym_addr, msym_name in self.opd_msymbols:
+                    if msym_name == name and read_int_from_memory(int(msym_addr, 16)) == addr.value:
+                        descriptor = int(msym_addr, 16)
+                        break
             descriptor = ProcessMap.lookup(descriptor or addr.value)
             if descriptor.value != addr.value and descriptor.section is not None:
                 entry = ProcessMap.lookup(read_int_from_memory(descriptor.value))
@@ -86959,6 +87252,7 @@ class MagicCommand(GenericCommand):
                 self.is_glibc = elf.get_dynamic_string(14) in ("libc.so.6", "libc.so.6.1") # DT_SONAME
         if not self.is_glibc:
             info("The libc is not known as glibc, so the items not found are omitted")
+        self.opd_msymbols = None # see resolve_and_print
         # the version may be unknown (e.g., a static glibc on qemu-user), and then it is taken as the oldest one,
         # whose items include the ones of the later versions that are exported (e.g., _IO_file_jumps)
         self.libc_version = get_libc_version(silent=True)
@@ -87025,6 +87319,11 @@ class MagicCommand(GenericCommand):
                 self.resolve_and_print_fj("_IO_cookie_jumps", libc)
                 self.resolve_and_print_fj("_IO_old_cookie_jumps", libc)
                 self.resolve_and_print_fj("_IO_obstack_jumps", libc)
+                # the version is unknown (see above), so also the ones of 2.37 and later
+                if self.libc_version == (0, 0):
+                    self.resolve_and_print_fj("_IO_printf_buffer_as_file_jumps", libc)
+                    self.resolve_and_print_fj("_IO_wprintf_buffer_as_file_jumps", libc)
+                    self.resolve_and_print_fj("__io_vtables", libc)
             elif self.libc_version < (2, 38):
                 # the rewrite of printf in 2.37 removed helper, obstack, str_chk, strn and wstrn
                 self.resolve_and_print_fj("_IO_file_jumps", libc)
@@ -90266,6 +90565,9 @@ class ErrnoCommand(GenericCommand, BufferingOutput):
                 # do not stay in the call on a signal (e.g., TLS is not set yet at `starti`) or a breakpoint
                 # (e.g., on the function), nor resume other threads
                 try:
+                    # gdb crashes in restoring the registers after any call on ARC of qemu-user (e.g., gdb 17 and gdb-arc 18)
+                    if (is_arc32() or is_arc64()) and is_qemu_user():
+                        raise gdb.error("gdb cannot call a function on ARC of qemu-user")
                     with ContextManager.gdb_parameter("unwindonsignal", "on"), \
                             ContextManager.disabled_breakpoints(gdb.breakpoints() or []):
                         with ContextManager.gdb_parameter("scheduler-locking", "on", ignore_error=True):
@@ -90307,12 +90609,16 @@ class ErrnoCommand(GenericCommand, BufferingOutput):
                         if TlsCommand.get_direction() < 0:
                             # variant II: the block ends at the thread pointer
                             block = tls - align(phdr.p_memsz, p_align)
-                        elif is_arm32() or is_arm64() or is_alpha() or is_microblaze() or is_sh4() or is_hppa32():
+                        elif is_arm32() or is_arm64() or is_alpha() or is_microblaze() or is_sh4() or is_hppa32() \
+                                or is_arc32() or is_arc64() or is_csky() or is_xtensa():
                             # variant I: the block follows the TCB of `dtv` and a pointer at the thread pointer
                             block = tls + align(current_arch.ptrsize * 2, p_align)
-                        elif is_riscv() or is_loongarch64() or is_mips() or is_ppc() or is_m68k():
+                        elif is_riscv() or is_loongarch64() or is_mips() or is_ppc() or is_m68k() or is_nios2():
                             # variant I: the thread pointer (adjusted by 0x7000 of the ABI, if any) is the block
                             block = tls
+                        elif is_or1k():
+                            # variant I: the thread pointer follows the TCB of 16 bytes, and the block is aligned after it
+                            block = tls - 16 + align(16, p_align)
                         else:
                             break
                         data = read_memory(block + offsets[0], 4, safe=True)
@@ -90410,7 +90716,8 @@ class U2dCommand(GenericCommand):
     _category_ = "07-a. Misc - Conversion"
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
-    parser.add_argument("value", metavar="VALUE", help="an integer (decimal/hex) or floating-point value.")
+    parser.add_argument("value", metavar="VALUE",
+                        help="an integer (decimal/hex/octal), a floating-point value or an expression (e.g., `$rax`).")
     _syntax_ = parser.format_help()
 
     _example_ = "\n".join([
@@ -90418,6 +90725,7 @@ class U2dCommand(GenericCommand):
         "{0:s} 0.12345",
         "{0:s} 1.2345e-1",
         "{0:s} -- -1.5e-3",
+        "{0:s} $xmm0.v2_double[0]",
     ]).format(_cmdline_)
 
     _note_ = "\n".join([
@@ -90479,14 +90787,34 @@ class U2dCommand(GenericCommand):
         try:
             n = int(args.value, 0)
         except ValueError:
+            # a leading zero means octal, as GDB and `convert value` take it (int(x, 0) rejects it, and float() does not)
             if re.fullmatch(r"[+-]?0(?:_?[0-9])+", args.value):
-                self.convert_from_int(int(args.value, 10))
+                try:
+                    n = int(args.value, 8)
+                except ValueError:
+                    err("Invalid number: {:s}".format(args.value))
+                    return
+                self.convert_from_int(n)
                 return
             try:
                 n = float(args.value)
             except ValueError:
-                self.usage()
-                return
+                # on some unsupported architectures (e.g., tricore), gdb.parse_and_eval may cause a crash
+                if current_arch is None:
+                    self.usage()
+                    return
+                # an expression (e.g., `$rax` and `$xmm0.v2_double[0]`), whose type tells a float from an integer
+                try:
+                    value = gdb.parse_and_eval(args.value)
+                    if value.type.strip_typedefs().code == gdb.TYPE_CODE_FLT:
+                        n = float(value)
+                    else:
+                        n = int(value)
+                except gdb.error as e:
+                    raise gdb.GdbError("Invalid argument: {}".format(e)) from None
+                if isinstance(n, int):
+                    self.convert_from_int(n)
+                    return
             self.convert_from_float(n)
         else:
             self.convert_from_int(n)
@@ -90558,16 +90886,18 @@ class AddressifyCommand(GenericCommand):
     def do_invoke(self, args):
         hex_value = ""
         for value in args.value:
+            # `0x` after a hex digit is not a prefix (e.g., `\x30\x00` without quotes is `x30x00`)
+            value = re.sub(r"(?<![0-9a-f])0x", "", value.lower())
             # a byte of 1 digit (e.g., `0x0 0x5 0xe0` by hex()) is padded to keep the byte boundary
-            for digits in re.split(r"[^0-9a-f]+", value.lower().replace("0x", "")):
+            for digits in re.split(r"[^0-9a-f]+", value):
                 if len(digits) == 1:
                     digits = "0" + digits
+                elif len(digits) % 2 != 0:
+                    err("Hex value length is odd: {:s}".format(digits))
+                    return
                 hex_value += digits
         if hex_value == "":
             err("No hex digits found in input")
-            return
-        if len(hex_value) % 2 != 0:
-            err("Hex value length is odd")
             return
 
         hex_values = slicer(hex_value, 2)
@@ -90581,7 +90911,7 @@ class AddressifyCommand(GenericCommand):
             if address >= AddressUtil.get_vmem_end():
                 err("Hex value is out of the address space")
                 return
-        elif len(hex_value) // 2 > current_arch.ptrsize:
+        elif len(hex_value) // 2 > AddressUtil.get_memory_alignment():
             err("Hex value is longer than the pointer size")
             return
         address = ProcessMap.lookup(address)
@@ -90704,6 +91034,9 @@ class ConvertCommand(GenericCommand, BufferingOutput):
                 value = binascii.unhexlify(value[2:])
             else:
                 value = binascii.unhexlify(value)
+            # the prefix only (e.g., `0x`) has no bytes
+            if not value:
+                return
             self.out.append(titlify("unhex"))
             self.out.append("unhex:          {!s}".format(value))
             value_null = b"\x00".join(slicer(value, 1)) + b"\x00"
@@ -90831,6 +91164,9 @@ class ConvertCommand(GenericCommand, BufferingOutput):
                 value = binascii.unhexlify(value[2:])
             else:
                 value = binascii.unhexlify(value)
+            # the prefix only (e.g., `0x`) has no bytes
+            if not value:
+                return
             self.out.append(titlify("unhex - XOR"))
             for i in range(0x100):
                 xored = b"".join(bytes([x ^ i]) for x in value)
@@ -90848,6 +91184,9 @@ class ConvertCommand(GenericCommand, BufferingOutput):
                 value = binascii.unhexlify(value[2:])
             else:
                 value = binascii.unhexlify(value)
+            # the prefix only (e.g., `0x`) has no bytes
+            if not value:
+                return
             self.out.append(titlify("unhex - ADD"))
             for i in range(0x100):
                 added = b"".join(bytes([(x + i) & 0xff]) for x in value)
@@ -90865,11 +91204,14 @@ class ConvertCommand(GenericCommand, BufferingOutput):
                 value = binascii.unhexlify(value[2:])
             else:
                 value = binascii.unhexlify(value)
+            # the prefix only (e.g., `0x`) has no bytes
+            if not value:
+                return
             self.out.append(titlify("unhex - ROL (for each byte)"))
             # rol-08 of a byte is the same as rol-00
             for i in range(8):
-                rored = b"".join(bytes([((x << i) | x >> (8 - i)) & 0xff]) for x in value)
-                self.out.append("rol-{:02X}:         {!s} {!s}".format(i, rored.hex(), rored))
+                rotated = b"".join(bytes([((x << i) | x >> (8 - i)) & 0xff]) for x in value)
+                self.out.append("rol-{:02X}:         {!s} {!s}".format(i, rotated.hex(), rotated))
         except (binascii.Error, ValueError):
             pass
         return
@@ -90880,16 +91222,19 @@ class ConvertCommand(GenericCommand, BufferingOutput):
                 value = binascii.unhexlify(value[2:])
             else:
                 value = binascii.unhexlify(value)
+            # the prefix only (e.g., `0x`) has no bytes
+            if not value:
+                return
             self.out.append(titlify("unhex - ROL (whole)"))
             bits = []
             for v in value:
                 for i in range(8):
                     bits.append(str((v >> (7 - i)) & 1))
             for i in range(9):
-                rored = bits[i:] + bits[:i]
-                rored = [int("".join(x), 2) for x in slicer(rored, 8)]
-                rored = bytes(rored)
-                self.out.append("rol-{:02X}:         {!s} {!s}".format(i, rored.hex(), rored))
+                rotated = bits[i:] + bits[:i]
+                rotated = [int("".join(x), 2) for x in slicer(rotated, 8)]
+                rotated = bytes(rotated)
+                self.out.append("rol-{:02X}:         {!s} {!s}".format(i, rotated.hex(), rotated))
         except ValueError:
             pass
         return
@@ -90900,9 +91245,12 @@ class ConvertCommand(GenericCommand, BufferingOutput):
                 value = binascii.unhexlify(value[2:])
             else:
                 value = binascii.unhexlify(value)
+            # the prefix only (e.g., `0x`) has no bytes
+            if not value:
+                return
             self.out.append(titlify("unhex - caesar"))
             for i in range(26):
-                slided = []
+                shifted = []
                 for x in value:
                     if ord("A") <= x <= ord("Z"):
                         x += i
@@ -90914,9 +91262,9 @@ class ConvertCommand(GenericCommand, BufferingOutput):
                         if x > ord("z"):
                             x -= ord("z")
                             x += ord("a") - 1
-                    slided.append(x)
-                slided = bytes(slided)
-                self.out.append("caesar-{:02d}:      {!s} {!s}".format(i, slided.hex(), slided))
+                    shifted.append(x)
+                shifted = bytes(shifted)
+                self.out.append("caesar-{:02d}:      {!s} {!s}".format(i, shifted.hex(), shifted))
         except (binascii.Error, ValueError):
             pass
         return
@@ -90955,8 +91303,8 @@ class ConvertCommand(GenericCommand, BufferingOutput):
             self.out.append(titlify("str - ROL (for each byte)"))
             # rol-08 of a byte is the same as rol-00
             for i in range(8):
-                rored = b"".join(bytes([((x << i) | x >> (8 - i)) & 0xff]) for x in value)
-                self.out.append("rol-{:02X}:         {!s} {!s}".format(i, rored.hex(), rored))
+                rotated = b"".join(bytes([((x << i) | x >> (8 - i)) & 0xff]) for x in value)
+                self.out.append("rol-{:02X}:         {!s} {!s}".format(i, rotated.hex(), rotated))
         except ValueError:
             pass
         return
@@ -90970,10 +91318,10 @@ class ConvertCommand(GenericCommand, BufferingOutput):
                 for i in range(8):
                     bits.append(str((v >> (7 - i)) & 1))
             for i in range(9):
-                rored = bits[i:] + bits[:i]
-                rored = [int("".join(x), 2) for x in slicer(rored, 8)]
-                rored = bytes(rored)
-                self.out.append("rol-{:02X}:         {!s} {!s}".format(i, rored.hex(), rored))
+                rotated = bits[i:] + bits[:i]
+                rotated = [int("".join(x), 2) for x in slicer(rotated, 8)]
+                rotated = bytes(rotated)
+                self.out.append("rol-{:02X}:         {!s} {!s}".format(i, rotated.hex(), rotated))
         except ValueError:
             pass
         return
@@ -90983,7 +91331,7 @@ class ConvertCommand(GenericCommand, BufferingOutput):
             value = codecs.escape_decode(value)[0]
             self.out.append(titlify("str - caesar"))
             for i in range(26):
-                slided = []
+                shifted = []
                 for x in value:
                     if ord("A") <= x <= ord("Z"):
                         x += i
@@ -90995,9 +91343,9 @@ class ConvertCommand(GenericCommand, BufferingOutput):
                         if x > ord("z"):
                             x -= ord("z")
                             x += ord("a") - 1
-                    slided.append(x)
-                slided = bytes(slided)
-                self.out.append("caesar-{:02d}:      {!s} {!s}".format(i, slided.hex(), slided))
+                    shifted.append(x)
+                shifted = bytes(shifted)
+                self.out.append("caesar-{:02d}:      {!s} {!s}".format(i, shifted.hex(), shifted))
         except ValueError:
             pass
         return
@@ -91011,6 +91359,12 @@ class ConvertCommand(GenericCommand, BufferingOutput):
             sys.set_int_max_str_digits(0)
         except AttributeError:
             pass
+        # the sections of a string decode the escapes, and a value that fails it is not a number or hex digits either
+        try:
+            codecs.escape_decode(value)
+        except ValueError as e:
+            err("Invalid escape sequence: {}".format(e))
+            return
 
         if numeric_value is None:
             numeric_value = value
@@ -91059,7 +91413,7 @@ class ConvertMemoryCommand(ConvertCommand):
     parser.add_argument("size", metavar="SIZE", type=AddressUtil.parse_address,
                         help="the size to convert.")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
-    parser.add_argument("-v", "--verbose", action="store_true", help="enable verbose mode.")
+    parser.add_argument("-v", "--verbose", action="store_true", help="enable verbose mode for SIZE up to 0x1000.")
     _syntax_ = parser.format_help()
 
     _example_ = "\n".join([
@@ -91075,6 +91429,10 @@ class ConvertMemoryCommand(ConvertCommand):
     def do_invoke(self, args):
         if args.size <= 0:
             err("Invalid size")
+            return
+        # -v prints 256 lines of the whole bytes for each of XOR and ADD (11MB for 0x1000 bytes)
+        if args.verbose and args.size > 0x1000:
+            err("SIZE must be 0x1000 or less with -v")
             return
         value = read_memory(args.location, args.size, safe=True)
         if value is None:
@@ -91097,7 +91455,10 @@ class ConvertValueCommand(ConvertCommand):
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("value", metavar="VALUE", help="the value or string to convert.")
-    parser.add_argument("--hex", action="store_true", help="interpret VALUE as hex. invalid character is ignored.")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--hex", action="store_true", help="interpret VALUE as hex. invalid character is ignored.")
+    group.add_argument("-e", "--eval", action="store_true",
+                       help="evaluate VALUE as an expression (e.g., `$pc`), and convert the result as a number.")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     parser.add_argument("-v", "--verbose", action="store_true", help="enable verbose mode.")
     _syntax_ = parser.format_help()
@@ -91106,6 +91467,7 @@ class ConvertValueCommand(ConvertCommand):
         "{0:s} 0xdeadbeef",
         '{0:s} "\\\\x41\\\\x42\\\\x43\\\\x44" -v',
         '{0:s} --hex "41 42 43 44" -v',
+        "{0:s} -e $pc",
         "{0:s} -- -0x10  # `--` is needed for a negative value other than decimal",
     ]).format(_cmdline_)
 
@@ -91119,19 +91481,23 @@ class ConvertValueCommand(ConvertCommand):
             value = GefUtil.fromhex_ignore_invalid(args.value, to_str=True)
             if value is None:
                 return
+        elif args.eval: # "$pc" -> "0x401000"
+            # the signed parse keeps a negative value (e.g., `$eax` of i386), as `unsigned` takes it
+            try:
+                value = hex(AddressUtil.parse_address(args.value, signed=True))
+            except (gdb.error, ValueError) as e:
+                raise gdb.GdbError("Invalid argument: {}".format(e)) from None
         else:
             value = args.value
         if not value:
             err("Value must not be empty")
             return
         numeric_value = value
-        # a leading zero means octal, as GDB and `convert memory` take it (int(x, 0) rejects it)
-        if re.fullmatch(r"[+-]?0(?:_?[0-9])+", value):
-            try:
-                numeric_value = str(int(value, 8))
-            except ValueError:
-                err("Invalid numeric value")
-                return
+        # a leading zero means octal, as GDB and `convert memory` take it (int(x, 0) rejects it).
+        # A value with 8 or 9 (e.g., `0123456789`) is converted only as a string.
+        if re.fullmatch(r"[+-]?0(?:_?[0-7])+", value):
+            # hex, since Python 3.11+ limits the conversion to a decimal str to 4300 digits until convert lifts it
+            numeric_value = hex(int(value, 8))
         self.out = []
         self.convert(value, args, numeric_value)
         self.print_output()
@@ -91163,10 +91529,13 @@ class CppMangleCommand(GenericCommand):
     _note_ = "\n".join([
         "Uses the Itanium C++ ABI (Linux GCC/Clang). NAME is written in the form printed by `cpp-demangle`.",
         "Typedefs and default template arguments are not expanded (e.g., write std::basic_string<...> instead of std::string).",
-        "Constructors and destructors are encoded as the complete object variants (C1/D1).",
-        "An operator with one parameter in a scope is treated as a binary member operator.",
+        "Constructors and destructors are encoded as the complete object variants (C1/D1), and the others are also shown.",
+        "A function named as its scope is a constructor unless the return type is written (e.g., `void fn2::fn2(int)`).",
+        "An operator with one parameter in a scope is treated as a binary member operator,",
+        "unless the scope is `std` or `(anonymous namespace)`.",
         "Template parameter references (T_), parameter packs and internal linkage are not recovered from the demangled form,",
         "so function templates and such symbols may differ from the compiler output.",
+        "A function template needs its return type, also in a local name (e.g., `int lt<int>(int)::e` for `lt<int>(int)::e`).",
         "Lambdas, unnamed types and expressions in template arguments are unsupported.",
         "A local type is unsupported as a type (e.g., `typeinfo for f()::Loc`), but supported as a name (e.g., `f()::x`).",
         "Thunks and construction vtables are unsupported, since their offsets are not in the demangled form.",
@@ -91201,11 +91570,13 @@ class CppMangleCommand(GenericCommand):
         "_Float128": "DF128_",
         "_Float32x": "DF32x",
         "_Float64x": "DF64x",
-        # the vendor extended types that are not substitution candidates (__bf16 of ARM, __ieee128 of PPC64)
+        # the vendor extended types that are not substitution candidates (__bf16 and __mfp8 of ARM, __ieee128 of PPC64)
         "__bf16": "u6__bf16",
+        "__mfp8": "u6__mfp8",
         "__ieee128": "u9__ieee128",
     }
     INTEGER_WORDS = ("signed", "unsigned", "short", "long", "int", "char", "double", "__int128")
+    ELABORATED_WORDS = ("struct", "class", "union", "enum", "typename")
     ABBREVIATIONS = {
         "St9allocator": "Sa",
         "St12basic_string": "Sb",
@@ -91227,7 +91598,7 @@ class CppMangleCommand(GenericCommand):
     RE_TOKEN = re.compile(
         (
             "\\(anonymous namespace\\)|\\[abi:\\w+\\]|\\.\\.\\.|::|->\\*|->|<<=|>>=|<=>|<<|>>|<=|>=|=="
-            "|!=|&&|\\|\\||\\+\\+|--|[-+*/%&|^]=|\\w+|\\S"
+            "|!=|&&|\\|\\||\\+\\+|--|[-+*/%&|^]=|[\\w$]+|\\S"
         ),
     )
 
@@ -91251,7 +91622,10 @@ class CppMangleCommand(GenericCommand):
     def is_identifier(self, token):
         if token in ("const", "volatile", "operator", "decltype") or token in self.BUILTINS or token in self.INTEGER_WORDS:
             return False
-        return token == "(anonymous namespace)" or (token or "").isidentifier()
+        if token in self.ELABORATED_WORDS:
+            return False
+        # GCC and Clang accept `$` in an identifier (e.g., `$_0` is a lambda of Clang)
+        return token == "(anonymous namespace)" or (token or "").replace("$", "_").isidentifier()
 
     def parse_qualified_name(self):
         if self.peek() == "::":
@@ -91263,8 +91637,6 @@ class CppMangleCommand(GenericCommand):
         while self.peek() == "::" and self.peek(1) != "*":
             self.pop()
             comps.append(self.parse_component())
-        if comps[-1]["kind"] == "id" and len(comps) > 1 and comps[-1]["name"] == comps[-2]["name"]:
-            comps[-1]["kind"] = "ctor"
         return comps
 
     def parse_component(self):
@@ -91273,6 +91645,7 @@ class CppMangleCommand(GenericCommand):
         if token == "~":
             comp["kind"] = "dtor"
             comp["name"] = self.pop()
+            comp["code"] = "D1"
         elif token == "operator":
             comp["kind"] = "op"
             token = self.pop()
@@ -91327,16 +91700,26 @@ class CppMangleCommand(GenericCommand):
             self.pop()
             t = self.parse_type()
             self.expect(")")
+            if self.peek() == "[":
+                # a floating-point value is printed in hex, e.g., `(double)[3ff8000000000000]` is Ld3ff8000000000000E
+                self.pop()
+                if not re.fullmatch(r"[0-9a-f]+", self.peek() or ""):
+                    raise ValueError("Hexadecimal is expected after `{:s}`".format(" ".join(self.tokens[:self.pos])))
+                value = self.pop()
+                self.expect("]")
+                return ("L", t, value)
+            # but _FloatN is printed in hex without the brackets, e.g., `(_Float32)3fc00000` is LDF32_3fc00000E
+            if t[0] == "b" and t[1].startswith("DF") and re.fullmatch(r"[0-9a-f]+", self.peek() or ""):
+                return ("L", t, self.pop())
             negative = self.peek() == "-" and self.pop()
+            m = self.parse_integer()
             if negative:
-                return ("L", t, "n" + str(int(self.pop(), 0)))
+                return ("L", t, "n" + str(int(m.group(1), 0)))
             else:
-                return ("L", t, str(int(self.pop(), 0)))
+                return ("L", t, str(int(m.group(1), 0)))
         if token == "-" or re.fullmatch(r"\d\w*", token or ""):
             negative = token == "-" and self.pop()
-            m = re.fullmatch(r"(0x[0-9a-f]+|\d+)(u?)(l{0,2})(u?)", self.pop(), re.I)
-            if not m:
-                raise ValueError("Unsupported template argument")
+            m = self.parse_integer()
             code = ["ij", "lm", "xy"][len(m.group(3))][bool(m.group(2) or m.group(4))]
             if negative:
                 return ("L", ("b", code), "n" + str(int(m.group(1), 0)))
@@ -91344,7 +91727,15 @@ class CppMangleCommand(GenericCommand):
                 return ("L", ("b", code), str(int(m.group(1), 0)))
         return self.parse_type()
 
-    def parse_type(self, allow_func=True):
+    def parse_integer(self):
+        # the demangler prints an integer with the suffix of its type (e.g., `3ul`)
+        m = re.fullmatch(r"(0x[0-9a-f]+|0|[1-9]\d*)(u?)(l{0,2})(u?)", self.peek() or "", re.I)
+        if not m:
+            raise ValueError("Integer is expected after `{:s}`".format(" ".join(self.tokens[:self.pos])))
+        self.pop()
+        return m
+
+    def parse_type(self, allow_func=True, decl=None):
         quals = ""
         words = []
         t = None
@@ -91373,11 +91764,15 @@ class CppMangleCommand(GenericCommand):
                 self.pos += 3
                 t = ("b", "DF16b")
                 continue
-            elif t is None and not words and re.fullmatch(r"__SV\w+_t", token or ""):
-                # the SVE types are the vendor extended types that are substitution candidates, unlike __bf16
+            elif t is None and not words and re.fullmatch(r"__SV\w+_t|__rvv_\w+_t", token or ""):
+                # the SVE and RVV types are the vendor extended types that are substitution candidates, unlike __bf16
+                # (GCC 15 substitutes the RVV types, but Clang 21 does not)
                 self.pop()
                 t = ("u", ("b", "{:d}{:s}".format(len(token), token)))
                 continue
+            elif t is None and not words and token in self.ELABORATED_WORDS:
+                # an elaborated type specifier, e.g., `foo(struct Foo)` is _Z3foo3Foo
+                pass
             elif t is None and not words and (token == "::" or self.is_identifier(token)):
                 t = ("n", self.parse_qualified_name())
                 continue
@@ -91388,7 +91783,7 @@ class CppMangleCommand(GenericCommand):
             t = ("b", self.builtin_code(words))
         if t is None:
             raise ValueError("Type is expected after `{:s}`".format(" ".join(self.tokens[:self.pos])))
-        return self.parse_declarator(allow_func)(self.qualify(t, quals))
+        return self.parse_declarator(allow_func, decl)(self.qualify(t, quals))
 
     def builtin_code(self, words):
         longs = words.count("long")
@@ -91425,7 +91820,7 @@ class CppMangleCommand(GenericCommand):
             return ("cv", quals, t)
         return t
 
-    def parse_declarator(self, allow_func):
+    def parse_declarator(self, allow_func, decl=None):
         ops = []
         while True:
             token = self.peek()
@@ -91444,6 +91839,13 @@ class CppMangleCommand(GenericCommand):
                     ops.append(("C",))
                 else:
                     ops.append(("G",))
+            elif token == "__vector":
+                # a vector type of GCC, e.g., `float __vector(4)` is Dv4_f
+                self.pop()
+                self.expect("(")
+                ops.append(("Dv", str(int(self.parse_integer().group(1), 0))))
+                self.expect(")")
+                continue
             elif token == "::" or self.is_identifier(token):
                 saved = self.pos
                 comps = self.parse_qualified_name()
@@ -91460,7 +91862,14 @@ class CppMangleCommand(GenericCommand):
         if self.peek() == "(":
             saved = self.pos
             self.pop()
-            inner = self.parse_declarator(True)
+            inner = self.parse_declarator(True, decl)
+            if decl == [] and self.pos > saved + 1 and (self.peek() == "::" or self.is_identifier(self.peek())):
+                # the function name in the declarator of the return type, e.g., `void (*rf<int>(int))(char)`
+                start = self.pos
+                self.parse_qualified_name()
+                self.parse_params()
+                self.parse_method_quals()
+                decl.append((start, self.pos))
             if self.pos == saved + 1 or self.peek() != ")":
                 self.pos = saved
                 inner = None
@@ -91478,7 +91887,7 @@ class CppMangleCommand(GenericCommand):
                 if self.peek() == "]":
                     size = ""
                 else:
-                    size = str(int(self.pop(), 0))
+                    size = str(int(self.parse_integer().group(1), 0))
                 self.expect("]")
                 suffixes.append(("A", size))
             else:
@@ -91490,6 +91899,8 @@ class CppMangleCommand(GenericCommand):
                     t = self.qualify(t, op[1])
                 elif op[0] == "M":
                     t = ("M", op[1], t)
+                elif op[0] == "Dv":
+                    t = ("Dv", op[1], t)
                 else:
                     t = (op[0], t)
             for suffix in reversed(suffixes):
@@ -91505,6 +91916,9 @@ class CppMangleCommand(GenericCommand):
 
     def parse_params(self):
         self.expect("(")
+        # an explicit object parameter of C++23 is told by H of the name (see encode_entity)
+        if self.peek() == "this":
+            self.pop()
         params = []
         while self.peek() != ")":
             if self.peek() == "...":
@@ -91546,13 +91960,13 @@ class CppMangleCommand(GenericCommand):
         if kind == "std":
             return "St"
         if kind == "ctor":
-            return "C1" + comp["tags"]
+            return comp["code"] + comp["tags"]
         if kind == "dtor":
-            return "D1" + comp["tags"]
+            return comp["code"] + comp["tags"]
         if kind == "op":
             return comp["code"] + comp["tags"]
         if kind == "conv":
-            return "cv" + encode_type(comp["type"])
+            return "cv" + encode_type(comp["type"]) + comp["tags"]
         if kind == "literal":
             return "li{:d}{:s}{:s}".format(len(comp["name"].encode("utf-8")), comp["name"], comp["tags"])
         if kind == "anon":
@@ -91588,6 +92002,8 @@ class CppMangleCommand(GenericCommand):
             return t[3] + t[5] + "F" + "".join(self.type_key(x) for x in [t[1]] + t[2]) + t[4] + "E"
         if kind == "A":
             return "A" + t[1] + "_" + self.type_key(t[2])
+        if kind == "Dv":
+            return "Dv" + t[1] + "_" + self.type_key(t[2])
         if kind == "M":
             return "M" + self.type_key(t[1]) + self.type_key(t[2])
         return kind + self.type_key(t[1])
@@ -91662,6 +92078,8 @@ class CppMangleCommand(GenericCommand):
             out = t[3] + t[5] + "F" + "".join(self.encode_type(x) for x in [t[1]] + t[2]) + t[4] + "E"
         elif kind == "A":
             out = "A" + t[1] + "_" + self.encode_type(t[2])
+        elif kind == "Dv":
+            out = "Dv" + t[1] + "_" + self.encode_type(t[2])
         elif kind == "M":
             out = "M" + self.encode_type(t[1]) + self.encode_type(t[2], member_of=t[1])
         else:
@@ -91678,19 +92096,48 @@ class CppMangleCommand(GenericCommand):
                 raise ValueError
         except ValueError:
             self.pos = saved
-            ret = self.parse_type()
+            decl = []
+            ret = self.parse_type(decl=decl)
+            if decl:
+                # the function name in the declarator is moved after the return type,
+                # e.g., `void (*rf<int>(int))(char)` is read as `void (*)(char) rf<int>(int)`
+                start, end = decl[0]
+                self.tokens[self.pos:self.pos] = self.tokens[start:end]
+                del self.tokens[start:end]
+                self.pos -= end - start
             comps = self.parse_qualified_name()
         if self.peek() != "(":
             return scope + self.encode_name(comps)
 
+        last = comps[-1]
+        # a function of the same name as its scope is a constructor, unlike a type or a variable (e.g., `foo::foo`),
+        # and unlike a function with the return type (e.g., `void fn2::fn2(int)` of a namespace fn2)
+        if ret is None and last["kind"] == "id" and len(comps) > 1 and last["name"] == comps[-2]["name"]:
+            last["kind"] = "ctor"
+            last["code"] = "C1"
+        # a function template has the return type in its encoding, but the demangler omits it in a local name
+        if ret is None and last["args"] is not None and last["kind"] not in ("ctor", "dtor", "conv"):
+            raise ValueError("Return type is expected before `{:s}`".format(" ".join(self.tokens[saved:self.pos])))
+        explicit = self.peek(1) == "this"
         params = self.parse_params()
         # the exception specification of a function is not mangled in its name
         quals, ref, _ = self.parse_method_quals()
-        last = comps[-1]
+        if explicit:
+            # an explicit object parameter of C++23, e.g., `S::f(this S&)` is _ZNH1S1fERS_
+            quals = "H"
         if last["kind"] == "op":
             count = len(params) - (params == [("b", "v")])
-            if count + (len(comps) > 1 and count < 2) == 1 and last["name"] in self.UNARY_OPERATORS:
+            # an operator of a namespace has no `this`, e.g., `std::operator-(std::X)` is unary
+            member = len(comps) > 1 and comps[-2]["kind"] not in ("std", "anon") and not explicit
+            if count + (member and count < 2) == 1 and last["name"] in self.UNARY_OPERATORS:
                 last["code"] = self.UNARY_OPERATORS[last["name"]]
+        if self.variant and last["kind"] in ("ctor", "dtor") and last["code"][0] == self.variant[0]:
+            if self.peek() == "::" and self.variant[1] == "4":
+                # GCC uses C4/D4 for the scope of a local name, e.g., `AB::AB()::x` is _ZZN2ABC4EvE1x
+                last["code"] = self.variant
+            elif self.peek() != "::" and self.variant[1] != "4":
+                # the other variants of the constructor or the destructor, C2/D2 (base object) and D0 (deleting)
+                last["code"] = self.variant
         out = scope + self.encode_name(comps, quals + ref)
         if ret and last["args"] is not None:
             out += self.encode_type(ret)
@@ -91702,7 +92149,7 @@ class CppMangleCommand(GenericCommand):
             return self.encode_entity("Z" + out + "E")
         return out
 
-    def mangle(self, name, is_type=False):
+    def mangle(self, name, is_type=False, variant=None):
         prefix = ""
         for special, code in self.SPECIAL_NAMES.items():
             if name.startswith(special):
@@ -91727,17 +92174,19 @@ class CppMangleCommand(GenericCommand):
                 self.tokens.append(token)
         self.pos = 0
         self.subs = []
+        self.variant = variant
 
         if is_type:
             out = self.encode_type(self.parse_type())
-        elif len(self.tokens) == 1 and self.is_identifier(self.tokens[0]) and not prefix:
-            return self.tokens[0]
         else:
             out = self.encode_entity()
         if self.peek() is not None:
             raise ValueError("Unexpected token `{:s}`".format(self.peek()))
         if is_type and not prefix:
             return out
+        # a variable of the global namespace is not mangled (e.g., `::foo` and `int foo` are foo)
+        if not prefix and out == "{:d}{:s}".format(len(self.tokens[-1].encode("utf-8")), self.tokens[-1]):
+            return self.tokens[-1] + suffix
         return "_Z" + prefix + out + suffix
 
     @Decorator.parse_args
@@ -91750,6 +92199,10 @@ class CppMangleCommand(GenericCommand):
             return
 
         gef_print("{:10s} {:s}".format("Mangled:", mangled))
+        # a variable of the global namespace is not mangled (e.g., `::foo` is foo)
+        if not mangled.startswith("_Z") and not args.type:
+            return
+
         if mangled != name:
             # `vtable for` and such are mangled as symbols even with -t
             if mangled.startswith("_Z"):
@@ -91761,6 +92214,15 @@ class CppMangleCommand(GenericCommand):
                 warn("Failed to demangle the result")
             else:
                 gef_print("{:10s} {:s}".format("Demangled:", demangled))
+
+        # the other variants have the same demangled name, and may be the only one (e.g., C2 of an abstract class by Clang)
+        variants = []
+        for variant in ("C2", "D2", "D0", "C4", "D4"):
+            other = self.mangle(name, is_type=args.type, variant=variant)
+            if other != mangled:
+                variants.append(other)
+        if variants:
+            gef_print("{:10s} {:s}".format("Variants:", " ".join(variants)))
         return
 
 
@@ -91795,6 +92257,9 @@ class CppDemangleCommand(GenericCommand):
         try:
             demangled = gdb.execute("demangle -l c++ -- {:s}".format(name), to_string=True).strip()
         except gdb.error:
+            # the symbols of 32-bit PE have another `_` (e.g., `__ZN3foo3barEv` of i686-w64-mingw32)
+            if name.startswith("__Z"):
+                return CppDemangleCommand.demangle(name[1:])
             return None
         if is_type:
             if not demangled.startswith("typeinfo name for "):
@@ -141713,7 +142178,8 @@ class ExecAsm:
                         new_signal = event.stop_signal
                     try:
                         siginfo = gdb.parse_and_eval("$_siginfo")
-                        si_code = int(siginfo["si_code"])
+                        # MIPS puts si_code before si_errno, but the siginfo type of GDB does not swap them
+                        si_code = int(siginfo["si_errno" if is_mips() else "si_code"])
                     except gdb.error: # e.g., qemu-user
                         siginfo, si_code = None, None
                     # A fault of the injected code is discarded (e.g., SIGSEGV of fetching it from a non-executable page,
@@ -141797,6 +142263,7 @@ class ExecAsm:
                 msg = "Cannot execute instructions at a syscall stop of qemu-user (stepi first)"
                 if check_complete:
                     warn(msg)
+                    self.refused = True
                     return None
                 raise gdb.error(msg)
             if not gdb.selected_thread().is_stopped():
@@ -141840,7 +142307,8 @@ class ExecAsm:
             if self.thread not in stop_reason["siginfo"]:
                 siginfo = GefUtil.get_siginfo()
                 if siginfo is not None and int(siginfo["si_signo"]) == 5: # SIGTRAP
-                    event = int(siginfo["si_code"]) >> 8 # PTRACE_EVENT_*
+                    # MIPS puts si_code before si_errno, but the siginfo type of GDB does not swap them
+                    event = int(siginfo["si_errno" if is_mips() else "si_code"]) >> 8 # PTRACE_EVENT_*
                 if event == 2: # PTRACE_EVENT_VFORK
                     msg = "Cannot execute instructions at a vfork stop, whose child shares the memory"
                     # the callers tell an incomplete run without the reason
@@ -211874,8 +212342,12 @@ class V8ListMapsCommand(GenericCommand, BufferingOutput):
     @staticmethod
     def stdout_syscall(name, args):
         syscall_table = Syscall.get_syscall_table()
-        ret = ExecSyscall(syscall_table.name_table[name].nr, args).exec_code(check_complete=True)
+        exec_syscall = ExecSyscall(syscall_table.name_table[name].nr, args)
+        ret = exec_syscall.exec_code(check_complete=True)
         if ret is None:
+            # ExecAsm has told the reason
+            if exec_syscall.refused:
+                raise gdb.error("V8 stdout {:s} was not executed".format(name))
             raise gdb.error("V8 stdout {:s} was not executed (e.g., the page of $pc is not executable)".format(name))
         value = u2i(ret["reg"][current_arch.return_register])
         if value < 0:
@@ -247783,7 +248255,22 @@ class QemuMemoryRegionDumpCommand(GenericCommand, BufferingOutput):
     def get_rw_map(self):
         filepath = Path.get_binary_map_path()
         RW = Permission.READ | Permission.WRITE
+        # a core file does not name [heap] following .bss without ASLR, and qemu-user maps it in the same anonymous region as
+        # .bss, so the concatenation stops at the end of the writable PT_LOAD
         bss_end = None
+        codebase = ProcessMap.get_codebase()
+        if codebase is not None:
+            elf = Elf.get_elf(codebase)
+            if elf is not None and elf.is_valid():
+                for phdr in elf.phdrs:
+                    if phdr.p_type != Elf.Phdr.PT_LOAD:
+                        continue
+                    if not phdr.p_flags & Elf.Phdr.PF_W:
+                        continue
+                    end = phdr.p_vaddr + phdr.p_memsz
+                    if elf.is_pie():
+                        end += codebase
+                    bss_end = max(bss_end or 0, align_to_pagesize(end))
         if is_core_file():
             # the maps of a core file are all r-- and have no anonymous regions if the core file cannot be read,
             # so its writable load sections are used instead
@@ -247798,20 +248285,6 @@ class QemuMemoryRegionDumpCommand(GenericCommand, BufferingOutput):
                     page_start=start, page_end=end,
                     offset=0, permission=Permission(value=RW), inode=None, path=path,
                 ))
-            # nor do they name [heap] following .bss without ASLR, so the concatenation stops at the end of the writable PT_LOAD
-            codebase = ProcessMap.get_codebase()
-            if codebase is not None:
-                elf = Elf.get_elf(codebase)
-                if elf is not None and elf.is_valid():
-                    for phdr in elf.phdrs:
-                        if phdr.p_type != Elf.Phdr.PT_LOAD:
-                            continue
-                        if not phdr.p_flags & Elf.Phdr.PF_W:
-                            continue
-                        end = phdr.p_vaddr + phdr.p_memsz
-                        if elf.is_pie():
-                            end += codebase
-                        bss_end = max(bss_end or 0, align_to_pagesize(end))
         else:
             maps = ProcessMap.get_process_maps()
         rw_maps = []
@@ -247828,6 +248301,11 @@ class QemuMemoryRegionDumpCommand(GenericCommand, BufferingOutput):
                 continue
             if bss_end is not None and m.page_start >= bss_end:
                 continue
+            if bss_end is not None and m.page_end > bss_end:
+                m = Section(
+                    page_start=m.page_start, page_end=bss_end,
+                    offset=m.offset, permission=m.permission, inode=m.inode, path=m.path,
+                )
             if len(rw_maps) > 0:
                 if m.page_start == rw_maps[-1].page_end:
                     # concat
@@ -276004,6 +276482,14 @@ class GefConfigCommand(GenericCommand):
         super().__init__(complete="use_user_complete")
         return
 
+    def invoke(self, args, from_tty):
+        # argparse takes a value starting with "-" as an option even if it is quoted (e.g., `"-legend"` of context.layout),
+        # unless it has a space, so the quoted one is given after `--`
+        argv = gdb.string_to_argv(args)
+        if len(argv) == 2 and not argv[0].startswith("-") and argv[1].startswith("-") and re.search(r"\s[\"']-", args):
+            args = "{:s} -- {:s}".format(GefUtil.quote_gdb_argument(argv[0]), GefUtil.quote_gdb_argument(argv[1]))
+        return super().invoke(args, from_tty)
+
     def print_setting(self, config_name, with_description=False, show_only_changes=False):
         """Print a GEF configuration setting, with optional description and original value,
         highlighting changes."""
@@ -280182,8 +280668,23 @@ class Gef:
         gdb.execute("set backtrace past-main on")
         gdb.execute("set print frame-arguments all")
 
+        # GDB copies the help of each command when it is made (see GenericCommand.__init__), so `disable_color` of the rc
+        # is applied to the colors of its headers before `gef restore`, which reports an error of the rc
+        saved_no_color = Color.NO_COLOR
+        cfg = configparser.RawConfigParser(strict=False)
+        try:
+            cfg.read(GEF_RC, encoding="utf-8")
+        except (configparser.Error, UnicodeDecodeError):
+            pass
+        # the same values as Config.convert
+        if cfg.get("gef", "disable_color", fallback="").upper() in ("TRUE", "T", "1"):
+            Color.NO_COLOR = True
+        Color.cached_disabled = None
+
         # load all commands that has @register_command decorator.
         Gef.load_commands()
+        Color.NO_COLOR = saved_no_color
+        Color.cached_disabled = None
 
         # load the saved settings
         gdb.execute("gef restore")

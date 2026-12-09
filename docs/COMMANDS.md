@@ -16166,7 +16166,7 @@ positional arguments:
 options:
   -h, --help      show this help message and exit
   -n, --no-pager  do not use the pager.
-  -v, --verbose   enable verbose mode.
+  -v, --verbose   enable verbose mode for SIZE up to 0x1000.
 ```
 
 ### Examples
@@ -16182,7 +16182,7 @@ Convert values to various formats.
 ### Syntax
 
 ```text
-usage: convert value [-h] [--hex] [-n] [-v] VALUE
+usage: convert value [-h] [--hex | -e] [-n] [-v] VALUE
 
 positional arguments:
   VALUE           the value or string to convert.
@@ -16190,6 +16190,7 @@ positional arguments:
 options:
   -h, --help      show this help message and exit
   --hex           interpret VALUE as hex. invalid character is ignored.
+  -e, --eval      evaluate VALUE as an expression (e.g., `$pc`), and convert the result as a number.
   -n, --no-pager  do not use the pager.
   -v, --verbose   enable verbose mode.
 ```
@@ -16200,6 +16201,7 @@ options:
 convert value 0xdeadbeef
 convert value "\\x41\\x42\\x43\\x44" -v
 convert value --hex "41 42 43 44" -v
+convert value -e $pc
 convert value -- -0x10  # `--` is needed for a negative value other than decimal
 ```
 
@@ -16266,10 +16268,13 @@ cpp-mangle -t 'ns::Foo*'
 ```text
 Uses the Itanium C++ ABI (Linux GCC/Clang). NAME is written in the form printed by `cpp-demangle`.
 Typedefs and default template arguments are not expanded (e.g., write std::basic_string<...> instead of std::string).
-Constructors and destructors are encoded as the complete object variants (C1/D1).
-An operator with one parameter in a scope is treated as a binary member operator.
+Constructors and destructors are encoded as the complete object variants (C1/D1), and the others are also shown.
+A function named as its scope is a constructor unless the return type is written (e.g., `void fn2::fn2(int)`).
+An operator with one parameter in a scope is treated as a binary member operator,
+unless the scope is `std` or `(anonymous namespace)`.
 Template parameter references (T_), parameter packs and internal linkage are not recovered from the demangled form,
 so function templates and such symbols may differ from the compiler output.
+A function template needs its return type, also in a local name (e.g., `int lt<int>(int)::e` for `lt<int>(int)::e`).
 Lambdas, unnamed types and expressions in template arguments are unsupported.
 A local type is unsupported as a type (e.g., `typeinfo for f()::Loc`), but supported as a name (e.g., `f()::x`).
 Thunks and construction vtables are unsupported, since their offsets are not in the demangled form.
@@ -16285,7 +16290,7 @@ Compare bit reinterpretation and numeric conversion for double/float and unsigne
 usage: u2d [-h] VALUE
 
 positional arguments:
-  VALUE       an integer (decimal/hex) or floating-point value.
+  VALUE       an integer (decimal/hex/octal), a floating-point value or an expression (e.g., `$rax`).
 
 options:
   -h, --help  show this help message and exit
@@ -16298,6 +16303,7 @@ u2d 0xdeadbeef
 u2d 0.12345
 u2d 1.2345e-1
 u2d -- -1.5e-3
+u2d $xmm0.v2_double[0]
 ```
 
 ### Notes
@@ -16458,7 +16464,7 @@ pattern search $pc
 pattern search 0x61616164                # on 32-bit
 pattern search 0x6161616161616164        # on 64-bit
 pattern search -n 4 0x61616164           # on 64-bit, with `pattern create -n 4`
-pattern search aaab
+pattern search aaab                      # on 32-bit
 ```
 
 ## `print-format`
