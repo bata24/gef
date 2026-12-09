@@ -799,10 +799,7 @@ For the supported architectures, see [docs/QEMU-USER-SUPPORTED-ARCH.md](docs/QEM
     - On CRIS architecture, `stepi`/`nexti` commands don't work well, so GEF puts breakpoints and runs `c` instead.
     - If you want to use native `si`/`ni`, use the full form `stepi`/`nexti`.
 - `c` wraps GDB's continue command for `qemu-user`, `Intel Pin`, and `Intel SDE`.
-    - When you press Ctrl+C during `c` (not `c &`) or `si`/`ni` of OpenRISC 1000 and CRIS, GEF sends `SIGTRAP` to a local `qemu-user` process so GDB can interrupt it.
-    - GEF gives Pin and SDE time to handle Ctrl+C before sending `SIGTRAP`.
-    - GEF uses native `continue` when it cannot identify the local target process.
-    - On OpenRISC 1000 and CRISv10, `c` from a breakpoint first runs `si`, since GDB does not step over it well.
+    - GDB cannot interrupt their GDB stubs by Ctrl+C, so GEF sends `SIGTRAP` to the local target process instead.
     - If you want to use native `c`, use the full form `continue`.
 
 </details>
@@ -1241,7 +1238,7 @@ For the supported architectures, see [docs/QEMU-USER-SUPPORTED-ARCH.md](docs/QEM
     - ![](images/sigreturn.png)
 - `ucontext`: displays the register state saved in a `ucontext_t` or `mcontext_t`.
     - ![](images/ucontext.png)
-- `jmpbuf`: displays the registers saved in a `jmp_buf` or `sigjmp_buf` of glibc or musl, with `PTR_MANGLE` decoded.
+- `jmpbuf`: displays the registers saved in a `jmp_buf` or `sigjmp_buf` of glibc, musl or uClibc-ng, with `PTR_MANGLE` decoded.
     - ![](images/jmpbuf.png)
 
 </details>

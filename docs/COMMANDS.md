@@ -3533,7 +3533,7 @@ options:
   -r, --remote          parse remote binary if download feature is available.
   -n, --no-pager        do not use the pager.
   -q, --quiet           enable quiet mode.
-  -v, --verbose         verbose output.
+  -v, --verbose         verbose output, which also shows the RELATIVE entries of the GOT.
   --exact               use exact match for function name.
   --cppfilt             use c++filt to demangle.
 ```
@@ -3562,7 +3562,7 @@ options:
   -h, --help      show this help message and exit
   -r, --remote    parse remote binary if download feature is available.
   -n, --no-pager  do not use the pager.
-  -v, --verbose   verbose output.
+  -v, --verbose   verbose output, which also shows the RELATIVE entries of the GOT.
   --exact         use exact match for function name.
   --cppfilt       use c++filt to demangle.
 ```
@@ -4511,7 +4511,7 @@ hexdump-flexible -- "-2Q4Q" $rsp 4  # "Skip qword*2 and show qword*4"; `--` is n
 
 ## `jmpbuf`
 
-Display the registers saved in a jmp_buf or sigjmp_buf of glibc or musl, with PTR_MANGLE decoded.
+Display the registers saved in a jmp_buf or sigjmp_buf of glibc, musl or uClibc-ng, with PTR_MANGLE decoded.
 
 ### Syntax
 
@@ -5298,7 +5298,7 @@ Patch the instruction(s) at the given address with a return instruction.
 ### Syntax
 
 ```text
-usage: patch ret [-h] [--mode {arm,thumb}] [--phys] [--return-mode {leaf,windowed,call0}] [--pop BYTES] [--interworking | --no-interworking] [LOCATION]
+usage: patch ret [-h] [--mode {arm,thumb}] [--phys] [--return-mode {leaf,windowed,call0,far}] [--pop BYTES] [--interworking | --no-interworking] [LOCATION]
 
 positional arguments:
   LOCATION              the memory address to patch. (default: current_arch.pc)
@@ -5307,9 +5307,9 @@ options:
   -h, --help            show this help message and exit
   --mode {arm,thumb}    select the instruction mode at LOCATION (ARM32 only).
   --phys                treat LOCATION as a physical address (qemu-system and vmware only).
-  --return-mode {leaf,windowed,call0}
-                        select the return form: retl/nop (leaf) or ret/restore (windowed) of SPARC, retw (windowed) or ret (call0) of Xtensa.
-  --pop BYTES           the bytes of the arguments that `ret imm16` pops (x86 only, e.g., stdcall).
+  --return-mode {leaf,windowed,call0,far}
+                        select the return form: retl/nop (leaf) or ret/restore (windowed) of SPARC, retw (windowed) or ret (call0) of Xtensa, retf (far) of x86_16.
+  --pop BYTES           the bytes of the arguments that `ret imm16` or `retf imm16` pops (x86 only, e.g., stdcall).
   --interworking        use BX LR when ARM interworking support cannot be detected.
   --no-interworking     use MOV PC, LR for ARM CPUs without interworking support.
 ```
@@ -5605,7 +5605,7 @@ positional arguments:
 
 options:
   -h, --help      show this help message and exit
-  --hex           interpret VALUE as hex. invalid character is ignored.
+  --hex           interpret VALUE as hex. invalid characters are ignored.
   -n, --no-pager  do not use the pager.
 ```
 
@@ -5720,7 +5720,7 @@ positional arguments:
 
 options:
   -h, --help      show this help message and exit
-  --hex           interpret VALUE as hex. invalid character is ignored.
+  --hex           interpret VALUE as hex. invalid characters are ignored.
   -n, --no-pager  do not use the pager.
 ```
 
@@ -5842,7 +5842,7 @@ positional arguments:
 
 options:
   -h, --help          show this help message and exit
-  --hex               interpret VALUE as hex. invalid character is ignored.
+  --hex               interpret VALUE as hex. invalid characters are ignored.
   -f, --filter REGEX  filter by REGEX pattern. the case is ignored and the aliases also match.
   -n, --no-pager      do not use the pager.
 ```
@@ -6071,7 +6071,7 @@ positional arguments:
 
 options:
   -h, --help            show this help message and exit
-  --hex                 interpret VALUE as hex. invalid character is ignored.
+  --hex                 interpret VALUE as hex. invalid characters are ignored.
   -f, --filter REGEX    filter by REGEX pattern. the case and separators (-, /) are also ignored.
   -l, --length-filter LENGTH_FILTER
                         filter by hash byte length.
@@ -6833,10 +6833,12 @@ Display AVX registers.
 ### Syntax
 
 ```text
-usage: avx [-h]
+usage: avx [-h] [-f] [-d]
 
 options:
-  -h, --help  show this help message and exit
+  -h, --help    show this help message and exit
+  -f, --float   also display the elements as float.
+  -d, --double  also display the elements as double.
 ```
 
 ## `avx512`
@@ -6848,10 +6850,12 @@ Display AVX512 registers.
 ### Syntax
 
 ```text
-usage: avx512 [-h]
+usage: avx512 [-h] [-f] [-d]
 
 options:
-  -h, --help  show this help message and exit
+  -h, --help    show this help message and exit
+  -f, --float   also display the elements as float.
+  -d, --double  also display the elements as double.
 ```
 
 ## `cpuid`
@@ -6887,11 +6891,12 @@ Display fpu registers (x86: x87 FPU, ARM/ARM64: VFP/NEON, others: float register
 ### Syntax
 
 ```text
-usage: fpu [-h] [-v]
+usage: fpu [-h] [-v] [--vector]
 
 options:
   -h, --help     show this help message and exit
   -v, --verbose  also display bit information of fpu control registers.
+  --vector       display the vector registers instead (e.g., VSX of PPC, SVE of ARM64, V of RISC-V).
 ```
 
 ## `mmx`
@@ -6937,11 +6942,13 @@ Display SSE registers.
 ### Syntax
 
 ```text
-usage: sse [-h] [-v]
+usage: sse [-h] [-v] [-f] [-d]
 
 options:
   -h, --help     show this help message and exit
-  -v, --verbose  also display bit information of mxcsr registers.
+  -v, --verbose  also display bit information of the mxcsr register.
+  -f, --float    also display the elements as float.
+  -d, --double   also display the elements as double.
 ```
 
 ## `sysreg`
@@ -15900,7 +15907,7 @@ options:
 ```gdb
 wsm dword 0x41414141 --phys 0xe11e3d0     # absolute (physical/non-ASLR) address of secure memory
 wsm string "AA\\x41\\x41" --off 0x11e3d0  # the offset of secure memory
-wsm hex "4141 4141" --off 0x11e3d0        # hex string is supported (invalid character is ignored)
+wsm hex "4141 4141" --off 0x11e3d0        # hex string is supported (invalid characters are ignored)
 wsm byte 0x41 --virt 0x783ae3d0           # secure memory ASLR is supported
 ```
 
@@ -16204,7 +16211,7 @@ positional arguments:
 
 options:
   -h, --help      show this help message and exit
-  --hex           interpret VALUE as hex. invalid character is ignored.
+  --hex           interpret VALUE as hex. invalid characters are ignored.
   -e, --eval      evaluate VALUE as an expression (e.g., `$pc`), and convert the result as a number.
   -n, --no-pager  do not use the pager.
   -v, --verbose   enable verbose mode.
