@@ -10403,7 +10403,7 @@ Dump page tables for RISC-V 32/64.
 ### Syntax
 
 ```text
-usage: pagewalk riscv [-h] [-L] [-N] [-P] [-Q] [-f REGEX] [-v VADDR] [-p PADDR] [-t VADDR] [--satp SATP] [--hgatp HGATP] [-D] [-c] [-n] [-q]
+usage: pagewalk riscv [-h] [-L] [-N] [-P] [-Q] [-f REGEX] [-v VADDR] [-p PADDR] [-t VADDR] [--satp SATP] [--hgatp HGATP] [--gstage] [-D] [-c] [-n] [-q]
 
 options:
   -h, --help            show this help message and exit
@@ -10417,7 +10417,8 @@ options:
   -p, --prange PADDR    filter by map included specified physical address.
   -t, --trace VADDR     show all level pagetables only associated specified address.
   --satp SATP           use specified value as satp.
-  --hgatp HGATP         use specified value as hgatp to walk satp as VS-stage (default: $hgatp if V=1).
+  --hgatp HGATP         use specified value as hgatp to walk satp as VS-stage (default: $hgatp if V=1, 0 for none).
+  --gstage              show G-stage (guest-physical to host-physical) of hgatp instead of satp.
   -D, --disable-color   disable RWX colored output.
   -c, --use-cache       use previous result.
   -n, --no-pager        do not use the pager.
@@ -10880,6 +10881,7 @@ Verdicts:
   MISMATCH: heuristic differs from direct.
   ERROR   : either run raised an exception. The messages are listed under `errors`.
   n/a     : not compared, because direct is '-', False or None, or heuristic is False.
+            On KGDB, a syscall table finder whose heuristic is None is also n/a.
 MISS, MISMATCH and ERROR are failures. They are highlighted, and `--failures-only` shows only them.
 $ks_selftest_failures is -1 if the test cannot run or compares nothing, otherwise the number of failed results.
 ```
@@ -10925,7 +10927,8 @@ options:
 
 ```text
 This command requires CONFIG_HIGHMEM=y.
-The mappings made by kmap_atomic(), kmap_local_page() and vmap() are not shown.
+The mappings made by kmap_atomic() and kmap_local_page() are shown from the fixmap, which needs the debug
+information. Those of a preempted task (saved in task_struct.kmap_ctrl) and those made by vmap() are not shown.
 `users` is pkmap_count - 1. 0 means that it is kunmap()-ed, but it stays until the pkmap is flushed.
 ```
 

@@ -144,7 +144,7 @@ For the usage and options of each command, see [docs/COMMANDS.md](docs/COMMANDS.
     - MIPS32 / MIPS64 (Supported: Linux only, 2-Level to 4-Level, 4KB/16KB/64KB page)
         - 64-bit PTE on MIPS32 (XPA, etc.) is NOT supported.
     - PPC32 / PPC64 (Supported: POWER Radix/Hash, G3/G4, e500, 44x, 4KB/64KB page)
-        - POWER Hash, e500 and 44x are Linux only. G3/G4 also shows the page tables of Linux (v5.15 and later),
+        - POWER Hash, e500 and 44x are Linux only. G3/G4 also shows the page tables of Linux,
           and otherwise only the pages in the hash table.
     - S390X (Supported: 2-Level to 5-Level, 4KB/1MB/2GB page)
         - The kernel and user address spaces overlap, so both are shown.
