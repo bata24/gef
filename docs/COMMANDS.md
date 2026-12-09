@@ -147,7 +147,7 @@ options:
 
 ## `context-mem-access`
 
-Context internal command to display accessing memory.
+Context internal command to display the accessed memory.
 
 - Alias: `context-mem_access`
 
@@ -288,7 +288,7 @@ options:
   -m, --mask-hits MASK [VALUE ...]
                         display only the values whose masked bits are nonzero, or equal to any VALUE. Repeat for OR.
   -M, --no-mask-hits MASK [VALUE ...]
-                        display only the values that -m with the same arguments drops.
+                        display only the values whose masked bits are zero, or equal to no VALUE. Repeat for OR.
   -t, --tag IDX TAG     display with tags.
   -T, --tag-offset TAG_OFFSET
                         the index offset for manual tags.
@@ -306,7 +306,7 @@ options:
   -s, --slab-contains   display slab_cache name if available.
   -S, --slab-contains-unaligned
                         display slab_cache name (allow unaligned) if available.
-  -q, --quiet           do not display other than addresses and values.
+  -q, --quiet           display only addresses and values.
   -Q, --quiet-offset    do not display offset and index values.
   -n, --no-pager        do not use the pager.
 ```
@@ -329,7 +329,7 @@ dereference -v $sp 20               # with variable tags
 ### Notes
 
 ```text
-Use blacklist feature if reading the address causes process crash.
+Use the blacklist feature if reading an address crashes the process.
 e.g., `gef config dereference.blacklist "[ [0xffffffffc9000000, 0xffffffffc9001000], ]"`
 then `gef save`.
 The memory cache reads the whole 4KB block around an address, so specify page aligned ranges,
@@ -384,7 +384,7 @@ options:
 
 ## `break-if-not-taken`
 
-Set a breakpoint which breaks if branch is not taken.
+Set a breakpoint which breaks if the branch is not taken.
 
 ### Syntax
 
@@ -396,7 +396,7 @@ positional arguments:
 
 options:
   -h, --help  show this help message and exit
-  --hw        use hardware breakpoint.
+  --hw        use a hardware breakpoint.
 ```
 
 ### Examples
@@ -408,7 +408,7 @@ break-if-not-taken 0x55555555aab9 --hw
 
 ## `break-if-taken`
 
-Set a breakpoint which breaks if branch is taken.
+Set a breakpoint which breaks if the branch is taken.
 
 ### Syntax
 
@@ -420,7 +420,7 @@ positional arguments:
 
 options:
   -h, --help  show this help message and exit
-  --hw        use hardware breakpoint.
+  --hw        use a hardware breakpoint.
 ```
 
 ### Examples
@@ -465,7 +465,7 @@ Before the run, it is set at the linked address, and resolved again at each run,
 
 ## `command-break`
 
-Set a breakpoint which executes user-defined command silently and continues, if hit.
+Set a breakpoint which executes a user-defined command silently and continues, if hit.
 
 ### Syntax
 
@@ -1600,7 +1600,7 @@ options:
 
 ## `comment`
 
-The base command to add, remove, list or clear the comment.
+The base command to add, remove, list or clear the comments.
 
 ### Syntax
 
@@ -1620,6 +1620,7 @@ command:
 Comments are temporary only. Note that they will be deleted when GDB exits.
 A comment is attached to the absolute address, so it stays there after re-running with ASLR,
 and is also shown at the same address of another inferior.
+The code pane shows them, except with `context_code.use_native_x_command`.
 ```
 
 ## `comment add`
@@ -1629,10 +1630,10 @@ Add a comment to a specific address.
 ### Syntax
 
 ```text
-usage: comment add [-h] LOCATION COMMENT [COMMENT ...]
+usage: comment add [-h] LOCATION ...
 
 positional arguments:
-  LOCATION    the address for comment.
+  LOCATION    the address to attach the comment to.
   COMMENT     the comment to display next to the instruction in the code pane.
 
 options:
@@ -1643,7 +1644,7 @@ options:
 
 ```gdb
 comment add $pc check the return value
-comment add main+0x10 -- --force is not set   # use `--` before a comment starting with `-`
+comment add main+0x10 rax -> buf, --force is not set   # taken as written (e.g., quotes, spaces and `-`)
 ```
 
 ### Notes
@@ -1652,6 +1653,7 @@ comment add main+0x10 -- --force is not set   # use `--` before a comment starti
 Comments are temporary only. Note that they will be deleted when GDB exits.
 A comment is attached to the absolute address, so it stays there after re-running with ASLR,
 and is also shown at the same address of another inferior.
+The code pane shows them, except with `context_code.use_native_x_command`.
 ```
 
 ## `comment clear`
@@ -1673,6 +1675,7 @@ options:
 Comments are temporary only. Note that they will be deleted when GDB exits.
 A comment is attached to the absolute address, so it stays there after re-running with ASLR,
 and is also shown at the same address of another inferior.
+The code pane shows them, except with `context_code.use_native_x_command`.
 ```
 
 ## `comment list`
@@ -1694,11 +1697,12 @@ options:
 Comments are temporary only. Note that they will be deleted when GDB exits.
 A comment is attached to the absolute address, so it stays there after re-running with ASLR,
 and is also shown at the same address of another inferior.
+The code pane shows them, except with `context_code.use_native_x_command`.
 ```
 
 ## `comment remove`
 
-Remove the specified comment.
+Remove the specified comment, or all comments at the address.
 
 ### Syntax
 
@@ -1706,8 +1710,8 @@ Remove the specified comment.
 usage: comment remove [-h] LOCATION [INDEX]
 
 positional arguments:
-  LOCATION    the address for comment.
-  INDEX       the index of comment to remove. If omitted, all comments for that address will be deleted.
+  LOCATION    the address of the comments.
+  INDEX       the index of the comment to remove. If omitted, all comments at the address are removed.
 
 options:
   -h, --help  show this help message and exit
@@ -1719,6 +1723,7 @@ options:
 Comments are temporary only. Note that they will be deleted when GDB exits.
 A comment is attached to the absolute address, so it stays there after re-running with ASLR,
 and is also shown at the same address of another inferior.
+The code pane shows them, except with `context_code.use_native_x_command`.
 ```
 
 ## `extra`
@@ -1982,7 +1987,7 @@ options:
 
 ## `memory reset`
 
-Remove all memory watches.
+Remove all memory watches of the selected inferior.
 
 ### Syntax
 
@@ -2272,14 +2277,14 @@ usage: syscall-search [-h] [-a ARCH] [-m MODE] [-n] [-v] [SYSCALL_NAME|SYSCALL_N
 
 positional arguments:
   SYSCALL_NAME|SYSCALL_NUM
-                        syscall name or number to search. Regex is available.
+                        syscall name (case-insensitive) or number to search. Regex is available.
 
 options:
   -h, --help            show this help message and exit
-  -a ARCH               specify the architecture. (default: current_arch.arch)
-  -m MODE               specify the mode, case-insensitive (see examples). (default: the mode of the current process)
+  -a ARCH               specify the architecture. (default: current_arch.arch, or X86)
+  -m MODE               specify the mode, case-insensitive (see examples). (default: the mode of the current process, or 64)
   -n, --no-pager        do not use the pager.
-  -v, --verbose         display prototype of syscall.
+  -v, --verbose         display prototype of syscall and the registers of arguments.
 ```
 
 ### Examples
@@ -2287,6 +2292,7 @@ options:
 ```gdb
 syscall-search -a X86 -m 64       "^writev?"  # amd64
 syscall-search -a X86 -m 32       "^writev?"  # i386 on amd64
+syscall-search -a X86             "^writev?"  # the mode of the current process for x86, or i386 on amd64
 syscall-search -a X86 -m N32      "^writev?"  # i386 native
 syscall-search -a X86 -m x32      "^writev?"  # x32 mode
 syscall-search -a ARM64 -m ARM    "^writev?"  # arm64
@@ -2303,6 +2309,7 @@ syscall-search -a SPARC -m 64     "^writev?"  # sparc64
 syscall-search -a RISCV -m 32     "^writev?"  # riscv32
 syscall-search -a RISCV -m 64     "^writev?"  # riscv64
 syscall-search -a S390X           "^writev?"  # s390x
+syscall-search -a S390X -m 32     "^writev?"  # s390 on s390x
 syscall-search -a SH4             "^writev?"  # sh4
 syscall-search -a M68K -m 32      "^writev?"  # m68k
 syscall-search -a ALPHA           "^writev?"  # alpha
@@ -2453,6 +2460,7 @@ The left column is the address of each call or ret instruction.
 -a reads up to 6 arguments by the calling convention and the return register at each ret; both are guesses.
 A call tagged [not run: ...], [failed: ...] or [stopped: loop detected] is skipped by restoring the registers
 to those before the call, so its return value and memory writes are lost, and the path after it is a guess.
+The calls in the lazy binding resolver (the loader entered from a PLT) are run without nodes, depth and limits.
 Only mmap, munmap, mremap, brk, mprotect (to read-write) and madvise are emulated among syscalls;
 a call that issues another syscall fails at it.
 Unicorn does not support some instructions (e.g., AVX-512, SVE).
@@ -2598,7 +2606,7 @@ To remove the symbol, use `remove-symbol-file -a ADDRESS`.
 
 ## `follow`
 
-View / modify the follow-fork-mode setting of GDB.
+View / modify the follow-fork-mode and detach-on-fork settings of GDB.
 
 ### Syntax
 
@@ -2630,7 +2638,7 @@ options:
   -r, --remove-breakpoint
                         remove the format-string-helper related breakpoints.
   -v, --verbose         display target functions of breakpoint.
-  --setup-only          set current breakpoints without continuing or automatic cleanup.
+  --setup-only          set the breakpoints and keep them (no continue, no automatic cleanup).
 ```
 
 ### Examples

@@ -857,7 +857,7 @@ For the supported architectures, see [docs/QEMU-USER-SUPPORTED-ARCH.md](docs/QEM
 
 - `break-rva`: sets a breakpoint at a relative offset from the codebase.
     - ![](images/break-rva.png)
-- `command-break`: sets a breakpoint which executes user defined command if hit.
+- `command-break`: sets a breakpoint which executes a user-defined command if hit.
     - ![](images/command-break.png)
 - `main-break`: sets a breakpoint at `main` with or without symbols, then continues.
     - This is useful when you just want to run to `main` using `qemu-user` or `pin`, or debugging no-symbol ELF.
@@ -865,7 +865,7 @@ For the supported architectures, see [docs/QEMU-USER-SUPPORTED-ARCH.md](docs/QEM
 - `load-break`: breaks if something is loaded.
 - `regdump-break`: sets a breakpoint which dumps specified registers if hit.
 - `multi-break`: sets multiple breakpoints easily.
-- `break-if-taken`/`break-if-not-taken`: sets a breakpoint which breaks if branch is taken (or not taken).
+- `break-if-taken`/`break-if-not-taken`: sets a breakpoint which breaks if the branch is taken (or not taken).
 
 </details>
 
@@ -929,7 +929,7 @@ For the supported architectures, see [docs/QEMU-USER-SUPPORTED-ARCH.md](docs/QEM
 <summary><code>extra</code>, <code>comment</code>, <code>highlight</code>, <code>memory</code>, <code>smart-cpp-function-name</code></summary>
 
 - `extra`: manages user-specified commands to execute each time the context is displayed.
-- `comment`: manages user specified temporary comment.
+- `comment`: manages user-specified temporary comments.
 - `highlight`: highlights matching text in GEF output.
 - `memory`: manages memory ranges displayed in the context.
 - `smart-cpp-function-name`: toggles `context.smart_cpp_function_name` setting.
