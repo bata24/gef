@@ -1241,7 +1241,7 @@ For the supported architectures, see [docs/QEMU-USER-SUPPORTED-ARCH.md](docs/QEM
     - ![](images/sigreturn.png)
 - `ucontext`: displays the register state saved in a `ucontext_t` or `mcontext_t`.
     - ![](images/ucontext.png)
-- `jmpbuf`: displays the registers saved in a `jmp_buf` or `sigjmp_buf` of glibc, with `PTR_MANGLE` decoded.
+- `jmpbuf`: displays the registers saved in a `jmp_buf` or `sigjmp_buf` of glibc or musl, with `PTR_MANGLE` decoded.
     - ![](images/jmpbuf.png)
 
 </details>
@@ -1262,7 +1262,7 @@ For the supported architectures, see [docs/QEMU-USER-SUPPORTED-ARCH.md](docs/QEM
 <summary><code>patch</code>, <code>stub</code>, <code>memset</code>, <code>memcpy</code>, <code>memswap</code>, <code>meminsert</code></summary>
 
 - `patch` *(improved)*
-    - It supports physical memory if under qemu-system.
+    - It supports physical memory if under qemu-system or vmware.
     - Added some new modes: `patch hex`, `patch pattern`, `patch nop`, `patch inf`, `patch trap`, `patch ret`, `patch syscall`, `patch history`, `patch revert`, `patch range-replace`, `patch undo`, `patch redo`.
     - `nop` command has been integrated into `patch` as sub-command.
     - ![](images/patch.png)

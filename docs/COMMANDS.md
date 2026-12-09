@@ -4228,6 +4228,8 @@ value-scan new 100          # search writable memory for the dword value 100
 value-scan next 99          # keep only the candidates that became 99
 value-scan next changed     # keep only the candidates changed since the last scan
 value-scan next increased   # keep only the candidates that increased since the last scan
+value-scan new -u           # take all the dword values in writable memory, for a value not shown anywhere
+value-scan next decreased 5 # keep only the candidates that decreased by 5 since the last scan
 value-scan undo             # cancel the last `next`
 value-scan list             # show the remaining candidates
 value-scan reset            # discard the candidates
@@ -4274,7 +4276,7 @@ Search writable memory for the value to start a new scan.
 ### Syntax
 
 ```text
-usage: value-scan new [-h] [-t {byte,word,dword,qword,float,double}] [--signed] [-a ALIGNED] [-s MAX_REGION_SIZE] [-e EPSILON] VALUE
+usage: value-scan new [-h] [-t {byte,word,dword,qword,float,double}] [--signed] [-a ALIGNED] [-s MAX_REGION_SIZE] [-e EPSILON] [-u] [VALUE]
 
 positional arguments:
   VALUE                 the value to search for.
@@ -4290,17 +4292,19 @@ options:
                         maximum search region size. (default: 0x10000000; 0: infinity)
   -e, --epsilon EPSILON
                         compare float and double values within this tolerance, also by `next`. (default: exact match)
+  -u, --unknown         take all the values in writable memory as candidates, instead of VALUE.
 ```
 
 ### Examples
 
 ```gdb
-value-scan new 100                  # search for the dword value 100
-value-scan new -t byte -1           # search for the byte value 0xff
-value-scan new -t float 1.5         # search for the float value 1.5
+value-scan new 100                   # search for the dword value 100
+value-scan new -t byte -1            # search for the byte value 0xff
+value-scan new -t float 1.5          # search for the float value 1.5
 value-scan new -t double -e 1e-9 0.3 # search for the double value 0.3 within 1e-9 (e.g., 0.1 + 0.2)
-value-scan new -a 1 0x1234          # search for the dword value 0x1234 at any alignment
-value-scan new -t word -- -0x10     # `--` is needed for a negative value other than decimal
+value-scan new -a 1 0x1234           # search for the dword value 0x1234 at any alignment
+value-scan new -t word -- -0x10      # `--` is needed for a negative value other than decimal
+value-scan new -u                    # take all the dword values, for a value not shown anywhere
 ```
 
 ### Notes
@@ -4316,10 +4320,11 @@ Narrow down the candidates by the current value.
 ### Syntax
 
 ```text
-usage: value-scan next [-h] CONDITION
+usage: value-scan next [-h] CONDITION [VALUE ...]
 
 positional arguments:
-  CONDITION   the value to keep, or "changed", "unchanged", "increased" or "decreased".
+  CONDITION   the value to keep, or "changed", "unchanged", "increased", "decreased" or "between".
+  VALUE       the amount of increased and decreased (default: any), or LOW and HIGH of between.
 
 options:
   -h, --help  show this help message and exit
@@ -4333,6 +4338,8 @@ value-scan next changed      # keep only the candidates changed since the last s
 value-scan next unchanged    # keep only the candidates not changed since the last scan
 value-scan next increased    # keep only the candidates that increased since the last scan
 value-scan next decreased    # keep only the candidates that decreased since the last scan
+value-scan next decreased 5  # keep only the candidates that decreased by 5 since the last scan
+value-scan next between 1 9  # keep only the candidates from 1 to 9
 value-scan next -- -0x10     # `--` is needed for a negative value other than decimal
 ```
 
@@ -4499,11 +4506,12 @@ options:
 ```gdb
 hexdump-flexible "2Q2I2H2B" $rsp 4  # "Show qword*2, dword*2, short*2, byte*2" from $rsp and repeat 4 times
 hexdump-flexible "4Q-2Q" $rsp 4     # "Show qword*4 and skip qword*2" from $rsp and repeat 4 times
+hexdump-flexible -- "-2Q4Q" $rsp 4  # "Skip qword*2 and show qword*4"; `--` is needed for FORMAT starting with `-`
 ```
 
 ## `jmpbuf`
 
-Display the registers saved in a jmp_buf or sigjmp_buf of glibc, with PTR_MANGLE decoded.
+Display the registers saved in a jmp_buf or sigjmp_buf of glibc or musl, with PTR_MANGLE decoded.
 
 ### Syntax
 
@@ -4605,7 +4613,7 @@ positional arguments:
 
 options:
   -h, --help      show this help message and exit
-  -r, --rt        interpret the frame as a realtime (SA_SIGINFO) frame on i386/ARM32/MIPS o32/PPC32/s390x/SH4/m68k/Alpha. (default: detect it at the sigreturn syscall, and at the handler entry other than i386/ARM32)
+  -r, --rt        interpret the frame as a realtime (SA_SIGINFO) frame on i386/ARM32/MIPS o32/PPC32/s390x/SH4/m68k/Alpha. (default: detect it at the handler entry or at the sigreturn syscall)
   -N, --non-rt    interpret the frame as a non-realtime frame on the architectures of -r.
   -n, --no-pager  do not use the pager.
 ```
@@ -4624,7 +4632,7 @@ positional arguments:
 
 options:
   -h, --help      show this help message and exit
-  -m, --mcontext  interpret LOCATION as mcontext_t (e.g. &uc->uc_mcontext).
+  -m, --mcontext  interpret LOCATION as mcontext_t (e.g., &uc->uc_mcontext).
   -n, --no-pager  do not use the pager.
 ```
 
@@ -4642,6 +4650,9 @@ ucontext -m 0x7fffffffd9e8    # struct sigcontext of x86-64, which is the same a
 struct sigcontext is not mcontext_t on PPC32, s390x, m68k and SPARC64, and -m cannot read it there.
 uc_mcontext of PPC32 is a union of pointers, so give its uc_regs, which points to mcontext_t, to -m.
 SPARC64 passes &sf->info to the 3rd argument of a SA_SIGINFO handler, which is not ucontext_t.
+On QEMU-user of SH4, give the 3rd argument of a SA_SIGINFO handler + 8, since uc_stack and the later fields
+are 8 bytes behind in its frame, where uc_flags and uc_link are not shown correctly.
+QEMU-user of Nios II has gregs of 8 bytes each in the frame of a signal handler, so show it by sigreturn instead.
 ```
 
 ## `xc`
@@ -4728,7 +4739,7 @@ usage: xxd [-h] [--phys] [-r] [-f] [-s] [-n] LOCATION [COUNT]
 
 positional arguments:
   LOCATION        the memory address to dump.
-  COUNT           the count of displayed units. (default: 256)
+  COUNT           the number of bytes to dump. (default: 256)
 
 options:
   -h, --help      show this help message and exit
@@ -4742,9 +4753,8 @@ options:
 ### Examples
 
 ```gdb
-hexdump $sp
-hexdump qword $sp 0x40
-hexdump byte q          # a symbol named like a format (e.g., `q`) needs the format before it
+xxd $sp
+xxd $sp 0x40
 ```
 
 # 03-c. Memory - Compare
@@ -5164,7 +5174,7 @@ Write a pattern string to the specified memory address.
 ### Syntax
 
 ```text
-usage: patch pattern [-h] [--phys] [-c CHARSET] [-d] [LOCATION] LENGTH
+usage: patch pattern [-h] [--phys] [-c CHARSET] [-n PERIOD] [-d] [LOCATION] LENGTH
 
 positional arguments:
   LOCATION              the memory address to patch. (not required with -d)
@@ -5175,6 +5185,7 @@ options:
   --phys                treat LOCATION as a physical address (qemu-system and vmware only).
   -c, --charset CHARSET
                         the charset of the pattern. (default: abc..z)
+  -n, --period PERIOD   the length of each unique subsequence. (default: target pointer size)
   -d, --dry-run         only generate patterns (do not patch memory).
 ```
 
@@ -5183,6 +5194,7 @@ options:
 ```gdb
 patch pattern $sp 128
 patch pattern -d 128
+patch pattern -n 4 $sp 128  # the pattern of pwntools, which `pattern search -n 4` finds
 ```
 
 ## `patch qword`
@@ -5286,7 +5298,7 @@ Patch the instruction(s) at the given address with a return instruction.
 ### Syntax
 
 ```text
-usage: patch ret [-h] [--mode {arm,thumb}] [--phys] [--return-mode {leaf,windowed,call0}] [--interworking | --no-interworking] [LOCATION]
+usage: patch ret [-h] [--mode {arm,thumb}] [--phys] [--return-mode {leaf,windowed,call0}] [--pop BYTES] [--interworking | --no-interworking] [LOCATION]
 
 positional arguments:
   LOCATION              the memory address to patch. (default: current_arch.pc)
@@ -5296,7 +5308,8 @@ options:
   --mode {arm,thumb}    select the instruction mode at LOCATION (ARM32 only).
   --phys                treat LOCATION as a physical address (qemu-system and vmware only).
   --return-mode {leaf,windowed,call0}
-                        select the return form: retl/nop (leaf) or ret/restore (windowed) of SPARC, retw.n (windowed) or ret.n (call0) of Xtensa.
+                        select the return form: retl/nop (leaf) or ret/restore (windowed) of SPARC, retw (windowed) or ret (call0) of Xtensa.
+  --pop BYTES           the bytes of the arguments that `ret imm16` pops (x86 only, e.g., stdcall).
   --interworking        use BX LR when ARM interworking support cannot be detected.
   --no-interworking     use MOV PC, LR for ARM CPUs without interworking support.
 ```
@@ -6023,7 +6036,8 @@ options:
   -f, --filter REGEX    filter by REGEX pattern. the case and separators (-, /) are also ignored.
   -l, --length-filter LENGTH_FILTER
                         filter by hash byte length.
-  -s, --smart           show only failed and errors. ignored with -t and -T.
+  -s, --smart, --failed-only
+                        show only failed and errors. ignored with -t and -T.
   --extended            also check a long input for tree hashes, repeated digests, split input, independent states, update after digest and interleaved updates.
   -t, --time            measure the time taken to compute the hash using large bytes of data.
   -T, --time-with-sort  measure and sort the time taken to compute the hash using large bytes of data.
@@ -6349,7 +6363,7 @@ positional arguments:
   FILE                 the file to XOR.
   KEY                  the XOR key as hexadecimal bytes.
   START_POS            the start position to XOR. (default: 0)
-  SIZE                 the size to XOR. (default: until EOF)
+  SIZE                 the size to XOR. (default: until EOF, or up to 0x10000 for display)
 
 options:
   -h, --help           show this help message and exit
@@ -6467,6 +6481,7 @@ options:
 ```gdb
 load-file-mmap 0x10000 /tmp/shellcode.bin
 load-file-mmap -p r-x 0x10000 /tmp/shellcode.bin
+load-file-mmap -p __x 0x10000 /tmp/shellcode.bin  # a leading '-' must be '_'
 ```
 
 ### Notes
@@ -6516,7 +6531,7 @@ options:
 ```text
 The file name is `PREFIX_START-END_PERM_NAME_SUFFIX.raw`, where NAME is the basename of the mapped file
 (e.g., `0000555555554000-0000555555555000_r--_a.out.raw`). -f and -e match it.
-Under qemu-system, the kernel mappings of the page tables are dumped instead, without NAME.
+Under qemu-system and VMware, the kernel mappings of the page tables are dumped instead, without NAME.
 Unreadable pages and the I/O regions of QEMU (e.g., UART) are filled with zeros without reading them.
 ```
 
