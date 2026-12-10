@@ -10240,7 +10240,7 @@ options:
   -h, --help            show this help message and exit
   -U, --exclude-user    exclude userland memory.
   -i, --include-aliased-pages
-                        include aliased pages such as espfix stacks and KASAN shadow (heavy memory; x64/LoongArch only).
+                        include aliased pages such as espfix stacks and KASAN shadow (heavy memory; x64/ARM64/LoongArch only).
   -v, --verbose         -v: also resolve buddy, slab, vdso and zero pages. -vv: also full slabs and device physmem.
   -n, --no-pager        do not use the pager.
   -q, --quiet           quiet execution.
@@ -10309,7 +10309,7 @@ Dump page tables for ARM64 Cortex-A (ARM v8.7 base).
 ### Syntax
 
 ```text
-usage: pagewalk arm64 [-h] [-L] [-N] [-P] [-Q] [-f REGEX] [-v VADDR] [-p PADDR] [-t VADDR] [--optee] [-0] [-1] [--ttbr0 TTBR0] [-D] [-c] [-n] [-q] [TARGET_EL]
+usage: pagewalk arm64 [-h] [-L] [-N] [-P] [-Q] [-f REGEX] [-v VADDR] [-p PADDR] [-t VADDR] [--optee] [-0] [-1] [--only-VTTBR_EL2] [--ttbr0 TTBR0] [-i] [-D] [-c] [-n] [-q] [TARGET_EL]
 
 positional arguments:
   TARGET_EL             target Exception Level. (default: current EL, or EL1 (EL2 of a VHE host) for EL0)
@@ -10328,7 +10328,10 @@ options:
   --optee               show the secure world memory maps of OP-TEE.
   -0, --only-TTBR0_EL1  display only TTBR0_EL1 (if target==EL1)
   -1, --only-TTBR1_EL1  display only TTBR1_EL1 (if target==EL1)
+  --only-VTTBR_EL2      display only VTTBR_EL2 (if target==EL2)
   --ttbr0 TTBR0         use specified value as TTBR0_EL1.
+  -i, --include-aliased-pages
+                        include aliased pages such as KASAN shadow (heavy memory use).
   -D, --disable-color   disable RWX colored output.
   -c, --use-cache       use previous result.
   -n, --no-pager        do not use the pager.
@@ -10958,7 +10961,8 @@ options:
 ```text
 This command requires CONFIG_HIGHMEM=y.
 The mappings made by kmap_atomic() and kmap_local_page() are shown from the fixmap, which needs the debug
-information. Those of a preempted task (saved in task_struct.kmap_ctrl) and those made by vmap() are not shown.
+information. Those of a preempted task are shown from task_struct.kmap_ctrl, at the address of its cpu.
+Those made by vmap() are not shown.
 `users` is pkmap_count - 1. 0 means that it is kunmap()-ed, but it stays until the pkmap is flushed.
 ```
 
@@ -11432,6 +11436,9 @@ ksymaddr-remote --system-map /boot/System.map commit_creds
 ```text
 GEF caches offset information for parsing kallsyms to speed up this command.
 To drop a cache by hand, rescan with `ks -rv` or use `gef reset-cache --hard`.
+
+In a guest of KVM (e.g., in the nested virtualization of QEMU), only the guest pages that KVM has mapped are
+readable, so kallsyms may not be found. Then load the vmlinux of the guest with `file`, or use `-V` or `-M`.
 ```
 
 ## `ksymaddr-remote-apply`
@@ -12996,6 +13003,8 @@ This command requires CONFIG_LOCKDEP=y, except for --file-locks.
 --file-locks requires CONFIG_RANDSTRUCT=n unless vmlinux with debug information is loaded.
 State: held=holding the lock, waiting=waiting to acquire it, ?=unknown.
 The file locks are shown like /proc/locks, where `->` marks a request blocked by the lock above.
+The locks on the files that no fd reaches (e.g., in flight by SCM_RIGHTS) are marked `(no fd)`, which needs
+file_lock_list (found from its symbol or locks_start()).
 
 Simplified lock structures:
 
@@ -14656,6 +14665,8 @@ Simplified workqueue structures (`==>` shows where each column comes from):
 For `delayed` work, `cpu` is the CPU whose timer wheel holds the timer.
 - `--object` scans `[object, object+size)` for initialized `work_struct`s, including unqueued `idle` work.
   A running work that is queued again shows both states (e.g., `running+pending`).
+  `idle?` is an idle work whose data is 0 (it ran on pool 0), which may be a sequence of other members
+  (e.g., an unlocked mutex and the function pointer after it).
 ```
 
 # 06-h. Qemu-system/KGDB Cooperation - Linux Allocator
