@@ -542,6 +542,7 @@ usage: main-break
 
 ```text
 For a stripped static binary, use it in _start (e.g., just after `starti` or `entry-break`).
+For a stripped dynamic binary with glibc 2.33 or older or uClibc, use it before main starts.
 ```
 
 ## `multi-break`
@@ -4609,7 +4610,7 @@ Display stack values for sigreturn syscall.
 usage: sigreturn [-h] [-r | -N] [-n] [LOCATION]
 
 positional arguments:
-  LOCATION        the address interpreted as the beginning of a sigframe, or the ucontext_t on architectures other than x86/arm/SPARC64 without -N. (default: from current_arch.sp at the handler entry or at the sigreturn syscall)
+  LOCATION        the address interpreted as the beginning of a sigframe, or the ucontext_t on architectures other than x86/arm/SPARC without -N. (default: from current_arch.sp at the handler entry or at the sigreturn syscall)
 
 options:
   -h, --help      show this help message and exit
@@ -4647,9 +4648,10 @@ ucontext -m 0x7fffffffd9e8    # struct sigcontext of x86-64, which is the same a
 ### Notes
 
 ```text
-struct sigcontext is not mcontext_t on PPC32, s390x, m68k and SPARC64, and -m cannot read it there.
+struct sigcontext is not mcontext_t on PPC32, s390x, m68k and SPARC, and -m cannot read it there.
 uc_mcontext of PPC32 is a union of pointers, so give its uc_regs, which points to mcontext_t, to -m.
-SPARC64 passes &sf->info to the 3rd argument of a SA_SIGINFO handler, which is not ucontext_t.
+SPARC64 passes &sf->info and SPARC32 passes &sf->regs to the 3rd argument of a SA_SIGINFO handler, which are
+not ucontext_t, so show the frame by sigreturn instead.
 On QEMU-user of SH4, give the 3rd argument of a SA_SIGINFO handler + 8, since uc_stack and the later fields
 are 8 bytes behind in its frame, where uc_flags and uc_link are not shown correctly.
 QEMU-user of Nios II has gregs of 8 bytes each in the frame of a signal handler, so show it by sigreturn instead.
@@ -16309,7 +16311,7 @@ Template parameter references (T_), parameter packs and internal linkage are not
 so function templates and such symbols may differ from the compiler output.
 A function template needs its return type, also in a local name (e.g., `int lt<int>(int)::e` for `lt<int>(int)::e`).
 Lambdas, unnamed types and expressions in template arguments are unsupported.
-A local type is unsupported as a type (e.g., `typeinfo for f()::Loc`), but supported as a name (e.g., `f()::x`).
+A local type of a function template is unsupported (e.g., `typeinfo for lt<int>(int)::Loc`).
 Thunks and construction vtables are unsupported, since their offsets are not in the demangled form.
 ```
 
