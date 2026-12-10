@@ -11366,10 +11366,10 @@ Load the symbols of a kernel module file at the addresses of the loaded module.
 ### Syntax
 
 ```text
-usage: kmod-load [-h] [-f] [--meta] [-q] name path
+usage: kmod-load [-h] [-f] [--meta] [-q] [name] path
 
 positional arguments:
-  name         name of the loaded module (as shown by `kmod`).
+  name         name of the loaded module (as shown by `kmod`, default: the name in the file).
   path         path to compiled kernel module.
 
 options:
@@ -11383,6 +11383,7 @@ options:
 
 ```gdb
 kmod-load sample /path/to/sample.ko
+kmod-load /path/to/sample.ko
 ```
 
 ### Notes
@@ -11582,7 +11583,7 @@ Dump the credentials of each task.
 ### Syntax
 
 ```text
-usage: kcred [-h] [-hh] [-T TASK_FILTER] [-c CRED_FILTER] [-f FILTER] [-s] [-v] [-t] [-u] [--meta] [-n] [-q] [PID]
+usage: kcred [-h] [-hh] [-T TASK_FILTER] [-c CRED_FILTER] [-f FILTER] [-s] [-v] [-t] [-u] [--init-task INIT_TASK] [--meta] [-n] [-q] [PID]
 
 positional arguments:
   PID                   the pid of the task to display.
@@ -11600,6 +11601,8 @@ options:
   -t, --print-thread    display by thread (LWP), not by process.
   -u, --user-process-only
                         display user-land process (+ thread) only.
+  --init-task INIT_TASK
+                        specifies the address of init_task.
   --meta                display offset information.
   -n, --no-pager        do not use the pager.
   -q, --quiet           enable quiet mode.
@@ -11621,28 +11624,28 @@ This command requires CONFIG_RANDSTRUCT=n unless vmlinux with debug information 
 
 Simplified credential structure:
 
-+-task_struct---+    +--->+-cred--------------------+
-| ...           |    |    | usage                   |
-| real_cred     |----+    | uid, gid                |
-| cred          |----+    | suid, sgid              |
-| comm[16]      |         | euid, egid              |
-| ...           |         | fsuid, fsgid            |
-+---------------+         | securebits              |
-                          | cap_inheritable         |
-                          | cap_permitted           |
-                          | cap_effective           |
-                          | cap_bset                |
-                          | cap_ambient (v4.3~)     |
-                          | (keyrings; CONFIG_KEYS) |
-                          | security                |--->LSM blob
-                          | user                    |
-                          | user_ns                 |--->user_namespace
-                          | ucounts (branch/config) |
-                          | group_info              |--->+-group_info-+
-                          | ...                     |    | usage      |
-                          +-------------------------+    | ngroups    |
-                                                         | gid[]      |
-                                                         +------------+
++-task_struct---+    +--->+-cred---------------------+
+| ...           |    |    | usage                    |
+| real_cred     |----+    | uid, gid                 |
+| cred          |----+    | suid, sgid               |
+| comm[16]      |         | euid, egid               |
+| ...           |         | fsuid, fsgid             |
++---------------+         | securebits               |
+                          | cap_inheritable          |
+                          | cap_permitted            |
+                          | cap_effective            |
+                          | cap_bset                 |
+                          | cap_ambient (v4.3~)      |
+                          | (keyrings; CONFIG_KEYS)  |
+                          | security                 |--->LSM blob
+                          | user                     |
+                          | user_ns                  |--->user_namespace
+                          | ucounts (v5.14~, stable) |
+                          | group_info               |--->+-group_info-+
+                          | ...                      |    | usage      |
+                          +--------------------------+    | ngroups    |
+                                                          | gid[]      |
+                                                          +------------+
 ```
 
 ## `kfiles`
@@ -11697,7 +11700,7 @@ kmem-task -t 1337 /16 0x7ffd12345000    # like `telescope`
 ```text
 This command requires CONFIG_RANDSTRUCT=n unless vmlinux with debug information is loaded.
 On a 64-bit kernel, a task within 4GB is a 32-bit task (e.g., i386 or AArch32), whose pointer is 4 bytes for
-`-t` and the default unit, and `/i` disassembles it as i386 or AArch32 (an odd ADDRESS is Thumb).
+`-t` and the default unit, and `/i` disassembles it as i386, AArch32 (an odd ADDRESS is Thumb) or RV32.
 ```
 
 ## `knamespaces`
@@ -12117,6 +12120,8 @@ Simplified cdev structure:
 
 The character devices are managed at chrdevs[] and cdev_map.
 This command uses each of them to get the structure information.
+With --nodes, `cdev->ops` of a misc device is followed by `->` and the fops of its struct miscdevice,
+which misc_open() switches the file to.
 ```
 
 ## `kcfi-hash`
@@ -12615,22 +12620,22 @@ Simplified file_systems structure:
                   +-->+-file_system_type-+  +-->+-file_system_type-+  +-->...
                   |   | name             |  |   | name             |  |
 +--------------+  |   | ...              |  |   | ...              |  |
-| file_systems |--+   | next             |--+   | next             |--+
+| file_systems |--+   | next (~v7.1)     |--+   | next (~v7.1)     |--+
 +--------------+      | fs_supers        |--+   | fs_supers        |
                       | ...              |  |   | ...              |
                       +------------------+  |   +------------------+
                                             |
    +----------------------------------------+
    |
-   |   +-super_block-+   +-super_block-+             +-mount--------+
-   |   | s_list      |   | s_list      |             | ...          |
-   |   | ...         |   | ...         |             | mnt          |
-   |   | s_mounts    |   | s_mounts    |---------+   |   mnt_root   |
-   |   | ...         |   | ...         |         |   |   ...        |
-   +-->| s_instances |-->| s_instances |-->...   |   | ...          |
-       | ...         |   | ...         |         +-->| mnt_instance |
-       +-------------+   +-------------+             | ...          |
-                                                     +--------------+
+   |   +-super_block-+   +-super_block-+             +-mount-----------------+
+   |   | s_list      |   | s_list      |             | ...                   |
+   |   | ...         |   | ...         |             | mnt                   |
+   |   | s_mounts    |   | s_mounts    |---------+   |   mnt_root            |
+   |   | ...         |   | ...         |         |   |   ...                 |
+   +-->| s_instances |-->| s_instances |-->...   |   | ...                   |
+       | ...         |   | ...         |         +-->| mnt_instance (~v6.17) |
+       +-------------+   +-------------+             | ...                   |
+                                                     +-----------------------+
 ```
 
 ## `kio-uring`
@@ -12802,7 +12807,7 @@ Simplified irq structure:
 
 ## `kkeyring`
 
-Display the keyrings referenced by tasks, or inspect an arbitrary struct key.
+Display the keyrings referenced by tasks or every key (like /proc/keys), or inspect an arbitrary struct key.
 
 ### Syntax
 
@@ -13215,6 +13220,7 @@ This command requires CONFIG_RANDSTRUCT=n unless vmlinux with debug information 
 
 Mount namespaces are inferred from mounts reachable through tasks, so namespaces with no task are invisible.
 Use `kfilesystems` to see filesystem types and all their `super_block`s, mounted or not.
+`ro(sb)` in mnt_flags is a mount that is rw itself, but whose `super_block` is read-only.
 
 Simplified mount tree structure:
 
@@ -13343,7 +13349,7 @@ Simplified nftables structure:
 
 ## `kops`
 
-Display the members of commonly used function table (like struct file_operations) in the kernel.
+Display the members of commonly used function tables (like struct file_operations) in the kernel.
 
 ### Syntax
 
@@ -13374,11 +13380,12 @@ kops file_operations 0xffffffff82224b40
 
 ```text
 Reading values requires debug information or a known kernel config for conditional members.
-Without debug information, CONFIG_RANDSTRUCT=n is required.
+Without debug information, CONFIG_RANDSTRUCT=n is required for the structures it reorders
+(file_operations, proc_ns_operations, proc_ops, tty_operations, and those of function pointers only).
 
 Currently it supports from 3.0 to 7.3.4.
 
-Supported structure:
+Supported structures:
   address_space_operations, ata_port_operations, block_device_operations, btf_kind_operations,
   clk_ops, configfs_group_operations, configfs_item_operations, damon_operations,
   dentry_operations, dev_pm_ops, dma_buf_ops, export_operations,
@@ -14111,7 +14118,7 @@ Simplified sysctl_table structure:
    | default_set       |          |      | header       |
    |   ...             |          |      |   ctl_table  |---+
    |   dir             |          |      |   ...        |   |
-   |     header        |          |      |   parent     |---|-->parent ctl_node
+   |     header        |          |      |   parent     |---|-->parent ctl_dir
    |       ctl_table   |          |      |   ...        |   |
    |       ...         |          |      | root         |   |
    |       parent      |          |      |   rb_node    |---|-->ctl_node
@@ -14121,13 +14128,13 @@ Simplified sysctl_table structure:
    |   ...             |    |     |   |
    +-------------------+    |     |   +->+-ctl_table(array)-+
                             |     |      | procname         |-->name[]
-+---------------------------+     |      | data             |-->data[max_len]
++---------------------------+     |      | data             |-->data[maxlen]
 |                                 |      | maxlen           |
 +->+-ctl_node-----+               |      | mode             |
    | rb_node      |               |      | proc_handler     |
    |   color      |               |      +------------------+
    |   right      |--->ctl_node   |      | procname         |-->name[]
-   |   left       |--->ctl_node   |      | data             |-->data[max_len]
+   |   left       |--->ctl_node   |      | data             |-->data[maxlen]
    | header       |---------------+      | maxlen           |
    +--------------+                      | mode             |
                                          | proc_handler     |
@@ -14172,7 +14179,7 @@ Simplified timer structure (per-cpu):
 | ...                |
 | vectors[511or575]  |
 | ...                |
-+-timer_bases[2]-----+ <-- v6.10~
++-timer_bases[2]-----+ <-- v6.9~
 | ...                |
 +--------------------+
 
