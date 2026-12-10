@@ -35,7 +35,7 @@
 
 ## With Gdbserver
 - Usage
-    - Start `gdbserver localhost:1234 /PATH/TO/BINARY [ARGS]` to listen on port `0.0.0.0:1234`.
+    - Start `gdbserver localhost:1234 /PATH/TO/BINARY [ARGS]` to listen on `0.0.0.0:1234`.
     - Attach using `gdb-multiarch -ex 'target remote <IP address>:1234'`.
 - Supported architectures
     - Debugger (GDB) host
@@ -63,7 +63,7 @@
     - Most commands should work fine unless `CONFIG_RANDSTRUCT=y`.
     - It works with any version of `qemu-system`, but the latest version is recommended.
     - It is preferable to run `qemu-system` on `localhost`.
-        - If you run `qemu-system` remotely (another host), you can not handle SecureWorld's memory.
+        - If you run `qemu-system` remotely (another host), you cannot handle SecureWorld's memory.
     - For more information, see [docs/FAQ.md](FAQ.md).
 
 ## With Qemu-user
@@ -83,7 +83,7 @@
         - From QEMU 8.1 onwards, the `info proc mappings` command is supported in `qemu-user`, which significantly speeds up memory map generation.
         - However, in some architectures (e.g., `x86_64`), this may not be possible, and it will fall back to heuristic detection.
     - It is preferable to run `qemu-user` on `localhost`.
-        - If you run `qemu-user` remotely (another host), you can not use memory patching.
+        - If you run `qemu-user` remotely (another host), you cannot use memory patching.
 
 ## With Intel Pin
 - Usage
@@ -134,7 +134,7 @@
 - Usage
     - Host OS
         - Configure two serial ports as named pipes in both the debugger and debuggee virtual machine settings.
-        - Vmware example:
+        - VMware example:
             | Purpose | Debuggee VM | Debugger VM |
             |---|---|---|
             | KGDB `ttyS0` | `\\.\pipe\pipe0` on Windows / `/tmp/sock0` on Linux<br>`This end is the server.`<br>`The other end is a virtual machine.`<br>`Yield CPU on poll`: enabled | `\\.\pipe\pipe0` on Windows / `/tmp/sock0` on Linux<br>`This end is the client.`<br>`The other end is a virtual machine.` |
@@ -143,7 +143,7 @@
         - Build the kernel with configurations such as `CONFIG_KGDB=y`. Ubuntu supports this by default.
         - Edit `/etc/default/grub` and append `kgdboc=ttyS0,115200 kgdbwait console=ttyS1,115200 nokaslr` to the end of `GRUB_CMDLINE_LINUX_DEFAULT`.
         - Then run `update-grub && reboot`.
-        - See [official documentation](https://www.kernel.org/doc/html/latest/dev-tools/kgdb.html) for more information.
+        - See [official documentation](https://www.kernel.org/doc/html/latest/process/debugging/kgdb.html) for more information.
     - Debugger
         - Attach using `gdb-multiarch -ex 'target remote /dev/ttyS0'`.
         - Connect with `screen /dev/ttyS1 115200` for console access.
@@ -151,7 +151,8 @@
     - Debugger (GDB) host
         - x64
     - Debuggee (debugged kernel)
-        - x64 and ARM64
+        - x64, x86, ARM64 and ARM32 (ARM state)
+        - RISC-V is also accepted, but it has not been tested with a real KGDB.
 - Notes
     - You need `gdb` version 12.x or later.
     - This runs very slowly over a serial interface; without a vmlinux with symbols, debugging is effectively impractical.
@@ -227,7 +228,7 @@
 
 ## With Android userland binary (when using Android Studio)
 - Usage
-    - Setup `adb` settings.
+    - Set up `adb` settings.
         - Run `adb root` if necessary.
         - Use `adb forward tcp:9999 tcp:9999` for port forwarding.
     - Push the statically built `gdbserver` to the Android device.

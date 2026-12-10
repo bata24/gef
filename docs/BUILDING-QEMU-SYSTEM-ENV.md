@@ -48,7 +48,7 @@ qemu-system-x86_64 \
     - If the Qemu download is too slow, abort the build, switch to the mirror site as follows, and make again.
         ```
         vi package/qemu/qemu.mk
-        -QEMU_SITE = http://download.qemu.org
+        -QEMU_SITE = https://download.qemu.org
         +QEMU_SITE = https://mirror.koddos.net/blfs/conglomeration/qemu
         ```
     - If you want to replace the kernel with the latest version, just build the kernel, replace the `bzImage`, and start it.
@@ -166,7 +166,7 @@ qemu-system-mipsel \
     -cpu mips32r6-generic \
     -kernel output/images/vmlinux \
     -drive file=output/images/rootfs.ext2,format=raw \
-    -append "rootwait root=/dev/hda" \
+    -append "rootwait root=/dev/sda" \
     -net nic,model=pcnet \
     -net user \
     -nographic \
@@ -186,7 +186,7 @@ qemu-system-mips \
     -cpu mips32r6-generic \
     -kernel output/images/vmlinux \
     -drive file=output/images/rootfs.ext2,format=raw \
-    -append "rootwait root=/dev/hda" \
+    -append "rootwait root=/dev/sda" \
     -net nic,model=pcnet \
     -net user \
     -nographic \
@@ -206,7 +206,7 @@ qemu-system-mips64el \
     -cpu I6400 \
     -kernel output/images/vmlinux \
     -drive file=output/images/rootfs.ext2,format=raw \
-    -append "rootwait root=/dev/hda" \
+    -append "rootwait root=/dev/sda" \
     -nographic \
     -monitor telnet:127.0.0.1:9999,server,nowait \
     -s
@@ -219,12 +219,12 @@ cd buildroot-2024.11.1/
 make qemu_mips64r6_malta_defconfig
 make
 
-qemu-system-mips64el \
+qemu-system-mips64 \
     -M malta \
     -cpu I6400 \
     -kernel output/images/vmlinux \
     -drive file=output/images/rootfs.ext2,format=raw \
-    -append "rootwait root=/dev/hda" \
+    -append "rootwait root=/dev/sda" \
     -nographic \
     -monitor telnet:127.0.0.1:9999,server,nowait \
     -s
@@ -232,7 +232,7 @@ qemu-system-mips64el \
 
 ## debian x86-64
 ```bash
-wget https://cdimage.debian.org/debian-cd/current/amd64/iso-cd/debian-12.9.0-amd64-netinst.iso
+wget https://cdimage.debian.org/cdimage/archive/12.9.0/amd64/iso-cd/debian-12.9.0-amd64-netinst.iso
 qemu-img create -f qcow2 disk.qcow2 20G
 
 # For some reason, adding -nographic -serial mon:stdio did not work as the output was not displayed on the screen,
@@ -247,17 +247,18 @@ qemu-system-x86_64 \
     -boot d
 
 # Open disk.qcow2 with 7-zip file manager and extract the following two files:
-0.img/boot/initrd.img-6.1.123-amd64
-0.img/boot/vmlinuz-6.1.123-amd64
+# (6.1.0-29 is the kernel of Debian 12.9. The installer may install a newer one, so use the version you find.)
+0.img/boot/initrd.img-6.1.0-29-amd64
+0.img/boot/vmlinuz-6.1.0-29-amd64
 
 # Run
 qemu-system-x86_64 \
     -enable-kvm \
     -m 2G \
     -hda disk.qcow2 \
-    -kernel vmlinuz-6.1.123-1-amd64 \
+    -kernel vmlinuz-6.1.0-29-amd64 \
     -append 'root=/dev/sda1 console=ttyS0' \
-    -initrd initrd.img-6.1.123-1-amd64 \
+    -initrd initrd.img-6.1.0-29-amd64 \
     -net nic,model=virtio \
     -net user,hostfwd=tcp:127.0.0.1:2222-:22 \
     -nographic \
@@ -267,7 +268,7 @@ qemu-system-x86_64 \
 
 ## debian x86
 ```bash
-wget https://cdimage.debian.org/debian-cd/current/i386/iso-cd/debian-12.9.0-i386-netinst.iso
+wget https://cdimage.debian.org/cdimage/archive/12.9.0/i386/iso-cd/debian-12.9.0-i386-netinst.iso
 qemu-img create -f qcow2 disk.qcow2 20G
 
 # For some reason, adding -nographic -serial mon:stdio did not work as the output was not displayed on the screen,
@@ -282,17 +283,18 @@ qemu-system-i386 \
     -boot d
 
 # Open disk.qcow2 with 7-zip file manager and extract the following two files:
-0.img/boot/initrd.img-6.1.123-1-686-pae
-0.img/boot/vmlinuz-6.1.123-1-686-pae
+# (6.1.0-29 is the kernel of Debian 12.9. The installer may install a newer one, so use the version you find.)
+0.img/boot/initrd.img-6.1.0-29-686-pae
+0.img/boot/vmlinuz-6.1.0-29-686-pae
 
 # Run
 qemu-system-i386 \
     -enable-kvm \
     -m 2G \
     -hda disk.qcow2 \
-    -kernel vmlinuz-6.1.123-1-686-pae \
+    -kernel vmlinuz-6.1.0-29-686-pae \
     -append 'root=/dev/sda1 console=ttyS0' \
-    -initrd initrd.img-6.1.123-1-686-pae \
+    -initrd initrd.img-6.1.0-29-686-pae \
     -net nic,model=virtio \
     -net user,hostfwd=tcp:127.0.0.1:2222-:22 \
     -nographic \
@@ -302,8 +304,9 @@ qemu-system-i386 \
 
 ## debian ARM
 ```bash
-wget http://ftp.debian.org/debian/dists/Debian10.4/main/installer-armhf/current/images/netboot/initrd.gz
-wget http://ftp.debian.org/debian/dists/Debian10.4/main/installer-armhf/current/images/netboot/vmlinuz
+wget http://archive.debian.org/debian/dists/buster/main/installer-armhf/current/images/netboot/initrd.gz
+wget http://archive.debian.org/debian/dists/buster/main/installer-armhf/current/images/netboot/vmlinuz
+# The installer is that of Debian 10.13, whose kernel is 4.19.0-21. If a newer one is installed, use the version you find.
 qemu-img create -f qcow2 disk.qcow2 20G
 
 # Select C for language and your country (e.g. Japan or Japanese, etc.) for others.
@@ -340,8 +343,8 @@ qemu-system-arm \
     -M virt \
     -cpu cortex-a15 \
     -m 1G \
-    -initrd initrd.img-4.19.0-9-armmp-lpae \
-    -kernel vmlinuz-4.19.0-9-armmp-lpae \
+    -initrd initrd.img-4.19.0-21-armmp-lpae \
+    -kernel vmlinuz-4.19.0-21-armmp-lpae \
     -append "root=/dev/sda2 console=ttyAMA0" \
     -global virtio-blk-device.scsi=off \
     -device virtio-scsi-device,id=scsi \
@@ -355,8 +358,9 @@ qemu-system-arm \
 
 ## debian AArch64
 ```bash
-wget http://ftp.debian.org/debian/dists/Debian10.4/main/installer-arm64/current/images/netboot/debian-installer/arm64/initrd.gz
-wget http://ftp.debian.org/debian/dists/Debian10.4/main/installer-arm64/current/images/netboot/debian-installer/arm64/linux
+wget http://archive.debian.org/debian/dists/buster/main/installer-arm64/current/images/netboot/debian-installer/arm64/initrd.gz
+wget http://archive.debian.org/debian/dists/buster/main/installer-arm64/current/images/netboot/debian-installer/arm64/linux
+# The installer is that of Debian 10.13, whose kernel is 4.19.0-21. If a newer one is installed, use the version you find.
 qemu-img create -f qcow2 disk.qcow2 20G
 
 # Select C for language and your country (e.g. Japan or Japanese, etc.) for others.
@@ -388,13 +392,13 @@ mkdir mnt && mount /dev/nbd0p1 mnt && cp mnt/initrd.img-*-arm64 mnt/vmlinuz-*-ar
 umount /dev/nbd0p1 && nbd-client -d /dev/nbd0 && rmdir mnt && rm -f initrd.gz linux
 
 # Run
-qemu-system-aarch64
+qemu-system-aarch64 \
     -smp 2 \
     -M virt \
     -cpu cortex-a57 \
     -m 1G \
-    -initrd initrd.img-4.19.0-9-arm64 \
-    -kernel vmlinuz-4.19.0-9-arm64 \
+    -initrd initrd.img-4.19.0-21-arm64 \
+    -kernel vmlinuz-4.19.0-21-arm64 \
     -append "root=/dev/sda2 console=ttyAMA0" \
     -global virtio-blk-device.scsi=off \
     -device virtio-scsi-device,id=scsi \
@@ -408,8 +412,9 @@ qemu-system-aarch64
 
 ## debian mipsel
 ```bash
-wget http://ftp.debian.org/debian/dists/Debian10.4/main/installer-mipsel/current/images/malta/netboot/initrd.gz
-wget http://ftp.debian.org/debian/dists/Debian10.4/main/installer-mipsel/current/images/malta/netboot/vmlinux-4.19.0-9-4kc-malta
+wget http://archive.debian.org/debian/dists/buster/main/installer-mipsel/current/images/malta/netboot/initrd.gz
+wget http://archive.debian.org/debian/dists/buster/main/installer-mipsel/current/images/malta/netboot/vmlinux-4.19.0-21-4kc-malta
+# The installer is that of Debian 10.13, whose kernel is 4.19.0-21. If a newer one is installed, use the version you find.
 qemu-img create -f qcow2 disk.qcow2 20G
 
 # Select C for language and your country (e.g. Japan or Japanese, etc.) for others.
@@ -422,7 +427,7 @@ qemu-system-mipsel \
     -m 1G \
     -hda ./disk.qcow2 \
     -initrd ./initrd.gz \
-    -kernel ./vmlinux-4.19.0-9-4kc-malta \
+    -kernel ./vmlinux-4.19.0-21-4kc-malta \
     -append "nokaslr" \
     -nographic
 
@@ -436,8 +441,8 @@ qemu-system-mipsel \
     -M malta \
     -m 1G \
     -hda ./disk.qcow2 \
-    -initrd ./initrd.img-4.19.0-9-4kc-malta \
-    -kernel ./vmlinux-4.19.0-9-4kc-malta \
+    -initrd ./initrd.img-4.19.0-21-4kc-malta \
+    -kernel ./vmlinux-4.19.0-21-4kc-malta \
     -append "nokaslr root=/dev/sda1" \
     -net nic,model=e1000 \
     -net user,hostfwd=tcp:127.0.0.1:2222-:22,id=net0 \
@@ -459,8 +464,9 @@ systemctl restart networking
 
 ## debian mips
 ```bash
-wget http://ftp.debian.org/debian/dists/Debian10.4/main/installer-mips/current/images/malta/netboot/initrd.gz
-wget http://ftp.debian.org/debian/dists/Debian10.4/main/installer-mips/current/images/malta/netboot/vmlinux-4.19.0-9-4kc-malta
+wget http://archive.debian.org/debian/dists/buster/main/installer-mips/current/images/malta/netboot/initrd.gz
+wget http://archive.debian.org/debian/dists/buster/main/installer-mips/current/images/malta/netboot/vmlinux-4.19.0-21-4kc-malta
+# The installer is that of Debian 10.13, whose kernel is 4.19.0-21. If a newer one is installed, use the version you find.
 qemu-img create -f qcow2 disk.qcow2 20G
 
 # Select C for language and your country (e.g. Japan or Japanese, etc.) for others.
@@ -473,7 +479,7 @@ qemu-system-mips \
     -m 1G \
     -hda ./disk.qcow2 \
     -initrd ./initrd.gz \
-    -kernel ./vmlinux-4.19.0-9-4kc-malta \
+    -kernel ./vmlinux-4.19.0-21-4kc-malta \
     -append "nokaslr" \
     -nographic
 
@@ -487,8 +493,8 @@ qemu-system-mips \
     -M malta \
     -m 1G \
     -hda ./disk.qcow2 \
-    -initrd ./initrd.img-4.19.0-9-4kc-malta \
-    -kernel ./vmlinux-4.19.0-9-4kc-malta \
+    -initrd ./initrd.img-4.19.0-21-4kc-malta \
+    -kernel ./vmlinux-4.19.0-21-4kc-malta \
     -append "nokaslr root=/dev/sda1" \
     -net nic,model=e1000 \
     -net user,hostfwd=tcp:127.0.0.1:2222-:22,id=net0 \
@@ -510,8 +516,9 @@ systemctl restart networking
 
 ## debian mips64el
 ```bash
-wget http://ftp.debian.org/debian/dists/Debian10.4/main/installer-mips64el/current/images/malta/netboot/initrd.gz
-wget http://ftp.debian.org/debian/dists/Debian10.4/main/installer-mips64el/current/images/malta/netboot/vmlinux-4.19.0-9-5kc-malta
+wget http://archive.debian.org/debian/dists/buster/main/installer-mips64el/current/images/malta/netboot/initrd.gz
+wget http://archive.debian.org/debian/dists/buster/main/installer-mips64el/current/images/malta/netboot/vmlinux-4.19.0-21-5kc-malta
+# The installer is that of Debian 10.13, whose kernel is 4.19.0-21. If a newer one is installed, use the version you find.
 qemu-img create -f qcow2 disk.qcow2 20G
 
 # Select C for language and your country (e.g. Japan or Japanese, etc.) for others.
@@ -525,7 +532,7 @@ qemu-system-mips64el \
     -m 1G \
     -hda ./disk.qcow2 \
     -initrd ./initrd.gz \
-    -kernel ./vmlinux-4.19.0-9-5kc-malta \
+    -kernel ./vmlinux-4.19.0-21-5kc-malta \
     -append "nokaslr" \
     -nographic
 
@@ -540,8 +547,8 @@ qemu-system-mips64el \
     -cpu MIPS64R2-generic \
     -m 1G \
     -hda ./disk.qcow2 \
-    -initrd ./initrd.img-4.19.0-9-5kc-malta \
-    -kernel ./vmlinux-4.19.0-9-5kc-malta \
+    -initrd ./initrd.img-4.19.0-21-5kc-malta \
+    -kernel ./vmlinux-4.19.0-21-5kc-malta \
     -append "nokaslr root=/dev/sda1" \
     -net nic,model=e1000 \
     -net user,hostfwd=tcp:127.0.0.1:2222-:22,id=net0 \
@@ -563,8 +570,9 @@ systemctl restart networking
 
 ## debian ppc64el
 ```bash
-wget http://ftp.debian.org/debian/dists/Debian10.4/main/installer-ppc64el/current/images/netboot/debian-installer/ppc64el/initrd.gz
-wget http://ftp.debian.org/debian/dists/Debian10.4/main/installer-ppc64el/current/images/netboot/debian-installer/ppc64el/vmlinux
+wget http://archive.debian.org/debian/dists/buster/main/installer-ppc64el/current/images/netboot/debian-installer/ppc64el/initrd.gz
+wget http://archive.debian.org/debian/dists/buster/main/installer-ppc64el/current/images/netboot/debian-installer/ppc64el/vmlinux
+# The installer is that of Debian 10.13, whose kernel is 4.19.0-21. If a newer one is installed, use the version you find.
 qemu-img create -f qcow2 disk.qcow2 20G
 
 # Select C for language and your country (e.g. Japan or Japanese, etc.) for others.
@@ -588,8 +596,8 @@ qemu-system-ppc64 \
     -serial stdio
 
 # Open disk.qcow2 with 7-zip file manager and extract the following two files:
-1.img/boot/initrd.img-4.19.0-9-powerpc64le
-1.img/boot/vmlinux-4.19.0-9-powerpc64le
+1.img/boot/initrd.img-4.19.0-21-powerpc64le
+1.img/boot/vmlinux-4.19.0-21-powerpc64le
 
 # Delete the kernel and ramdisk used during installation
 rm -f initrd.gz vmlinux
@@ -601,8 +609,8 @@ qemu-system-ppc64 \
     -smp 2 \
     -m 2G \
     -hda disk.qcow2 \
-    -initrd ./initrd.img-4.19.0-9-powerpc64le \
-    -kernel ./vmlinux-4.19.0-9-powerpc64le \
+    -initrd ./initrd.img-4.19.0-21-powerpc64le \
+    -kernel ./vmlinux-4.19.0-21-powerpc64le \
     -append "nokaslr root=/dev/sda2" \
     -net nic,macaddr=52:54:00:fa:ce:12,model=virtio \
     -net user,hostfwd=tcp:127.0.0.1:2222-:22,id=net0 \
@@ -637,7 +645,7 @@ qemu-system-sparc64 \
 qemu-system-sparc64 \
     -machine sun4u,accel=tcg,usb=off \
     -m 2G \
-    -realtime mlock=off \
+    -overcommit mem-lock=off \
     -smp 1,sockets=1,cores=1,threads=1 \
     -uuid ccd8b5c2-b8e4-4d5e-af19-9322cd8e55bf \
     -rtc base=utc \
@@ -666,7 +674,7 @@ iface enp2s0 inet dhcp
 EOF
 systemctl restart networking
 
-# Added blacklist module
+# Add the blacklist of modules
 cat > /etc/modprobe.d/drm-blacklist.conf << EOF
 # blacklist of DRM modules that do not load on qemu-system-sparc64 sun4u
 blacklist drm
@@ -675,9 +683,10 @@ blacklist ttm
 EOF
 
 # Add the apt repository and key that are missing.
+# The version of the keyring changes, so check http://ftp.ports.debian.org/debian-ports/pool/main/d/debian-ports-archive-keyring/
 echo 'deb http://ftp.ports.debian.org/debian-ports/ unstable main' > /etc/apt/sources.list
-busybox wget http://ftp.ports.debian.org/debian-ports/pool/main/d/debian-ports-archive-keyring/debian-ports-archive-keyring_2019.11.05_all.deb
-dpkg -i debian-ports-archive-keyring_2019.11.05_all.deb && rm debian-ports-archive-keyring_2019.11.05_all.deb
+busybox wget http://ftp.ports.debian.org/debian-ports/pool/main/d/debian-ports-archive-keyring/debian-ports-archive-keyring_2026.02.04_all.deb
+dpkg -i debian-ports-archive-keyring_2026.02.04_all.deb && rm debian-ports-archive-keyring_2026.02.04_all.deb
 
 # Parallel disk writing occurs during apt, causing frequent I/O errors.
 # As a countermeasure, save the apt cache to tmpfs.
@@ -689,8 +698,8 @@ ln -s /tmp /var/cache/apt/archives
 
 ## debian s390x
 ```bash
-wget https://cdimage.debian.org/pub/debian/dists/stretch/main/installer-s390x/current/images/generic/kernel.debian
-wget https://cdimage.debian.org/pub/debian/dists/stretch/main/installer-s390x/current/images/generic/initrd.debian
+wget http://archive.debian.org/debian/dists/stretch/main/installer-s390x/current/images/generic/kernel.debian
+wget http://archive.debian.org/debian/dists/stretch/main/installer-s390x/current/images/generic/initrd.debian
 qemu-img create -f qcow2 disk.qcow2 20G
 
 # You will first be asked for the NIC and IP, so enter the model as virtio, IP as 10.0.2.15, default as 10.0.2.2, and DNS as 10.0.2.3.
@@ -713,7 +722,7 @@ qemu-system-s390x \
 # Copy kernel and ramdisk
 apt install nbd-client && modprobe nbd max_part=8 && qemu-nbd --connect=/dev/nbd0 disk.qcow2
 mkdir mnt && mount /dev/nbd0p1 mnt && cp mnt/boot/initrd.img mnt/boot/vmlinuz . && sync
-umount /dev/nbd0p1 && nbd-client -d /dev/nbd0 && rmdir mnt && rm -f initrd.gz
+umount /dev/nbd0p1 && nbd-client -d /dev/nbd0 && rmdir mnt && rm -f kernel.debian initrd.debian
 
 # Run
 qemu-system-s390x \

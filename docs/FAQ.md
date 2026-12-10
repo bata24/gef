@@ -46,8 +46,8 @@ source /home/user/.gdbinit-gef.py  # In the old installer, GEF was located here
 ```
 
 Notes:
-- The former (new style) imports GEF using Python. Because a `*.pyc` file is generated and cached, subsequent startups are faster. This is the default setting in recent versions of GEF.
-- The latter (old style) is the traditional method, where GEF is loaded directly. It takes longer to load each time, but the command is simpler.
+- The first (new style) imports GEF using Python. Because a `*.pyc` file is generated and cached, subsequent startups are faster. This is the default setting in recent versions of GEF.
+- The others (old style) are the traditional methods, where GEF is loaded directly. It takes longer to load each time, but the command is simpler.
 
 ## What is `/tmp/gef`?
 This is the directory where GEF temporarily stores files.
@@ -242,7 +242,7 @@ To use these commands fully, you need to manually install the necessary packages
 |`ktypes-load`|`bpftool`,`gcc` (Debian/Ubuntu), `bpf`,`gcc` (Arch), and the cross compiler for a non-x86 target (e.g., `gcc-aarch64-linux-gnu`)|-|-|
 |`qemu-device-info`|`binutils` (`nm`)|-|-|
 |`rp`|-|-|`rp++`|
-|`rp --kernel`|`binutils` (`nm`), `grep`|`vmlinux-to-elf`|`rp++`|
+|`rp --kernel`|`binutils` (`objcopy`, RISC-V only)|`vmlinux-to-elf`|`rp++`|
 |`binwalk-memory`|`binwalk`|-|-|
 |`diffo colordiff`|`colordiff`|-|-|
 |`diffo git-diff`|`git`|-|-|
@@ -250,8 +250,8 @@ To use these commands fully, you need to manually install the necessary packages
 |`ps`|`procps`|-|-|
 |`heap dump-image`|`imagemagick`|-|-|
 |`vdump`|`imagemagick`|-|-|
-|`sixel-memory`|`imagemagick`|-|-|
-|`sixel-memory -b`|-|`pillow`, `pyzbar`|-|
+|`lsix memory`, `lsix file`|`imagemagick`|-|-|
+|`lsix memory -b`, `lsix file -b`|-|`pillow`, `pyzbar`|-|
 |`ktask -S`|-|-|`ceccomp` or `seccomp-tools`|
 |`seccomp`|-|-|`ceccomp` or `seccomp-tools`|
 |`onegadget`|-|-|`one_gadget`|
@@ -272,7 +272,6 @@ To use these commands fully, you need to manually install the necessary packages
 |`hash`(for faster) |-|`cffi`|-|
 |`filetype-memory`|`file`|`magika`|-|
 |`ropper`|-|`ropper`|-|
-|`vmlinux-to-elf-apply`|-|`vmlinux-to-elf`|-|
 
 Notes:
 - To save installation time, the GEF installer does not install `binwalk` by default. This is because it has many package dependencies.
@@ -286,7 +285,7 @@ Notes:
 There is no such version. But you can adjust it yourself.
 
 1. Split into classes using `dev/split/split.py`
-2. Edit `dev/split/save/gef-splitted.py` and remove unnecessary commands and architectures
+2. Edit `dev/split/output/gef-splitted.py` and remove unnecessary commands and architectures
 3. Recombine with `dev/split/de-split.py`
 4. `dev/split/gef-reconstructed.py` is generated
 
@@ -402,14 +401,14 @@ Let's consider debug information and debug symbols separately.
 
 - Debug information
     - Partially yes, partially no.
-        - Some commands (e.g.; `slub-dump`, `buddy-dump`, `ktask`, `kmod`, etc.) use type information, if available, to speed up offset calculation.
+        - Some commands (e.g., `slub-dump`, `buddy-dump`, `ktask`, `kmod`, etc.) use type information, if available, to speed up offset calculation.
         - However, there are still not many commands that implement this kind of optimization.
 - Debug symbols
     - Yes.
         - If the `vmlinux` is the main symbol file (e.g., `gdb vmlinux` or `file vmlinux`):
             - The `ksymaddr-remote` command will automatically use offsets read from the `vmlinux` file (with rebasing).
         - If the symbols are not loaded yet:
-            - Load the `vmlinux` symbols using `kload <vmlinux>`, which resolves the KASLR offset (`add-symbol-file -o`).
+            - Load the `vmlinux` symbols using `kload <vmlinux>`, which resolves the KASLR offset and gives each section by `add-symbol-file -s`.
             - `ksymaddr-remote` still reads `kallsyms` in memory, since it uses only the main symbol file.
     - Note:
         - GEF internally uses the addresses resolved with `ksymaddr-remote`, and these results are cached.
@@ -571,7 +570,7 @@ The same cache can be shared in a situation like the following:
 
 If symbol resolution still looks wrong, force a fresh scan before continuing.
 
-To resolve this, after attaching with GDB, execute either of the following:
+After attaching with GDB, execute either of the following:
 - `gef reset-cache --hard` (clears the cache)
 - `ks -rv` (resolves symbols ignoring the cache)
     - Once symbols are resolved, it remains in effect for the duration of that GDB (GEF) debug session.
@@ -655,7 +654,7 @@ Note:
 ## Can I access each GEF command or alias instance from `python-interactive`?
 Yes, you can access them via `GCI` or `GAI`.
 
-For example, `pi GCI["vmmap"]` or `pi GAI["us"]`.
+For example, `pi GCI["vmmap"]` or `pi GAI["ctx"]`.
 - `GCI` stands for Gef Command Instances.
 - `GAI` stands for Gef Alias Instances.
 
@@ -744,7 +743,7 @@ Use `pi get_current_arch()`.
 ## Is there an easy way to get an overview of the code?
 Try splitting it by class with `dev/split/split.py`.
 
-`dev/split/save/gef-splitted.py` is broken and doesn't work as a python script, but it is very useful for getting an overview of the code.
+`dev/split/output/gef-splitted.py` is broken and doesn't work as a python script, but it is very useful for getting an overview of the code.
 
 
 # About the Development Schedule
@@ -795,8 +794,8 @@ Yes. This project is listed on Orynth for discovery: https://www.orynth.dev/proj
 
 ## What is `B24G`?
 `B24G` is the market token symbol shown on the Orynth project page.
-- Using this project does NOT require token.
-- This is just fan token and no utility.
+- Using this project does NOT require a token.
+- This is just a fan token with no utility.
 - Orynth markets are optional and do not represent equity/ownership/rights.
 
 ## Official token address

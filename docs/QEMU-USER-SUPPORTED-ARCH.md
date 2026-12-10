@@ -108,7 +108,9 @@ I also list the tools I used in my Ubuntu 25.10 environment.
 - toolchain: `nios2--glibc--bleeding-edge-2024.05-1` from https://toolchains.bootlin.com/
 - qemu: `qemu-nios2` via apt.
 - qemu (Ubuntu 25.04): not found.
-- gdb: build from latest. See [docs/FAQ](FAQ.md#how-to-build-gdb).
+    - QEMU 9.1 removed Nios II, so build QEMU 9.0 or earlier (e.g., 7.2.22) with `./configure --target-list=nios2-linux-user`.
+- gdb: `nios2-linux-gdb` (15.1) included in the toolchain above.
+    - GDB 16 removed Nios II, so `gdb` built from latest source does not work.
 
 ## microblaze
 - toolchain: `microblazebe--glibc--stable-2025.08-1` from https://toolchains.bootlin.com/
@@ -131,9 +133,11 @@ I also list the tools I used in my Ubuntu 25.10 environment.
     - `export CRIS=$(pwd)/rootfs/usr/local/cris/cris-axis-linux-gnu`
     - `cd /lib/x86_64-linux-gnu && ln -s libisl.so.{23,15} && ln -s libmpfr.so.{6,4}`
     - `cris-linux-gcc -B $CRIS/lib -I $CRIS/sys-include -static ./test.c`
-- qemu: `qemu-cris` via apt.
-    - It needs `-cpu` option like `qemu-cris -cpu crisv17 -g 1234 ./a.out`.
-    - Could not use `-cpu crisv32` because gdb does not support it.
+- qemu: `qemu-cris` via apt (QEMU 9.1 or earlier).
+    - QEMU 9.2 removed CRIS, so on newer systems build QEMU 9.1 or earlier (e.g., 7.2.22) with `./configure --target-list=cris-linux-user`.
+    - It needs `-cpu` option like `qemu-cris -cpu crisv17 -g 1234 ./a.out` for the CRISv10 binary built above.
+    - CRISv32 is the default CPU of `qemu-cris` (the same as `-cpu crisv32`). `crisv32-axis-linux-gnu-gcc` in `rootfs/usr/local/cris/bin` builds its binary.
+    - CRISv32 works with GDB 17.1 and qemu-cris 7.2.22, but `gdb-multiarch` 9.2 of Ubuntu 20.04 does not support `crisv32`.
 - gdb: build from latest. See [docs/FAQ](FAQ.md#how-to-build-gdb).
 
 ## loongarch64
@@ -192,7 +196,7 @@ I also list the tools I used in my Ubuntu 25.10 environment.
     - `./configure --disable-{binutils,ld,gold,gas,sim,gprof,gprofng} --target=arc64-snps-linux-gnu --with-python=/usr/bin/python3 && make && cp gdb/gdb /usr/local/bin/gdb-arc`
 
 ## arc64 (HS68; ARCv3)
-- toolchain: [arc_gnu_2025.09_prebuilt_arc64_glibc_linux_install.tar.bz2](https://github.com/foss-for-synopsys-dwc-arc-processors/toolchain/releases/download/arc-2025.09-release/arc_gnu_2025.09_prebuilt_arc64_glibc_linux_install.tar.xz)
+- toolchain: [arc_gnu_2025.09_prebuilt_arc64_glibc_linux_install.tar.xz](https://github.com/foss-for-synopsys-dwc-arc-processors/toolchain/releases/download/arc-2025.09-release/arc_gnu_2025.09_prebuilt_arc64_glibc_linux_install.tar.xz)
     - `gdb` is included, but it does not support `python3`.
 - qemu: https://github.com/foss-for-synopsys-dwc-arc-processors/qemu
     - Add `#ifndef` and `#endif` like following to `linux-user/syscall.c`.
@@ -221,7 +225,7 @@ I also list the tools I used in my Ubuntu 25.10 environment.
 - toolchain: https://github.com/c-sky/toolchain-build
     - `apt -y install autoconf automake autotools-dev curl python3 libmpc-dev libmpfr-dev libgmp-dev gawk build-essential bison flex texinfo gperf libtool patchutils bc zlib1g-dev libexpat-dev`
     - `git submodule update --init && python3 build-csky-gcc.py csky-gcc --src ./ --triple csky-unknown-linux-gnu --disable-gdb`
-    - `build-gcc-csky-unknown-linux-gnu/Xuantie-800-gcc-linux-5.10.4-glibc-x86_64` is result toolchains.
+    - `build-gcc-csky-unknown-linux-gnu/Xuantie-800-gcc-linux-5.10.4-glibc-x86_64` is the resulting toolchain.
 - qemu: https://github.com/XUANTIE-RV/qemu
     - Add `#ifndef` and `#endif` like following to `linux-user/syscall.c`.
         - ```

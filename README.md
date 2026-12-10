@@ -300,8 +300,8 @@ For the usage and options of each command, see [docs/COMMANDS.md](docs/COMMANDS.
 - `kcdev`: displays information for each character device.
     - ![](images/kcdev.png)
 - `kbdev`: displays information for each block device.
-    - If there are too many block devices, detection will not be successful.
-    - This is because block devices are not managed in one place, so I use the list of `bdev_cache` obtained from the slub-dump results.
+    - Block devices are not managed in one place, so it collects them from `bdev_cache` of the slab allocator,
+      the mounted filesystems and the device list (or from `blockdev_superblock` if `vmlinux` with debuginfo is loaded).
     - ![](images/kbdev.png)
 - `kfilesystems`: dumps supported file systems.
     - ![](images/kfilesystems.png)
@@ -1498,7 +1498,7 @@ For the supported architectures, see [docs/QEMU-USER-SUPPORTED-ARCH.md](docs/QEM
 - The category is introduced in `gef help`.
     - ![](images/gef-help.png)
 - Combined into one file (from `gef-extras`). The following are moved from `gef-extras`.
-    - `current-stack-frame`, `xref-telescope`, `bytearray`, and `bincompare`.
+    - `current-stack-frame` (renamed to `stack-frame`), `xref-telescope`, `bytearray`, and `bincompare`.
     - This is because a single file is more attractive for me than ease of maintenance.
 - The system-call table used by `syscall-args` is moved from `gef-extras`.
     - It was updated up to Linux kernel 7.x for each architecture.

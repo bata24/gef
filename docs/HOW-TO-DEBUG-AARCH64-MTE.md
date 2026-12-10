@@ -1,5 +1,5 @@
 ## Build static gdbserver
-I used debian-arm64 environment. See https://hackmd.io/lDob-hTUTfqIJyj0ahYY3A
+I used a Debian arm64 environment. See https://hackmd.io/lDob-hTUTfqIJyj0ahYY3A
 
 ```
 wget https://ftp.gnu.org/gnu/gdb/gdb-14.1.tar.xz
