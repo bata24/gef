@@ -2462,8 +2462,8 @@ The left column is the address of each call or ret instruction.
 A call tagged [not run: ...], [failed: ...] or [stopped: loop detected] is skipped by restoring the registers
 to those before the call, so its return value and memory writes are lost, and the path after it is a guess.
 The calls in the lazy binding resolver (the loader entered from a PLT) are run without nodes, depth and limits.
-Only mmap, munmap, mremap, brk, mprotect (to read-write) and madvise are emulated among syscalls;
-a call that issues another syscall fails at it.
+Only mmap, munmap, mremap, brk, mprotect (to read-write), madvise and the read of /proc/sys/vm/overcommit_memory
+(as 0) are emulated among syscalls; a call that issues another syscall fails at it.
 Unicorn does not support some instructions (e.g., AVX-512, SVE).
 The AVX2 instructions used by the glibc string functions and xsavec of the lazy binding are emulated in gef.
 ```
@@ -2494,7 +2494,7 @@ options:
   -S, --add-sse         initialize and display the SIMD registers (XMM of x86, D of ARM32, and Q of ARM64).
   -A, --avoid-avx-neon-opt-func
                         patch the GOT to replace the AVX/EVEX/NEON/SVE versions with the plain ones (e.g., __XXX_avx2 -> __XXX_sse2), as Unicorn does not support them.
-  -E, --emulate-mmap    emulate mmap/munmap/mremap/brk/mprotect/madvise on a best-effort basis (e.g., heap expansion).
+  -E, --emulate-mmap    emulate mmap/munmap/mremap/brk/mprotect/madvise on a best-effort basis (e.g., heap expansion), and /proc/sys/vm/overcommit_memory as 0.
   -q, --quiet           quiet execution.
 ```
 

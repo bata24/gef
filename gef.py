@@ -36555,7 +36555,7 @@ class UnicornEmulator:
             if self.kwargs["emulate_mmap"] and sysno is not None:
                 for emulate in (
                     self.emulate_mmap, self.emulate_munmap, self.emulate_mremap, self.emulate_brk, self.emulate_mprotect,
-                    self.emulate_madvise,
+                    self.emulate_madvise, self.emulate_overcommit_memory,
                 ):
                     if emulate(sysno):
                         # MIPS returns 0 in $a3 on success (1 on error, with the errno in $v0)
@@ -36846,6 +36846,47 @@ class UnicornEmulator:
             if not self.kwargs["quiet"]:
                 gef_print("  --> syscall={:d} (emulated)".format(sysno))
                 gef_print("    --> madvise({:#x}, {:#x}, {:#x})".format(a1, a2, a3))
+            return True
+
+        def emulate_overcommit_memory(self, sysno):
+            """Emulation of reading /proc/sys/vm/overcommit_memory, which check_may_shrink_heap of glibc opens at the first
+            shrink_heap of the process (e.g., free at the end of a thread heap). The value is 0 (the default of Ubuntu),
+            so the heap is shrunk by MADV_DONTNEED."""
+            entry = Syscall.get_syscall_table().nr_table.get(sysno)
+            if entry is None or entry.name not in ("open", "openat", "read", "close"):
+                return False
+            fd = 0x7fff_fffe # above fs.nr_open, so not a real one
+            a1 = self.emu.reg_read(self.regs[entry.arg_regs[0]])
+            if entry.name in ("open", "openat"):
+                path = b"/proc/sys/vm/overcommit_memory\0"
+                if entry.name == "openat":
+                    ptr = self.emu.reg_read(self.regs[entry.arg_regs[1]])
+                else:
+                    ptr = a1
+                for page in range(ptr & self.page_mask, ptr + len(path), self.page_size):
+                    if not self.map_page(page, emu_address=True):
+                        return False
+                if self.emu.mem_read(ptr, len(path)) != path:
+                    return False
+                ret = fd
+                args_str = '"{:s}", ...'.format(path[:-1].decode())
+            elif entry.name == "read" and a1 == fd:
+                buf = self.emu.reg_read(self.regs[entry.arg_regs[1]])
+                if not self.map_page(buf, emu_address=True):
+                    return False
+                self.emu.mem_write(buf, b"0")
+                ret = 1
+                args_str = "{:#x}, {:#x}, ...".format(a1, buf)
+            elif entry.name == "close" and a1 == fd:
+                ret = 0
+                args_str = "{:#x}".format(a1)
+            else:
+                return False
+
+            self.emu.reg_write(self.regs[entry.ret_regs[0]], ret)
+            if not self.kwargs["quiet"]:
+                gef_print("  --> syscall={:d} (emulated)".format(sysno))
+                gef_print("    --> {:#x} = {:s}({:s})".format(ret, entry.name, args_str))
             return True
 
         def find_free_area(self, size):
@@ -37794,7 +37835,8 @@ class UnicornEmulateCommand(GenericCommand):
                         help="patch the GOT to replace the AVX/EVEX/NEON/SVE versions with the plain ones "
                              "(e.g., __XXX_avx2 -> __XXX_sse2), as Unicorn does not support them.")
     parser.add_argument("-E", "--emulate-mmap", action="store_true",
-                        help="emulate mmap/munmap/mremap/brk/mprotect/madvise on a best-effort basis (e.g., heap expansion).")
+                        help="emulate mmap/munmap/mremap/brk/mprotect/madvise on a best-effort basis (e.g., heap expansion), "
+                             "and /proc/sys/vm/overcommit_memory as 0.")
     parser.add_argument("-q", "--quiet", action="store_true", help="quiet execution.")
     _syntax_ = parser.format_help()
 
@@ -39127,8 +39169,8 @@ class FutureCallsCommand(GenericCommand, BufferingOutput):
         "A call tagged [not run: ...], [failed: ...] or [stopped: loop detected] is skipped by restoring the registers",
         "to those before the call, so its return value and memory writes are lost, and the path after it is a guess.",
         "The calls in the lazy binding resolver (the loader entered from a PLT) are run without nodes, depth and limits.",
-        "Only mmap, munmap, mremap, brk, mprotect (to read-write) and madvise are emulated among syscalls;",
-        "a call that issues another syscall fails at it.",
+        "Only mmap, munmap, mremap, brk, mprotect (to read-write), madvise and the read of /proc/sys/vm/overcommit_memory",
+        "(as 0) are emulated among syscalls; a call that issues another syscall fails at it.",
         "Unicorn does not support some instructions (e.g., AVX-512, SVE).",
         "The AVX2 instructions used by the glibc string functions and xsavec of the lazy binding are emulated in gef.",
     ])
