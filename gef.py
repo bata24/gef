@@ -8272,7 +8272,7 @@ class Symbol:
     """Symbol address resolution, lookup and formatting."""
 
     @staticmethod
-    @Cache.cache_this_session(until_new_objfile=True)
+    @Cache.cache_this_session(per_inferior=True, until_new_objfile=True)
     def resolve_address(name):
         """resolve_address("main") -> 0x401000.
         resolve_address("missing") -> None.
@@ -8337,7 +8337,7 @@ class Symbol:
         return base + value
 
     @staticmethod
-    @Cache.cache_this_session(until_new_objfile=True)
+    @Cache.cache_this_session(per_inferior=True, until_new_objfile=True)
     def lookup_gdb(address):
         """lookup_gdb(0x401042) -> ("main", 0x42).
         lookup_gdb(0x1) -> None.
@@ -8468,10 +8468,11 @@ class ProgressBar:
 
     BLOCKS = " ▏▎▍▌▋▊▉█"
     MIN_INTERVAL = 0.1 # the same value as the default of tqdm
+    disabled = False # e.g., while kdiff captures the output of a command
 
     def __init__(self, iterable=None, total=None, desc=None, disable=False):
         self.iterable = iterable
-        self.disable = disable
+        self.disable = disable or ProgressBar.disabled
         if total is None and iterable is not None:
             try:
                 total = len(iterable)
@@ -49968,12 +49969,14 @@ class KernelChecksecCommand(GenericCommand):
         try:
             resolver = Kernel.config()
             kconfig = resolver.get_configs()
+            # get_config() reads the configs module again, which may be unloaded after get_configs() is cached
+            configs = resolver.get_config()
         except gdb.error:
             return
-        if not kconfig:
+        if not kconfig or configs is None:
             return
         self.kconfig = dict(kconfig)
-        for line in resolver.get_config().splitlines():
+        for line in configs.splitlines():
             match = re.match(r"^# (CONFIG_\w+) is not set$", line)
             if match:
                 self.kconfig[match.group(1)] = "n"
@@ -109778,6 +109781,7 @@ class KernelConfig:
         self.meta = []
         self.markers = None
         self.module_addr = None
+        self.found_starts = 0
         self.quiet = True
         return
 
@@ -109791,6 +109795,8 @@ class KernelConfig:
             addr -= len(self.MAGIC_START)
             if reader(addr, len(self.MAGIC_START), safe=True) != self.MAGIC_START:
                 return None
+        # the failure after this is not that the marker is missing
+        self.found_starts += 1
 
         import zlib
         decompressor = zlib.decompressobj(zlib.MAX_WBITS | 16)
@@ -109802,7 +109808,12 @@ class KernelConfig:
         configs = []
         while not decompressor.eof:
             if pos >= limit:
-                self.meta.append(("warn", "Truncated gzip stream at {:#x}".format(addr)))
+                if end:
+                    self.meta.append(("warn", "Truncated gzip stream at {:#x}".format(addr)))
+                else:
+                    # the end is unknown (e.g., the array before v5.1), so the reading is limited
+                    msg = "The gzip stream at {:#x} exceeds the size limit ({:#x})".format(addr, self.MAX_CONFIG_GZ_SIZE)
+                    self.meta.append(("warn", msg))
                 return None
             size = min(limit, (pos & ~0xfff) + 0x1000) - pos
             data = reader(pos, size, safe=True)
@@ -109815,10 +109826,15 @@ class KernelConfig:
                 self.meta.append(("warn", "Gzip decompress error at {:#x}: {}".format(addr, e)))
                 return None
             pos += size
+        configs = b"".join(configs)
+        if not configs:
+            self.meta.append(("warn", "Empty gzip stream at {:#x}".format(addr)))
+            return None
         end_pos = pos - len(decompressor.unused_data)
         found_end = reader(end_pos, len(self.MAGIC_END), safe=True) == self.MAGIC_END
         self.markers = (addr, end_pos, found_end)
-        return String.bytes2str(b"".join(configs))
+        # scripts/kconfig/confdata.c escapes only `"` and `\` of a string value, so it may be UTF-8 (e.g., a hostname)
+        return configs.decode("utf-8", "surrogateescape")
 
     def record_markers(self):
         start_pos, end_pos, found_end = self.markers
@@ -109829,25 +109845,28 @@ class KernelConfig:
             self.meta.append(("warn", "IKCFG_ED is not found just after the gzip stream ({:#x})".format(end_pos)))
         return
 
-    def iter_readable(self, start, end, chunk_size):
+    def iter_readable(self, start, end, chunk_size, reader):
         pagesize = get_pagesize()
-        for pos in ProgressBar(range(start, end, chunk_size), disable=self.quiet or not is_kgdb()):
+        # the progress is for the slow reads of KGDB, not for the local file
+        disable = self.quiet or not is_kgdb() or reader is not read_memory
+        for pos in ProgressBar(range(start, end, chunk_size), disable=disable):
             size = min(chunk_size, end - pos)
-            data = read_memory(pos, size, safe=True)
+            data = reader(pos, size, safe=True)
             if data is not None:
                 yield pos, data
                 continue
             for page in range(pos, pos + size, pagesize):
-                yield page, read_memory(page, min(pagesize, pos + size - page), safe=True)
+                yield page, reader(page, min(pagesize, pos + size - page), safe=True)
         return
 
-    def search_config(self, start, end, chunk_size):
+    def search_config(self, start, end, chunk_size, reader=read_memory):
         # the marker may straddle two chunks, so keep the tail of the previous one
         keep = len(self.MAGIC_START) - 1
         buf = b""
         buf_addr = start
         unreadable = 0
-        for addr, data in self.iter_readable(start, end, chunk_size):
+        fallback = None
+        for addr, data in self.iter_readable(start, end, chunk_size, reader):
             if data is None:
                 buf = b""
                 unreadable += 1
@@ -109857,20 +109876,35 @@ class KernelConfig:
             buf += data
             pos = buf.find(self.MAGIC_START)
             while pos >= 0:
-                configs = self.extract_config(buf_addr + pos)
+                # the gzip stream must not go beyond the searched area (e.g., into the next module region)
+                configs = self.extract_config(buf_addr + pos, end, reader=reader)
                 if configs is not None:
-                    return configs
+                    _, _, found_end = self.markers
+                    if found_end:
+                        return configs
+                    # a candidate without IKCFG_ED is taken only if no later one has it
+                    if fallback is None:
+                        fallback = (configs, self.markers)
                 pos = buf.find(self.MAGIC_START, pos + 1)
             buf_addr += len(buf) - keep
             buf = buf[-keep:]
         if unreadable:
             self.meta.append(("warn", "Skipped {:d} unreadable pages in {:#x}-{:#x}".format(unreadable, start, end)))
-        return None
+        if fallback is None:
+            return None
+        configs, self.markers = fallback
+        return configs
 
     def get_config_from_symbol(self):
-        lookup = Ksym.get_addr
         if is_kgdb():
             lookup = Symbol.resolve_address
+            # KDB resolves the symbols of the target without the local vmlinux
+            if lookup("kernel_config_data") is None:
+                lookup = Symbol.resolve_kdb_address
+        else:
+            # kallsyms is parsed here, so that the quiet mode also hides its messages (e.g., `nm` is not found)
+            Ksym.get_kallsyms(quiet=self.quiet)
+            lookup = Ksym.get_addr
         addr = lookup("kernel_config_data")
         if not addr:
             return None
@@ -109882,22 +109916,28 @@ class KernelConfig:
 
     def get_config_from_rodata(self):
         if is_kgdb():
-            filename = Ksym.Vmlinux.loaded_path(False, quiet=True)
             banner = Symbol.resolve_address("linux_banner")
-            if not filename or banner is None:
+            if banner is None:
                 return None
-            elf = Elf.get_elf(filename)
-            if elf is None:
-                return None
-            rodata = elf.get_shdr(".rodata")
-            symbols = elf.get_symbol_values(("linux_banner",))
-            build_id = KernelLoadCommand.get_build_id(elf)
-            if rodata is None or "linux_banner" not in symbols or build_id is None:
-                return None
-            slide = banner - symbols["linux_banner"]
-            address, desc = build_id
-            if read_memory(address + slide, len(desc), safe=True) != desc:
-                self.meta.append(("warn", "Could not verify the loaded vmlinux build ID"))
+            # The file is told by its build ID, so neither `nm` nor the name of vmlinux is required,
+            # and a file added by add-symbol-file is also taken.
+            filenames = [objfile.filename for objfile in gdb.objfiles() if objfile.filename]
+            for filename in dict.fromkeys(filenames):
+                elf = Elf.get_elf(filename)
+                if elf is None:
+                    continue
+                rodata = elf.get_shdr(".rodata")
+                symbols = elf.get_symbol_values(("linux_banner",))
+                build_id = KernelLoadCommand.get_build_id(elf)
+                if rodata is None or "linux_banner" not in symbols or build_id is None:
+                    continue
+                slide = banner - symbols["linux_banner"]
+                address, desc = build_id
+                if read_memory(address + slide, len(desc), safe=True) != desc:
+                    self.meta.append(("warn", "Could not verify the build ID of {:s}".format(filename)))
+                    continue
+                break
+            else:
                 return None
             data = elf.read_shdr(".rodata")
             base = rodata.sh_addr + slide
@@ -109907,22 +109947,22 @@ class KernelConfig:
                     return None
                 return data[addr - base:addr - base + size]
 
-            for match in re.finditer(self.MAGIC_START, data):
-                addr = base + match.start()
-                limit = min(base + len(data), addr + len(self.MAGIC_START) + self.MAX_CONFIG_GZ_SIZE)
-                configs = self.extract_config(addr, limit, reader=reader)
-                if configs is not None:
-                    self.meta.append(("info", "Read embedded config from the loaded vmlinux"))
-                    return configs
-            self.meta.append(("info", "Could not find IKCFG_ST in the loaded vmlinux"))
-            return None
+            found_starts = self.found_starts
+            configs = self.search_config(base, base + len(data), 0x100000, reader=reader)
+            if configs is not None:
+                self.meta.append(("info", "Read embedded config from {:s}".format(filename)))
+            elif self.found_starts == found_starts:
+                self.meta.append(("info", "Could not find IKCFG_ST in {:s}".format(filename)))
+            return configs
 
         klayout = Kernel.layout()
         if klayout.ro_base is None:
-            self.meta.append(("warn", "Not recognized .rodata"))
+            self.meta.append(("warn", ".rodata is not recognized"))
             return None
+        found_starts = self.found_starts
         configs = self.search_config(klayout.ro_base, klayout.ro_base + klayout.ro_size, 0x100000)
-        if configs is None:
+        # the failure to extract the config at IKCFG_ST is already recorded
+        if configs is None and self.found_starts == found_starts:
             self.meta.append(("info", "Could not find IKCFG_ST in .rodata"))
         return configs
 
@@ -109936,10 +109976,15 @@ class KernelConfig:
         if not kmod.initialize():
             self.meta.append(("info", "Could not find modules (CONFIG_MODULES may not be set)"))
             return None
-        module_addrs = kmod.get_addrs()[0]
+        module_addrs, walk_meta = kmod.get_addrs()
         module = kmod.find(module_addrs, "configs")
         if module is None:
-            self.meta.append(("info", "The configs module is not loaded"))
+            # the module may be behind the broken entry
+            if walk_meta:
+                self.meta.extend(walk_meta)
+                self.meta.append(("warn", "The configs module is not found in the readable modules"))
+            else:
+                self.meta.append(("info", "The configs module is not loaded"))
             return None
         self.meta.append(("info", "configs module: {:#x}".format(module)))
 
@@ -109947,7 +109992,7 @@ class KernelConfig:
         symbols = {}
         try:
             if kmod.initialize_kallsyms(module_addrs):
-                symbols = {name: addr for addr, _type, name in kmod.parse_kallsyms(module)}
+                symbols = {name: addr for addr, _, name in kmod.parse_kallsyms(module)}
         except gdb.error:
             pass
         if "kernel_config_data" in symbols:
@@ -109960,7 +110005,8 @@ class KernelConfig:
             self.meta.append(("info", "Could not resolve the memory of the configs module"))
             return None
         # since v6.4, the config is in the rodata region
-        ranges = [(base, base + size) for _type, base, size in kmod.get_regions(module)]
+        ranges = [(base, base + size) for _, base, size in kmod.get_regions(module)]
+        found_starts = self.found_starts
         for start, end in sorted(set(ranges)):
             if is_kgdb():
                 configs = self.search_config(start, end, 0x1000)
@@ -109969,14 +110015,18 @@ class KernelConfig:
             if configs is not None:
                 self.module_addr = module
                 return configs
-        self.meta.append(("warn", "Could not find IKCFG_ST in the configs module"))
+        # the failure to extract the config at IKCFG_ST is already recorded
+        if self.found_starts == found_starts:
+            self.meta.append(("warn", "Could not find IKCFG_ST in the configs module"))
         return None
 
-    @Cache.cache_this_session(cache_None=False, per_inferior=True)
+    # The instance is renewed by a new objfile, so the result of the old one is dropped at the same time
+    @Cache.cache_this_session(cache_None=False, per_inferior=True, until_new_objfile=True)
     def get_config(self):
         self.meta = []
         self.markers = None
         self.module_addr = None
+        self.found_starts = 0
         getters = (self.get_config_from_symbol, self.get_config_from_rodata, self.get_config_from_module)
         if is_kgdb():
             getters = (self.get_config_from_rodata, self.get_config_from_symbol, self.get_config_from_module)
@@ -109984,11 +110034,17 @@ class KernelConfig:
             configs = getter()
             if configs is not None:
                 self.record_markers()
+                # the module may be unloaded or loaded at another address by the next stop
+                if self.module_addr is not None:
+                    return Cache.Uncached(configs)
                 return configs
-        self.meta.append((
-            "err", "Could not find IKCFG_ST, this kernel may be built as CONFIG_IKCONFIG=n, "
-            "or CONFIG_IKCONFIG=m without loading the configs module"
-        ))
+        if self.found_starts:
+            self.meta.append(("err", "Could not extract the config from IKCFG_ST"))
+        else:
+            self.meta.append((
+                "err", "Could not find IKCFG_ST. This kernel may be built with CONFIG_IKCONFIG=n, "
+                "or with CONFIG_IKCONFIG=m without loading the configs module"
+            ))
         return None
 
     @Cache.cache_this_session(per_inferior=True, until_new_objfile=True)
@@ -122908,11 +122964,12 @@ class KernelModule:
                     regions.append(("init", base, size))
             return regions
 
-        # v6.4~: each type is allocated separately; an empty type (and init ones after the initialization) is NULL
+        # v6.4~: each type is allocated separately; an empty type (and init ones after the initialization) is NULL.
+        # An unreadable one is also skipped, not to lose the others.
         regions = []
         for i, region_name in enumerate(self.MOD_MEM_TYPES):
-            base = read_int_from_memory(module + self.offset_base + self.sizeof_module_memory * i)
-            size = read_int32_from_memory(module + self.offset_size + self.sizeof_module_memory * i)
+            base = read_int_from_memory(module + self.offset_base + self.sizeof_module_memory * i, safe=True)
+            size = read_int32_from_memory(module + self.offset_size + self.sizeof_module_memory * i, safe=True)
             if base and size:
                 regions.append((region_name, base, size))
         return regions
@@ -123123,7 +123180,7 @@ class KernelModule:
             offset_mem = i * current_arch.ptrsize
             for sizeof_module_memory in (sizeof_module_memory_min, sizeof_module_memory_max):
                 valid = True
-                text_found = False
+                text_or_rodata_found = False
                 for module in module_addrs:
                     for mem_type in (MOD_TEXT, MOD_DATA, MOD_RODATA):
                         mem_ptr = module + offset_mem + mem_type * sizeof_module_memory
@@ -123142,11 +123199,12 @@ class KernelModule:
                         if mem_type == MOD_DATA and not cand_base <= module < cand_base + cand_size:
                             valid = False
                             break
-                        if mem_type == MOD_TEXT:
-                            text_found = True
+                        # a module may have no text (e.g., configs without CONFIG_IKCONFIG_PROC), but not both
+                        if mem_type in (MOD_TEXT, MOD_RODATA):
+                            text_or_rodata_found = True
                     if not valid:
                         break
-                if valid and text_found:
+                if valid and text_or_rodata_found:
                     return offset_mem, offset_mem + offset_size, sizeof_module_memory
         return None
 
@@ -143720,12 +143778,15 @@ class KernelConfigCommand(GenericCommand, BufferingOutput):
             configs = kconfig.get_config()
         finally:
             kconfig.quiet = True
-        for printer, line in Kernel.export_meta(self, kconfig.meta):
+        # the reason why nothing is shown is printed even in the quiet mode
+        for printer, line in Kernel.export_meta(self, kconfig.meta, loud_err=configs is None):
             printer(line)
         if configs is None:
             return
 
-        self.out = configs.splitlines()
+        # A value may have control characters (e.g., `\b` in CONFIG_LOCALVERSION), which are escaped not to control
+        # the terminal. So the lines are split only by LF.
+        self.out = [ProcDumpCommand.escape_unprintable(line) for line in configs.rstrip("\n").split("\n")]
 
         if args.filter:
             out = []
@@ -143747,11 +143808,15 @@ class KernelSearchCodePtrCommand(GenericCommand, BufferingOutput):
     _cmdline_ = "ksearch-code-ptr"
     _category_ = "06-l. Qemu-system/KGDB Cooperation - Other"
 
+    # each reference is a recursive call, so the depth must be far less than the recursion limit of Python
+    MAX_DEPTH = 100
+
     parser = argparse.ArgumentParser(prog=_cmdline_)
-    parser.add_argument("-d", "--depth", type=int, default=1, help="depth of reference. (default: %(default)s)")
-    parser.add_argument("-r", "--max-range", type=AddressUtil.parse_address, default=0,
-                        help="allowable offset range for each reference after the first (requires -d 2 or more). "
-                        "(default: %(default)s)")
+    parser.add_argument("-d", "--depth", type=int, default=1,
+                        help="depth of reference, up to {:d}. (default: %(default)s)".format(MAX_DEPTH))
+    parser.add_argument("-r", "--max-range", type=lambda x: AddressUtil.parse_address(x, signed=True), default=0,
+                        help="allowable offset range for each reference after the first, a multiple of the pointer size "
+                        "(requires -d 2 or more). (default: %(default)s)")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     parser.add_argument("-q", "--quiet", action="store_true", help="enable quiet mode.")
     _syntax_ = parser.format_help()
@@ -143762,26 +143827,53 @@ class KernelSearchCodePtrCommand(GenericCommand, BufferingOutput):
     ]).format(_cmdline_)
 
     def get_permission(self, addr):
-        entry = AddrMap.find_virtual(addr, maps=self.klayout.maps)
-        if entry:
-            return str(entry.permission)
-        return "???"
+        # the maps may overlap (e.g., IBAT and DBAT of PPC32), so their permissions are joined like kvmmap
+        entries = [entry for entry in self.maps if entry.contains_virtual(addr)]
+        if not entries:
+            return "???"
+        value = Permission.NONE
+        for entry in entries:
+            value |= entry.permission.value
+        return str(Permission(value=value))
 
     def is_kernel_addr(self, addr):
         i = bisect.bisect_right(self.map_starts, addr) - 1
         return 0 <= i and addr < self.map_ends[i]
 
+    def read_descriptor_entry(self, addr):
+        # PPC64 ELFv1 calls a function through its descriptor {entry, TOC, environment (0)} in .opd,
+        # and all the descriptors of the kernel have the same TOC
+        if self.toc is None or addr & 7 or not self.is_kernel_addr(addr):
+            return None
+        data = read_memory(addr, 24, safe=True)
+        if data is None:
+            return None
+        entry, toc, environment = slice_unpack(data, 8)
+        if toc != self.toc or environment != 0:
+            return None
+        if not (self.klayout.text_base <= entry < self.klayout.text_end):
+            return None
+        return entry
+
     def search(self, backtrack_info, addr, max_range, depth):
         if depth == 0:
-            if not (self.klayout.text_base <= addr < self.klayout.text_end):
+            # a function pointer of PPC64 ELFv1 points to the descriptor, whose first word is the entry
+            entry = self.read_descriptor_entry(addr)
+            if entry is None and not (self.klayout.text_base <= addr < self.klayout.text_end):
                 return False
 
             # backtrack
             new_backtrack_info = backtrack_info + [(addr, 0)]
+            if entry is not None:
+                new_backtrack_info.append((entry, 0))
             msg = []
             for addr, offset in new_backtrack_info:
-                addr_sym = " " + Symbol.format(addr + offset, missing="NO_SYMBOL")
-                m = "{:#x}+{:#x}{:s} [{:s}]".format(addr, offset, addr_sym, self.get_permission(addr + offset))
+                # the tag of ARM64 KASAN and the bit 0 of a Thumb function are not a part of the address
+                sym_addr = KuafWatchCommand.reset_tag(addr) + offset
+                if is_arm32():
+                    sym_addr &= ~1
+                addr_sym = " " + Symbol.format(sym_addr, missing="NO_SYMBOL")
+                m = "{:#x}+{:#x}{:s} [{:s}]".format(addr, offset, addr_sym, self.get_permission(sym_addr))
                 msg.append(m)
 
             # create message
@@ -143790,10 +143882,12 @@ class KernelSearchCodePtrCommand(GenericCommand, BufferingOutput):
 
         valid = False
         self.invalid_addrs.setdefault(depth, set())
+        # a pointer of ARM64 KASAN (SW_TAGS, HW_TAGS) has the tag in bits 56-63, which the memory access ignores
+        base = KuafWatchCommand.reset_tag(addr)
 
         for offset in range(0, max_range + current_arch.ptrsize, current_arch.ptrsize):
-            # align to 32bit / 64bit
-            cur = AddressUtil.normalize_address(addr + offset)
+            # wrap around within the address width
+            cur = AddressUtil.normalize_address(base + offset)
             # is aligned?
             if cur & (current_arch.ptrsize - 1) != 0:
                 continue
@@ -143803,8 +143897,9 @@ class KernelSearchCodePtrCommand(GenericCommand, BufferingOutput):
             # is accessible? (is_valid_addr does not use the memory cache)
             v = read_int_from_memory(cur, safe=True)
             if v is None:
+                self.unreadable_addrs.add(cur)
                 continue
-            # check result of previous recursive
+            # skip the value whose recursive search has already failed at this depth
             if v in self.invalid_addrs[depth]:
                 continue
             # add to backtrack
@@ -143825,104 +143920,140 @@ class KernelSearchCodePtrCommand(GenericCommand, BufferingOutput):
     ))
     @Decorator.only_if_in_kernel_or_kpti_disabled
     def do_invoke(self, args):
+        # an invalid argument fails the command (e.g., in a script), like an argument that argparse rejects
         if args.max_range < 0 or args.max_range % current_arch.ptrsize:
-            err("The range must be a non-negative multiple of the pointer size")
-            return
+            raise gdb.GdbError("The range must be a non-negative multiple of the pointer size")
 
-        if args.depth <= 0:
-            err("The depth must be larger than 0")
-            return
+        if not 1 <= args.depth <= self.MAX_DEPTH:
+            raise gdb.GdbError("The depth must be between 1 and {:d}".format(self.MAX_DEPTH))
 
         # the first reference is the word of .data/.bss itself
         if args.max_range and args.depth == 1:
-            err("-r requires -d 2 or more")
-            return
+            raise gdb.GdbError("-r requires -d 2 or more")
 
         self.quiet_info("Wait for memory scan")
 
-        self.klayout = Kernel.layout()
-        if not self.klayout.is_complete:
-            err("The kernel memory layout could not be determined correctly")
-            return
-        # The whole image may be mapped as RWX (e.g., the KSEG0 of MIPS, or ARM32 and x86 without STRICT_KERNEL_RWX),
-        # where .data is resolved apart from .rodata (e.g., by `Kernel data` of /proc/iomem or `_sdata` of kallsyms)
-        if self.klayout.rwx:
-            if not self.klayout.ro_end <= self.klayout.rw_base < self.klayout.rw_end:
-                err("Unsupported environment which has RWX data area")
+        # the addresses are virtual, even if the physical mode is selected (e.g., by `pagewalk --phys`)
+        with QemuMonitor.use_mmu_mode("virt") as available:
+            if not available:
+                err("Could not select the virtual memory mode")
                 return
 
-        maps = sorted(self.klayout.maps, key=lambda entry: entry.vstart)
-        # The maps may overlap (e.g., the IBATs for .text in the DBAT for the whole lowmem on PPC32), so merge them
-        self.map_starts = []
-        self.map_ends = []
-        for entry in maps:
-            vstart = entry.vstart
-            # The lowcore (8KB) of s390x is at 0, so a small integer would be followed as a pointer
-            if is_s390x():
-                vstart = max(vstart, 0x2000)
-            if vstart >= entry.vend:
-                continue
-            if self.map_ends and vstart <= self.map_ends[-1]:
-                self.map_ends[-1] = max(self.map_ends[-1], entry.vend)
-                continue
-            self.map_starts.append(vstart)
-            self.map_ends.append(entry.vend)
-        self.invalid_addrs = {}
-        self.out = []
+            self.klayout = Kernel.layout()
+            if not self.klayout.is_complete:
+                err("The kernel memory layout could not be determined correctly")
+                return
+            # The whole image may be mapped as RWX (e.g., the KSEG0 of MIPS, or ARM32 and x86 without STRICT_KERNEL_RWX),
+            # where .data is resolved apart from .rodata (e.g., by `Kernel data` of /proc/iomem or `_sdata` of kallsyms)
+            if self.klayout.rwx:
+                if not self.klayout.ro_end <= self.klayout.rw_base < self.klayout.rw_end:
+                    err("Unsupported environment which has RWX data area")
+                    return
 
-        # The data area may contain unmapped holes (e.g., freed __init between .data and .bss)
-        rw_chunks = []
-        unreadable = []
-        for map_start, map_end in zip(self.map_starts, self.map_ends):
-            start = max(map_start, self.klayout.rw_base)
-            end = min(map_end, self.klayout.rw_end)
-            if start >= end:
-                continue
-            data = read_memory(start, end - start, safe=True)
-            if data is None:
-                chunks = []
-                page_size = get_pagesize()
-                for page_start in range(start - start % page_size, end, page_size):
-                    chunk_start = max(start, page_start)
-                    chunk_end = min(end, page_start + page_size)
-                    chunk = read_memory(chunk_start, chunk_end - chunk_start, safe=True)
-                    if chunk is None:
-                        unreadable.append((chunk_start, chunk_end))
-                    else:
-                        chunks.append((chunk_start, chunk))
-            else:
-                chunks = [(start, data)]
-            for chunk_start, chunk in chunks:
-                # the data range may end at an unaligned symbol (e.g., `_end`)
-                chunk_end = chunk_start + len(chunk)
-                aligned_start = align(chunk_start, current_arch.ptrsize)
-                aligned_end = chunk_end - chunk_end % current_arch.ptrsize
-                if aligned_start >= aligned_end:
+            # gdb does not name an address shifted by KASLR or in a module, so kallsyms is parsed before the search
+            Ksym.get_kallsyms(quiet=args.quiet)
+
+            # The layout keeps the maps of the stop that resolved it first (e.g., before mark_rodata_ro()
+            # or loading a module), so the maps are taken again.
+            self.maps = AddrMap.get_maps(scope="kernel")
+            maps = sorted(self.maps, key=lambda entry: entry.vstart)
+            # The maps may overlap (e.g., the IBATs for .text in the DBAT for the whole lowmem on PPC32), so merge them
+            self.map_starts = []
+            self.map_ends = []
+            for entry in maps:
+                vstart = entry.vstart
+                # The lowcore (8KB) of s390x is at 0, so a small integer would be followed as a pointer
+                if is_s390x():
+                    vstart = max(vstart, 0x2000)
+                if vstart >= entry.vend:
                     continue
-                chunk = chunk[aligned_start - chunk_start:aligned_end - chunk_start]
-                rw_chunks.append((aligned_start, chunk))
-        if not rw_chunks:
-            err("Memory read error")
-            return
-        if unreadable:
-            first_start, first_end = unreadable[0]
-            self.warn_add_out("Incomplete: {:d} unreadable range(s), first {:#x}-{:#x}".format(
-                len(unreadable), first_start, first_end))
+                if self.map_ends and vstart <= self.map_ends[-1]:
+                    self.map_ends[-1] = max(self.map_ends[-1], entry.vend)
+                    continue
+                self.map_starts.append(vstart)
+                self.map_ends.append(entry.vend)
 
-        # unpack each chunk on the way, since the tuples of all words would take about 10 times the memory of the data
-        total = sum(len(chunk) // current_arch.ptrsize for _, chunk in rw_chunks)
-        rw_data = (
-            (chunk_start + i * current_arch.ptrsize, rw_d)
-            for chunk_start, chunk in rw_chunks for i, rw_d in enumerate(slice_unpack(chunk, current_arch.ptrsize))
-        )
-        found = False
-        for rw_addr, rw_d in ProgressBar(rw_data, total=total, disable=self.args.quiet):
-            backtrack_info = [(rw_addr, 0)]
-            found |= self.search(backtrack_info, rw_d, args.max_range, args.depth - 1)
-        if not found:
-            self.info_add_out("Not found")
+            # PPC64 ELFv1 (the entry of a function is `.foo`) calls a function through its descriptor
+            self.toc = None
+            if is_ppc64() and Ksym.get_addr(".schedule") is not None:
+                descriptor = Ksym.get_addr("schedule", descriptor=True)
+                if descriptor is not None:
+                    self.toc = read_int_from_memory(descriptor + 8, safe=True)
+
+            self.invalid_addrs = {}
+            self.unreadable_addrs = set()
+            self.out = []
+
+            # The data area may contain unmapped holes (e.g., freed __init between .data and .bss)
+            rw_chunks = []
+            unreadable = []
+            for map_start, map_end in zip(self.map_starts, self.map_ends):
+                start = max(map_start, self.klayout.rw_base)
+                end = min(map_end, self.klayout.rw_end)
+                if start >= end:
+                    continue
+                data = read_memory(start, end - start, safe=True)
+                if data is None:
+                    chunks = []
+                    page_size = get_pagesize()
+                    for page_start in range(start - start % page_size, end, page_size):
+                        chunk_start = max(start, page_start)
+                        chunk_end = min(end, page_start + page_size)
+                        chunk = read_memory(chunk_start, chunk_end - chunk_start, safe=True)
+                        if chunk is None:
+                            unreadable.append((chunk_start, chunk_end))
+                        else:
+                            chunks.append((chunk_start, chunk))
+                else:
+                    chunks = [(start, data)]
+                for chunk_start, chunk in chunks:
+                    # the data range may end at an unaligned symbol (e.g., `_end`)
+                    chunk_end = chunk_start + len(chunk)
+                    aligned_start = align(chunk_start, current_arch.ptrsize)
+                    aligned_end = chunk_end - chunk_end % current_arch.ptrsize
+                    if aligned_start >= aligned_end:
+                        continue
+                    chunk = chunk[aligned_start - chunk_start:aligned_end - chunk_start]
+                    rw_chunks.append((aligned_start, chunk))
+            if unreadable:
+                first_start, first_end = unreadable[0]
+                msg = "{:d} unreadable range(s), first {:#x}-{:#x}".format(len(unreadable), first_start, first_end)
+                if not rw_chunks:
+                    err("Memory read error: {:s}".format(msg))
+                    return
+                self.warn_add_out("Incomplete: {:s}".format(msg))
+            elif not rw_chunks:
+                # e.g., the data area is out of the maps
+                err("No word to search in the data area")
+                return
+
+            # unpack each word on the way, since a tuple of all words would take about 10 times the memory of the data
+            fmt = Endian.arrow_str() + {4: "I", 8: "Q"}[current_arch.ptrsize]
+            total = sum(len(chunk) // current_arch.ptrsize for _, chunk in rw_chunks)
+            rw_data = (
+                (chunk_start + i * current_arch.ptrsize, rw_d)
+                for chunk_start, chunk in rw_chunks for i, (rw_d,) in enumerate(struct.iter_unpack(fmt, chunk))
+            )
+            found = False
+            for rw_addr, rw_d in ProgressBar(rw_data, total=total, disable=args.quiet):
+                # The descriptors of PPC64 ELFv1 (.opd) may be in the data area (e.g., v5.4),
+                # and their first words are the entries, not function pointers.
+                if self.toc is not None and self.klayout.text_base <= rw_d < self.klayout.text_end:
+                    if self.read_descriptor_entry(rw_addr) is not None:
+                        continue
+                backtrack_info = [(rw_addr, 0)]
+                found |= self.search(backtrack_info, rw_d, args.max_range, args.depth - 1)
+            if self.unreadable_addrs:
+                self.warn_add_out("Incomplete: {:d} unreadable reference(s), first {:#x}".format(
+                    len(self.unreadable_addrs), min(self.unreadable_addrs)))
+            if not found:
+                self.info_add_out("Not found")
 
         self.print_output(check_terminal_size=True)
+        # the instance is kept over the commands, so the results and the sets of the search are released
+        self.out = []
+        self.invalid_addrs = {}
+        self.unreadable_addrs = set()
         return
 
 
@@ -143940,7 +144071,7 @@ class KernelDiffCommand(GenericCommand, BufferingOutput):
         "irq": "kirq --quiet --no-pager",
         "syscall": "ksyscalls --quiet --no-pager",
         "idt": "idtinfo --quiet --no-pager",
-        "gdt": "gdtinfo --quiet --no-pager --only-gdt",
+        "gdt": "gdtinfo --quiet --no-pager --only-gdt --no-current",
     }
     default_targets = ["task", "module", "sysctl", "irq", "syscall"]
 
@@ -143962,7 +144093,8 @@ class KernelDiffCommand(GenericCommand, BufferingOutput):
     diff_parser = subparsers.add_parser("diff", help="compare snapshots or a snapshot with current state.")
     diff_parser.add_argument("index", metavar="N", nargs="*", type=lambda x: int(x, 0), help="snapshot index.")
     diff_parser.add_argument("-t", "--target", action="append", choices=target_commands, default=[],
-                             help="target to compare; may be specified multiple times. (default: saved targets)")
+                             help="target to compare; may be specified multiple times. "
+                             "(default: saved targets, or none with -c)")
     diff_parser.add_argument("-c", "--command", action="append", dest="commands", default=[], metavar="COMMAND",
                              help="additional GDB command to compare; may be specified multiple times.")
     diff_parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
@@ -144003,6 +144135,10 @@ class KernelDiffCommand(GenericCommand, BufferingOutput):
             return list(saved_snapshot)
         else:
             targets = self.default_targets[:]
+            # kmod fails without the module list (e.g., CONFIG_MODULES=n), and the failure would stop the snapshot
+            if KernelAddressHeuristicFinder.get_modules() is None:
+                info("Skip the module target, since the module list is not found")
+                targets.remove("module")
             if is_x86():
                 targets += ["idt", "gdt"]
 
@@ -144016,9 +144152,34 @@ class KernelDiffCommand(GenericCommand, BufferingOutput):
         klayout = Kernel.layout()
         if kversion is None:
             version = None
+            banner = None
         else:
             version = [kversion.major, kversion.minor, kversion.patch]
-        return [current_arch.__class__.__name__, version, klayout.text_base, klayout.rw_base]
+            # the builds of the same version without KASLR have the same layout, but differ in the build number and date
+            banner = kversion.version_string
+        return [current_arch.__class__.__name__, version, klayout.text_base, klayout.rw_base, banner]
+
+    @staticmethod
+    def get_jiffies():
+        jiffies = KernelAddressHeuristicFinder.get_jiffies()
+        if jiffies is None:
+            return None
+        # `jiffies` of 32-bit is the lower half of `jiffies_64`, which wraps around 5 minutes after the boot
+        if is_32bit():
+            if Endian.is_big_endian():
+                jiffies -= 4
+            return read_int64_from_memory(jiffies, safe=True)
+        return read_int_from_memory(jiffies, safe=True)
+
+    @staticmethod
+    def is_same_boot(snapshot, kernel_id, jiffies):
+        if snapshot["kernel"] != kernel_id:
+            return False
+        # the restart of the same kernel without KASLR has the same id, but jiffies goes back
+        saved_jiffies = snapshot.get("jiffies")
+        if jiffies is None or saved_jiffies is None:
+            return True
+        return saved_jiffies <= jiffies
 
     @staticmethod
     def get_snapshot_directory():
@@ -144052,13 +144213,16 @@ class KernelDiffCommand(GenericCommand, BufferingOutput):
                 raise ValueError("Invalid snapshot format")
             kernel = snapshot.get("kernel")
             commands = snapshot.get("commands")
-            if not isinstance(kernel, list) or len(kernel) != 4 or not isinstance(commands, dict):
+            if not isinstance(kernel, list) or len(kernel) != 5 or not isinstance(commands, dict):
                 raise ValueError("Invalid snapshot format")
             version = kernel[1]
             if version is not None and (
                 not isinstance(version, list) or len(version) != 3 or not all(isinstance(v, int) for v in version)
             ):
                 raise ValueError("Invalid kernel version")
+            jiffies = snapshot.get("jiffies")
+            if jiffies is not None and not isinstance(jiffies, int):
+                raise ValueError("Invalid jiffies")
             for command, lines in commands.items():
                 if not (isinstance(command, str) and command.strip() and isinstance(lines, list)):
                     raise ValueError("Invalid snapshot commands")
@@ -144081,13 +144245,13 @@ class KernelDiffCommand(GenericCommand, BufferingOutput):
         return path, snapshot
 
     @staticmethod
-    def save_snapshot(kernel_id, snapshot):
+    def save_snapshot(kernel_id, jiffies, snapshot):
         directory = KernelDiffCommand.get_snapshot_directory()
         if directory is None:
             return None
         fd, path = GefUtil.mkstemp(dir=directory, prefix="snapshot", suffix=".json")
         with os.fdopen(fd, "w") as f:
-            json.dump({"kernel": kernel_id, "commands": snapshot}, f)
+            json.dump({"kernel": kernel_id, "jiffies": jiffies, "commands": snapshot}, f)
         return path
 
     @staticmethod
@@ -144109,6 +144273,8 @@ class KernelDiffCommand(GenericCommand, BufferingOutput):
         snapshot = {}
         original_terminal_size = GefUtil.__dict__["get_terminal_size"]
         GefUtil.get_terminal_size = staticmethod(lambda redirect="": (600, 200))
+        # the progress bar of a command is also captured, and its time and speed differ every time
+        ProgressBar.disabled = True
         try:
             for command in commands:
                 words = command.split()
@@ -144135,9 +144301,14 @@ class KernelDiffCommand(GenericCommand, BufferingOutput):
                 # e.g., kmod without any module, or a failure that quiet hides
                 if not lines:
                     warn("`{!s}` printed nothing".format(command))
+                # e.g., a decorator rejects the command in this gdb mode, and the output is captured
+                elif all(line.startswith("[*] ") for line in lines):
+                    gef_print("\n".join(lines))
+                    warn("`{!s}` printed only warnings".format(command))
                 snapshot[command] = lines
         finally:
             GefUtil.get_terminal_size = original_terminal_size
+            ProgressBar.disabled = False
         return snapshot
 
     @staticmethod
@@ -144151,12 +144322,14 @@ class KernelDiffCommand(GenericCommand, BufferingOutput):
     def compare_snapshots(self, previous, current, previous_name, current_name):
         import difflib
         self.out = []
+        compared_commands = 0
         changed_commands = 0
         commands = list(dict.fromkeys(list(previous) + list(current)))
         for command in commands:
             if command not in previous or command not in current:
                 warn("Skip `{:s}`, which is not saved in both snapshots".format(command))
                 continue
+            compared_commands += 1
             diff = list(difflib.unified_diff(
                 previous.get(command, []), current.get(command, []),
                 fromfile=previous_name, tofile=current_name, lineterm="", n=1,
@@ -144169,11 +144342,15 @@ class KernelDiffCommand(GenericCommand, BufferingOutput):
             self.out.extend(diff[:2])
             self.out.extend(self.color_diff_line(line) for line in diff[2:])
 
+        if not compared_commands:
+            err("No command to compare is saved in both snapshots")
+            return
+
         if not self.out:
             ok("No kernel changes detected")
             return
 
-        info("Changes detected in {:d} commands".format(changed_commands))
+        info("Changes detected in {:d} command(s)".format(changed_commands))
         self.print_output()
         return
 
@@ -144187,7 +144364,7 @@ class KernelDiffCommand(GenericCommand, BufferingOutput):
             if snapshot is None:
                 continue
             # the snapshots of the other kernels (e.g., another VM) are also there
-            arch, version, text_base, _ = snapshot["kernel"]
+            arch, version, text_base, _, _ = snapshot["kernel"]
             if version is None:
                 version = "?"
             else:
@@ -144220,7 +144397,7 @@ class KernelDiffCommand(GenericCommand, BufferingOutput):
 
         for path in paths:
             os.unlink(path)
-        info("Removed {:d} snapshots".format(len(paths)))
+        info("Removed {:d} snapshot(s)".format(len(paths)))
         return
 
     @Decorator.only_if_gdb_running
@@ -144239,12 +144416,13 @@ class KernelDiffCommand(GenericCommand, BufferingOutput):
             return
 
         kernel_id = self.get_kernel_id()
-        info("Taking kernel snapshot ({:d} commands)".format(len(commands)))
+        jiffies = self.get_jiffies()
+        info("Taking a kernel snapshot of {:d} command(s)".format(len(commands)))
         snapshot = self.take_snapshot(commands)
         if snapshot is None:
             return
 
-        path = self.save_snapshot(kernel_id, snapshot)
+        path = self.save_snapshot(kernel_id, jiffies, snapshot)
         if path is None:
             return
         index = self.get_saved_files().index(path)
@@ -144260,12 +144438,13 @@ class KernelDiffCommand(GenericCommand, BufferingOutput):
     @Decorator.only_if_in_kernel_or_kpti_disabled
     def compare_with_current(self, args, index):
         kernel_id = self.get_kernel_id()
+        jiffies = self.get_jiffies()
         if index is None:
-            # the latest one may be of another kernel (e.g., another VM)
+            # the latest one may be of another kernel (e.g., another VM) or another boot
             files = self.get_saved_files()
             for i in reversed(range(len(files))):
                 snapshot = self.load_snapshot(files[i])
-                if snapshot is not None and snapshot["kernel"] == kernel_id:
+                if snapshot is not None and self.is_same_boot(snapshot, kernel_id, jiffies):
                     index = i
                     break
             else:
@@ -144284,8 +144463,8 @@ class KernelDiffCommand(GenericCommand, BufferingOutput):
             err("No snapshot target specified")
             return
 
-        if kernel_id != saved.get("kernel"):
-            err("The snapshot belongs to a different kernel")
+        if not self.is_same_boot(saved, kernel_id, jiffies):
+            err("The snapshot belongs to a different kernel or boot")
             return
 
         for command in commands:
@@ -144293,9 +144472,10 @@ class KernelDiffCommand(GenericCommand, BufferingOutput):
                 warn("Skip `{:s}`, which is not saved in snapshot[{:d}]".format(command, index))
         commands = [command for command in commands if command in saved_commands]
         if not commands:
+            err("No command to compare is saved in snapshot[{:d}]".format(index))
             return
 
-        info("Taking kernel snapshot ({:d} commands)".format(len(commands)))
+        info("Taking a kernel snapshot of {:d} command(s)".format(len(commands)))
         current = self.take_snapshot(commands)
         if current is None:
             return
@@ -144310,8 +144490,12 @@ class KernelDiffCommand(GenericCommand, BufferingOutput):
             return
         _, snapshot1 = ret1
         _, snapshot2 = ret2
-        if snapshot1.get("kernel") != snapshot2.get("kernel"):
-            err("The snapshots belong to different kernels")
+        # the indexes are in the order of the time saved
+        earlier, later = snapshot1, snapshot2
+        if index1 > index2:
+            earlier, later = snapshot2, snapshot1
+        if not self.is_same_boot(earlier, later["kernel"], later.get("jiffies")):
+            err("The snapshots belong to different kernels or boots")
             return
         self.compare_snapshots(
             snapshot1.get("commands", {}), snapshot2.get("commands", {}),
@@ -147039,6 +147223,8 @@ class GdtInfoCommand(GenericCommand, BufferingOutput):
     group.add_argument("--only-ldt", action="store_true", help="show only LDT entries (qemu-system/VMware/KGDB only).")
     parser.add_argument("--ldt-base", type=AddressUtil.parse_address, metavar="ADDRESS",
                         help="supply a known full cached LDT base instead of inferring it from the GDT.")
+    parser.add_argument("--no-current", action="store_true",
+                        help="ignore the GDTR base, segment registers and GDT entries that differ by CPU or task (for kdiff).")
     parser.add_argument("-q", "--quiet", action="store_true", help="enable quiet mode.")
     parser.add_argument("-v", "--verbose", action="store_true", help="also display bit information of gdt entries.")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
@@ -147110,6 +147296,8 @@ class GdtInfoCommand(GenericCommand, BufferingOutput):
         30: "UNUSED",
         31: "DOUBLEFAULT_TSS",
     }
+    # Linux writes these entries for each CPU (e.g., the base of TSS, the limit of CPUNODE) or each task (TLS, LDT)
+    CURRENT_SEGMENTS = ("TSS", "LDT", "TLS_#", "CPUNODE", "PERCPU", "ESPFIX_SS", "STACK_CANARY", "DOUBLEFAULT_TSS")
 
     @staticmethod
     def is_selector_loaded():
@@ -147317,7 +147505,11 @@ class GdtInfoCommand(GenericCommand, BufferingOutput):
         return regs
 
     def print_entries(self, entries, segm_desc=None, skip_null=False, ldt=False):
-        regs = self.get_segreg_list(ldt=ldt)
+        no_current = self.args.no_current and not ldt
+        if no_current:
+            regs = {}
+        else:
+            regs = self.get_segreg_list(ldt=ldt)
         long_mode = GefUtil.get_x86_descriptor_mode() == "long"
 
         # print legend
@@ -147363,6 +147555,11 @@ class GdtInfoCommand(GenericCommand, BufferingOutput):
                 # CODE/DATA segment or 16/32bit SYSTEM entries
                 estr = self.entry2str(entries[i])
                 concat_prev = False
+
+            # skip after the parse, since the upper half of a 64bit SYSTEM entry follows
+            if no_current and segname.startswith(self.CURRENT_SEGMENTS):
+                i += 1
+                continue
 
             # extra info
             reglist = regs.get(i, [])
@@ -147489,7 +147686,11 @@ class GdtInfoCommand(GenericCommand, BufferingOutput):
                 return
 
         # print title
-        self.out.append(titlify("GDT Entry: base:{:#x} / limit:{:#x}".format(base, limit)))
+        if self.args.no_current:
+            # the base is of each CPU (e.g., cpu_entry_area since v4.12, gdt_page of KGDB)
+            self.out.append(titlify("GDT Entry: limit:{:#x}".format(limit)))
+        else:
+            self.out.append(titlify("GDT Entry: base:{:#x} / limit:{:#x}".format(base, limit)))
 
         # Reset GDTR values can also name a live table; keep this guard to avoid dumping up to 8192 unset entries.
         if (base == 0x0 and limit == 0xffff) or limit == 0x0:
@@ -147701,7 +147902,7 @@ class GdtInfoCommand(GenericCommand, BufferingOutput):
     def do_invoke(self, args):
         self.out = []
 
-        if not args.quiet:
+        if not args.quiet and not args.no_current:
             self.print_seg_info()
 
         if is_qemu_system() or is_vmware() or is_kgdb():

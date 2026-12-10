@@ -10575,13 +10575,14 @@ Print GDT/LDT entries. If user-land, show sample entries.
 ### Syntax
 
 ```text
-usage: gdtinfo [-h] [--only-gdt | --only-ldt] [--ldt-base ADDRESS] [-q] [-v] [-n]
+usage: gdtinfo [-h] [--only-gdt | --only-ldt] [--ldt-base ADDRESS] [--no-current] [-q] [-v] [-n]
 
 options:
   -h, --help          show this help message and exit
   --only-gdt          show only GDT entries (qemu-system/VMware/KGDB only).
   --only-ldt          show only LDT entries (qemu-system/VMware/KGDB only).
   --ldt-base ADDRESS  supply a known full cached LDT base instead of inferring it from the GDT.
+  --no-current        ignore the GDTR base, segment registers and GDT entries that differ by CPU or task (for kdiff).
   -q, --quiet         enable quiet mode.
   -v, --verbose       also display bit information of gdt entries.
   -n, --no-pager      do not use the pager.
@@ -16075,9 +16076,9 @@ usage: ksearch-code-ptr [-h] [-d DEPTH] [-r MAX_RANGE] [-n] [-q]
 
 options:
   -h, --help            show this help message and exit
-  -d, --depth DEPTH     depth of reference. (default: 1)
+  -d, --depth DEPTH     depth of reference, up to 100. (default: 1)
   -r, --max-range MAX_RANGE
-                        allowable offset range for each reference after the first (requires -d 2 or more). (default: 0)
+                        allowable offset range for each reference after the first, a multiple of the pointer size (requires -d 2 or more). (default: 0)
   -n, --no-pager        do not use the pager.
   -q, --quiet           enable quiet mode.
 ```

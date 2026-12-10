@@ -485,7 +485,7 @@ For the usage and options of each command, see [docs/COMMANDS.md](docs/COMMANDS.
 <details>
 <summary><code>ksearch-code-ptr</code>, <code>kdiff</code>, <code>uefi-ovmf-info</code>, <code>qemu-device-info</code></summary>
 
-- `ksearch-code-ptr`: searches for the code pointer in kernel data area.
+- `ksearch-code-ptr`: searches for code pointers in the kernel data area, or for chains of pointers that lead to them.
     - ![](images/ksearch-code-ptr.png)
 - `kdiff`: compares kernel information (function pointers, etc.) at two points in time.
     - ![](images/kdiff.png)
