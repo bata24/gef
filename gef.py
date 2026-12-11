@@ -98215,7 +98215,7 @@ class KernelConstsArm64(KernelConstsBase):
         if size:
             self.cached_sizeof_struct_page = size
             return size
-        layout = KernelAddressHeuristicFinder.get_arm64_sparsemem()
+        layout = KernelAddressHeuristicFinder.get_sparsemem()
         if layout:
             self.cached_sizeof_struct_page = layout["sizeof_struct_page"]
             return self.cached_sizeof_struct_page
@@ -101311,8 +101311,14 @@ class KernelAddressHeuristicFinder:
             sequences = [(12, ("sys_brk", "sys_rt_sigaction", "sys_rt_sigprocmask", "sys_ioctl"))]
         elif abi == "n32":
             sequences = [(12, ("sys_brk", "compat_sys_rt_sigaction", "compat_sys_rt_sigprocmask", "compat_sys_ioctl"))]
+        elif abi in ("s390x", "s390x_emu") and Ksym.get_addr("__s390x_sys_read") is None:
+            # the entries are 32-bit before the syscall wrappers (`.long sys_read` of v4.19)
+            if abi == "s390x":
+                sequences = ((3, ("sys_read", "sys_write", "sys_open", "sys_close")),)
+            else:
+                sequences = ((3, ("compat_sys_s390_read", "compat_sys_s390_write", "compat_sys_open")),)
+            return KernelAddressHeuristicFinder.find_sys_call_table(sequences, entry_size=4)
         elif abi == "s390x":
-            # the entries of ~v4.x are 32-bit, which is not supported
             sequences = [(3, ("__s390x_sys_read", "__s390x_sys_write", "__s390x_sys_open", "__s390x_sys_close"))]
         elif abi == "s390x_emu":
             # sys_call_table_emu for 31-bit, which follows sys_call_table (CONFIG_COMPAT=y)
@@ -101324,11 +101330,13 @@ class KernelAddressHeuristicFinder:
         return KernelAddressHeuristicFinder.find_sys_call_table(tuple(sequences))
 
     @staticmethod
-    def find_sys_call_table(sequences):
+    def find_sys_call_table(sequences, entry_size=None):
         """Return the syscall table that holds one of `sequences`, i.e. (index, (function name, ...)) of the
-        consecutive entries from index, or None."""
+        consecutive entries from index, or None. `entry_size` is given if an entry is not a pointer."""
         layout = Kernel.layout()
-        if is_32bit():
+        if entry_size is None:
+            entry_size = current_arch.ptrsize
+        if entry_size == 4:
             pack = p32
         else:
             pack = p64
@@ -101361,7 +101369,7 @@ class KernelAddressHeuristicFinder:
                     pattern = b"".join(pack(address) for address in addresses)
                     offset = data.find(pattern)
                     if offset >= 0:
-                        return base + offset - current_arch.ptrsize * index
+                        return base + offset - entry_size * index
         return None
 
     @staticmethod
@@ -102728,7 +102736,9 @@ class KernelAddressHeuristicFinder:
 
     @staticmethod
     @Cache.cache_this_session(cache_None=False, per_inferior=True, until_new_objfile=True)
-    def get_arm64_sparsemem():
+    @Decorator.switch_to_intel_syntax
+    def get_sparsemem():
+        # SPARSEMEM without VMEMMAP of ARM64, x86_64 and LoongArch, which is verified with a slab page
         configs = Kernel.config().get_configs()
         if configs and configs.get("CONFIG_SPARSEMEM_VMEMMAP") == "y":
             return None
@@ -102769,32 +102779,65 @@ class KernelAddressHeuristicFinder:
             addr = Ksym.get_addr("mem_section")
             if addr:
                 candidates.append(addr)
-        for name in ("__get_free_pages", "free_pages", "__free_pages"):
+        # __nr_to_section() is out of line with -Os (e.g., x86_64 v5.10.50 of tinyconfig)
+        for name in ("__get_free_pages", "free_pages", "__free_pages", "__nr_to_section"):
             addr = Ksym.get_addr(name)
             if not addr:
                 continue
             code = KernelAddressHeuristicFinderUtil.disassemble_until_next_symbol(addr, 100)
-            if name == "__get_free_pages":
-                shifts = [int(shift) for shift in re.findall(r"(?:ubfx|lsr)\s+x\d+,\s*x\d+,\s*#(\d+)", code)]
-                shifts = [shift for shift in shifts if 32 <= shift < 64]
-                if shifts:
-                    section_pgshifts.add(min(shifts))
-            candidates.extend(KernelAddressHeuristicFinderUtil.aarch64_adrp_ldr(code, allow_add=True))
-            candidates.extend(KernelAddressHeuristicFinderUtil.aarch64_adrp_add(code))
-            for shift in re.findall(r"add\s+x\d+,\s*x\d+,\s*x\d+,\s*lsl\s*#(4|5)\b", code):
+            # page_address() reads the section from page->flags (the minimum shift of ubfx/lsr, shr, or bstrpick/srli.d)
+            if is_arm64():
+                shifts = re.findall(r"(?:ubfx|lsr)\s+x\d+,\s*x\d+,\s*#(\d+)", code)
+                candidates.extend(KernelAddressHeuristicFinderUtil.aarch64_adrp_ldr(code, allow_add=True))
+                candidates.extend(KernelAddressHeuristicFinderUtil.aarch64_adrp_add(code))
+                strides = re.findall(r"add\s+x\d+,\s*x\d+,\s*x\d+,\s*lsl\s*#(4|5)\b", code)
+            elif is_x86_64():
+                # 0xffffffff810ae0db:  shr    rdi,0x2d
+                shifts = re.findall(r"\bshr\s+\w+,\s*(0x[0-9a-f]+)", code)
+                candidates.extend(KernelAddressHeuristicFinderUtil.x64_qword_ptr_rip_base(code))
+                strides = []
+            elif is_loongarch64():
+                # 0x90000000a0216824:  pcalau12i    $t0, 12379
+                # 0x90000000a0216828:  ld.d         $t0, $t0, 424
+                # 0x90000000a0216834:  srli.d       $t2, $t1, 0x37
+                # 0x90000000a0216840:  bstrpick.d   $t1, $t1, 0x36, 0x2d
+                # 0x90000000a0216844:  alsl.d       $t1, $t1, $t0, 0x4
+                shifts = re.findall(r"\b(?:srli\.d\s+\$\w+,\s*\$\w+|bstrpick\.d\s+\$\w+,\s*\$\w+,\s*0x\w+),\s*(0x\w+)", code)
+                candidates.extend(KernelAddressHeuristicFinderUtil.loongarch_pcalau12i_use(code))
+                strides = re.findall(r"\balsl\.d\s+\$\w+,\s*\$\w+,\s*\$\w+,\s*0x(4|5)\b", code)
+            else:
+                return None
+            shifts = [int(shift, 0) for shift in shifts]
+            shifts = [shift for shift in shifts if 32 <= shift < 64]
+            if name == "__get_free_pages" and shifts:
+                section_pgshifts.add(min(shifts))
+            for shift in strides:
                 section_strides.add(1 << int(shift))
+        # VMEMMAP fills mem_section too, whose maps also pass the check below, but page_address() reads no section
+        # (e.g., mem_section of __nr_to_section() on ARM64 v5.10 of Debian)
+        if not section_pgshifts:
+            return None
         if not sizeof_section and not configs and section_strides:
             section_sizes = sorted(section_strides)
         layouts = []
-        for section_bits in (27, 29, 30):
+        if is_x86_64():
+            section_bits_list = (27,)
+        elif is_loongarch64():
+            section_bits_list = (29,)
+        else:
+            section_bits_list = (27, 29, 30)
+        for section_bits in section_bits_list:
             section_id = phys >> section_bits
             section_shift = section_bits - consts.PAGE_SHIFT
             map_mask = AddressUtil.normalize_address(-1 << min(section_shift, consts.PAGE_SHIFT))
             pa_bits = (configs or {}).get("CONFIG_ARM64_PA_BITS")
             if pa_bits:
                 shifts = [64 - (int(pa_bits) - section_bits)]
+            elif section_id:
+                shifts = [shift for shift in range(1, 64) if flags >> shift == section_id]
             else:
-                shifts = [shift for shift in range(1, 64) if section_id and flags >> shift == section_id]
+                # the first section (e.g., RAM from 0 of x86_64) tells no shift, but the code does
+                shifts = list(section_pgshifts)
             if len(shifts) != 1 or flags >> shifts[0] != section_id:
                 continue
             section_pgshift = shifts[0]
@@ -103225,15 +103268,17 @@ class KernelAddressHeuristicFinder:
                         KernelAddressHeuristicFinderUtil.aarch64_adrp_add(res),
                     )
                 elif is_arm32():
-                    # the section anchor is often used as `ldr r3, [r5, #off]!`
+                    # the section anchor is often used as `ldr r3, [r5, #off]!`. gdb carries the IT block state of
+                    # the previous disassembly over, which may make `movweq` of Thumb-2 (e.g., v6.6)
                     g = itertools.chain(
-                        KernelAddressHeuristicFinderUtil.arm32_movw_movt_ldr(res),
-                        KernelAddressHeuristicFinderUtil.arm32_movw_movt(res),
+                        KernelAddressHeuristicFinderUtil.arm32_movw_movt_ldr(res, allow_cc=True),
+                        KernelAddressHeuristicFinderUtil.arm32_movw_movt(res, allow_cc=True),
                         KernelAddressHeuristicFinderUtil.arm32_ldr_pc_relative(res),
                     )
                 elif is_riscv():
+                    # auipc/lui + addi (e.g., lui of RV32 v7.2 built by clang), or a gp-relative load
                     g = itertools.chain(
-                        KernelAddressHeuristicFinderUtil.riscv_auipc_addi(res),
+                        KernelAddressHeuristicFinderUtil.riscv_auipc_addi(res, include_lui=True),
                         KernelAddressHeuristicFinderUtil.riscv_gp_relative(res),
                     )
                 elif is_mips():
@@ -103681,7 +103726,13 @@ class KernelAddressHeuristicFinder:
                 elif is_x86_32():
                     g = KernelAddressHeuristicFinderUtil.x86_dword_ptr_array4_base(res)
                 elif is_arm64():
-                    g = KernelAddressHeuristicFinderUtil.aarch64_adrp_add(res)
+                    # KASAN puts a redzone after tty_ldiscs_lock, so the array is built from the lock (v7.2.7)
+                    # 0xffffc000811bd12c <tty_register_ldisc+44>: add x20, x20, #0xb20  <-- tty_ldiscs_lock
+                    # 0xffffc000811bd148 <tty_register_ldisc+72>: add x21, x20, #0x40   <-- tty_ldiscs
+                    g = itertools.chain(
+                        KernelAddressHeuristicFinderUtil.aarch64_adrp_add(res),
+                        KernelAddressHeuristicFinderUtil.aarch64_adrp_add_add(res),
+                    )
                 elif is_arm32():
                     g = itertools.chain(
                         KernelAddressHeuristicFinderUtil.arm32_movw_movt(res),
@@ -105975,10 +106026,16 @@ class KernelAddressHeuristicFinder:
                     KernelAddressHeuristicFinderUtil.aarch64_adrp_add_ldr(res, read_valid=True),
                 )
             elif is_arm32():
-                g = KernelAddressHeuristicFinderUtil.arm32_movw_movt_ldr(res, read_valid=True)
-            elif is_riscv():
+                # ARMv6 has no movw/movt, and reads `prb` from the section anchor in the literal pool
+                # (`ldr r3, [pc, #16]` and `ldr r0, [r3, #108]`)
                 g = itertools.chain(
-                    KernelAddressHeuristicFinderUtil.riscv_auipc_use(res, read_valid=True),
+                    KernelAddressHeuristicFinderUtil.arm32_movw_movt_ldr(res, read_valid=True),
+                    KernelAddressHeuristicFinderUtil.arm32_ldr_pc_relative_ldr(res, read_valid=True),
+                )
+            elif is_riscv():
+                # RV32 builds the address by `lui` (`lui a0, 0xc1873` and `lw a0, 1324(a0)`)
+                g = itertools.chain(
+                    KernelAddressHeuristicFinderUtil.riscv_auipc_use(res, read_valid=True, include_lui=is_riscv32()),
                     KernelAddressHeuristicFinderUtil.riscv_gp_relative(res),
                 )
             elif is_mips():
@@ -107525,9 +107582,12 @@ class KernelAddressHeuristicFinder:
                         KernelAddressHeuristicFinderUtil.arm32_ldr_pc_relative(res),
                     )
                 elif is_riscv():
-                    # `workqueues.next` may be loaded directly (e.g. `auipc a5, ...` then `lw s0, ...(a5)`)
+                    # `workqueues.next` may be loaded directly (e.g. `auipc a5, ...` then `lw s0, ...(a5)`),
+                    # also from the section anchor (`lui s4,0xc180b; addi s4,s4,-892; lw s1,4(s4)` of riscv32 v7.2.7)
                     g = itertools.chain(
-                        KernelAddressHeuristicFinderUtil.riscv_auipc_use(res),
+                        KernelAddressHeuristicFinderUtil.riscv_auipc_gen(
+                            res, True, True, 0, False, False, word_only=True, follow_addi=True, include_lui=is_riscv32(),
+                        ),
                         KernelAddressHeuristicFinderUtil.riscv_gp_relative(res),
                     )
                 elif is_mips():
@@ -107776,6 +107836,11 @@ class KernelAddressHeuristicFinder:
                 # 0x802c7e34 <run_timer_softirq+132>: movt r2,#0x81e9    <-- timer_bases
                 count = 100
             elif is_riscv() or is_mips() or is_ppc() or is_s390x() or is_loongarch64() or is_sparc32():
+                count = 40
+            elif is_arm64():
+                # KASAN poisons the stack frame between `adrp` and `add` (v7.2.7)
+                # 0xffffc0008022e2d4 <run_timer_softirq+84>:  adrp x19, 0xffffc00085148000
+                # 0xffffc0008022e2ec <run_timer_softirq+108>: add  x19, x19, #0x5c0    <-- timer_bases
                 count = 40
             else:
                 count = 20
@@ -108059,9 +108124,12 @@ class KernelAddressHeuristicFinder:
                     # 0xffffffff8106ab4d <run_timer_softirq+13>: mov rbx,QWORD PTR gs:0xd780 <-- tvec_bases (~v4.1)
                     # 0xffffffff810913e1 <run_timer_softirq+17>: mov rbx,QWORD PTR gs:[rip+0x7ef7bf97] # 0xd380
                     # 0xffffffff810b7e13 <run_timer_softirq+3>:  mov rbx,0xe740                <-- tvec_bases (v4.2~)
+                    # UP reads it from the absolute address (~v4.1)
+                    # 0xffffffff81047191 <run_timer_softirq+17>: mov rax,QWORD PTR ds:0xffffffff81c26fe0
                     g = itertools.chain(
                         KernelAddressHeuristicFinderUtil.x64_x86_mov_reg_const(res, skip_msb_check=True),
                         KernelAddressHeuristicFinderUtil.x64_x86_any_const(res, skip_msb_check=True),
+                        KernelAddressHeuristicFinderUtil.x86_noptr_ds(res),
                         (int(v, 16) for v in re.findall(r"(?:fs|gs):0x([0-9a-fA-F]+)", res)),
                         (int(v, 16) for v in re.findall(r"(?:fs|gs):\[rip[+-]0x[0-9a-fA-F]+\].*#\s*(0x[0-9a-fA-F]+)", res)),
                     )
@@ -108791,7 +108859,14 @@ class KernelAddressHeuristicFinder:
                 elif is_mips():
                     g = KernelAddressHeuristicFinderUtil.mips_lui_use(res)
                 elif is_ppc():
-                    g = KernelAddressHeuristicFinderUtil.ppc_addis_use(res)
+                    # cut at the tail call, since the next functions build the same section anchor.
+                    # PPC32 builds the anchor (sparse_irq_lock) first, then the tree after it.
+                    # 0xc0087604 <irq_to_desc>:    lis  r9,-16152
+                    # 0xc008760c <irq_to_desc+8>:  addi r9,r9,-10584
+                    # 0xc0087610 <irq_to_desc+12>: addi r3,r9,12       <-- irq_desc_tree
+                    # 0xc0087614 <irq_to_desc+16>: b    0xc0b0fddc <radix_tree_lookup>
+                    res = re.split(r"\bb\s+0x|\bblr\b", res, maxsplit=1)[0]
+                    g = KernelAddressHeuristicFinderUtil.ppc_addis_use_anchored(res)
                 elif is_s390x():
                     g = KernelAddressHeuristicFinderUtil.s390x_larl_use(res)
                 elif is_loongarch64():
@@ -127984,7 +128059,10 @@ class KernelAddressHeuristicSelftestCommand(GenericCommand, BufferingOutput):
     ])
 
     def invoke(self, args, from_tty):
-        gdb.set_convenience_variable("ks_selftest_failures", -1)
+        # a run that the checks of the decorators refuse leaves -1, not the result of the last run, but --help runs nothing
+        argv = gdb.string_to_argv(args)
+        if "-h" not in argv and "--help" not in argv:
+            gdb.set_convenience_variable("ks_selftest_failures", -1)
         return super().invoke(args, from_tty)
 
     @staticmethod
@@ -128017,8 +128095,8 @@ class KernelAddressHeuristicSelftestCommand(GenericCommand, BufferingOutput):
         if finder_name.startswith("get_sys_call_table_other_"):
             abi = finder_name[len("get_sys_call_table_other_"):]
             return KernelAddressHeuristicFinder.SYS_CALL_TABLE_OTHER_NAMES.get(abi, "sys_call_table")
-        if finder_name == "get_arm64_sparsemem":
-            if is_arm64():
+        if finder_name == "get_sparsemem":
+            if is_arm64() or is_x86_64() or is_loongarch64():
                 return "mem_section"
             return None
         if finder_name == "get_node_data0" and Ksym.get_addr("node_data") is not None:
@@ -128135,7 +128213,7 @@ class KernelAddressHeuristicSelftestCommand(GenericCommand, BufferingOutput):
     def invoke_finder(finder, args, name):
         try:
             value = finder(*args)
-            if name == "get_arm64_sparsemem" and value is not None:
+            if name == "get_sparsemem" and value is not None:
                 value = value["mem_section"]
             elif name == "get_printk_text_ring_symbols":
                 value = value[:3]
@@ -128299,6 +128377,11 @@ class KernelAddressHeuristicSelftestCommand(GenericCommand, BufferingOutput):
         # the heuristic returns the candidates, so it is enough that they include the symbol-backed address
         if name == "get_printk_ring_candidates" and heuristic is not None and direct in heuristic:
             return "OK"
+        # the heuristic returns &file_lock_list.hlist after spinlock_t (v4.9~), and klocks scans 0x100 bytes from either
+        if name == "get_file_lock_list" and heuristic is not None and 0 < heuristic - direct < 0x100:
+            kversion = Kernel.version()
+            if kversion and kversion >= "4.9":
+                return "OK"
         # the syscall table finders give up on KGDB before reading the image, which is too slow
         if heuristic is None and is_kgdb() and name.startswith("get_sys_call_table"):
             return "n/a"
@@ -129285,9 +129368,10 @@ class KernelTask:
         return files, warnings
 
     @staticmethod
-    def get_user_files(comm_filter=None, task_filter=None):
+    def get_user_files(comm_filter=None, task_filter=None, pid=None):
         """Return ([(task info, file details), ...], error) of the open files of every user process.
-        The filters are applied before the paths are resolved, and a thread in `task_filter` is scanned by itself."""
+        The filters (and `pid`) are applied before the paths are resolved, and a thread in `task_filter` is scanned
+        by itself, as is the task of `pid` that shares its files with another task (CLONE_FILES)."""
         ktask = Kernel.task()
         if not ktask.initialize(files=True, threads=True):
             return None, next((line for level, line in reversed(ktask.meta) if level == "err"), "Could not list tasks")
@@ -129299,6 +129383,8 @@ class KernelTask:
             threads=ktask.enabled["threads"], comm_filter=comm_filter, task_filter=task_filter, user_only=True,
         )
         for info in tasks:
+            if pid is not None and info["pid"] != pid:
+                continue
             # threads share the files of their process, which the leader that exited alone (pthread_exit) has dropped,
             # so the first task that has them is scanned
             files_struct = read_int_from_memory(info["task"] + ktask.offset_files, safe=True)
@@ -140334,7 +140420,7 @@ class KernelClockSourceCommand(GenericCommand, BufferingOutput):
         self.kclocksource = Kernel.clocksource()
         ret = self.kclocksource.initialize()
         if args.meta or not ret:
-            for func, line in Kernel.export_meta(self, self.kclocksource.meta):
+            for func, line in Kernel.export_meta(self, self.kclocksource.meta, loud_err=not ret):
                 func(line)
         if not ret:
             return
@@ -142221,7 +142307,8 @@ class KernelWorkqueue:
 
     def scan_address_range(self, records, address, size):
         """Add the initialized work_structs (and delayed_works) found in `[address, address+size)` to `records`."""
-        end = AddressUtil.normalize_address(address + size)
+        # not normalized, since the range may end at the top of the address space
+        end = address + size
         pagesize = get_pagesize()
         for work in range(address, end, current_arch.ptrsize):
             # read_work() also skips an unreadable word, which does not tell that the rest is not scanned
@@ -142636,8 +142723,6 @@ class KernelWorkqueueCommand(GenericCommand, BufferingOutput):
             err("--size must be positive")
             return
         if args.object is not None:
-            # a work_struct is aligned to the pointer size, so the scan starts at the word containing the address
-            args.object &= ~(current_arch.ptrsize - 1)
             if not is_valid_addr(args.object):
                 err("Unreadable address: {:#x}".format(args.object))
                 return
@@ -142670,9 +142755,13 @@ class KernelWorkqueueCommand(GenericCommand, BufferingOutput):
                 # the delayed works on the timers are found without the queues, and they tell offsetof(delayed_work, timer)
                 # that scan_address_range() needs without the type information (CONFIG_LOCKDEP=y moves it)
                 kworkqueue.collect_delayed_records(records)
-            end = AddressUtil.normalize_address(args.object + args.size)
+            # a work_struct is aligned to the pointer size, so the aligned words in the range are scanned.
+            # The range may end at the top of the address space, which a normalized end wraps to 0.
+            start = align_to_ptrsize(args.object)
+            end = min(args.object + args.size, 1 << (current_arch.ptrsize * 8))
             records = {work: record for work, record in records.items() if args.object <= work < end}
-            kworkqueue.scan_address_range(records, args.object, args.size)
+            if start < end:
+                kworkqueue.scan_address_range(records, start, end - start)
         else:
             records = kworkqueue.collect_records()
 
@@ -144674,9 +144763,14 @@ class KernelDmesgOldestRing(KernelDmesgRing):
                 text += read_memory(address, length)
             except gdb.error:
                 partial = True
-        # each line begins with the log level (e.g., `<6>`), which is dropped as the records of v3.5~ do not show it
-        for line in text.decode("utf-8", errors="backslashreplace").splitlines():
-            self.out.append(re.sub(r"^<\d+>", "", line))
+        # each line begins with the log level (e.g., `<6>`), which is dropped as the records of v3.5~ do not show it.
+        # Only `\n` ends a line as vprintk() does, and the last one ends the text unless a line is being written
+        lines = text.decode("utf-8", errors="backslashreplace").split("\n")
+        if lines[-1] == "":
+            lines.pop()
+        for line in lines:
+            # a control character in the text (e.g., ESC) must not control the terminal
+            self.out.append(ProcDumpCommand.escape_unprintable(re.sub(r"^<\d+>", "", line)))
         return partial
 
 
@@ -144692,7 +144786,8 @@ class KernelDmesgLegacyRing(KernelDmesgRing):
         if not length_addr:
             return None
         length = read_int32_from_memory(length_addr, safe=True)
-        if not length or length > 1 << 30:
+        # log_buf_len is a u32 power of 2, so 2GB at most (also LOG_BUF_LEN_MAX)
+        if not length or length > 1 << 31:
             return None
         buf = KernelAddressHeuristicFinder.get_log_buffer(length)
         if not buf:
@@ -144773,8 +144868,13 @@ class KernelDmesgLegacyRing(KernelDmesgRing):
                     return -1
                 if text_len:
                     text = read_memory(base + header_size, min(text_len, 8))
-                    if text[0] == 0 or any(byte not in (9, 10, 13) and not 0x20 <= byte <= 0x7e for byte in text[:1]):
-                        return -1
+                    # the text may be any bytes, but usually begins with a printable character (also of UTF-8, e.g.,
+                    # Japanese), while a wrong header size points to the zero padding or caller_id (e.g., 0x01 of T1)
+                    char = text[:4].decode("utf-8", errors="replace")[0]
+                    if char != "\ufffd" and (char >= " " or char in "\t\n\r"):
+                        score += 1
+                else:
+                    # an empty text also has the length of the header
                     score += 1
                 pos += rec_len
                 if pos >= buf_len:
@@ -144796,7 +144896,8 @@ class KernelDmesgLegacyRing(KernelDmesgRing):
         log_first_idx = read_int32_from_memory(log_first_idx_ptr, safe=True)
         log_next_idx = read_int32_from_memory(log_next_idx_ptr, safe=True)
         log_buf_len = read_int32_from_memory(log_buf_len_ptr, safe=True)
-        if log_first_idx is None or log_next_idx is None or not log_buf_len or log_buf_len > 1 << 30:
+        # log_buf_len is a u32 power of 2, so 2GB at most (also LOG_BUF_LEN_MAX)
+        if log_first_idx is None or log_next_idx is None or not log_buf_len or log_buf_len > 1 << 31:
             self.meta.append(("err", "Invalid legacy printk ring metadata"))
             return False
         if log_first_idx >= log_buf_len or log_next_idx >= log_buf_len:
@@ -144865,6 +144966,11 @@ class KernelDmesgLegacyRing(KernelDmesgRing):
                 if rec_len < layout["size"] or rec_len > buf_len - pos or text_len + dict_len > rec_len - layout["size"]:
                     partial = True
                     break
+            except gdb.error:
+                partial = True
+                break
+            # the length is valid, so the walk goes on to the next record even if this one is unreadable
+            try:
                 ts_nsec = read_int64_from_memory(base + layout["offsets"]["ts_nsec"])
                 if text_len:
                     text = read_memory(base + layout["size"], text_len)
@@ -144881,14 +144987,15 @@ class KernelDmesgLegacyRing(KernelDmesgRing):
                     else:
                         caller = "T{:d}".format(caller_id)
                     header = "[{:5d}.{:s}] [{:>6s}]".format(sec, nsec, caller)
-                for line in text.decode("utf-8", errors="backslashreplace").splitlines():
-                    self.out.append("{:s} {:s}".format(header, line))
-                pos += rec_len
-                if pos >= buf_len:
-                    pos = 0
+                # each line of the text has the header as msg_print_text() does, and an empty text has one.
+                # A control character in the text (e.g., ESC) must not control the terminal
+                for line in text.decode("utf-8", errors="backslashreplace").split("\n"):
+                    self.out.append("{:s} {:s}".format(header, ProcDumpCommand.escape_unprintable(line)))
             except gdb.error:
                 partial = True
-                break
+            pos += rec_len
+            if pos >= buf_len:
+                pos = 0
         if pos != log_end_idx:
             partial = True
         return partial
@@ -144981,11 +145088,12 @@ class KernelDmesgModernRing(KernelDmesgRing):
                 tail_id = read_int_from_memory(ring_address + desc_base + desc_offsets["tail_id"] + atomic_offset) & id_mask
                 size_bits = read_int32_from_memory(ring_address + data_base + data_offsets["size_bits"])
                 data = read_int_from_memory(ring_address + data_base + data_offsets["data"])
-                if 0 < count_bits <= 24:
+                # log_buf_len is 2GB at most (LOG_BUF_LEN_MAX), with a descriptor for each 32 bytes (PRB_AVGBITS)
+                if 0 < count_bits <= 26:
                     count = 1 << count_bits
                 else:
                     count = 0
-                if 1 <= size_bits <= 30:
+                if 1 <= size_bits <= 31:
                     capacity = 1 << size_bits
                 else:
                     capacity = 0
@@ -145020,7 +145128,6 @@ class KernelDmesgModernRing(KernelDmesgRing):
                             break
                     if not resolved_info_size:
                         continue
-                read_int64_from_memory(infos + (tail_id & (count - 1)) * resolved_info_size + info_offsets["seq"])
             except gdb.error:
                 continue
             return {
@@ -145163,7 +145270,9 @@ class KernelDmesgModernRing(KernelDmesgRing):
                                 partial = True
                         else:
                             begin_index = begin & data_mask
-                            next_index = next_pos & data_mask
+                            # `next` is out of the block, so a block that ends at the end of the ring is not wrapped
+                            # (is_blk_wrapped() of the newer kernels, e.g., v7.2; the older ones wrap such a block)
+                            next_index = ((next_pos - 1) & data_mask) + 1
                             if begin_index > next_index:
                                 data_offset = 0
                             else:
@@ -145171,14 +145280,21 @@ class KernelDmesgModernRing(KernelDmesgRing):
                             text_offset = data_offset + ptrsize
                             available = max(next_index - text_offset, 0)
                             span = (next_pos - begin) & ring["word_mask"]
-                            if span > data_size or span < ptrsize + text_len or available < text_len:
+                            # a block begins with the ID of the descriptor that owns it, and is aligned to the ID
+                            # (also the wrapped one at the beginning). Otherwise it is another one or corrupt
+                            block_id = read_int_from_memory(ring["data"] + data_offset)
+                            if (begin | next_pos) % ptrsize or block_id != identifier:
+                                entry = "<lost>"
                                 partial = True
-                                text_len = min(text_len, available, max(data_size - text_offset, 0))
-                            if text_len:
-                                text = read_memory(ring["data"] + text_offset, text_len)
-                                entry = text.decode("utf-8", errors="backslashreplace")
                             else:
-                                entry = ""
+                                if span > data_size or span < ptrsize + text_len or available < text_len:
+                                    partial = True
+                                    text_len = min(text_len, available, max(data_size - text_offset, 0))
+                                if text_len:
+                                    text = read_memory(ring["data"] + text_offset, text_len)
+                                    entry = text.decode("utf-8", errors="backslashreplace")
+                                else:
+                                    entry = ""
                         if caller_id & 0x80000000:
                             caller = "C{:d}".format(caller_id & 0x7fffffff)
                         else:
@@ -145186,8 +145302,11 @@ class KernelDmesgModernRing(KernelDmesgRing):
                         sec = ts_nsec // 1_000_000_000
                         nsec = "{:09d}".format(ts_nsec % 1_000_000_000)[:6]
                         header = "[{:5d}.{:s}] [{:>6s}]".format(sec, nsec, caller)
-                        # each line of the text has the header as record_print_text() does, and an empty text has one
-                        output = ["{:s} {:s}".format(header, line) for line in entry.split("\n")]
+                        # each line of the text has the header as record_print_text() does, and an empty text has one.
+                        # A control character in the text (e.g., ESC) must not control the terminal
+                        output = []
+                        for line in entry.split("\n"):
+                            output.append("{:s} {:s}".format(header, ProcDumpCommand.escape_unprintable(line)))
                         state_address = desc_addr + ring["descriptor_offsets"]["state_var"] + ring["atomic_offset"]
                         state_after = read_int_from_memory(state_address)
                         seq_after = read_int64_from_memory(info_addr + ring["info_offsets"]["seq"])
@@ -145271,13 +145390,16 @@ class KernelDmesg:
         )
         is_legacy_text = kversion is not None and kversion < "3.5"
         if kversion is None and not is_modern:
+            # the variables of each format also tell it (`prb` of 5.10~, and `log_first_idx` of 3.5~5.9)
+            is_modern = bool(Ksym.get_addr("prb"))
             log_end_addr = Ksym.get_addr("log_end")
             log_buf_len_addr = Ksym.get_addr("log_buf_len")
             is_legacy_text = bool((log_end_addr and log_buf_len_addr) or Ksym.get_addr("emit_log_char"))
             # the struct is `struct log` before v3.11
             has_log_type = any(GefUtil.cached_lookup_type(x) is not None for x in ("struct printk_log", "struct log"))
             has_log_size = ("SIZE", "printk_log") in vmcoreinfo or ("SIZE", "log") in vmcoreinfo
-            if not has_log_type and not has_log_size and not is_legacy_text:
+            has_log_index = bool(Ksym.get_addr("log_first_idx") and Ksym.get_addr("log_next_idx"))
+            if not is_modern and not has_log_type and not has_log_size and not has_log_index and not is_legacy_text:
                 self.meta.append(("err", "Could not determine the Linux printk layout"))
                 return None
 
@@ -145325,33 +145447,34 @@ class KernelDmesgCommand(GenericCommand, BufferingOutput):
         "         |",
         "+--------+",
         "|",
-        "+->+-printk_rb_static-+  +-------------------------->+-prb_desc[]----+",
-        "   | desc_ring        |  |                       +---| state_var     |---+",
-        "   |   count_bits     |  | +->+-printk_info[]-+  |   | ...           |   |",
-        "   |   descs          |--+ |  | seq           |  |   +---------------+   |",
-        "   |   infos          |----+  | ts_nsec       |  |   | state_var     |   |",
-        "   |   head_id        |       | text_len      |  |   | ...           |   |",
-        "   |   tail_id        |       | facility      |  |   +---------------+   |",
-        "   |   ...            |       | flags, level  |  |   | ...           |   |",
-        "   | text_data_ring   |       | caller_id     |  |   +---------------+<--+",
-        "   |   size_bits      |       | dev_info      |  |   | state_var     |",
-        "   |   data           |--+    +---------------+  |   | text_blk_lpos |",
-        "   |   head_lpos      |  |    | seq           |  |   |   begin       |(=text block start offset)",
-        "   |   tail_lpos      |  |    | ts_nsec       |  |   |   next        |(=text block end offset)",
-        "   | fail             |  |    | text_len      |  |   +---------------+",
-        "   +------------------+  |    | facility      |  |   | state_var     |",
-        "                         |    | flags, level  |  |   | text_blk_lpos |",
-        "+------------------------+    | caller_id     |  |   |   begin       |",
-        "|                             | dev_info      |  |   |   next        |",
-        "+->+-printk_record-+          +---------------+  |   +---------------+",
-        "   | info          |          | ...           |  |",
-        "   | text_buf      |-->text   +---------------+<-+",
-        "   | text_buf_size |          | seq           |",
-        "   +---------------+          | ...           |",
-        "                              +---------------+",
+        "+->+-printk_ringbuffer-+  +-------------------------->+-prb_desc[]----+",
+        "   | desc_ring         |  |                       +---| state_var     |---+",
+        "   |   count_bits      |  | +->+-printk_info[]-+  |   | ...           |   |",
+        "   |   descs           |--+ |  | seq           |  |   +---------------+   |",
+        "   |   infos           |----+  | ts_nsec       |  |   | state_var     |   |",
+        "   |   head_id         |       | text_len      |  |   | ...           |   |",
+        "   |   tail_id         |       | facility      |  |   +---------------+   |",
+        "   |   ...             |       | flags, level  |  |   | ...           |   |",
+        "   | text_data_ring    |       | caller_id     |  |   +---------------+<--+",
+        "   |   size_bits       |       | dev_info      |  |   | state_var     |",
+        "   |   data            |--+    +---------------+  |   | text_blk_lpos |",
+        "   |   head_lpos       |  |    | seq           |  |   |   begin       |(=text block start offset)",
+        "   |   tail_lpos       |  |    | ts_nsec       |  |   |   next        |(=text block end offset)",
+        "   | fail              |  |    | text_len      |  |   +---------------+",
+        "   +-------------------+  |    | facility      |  |   | state_var     |",
+        "                          |    | flags, level  |  |   | text_blk_lpos |",
+        "+-------------------------+    | caller_id     |  |   |   begin       |",
+        "|                              | dev_info      |  |   |   next        |",
+        "+->+-printk_record-+           +---------------+  |   +---------------+",
+        "   | info          |           | ...           |  |",
+        "   | text_buf      |-->text    +---------------+<-+",
+        "   | text_buf_size |           | seq           |",
+        "   +---------------+           | ...           |",
+        "                               +---------------+",
         "* prb_desc and printk_info are accessed in two ways. One is seq number based access which is simply incremented",
-        "  and the other is id number based access by lower bit of state_var.",
-        "  1-A. (Seq-based prb_desc): Preserving entry state and entry index (=id).",
+        "  and the other is id number based access by the lower bits of state_var (the top 2 bits are the state).",
+        "  The index of both arrays is the number modulo the count of prb_desc, so the next lap has another id there.",
+        "  1-A. (Seq-based prb_desc): Preserving entry state and id.",
         "  1-B. (Id-based prb_desc): Preserving begin and next.",
         "  2-A. (Seq-based printk_info): Preserving text data length, time, thread ID, etc. for each entry.",
         "  2-B. (Id-based printk_info): Preserving seq for ring buffer reuse.",
@@ -145359,7 +145482,7 @@ class KernelDmesgCommand(GenericCommand, BufferingOutput):
         "Simplified dmesg structure (3.5~5.9):",
         "",
         "+-----------+",
-        "| __log_buf |-------->+-log_buffer-----+   ^     ^",
+        "| log_buf   |-------->+-log_buffer-----+   ^     ^",
         "+-----------+         | ts_nsec        |   |     |",
         "                      | len            |-->|     |",
         "                      | text_len       |   |     |",
@@ -145409,8 +145532,10 @@ class KernelDmesgCommand(GenericCommand, BufferingOutput):
     ))
     @Decorator.only_if_in_kernel_or_kpti_disabled
     def do_invoke(self, args):
+        # the cache belongs to the resolver, which is renewed with the target (e.g., a new connection or a restarted kernel)
+        kdmesg = Kernel.dmesg()
         if args.use_cache and not args.meta:
-            if hasattr(self, "cache") and self.cache:
+            if getattr(self, "cache_source", None) is kdmesg and self.cache:
                 self.out = self.cache[::]
                 self.print_output()
                 return
@@ -145418,7 +145543,6 @@ class KernelDmesgCommand(GenericCommand, BufferingOutput):
         self.quiet_info("Wait for memory scan")
 
         self.out = []
-        kdmesg = Kernel.dmesg()
         ring = kdmesg.get_ring()
         if ring is None:
             # the errors are shown even in quiet mode
@@ -145426,11 +145550,12 @@ class KernelDmesgCommand(GenericCommand, BufferingOutput):
                 err(line)
             return
 
+        # the requested information is shown even in quiet mode
         if args.meta:
             for message in ring.details:
-                self.quiet_info(message)
+                info(message)
             for message in ring.warnings:
-                self.quiet_warn(message)
+                warn(message)
             return
 
         partial = ring.dump()
@@ -145442,6 +145567,7 @@ class KernelDmesgCommand(GenericCommand, BufferingOutput):
             self.out.append("No retained printk records")
         self.print_output()
         self.cache = self.out[::]
+        self.cache_source = kdmesg
         return
 
 
@@ -145682,6 +145808,9 @@ class KernelSyscall:
                  lambda: KernelAddressHeuristicFinder.get_sys_call_table_other("s390x_emu"),
                  Syscall.get_syscall_table("S390X", "32"), 0),
             ]
+            # the entries are 32-bit before the syscall wrappers `__s390x_sys_foo` (`.long sys_read` of v4.19)
+            if Ksym.get_addr("__s390x_sys_read") is None:
+                stride = 4
         elif is_loongarch64():
             defs = [
                 ("sys_call_table (loongarch64)", "loongarch64",
@@ -145728,11 +145857,11 @@ class KernelSyscall:
 
             # the next table ends the table even with filters. sys_call_table_emu of s390x follows sys_call_table, and
             # compat_sys_call_table of PPC64 is after (e.g., v5.4) or before (e.g., v7.2) it (~v4.x interleaves them)
-            if abi in ("s390x", "ppc64", "ppc64_32") and stride == current_arch.ptrsize:
+            if abi in ("s390x", "ppc64", "ppc64_32") and stride <= current_arch.ptrsize:
                 other_abi = {"s390x": "s390x_emu", "ppc64": "ppc64_32", "ppc64_32": "ppc64"}[abi]
                 following = KernelAddressHeuristicFinder.get_sys_call_table_other(other_abi)
                 if following and sys_call_table_addr < following:
-                    count = (following - sys_call_table_addr) // current_arch.ptrsize
+                    count = (following - sys_call_table_addr) // stride
                     if selection is None:
                         all_indices = tuple(range(count))
                         filtered_indices = all_indices
@@ -145877,17 +146006,21 @@ class KernelSyscall:
             return None
         # the table may be followed by other pointers, e.g., gpr_get of native_regsets (PPC64 v6.6),
         # read_const_counter of clocksource_const (LoongArch) and clock_probe of clock_driver (SPARC32)
+        # ~v4.16 may name a function by the alias `SyS_foo` of SYSCALL_DEFINE (e.g., SyS_write of PPC32 v4.14)
         if is_riscv():
-            pattern = r"<(?:__riscv_)?(?:compat_)?sys_"
+            pattern = r"<(?:__riscv_)?(?:compat_)?(?:sys|SyS)_"
         elif is_ppc():
             # ~v4.x also has ppc_fork, ppc32_fadvise64, ppc64_personality and so on.
             # PPC64 ELFv1 may name the entry by the alias `.__se_sys_foo` (v4.17~), which kallsyms does not put last.
-            pattern = r"<(?:__powerpc_|__se_)?(?:compat_)?(?:sys|ppc|ppc32|ppc64)_"
+            pattern = r"<(?:__powerpc_|__se_)?(?:compat_)?(?:sys|SyS|ppc|ppc32|ppc64)_"
+        elif is_s390x():
+            # the 32-bit entries (~v4.x) are followed by small integers (e.g., 0x3ff), which are valid addresses (lowcore)
+            pattern = r"<(?:__s390x_|__s390_)?(?:compat_)?(?:sys|SyS)_"
         elif is_loongarch64():
             pattern = r"<sys_"
         elif is_sparc32():
             # the label flush_patch_four of entry.S shares the address of sys_vfork
-            pattern = r"<(?:sys_|__sys_clone3|sunos_execv|flush_patch_four)"
+            pattern = r"<(?:sys_|SyS_|__sys_clone3|sunos_execv|flush_patch_four)"
         else:
             pattern = None
         if pattern and not re.match(pattern, symbol):
@@ -145983,15 +146116,17 @@ class KernelSyscall:
 
     @Cache.cache_until_next(per_inferior=True)
     def scan_syscall_function_addrs(self, sys_call_table_addr, count, stride):
+        # the entries of s390x without the syscall wrappers are 32-bit (see get_tables)
+        entry_size = min(stride, current_arch.ptrsize)
         try:
             data = read_memory(sys_call_table_addr, count * stride)
-            candidates = slice_unpack(data, current_arch.ptrsize)[::stride // current_arch.ptrsize]
+            candidates = slice_unpack(data, entry_size)[::stride // entry_size]
         except gdb.MemoryError:
             candidates = []
             for i in range(count):
                 try:
                     addr = sys_call_table_addr + i * stride
-                    candidates.append(read_int_from_memory(addr))
+                    candidates.append(slice_unpack(read_memory(addr, entry_size), entry_size)[0])
                 except gdb.MemoryError:
                     break
 
@@ -146022,7 +146157,11 @@ class KernelSyscall:
             index_iter = indices
         for i in index_iter:
             addr = sys_call_table_addr + i * stride
-            syscall_function_addr = read_int_from_memory(addr, safe=True)
+            # the entries of s390x without the syscall wrappers are 32-bit (see get_tables)
+            if stride < current_arch.ptrsize:
+                syscall_function_addr = read_int32_from_memory(addr, safe=True)
+            else:
+                syscall_function_addr = read_int_from_memory(addr, safe=True)
             if syscall_function_addr is None:
                 if indices is None:
                     break
@@ -204102,11 +204241,14 @@ class BuddyDumpCommand(GenericCommand, BufferingOutput):
             virt_str = Color.colorify(
                 "{:#0{:d}x}-{:#0{:d}x}".format(virt, align, virt + entry["size"], align), heap_page_color,
             )
-        if phys is None:
-            phys_str = "???"
-        else:
-            phys_str = "{:#0{:d}x}-{:#0{:d}x}".format(phys, align, phys + entry["size"], align)
-        msg = "    page:{:s}  size:{:s}  virt:{:s}  phys:{:s}".format(page_str, size_str, virt_str, phys_str)
+        msg = "    page:{:s}  size:{:s}  virt:{:s}".format(page_str, size_str, virt_str)
+        # -Q omits the column, while ??? is the phys that is not resolved
+        if not self.args.skip_phys:
+            if phys is None:
+                phys_str = "???"
+            else:
+                phys_str = "{:#0{:d}x}-{:#0{:d}x}".format(phys, align, phys + entry["size"], align)
+            msg += "  phys:{:s}".format(phys_str)
         if entry["cpu_num"] is not None:
             msg += " (pcp, cpu={:d})".format(entry["cpu_num"])
         return msg
@@ -204131,7 +204273,9 @@ class BuddyDumpCommand(GenericCommand, BufferingOutput):
     def make_output_for_sort(self, nodes):
         entries = self.kbuddy.get_sorted_entries(nodes)
 
-        # the used area before the first free block starts at the lowest System RAM (not shown if it is not found)
+        # the used area before the first free block starts at the lowest System RAM (not shown if it is not found),
+        # and the used areas are only in System RAM, not in the holes between its regions
+        rams = []
         ram_start = None
         if self.args.sort_verbose:
             root = KernelAddressHeuristicFinder.get_iomem_resource()
@@ -204139,13 +204283,14 @@ class BuddyDumpCommand(GenericCommand, BufferingOutput):
                 layout = KernelResourceLayout.get_layout(root, "PCI mem", 0x200)
                 if layout:
                     resources, _ = KernelResourceLayout.walk(root, layout)
-                    ram_start = min((start for _, start, _, name, _ in resources if name == "System RAM"), default=None)
+                    # the end is inclusive
+                    rams = [(start, end + 1) for _, start, end, name, _ in resources if name == "System RAM"]
+                    ram_start = min((start for start, _ in rams), default=None)
             # RISC-V v5.4 registers no System RAM, and the RAM of the kernel starts at the phys of PAGE_OFFSET (pfn_base)
             if ram_start is None and is_riscv():
                 ram_start = self.kbuddy.get_riscv_phys_offset()
 
-        prev_phys = None
-        prev_size = None
+        prev_end = None
         first = True
         align = AddressUtil.get_format_address_width()
         for entry in ProgressBar(entries, disable=self.args.quiet):
@@ -204155,16 +204300,22 @@ class BuddyDumpCommand(GenericCommand, BufferingOutput):
             # the used area is measured by phys, which the HighMem pages without virt also have
             phys = Kernel.page2phys(entry["page"])
             if first:
-                if None not in (phys, ram_start) and phys != ram_start and not self.kbuddy.list_scan_incomplete:
-                    self.out.append("    used:{:{:d}s}  size:{:#08x}".format("", align, phys - ram_start))
+                start = ram_start
                 first = False
-            elif (
-                not self.kbuddy.list_scan_incomplete and isinstance(phys, int) and isinstance(prev_phys, int)
-                and prev_phys + prev_size != phys
-            ):
-                self.out.append("    used:{:{:d}s}  size:{:#08x}".format("", align, phys - (prev_phys + prev_size)))
+            else:
+                start = prev_end
+            if None not in (phys, start) and phys != start and not self.kbuddy.list_scan_incomplete:
+                if rams:
+                    size = sum(max(min(ram_end, phys) - max(ram_begin, start), 0) for ram_begin, ram_end in rams)
+                else:
+                    size = phys - start
+                if size:
+                    self.out.append("    used:{:{:d}s}  size:{:#08x}".format("", align, size))
             self.out.append(self.format_entry(entry))
-            prev_phys, prev_size = phys, entry["size"]
+            if phys is None:
+                prev_end = None
+            else:
+                prev_end = phys + entry["size"]
         return
 
     def make_output(self, nodes):
@@ -206545,9 +206696,10 @@ class KernelIrq:
             for irq, irq_desc in samples:
                 values = slice_unpack(read_memory(irq_desc, ptrsize * 10), 4)
                 candidates &= {i * 4 for i, value in enumerate(values) if value == irq}
-            if len(candidates) != 1:
+            if not candidates:
                 return None, None
-            return candidates.pop(), "radix-tree indices"
+            # hwirq follows irq, and they are the same on a legacy domain (e.g., ARM64 v3.10)
+            return min(candidates), "radix-tree indices"
 
         if is_x86():
             desc = descs[0]
@@ -206601,6 +206753,9 @@ class KernelIrq:
                 values = [read_int_from_memory(v, safe=True) if v else None for v in values]
                 if None in values:
                     continue
+            elif is_arm32():
+                # a function of Thumb-2 is pointed to with bit 0 (e.g., handle_fasteoi_irq+1)
+                values = [v & ~1 for v in values]
             if not values or not all(klayout.text_base <= v < klayout.text_end for v in values):
                 continue
             if not all(Ksym.get_name(v) for v in set(values)):
@@ -206826,10 +206981,15 @@ class KernelIrq:
 
         actions = [read_int_from_memory(d + layout["offset_action"], safe=True) for d in samples]
         actions = [x for x in actions if x and is_valid_addr(x)]
+        # the sampled descriptors may have no handler yet, unlike the later ones
         if not actions:
+            actions = [read_int_from_memory(d + layout["offset_action"], safe=True) for d in descs[len(samples):]]
+            actions = [x for x in actions if x and is_valid_addr(x)]
+        # the debug information tells the layout even if no handler is registered (e.g., early in the boot)
+        layout["offset_name"], source = self.resolve_offset_name(actions)
+        if layout["offset_name"] is None and not actions:
             self.meta.append(("err", "Could not find any irqaction"))
             return None
-        layout["offset_name"], source = self.resolve_offset_name(actions)
         self.add_offset_meta("offsetof(irqaction, name)", layout["offset_name"], source)
         if layout["offset_name"] is None:
             return None
@@ -206882,7 +207042,8 @@ class KernelIrq:
         if not kstat_irqs or not percpu.nr_cpus:
             return None
         total = 0
-        for address in percpu.addrs_of(kstat_irqs):
+        # kstat_irqs() sums the possible cpus, and the unit of an impossible cpu may be garbage or unreadable
+        for _, address in percpu.possible_addrs_of(kstat_irqs):
             count = read_int32_from_memory(address, safe=True)
             if count is None:
                 return None
@@ -206906,14 +207067,16 @@ class KernelIrq:
 
     def read_entries(self, layout):
         """Return ({irq: {"desc", "actions", "hwirq", "chip"}}, whether the walk of the container was complete).
-        The descriptors that are unreadable or whose index does not match their irq are skipped."""
+        The descriptors that are unreadable or whose index does not match their irq are skipped.
+        An unreadable one makes the walk incomplete, since its irq may be in use."""
         indexed_descs, complete = self.iter_descs(layout)
         entries = {}
         for index, desc in indexed_descs:
             irq = read_int32_from_memory(desc + layout["offset_irq"], safe=True)
             action = read_int_from_memory(desc + layout["offset_action"], safe=True)
             if irq is None or action is None:
-                continue # unreadable, e.g., KGDB
+                complete = False # unreadable, e.g., KGDB
+                continue
             if index is not None and irq != index:
                 continue
             actions = self.read_actions(layout, action, irq)
@@ -206976,7 +207139,7 @@ class KernelIrqCommand(GenericCommand, BufferingOutput):
     def dump_irq(self, layout):
         entries, complete = self.kirq.read_entries(layout)
         if not complete:
-            self.warn_add_out("The walk of the irq_desc container stopped at an unreadable node")
+            self.warn_add_out("The walk of the irq_desc container stopped at an unreadable node or irq_desc")
 
         if not entries:
             self.err_add_out("Could not read any irq_desc")
@@ -206999,8 +207162,12 @@ class KernelIrqCommand(GenericCommand, BufferingOutput):
         for irq in irqs:
             entry = entries.get(irq)
             if entry is None:
+                # the irq of an unreadable irq_desc is missing too, and it may be in use
+                state = "unused"
+                if not complete:
+                    state = "???"
                 self.out.append(fmt.format(
-                    str(irq), "unused", "-", "-", "unused", "-", "-", w=width, cw=chip_width, nw=name_width,
+                    str(irq), state, "-", "-", state, "-", "-", w=width, cw=chip_width, nw=name_width,
                 ).rstrip())
                 continue
 
@@ -207016,6 +207183,9 @@ class KernelIrqCommand(GenericCommand, BufferingOutput):
                     extras.append("count={:d}".format(count))
                 flow = self.kirq.read_flow(layout, desc)
                 if flow is not None:
+                    # a Thumb function (CONFIG_THUMB2_KERNEL=y) has bit 0, which kallsyms drops like `nm`
+                    if is_arm32():
+                        flow &= ~1
                     extras.append("flow=" + Symbol.format(flow, missing="NO_SYMBOL", show_address=True, nocolor=True))
                 affinity = self.kirq.read_affinity(layout, desc)
                 if affinity is not None:
@@ -207035,6 +207205,9 @@ class KernelIrqCommand(GenericCommand, BufferingOutput):
                 if i > 0:
                     # the following actions of a shared IRQ
                     columns = ["", "", "", ""]
+                # a Thumb function has bit 0 (see flow)
+                if is_arm32():
+                    handler &= ~1
                 line = fmt.format(
                     *columns, "{:#0{:d}x}".format(action, width), name,
                     Symbol.format(handler, missing="NO_SYMBOL", show_address=True, nocolor=True),
@@ -239958,7 +240131,8 @@ class AddrMap:
 
         if maps is None and force_secure is None and AddrMap.riscv_bare():
             if 0 <= address < (1 << (current_arch.ptrsize * 8)):
-                return address
+                # but G-stage translates it while V=1, as pagewalk returns the host-physical address
+                return AddrMap.guest2host_phys(address)
             return None
 
         # x86_32 has no bounds of the kernel image and the linear map from the symbols, but the trace walks only the page
@@ -240005,8 +240179,11 @@ class AddrMap:
             return results
 
         if maps is None and force_secure is None and AddrMap.riscv_bare():
-            size = 1 << (current_arch.ptrsize * 8)
-            maps = [AddrMap.Entry(0, size, 0, size)]
+            # G-stage maps the guest-physical (= virtual) addresses while V=1 (see v2p)
+            maps = AddrMap.get_stage2_maps()
+            if maps is None:
+                size = 1 << (current_arch.ptrsize * 8)
+                maps = [AddrMap.Entry(0, size, 0, size)]
             return p2v_from_map()
 
         # Without x86 paging (CR0.PG=0), a 32-bit linear address is the physical address, as `gva2gpa` in `v2p` returns.
@@ -240057,12 +240234,27 @@ class AddrMap:
                     maps = [AddrMap.Entry(0, size, 0, size)]
                     return p2v_from_map()
 
+        # LoongArch of the direct address translation mode (CRMD.DA=1 and PG=0) and SPARC32 with the MMU disabled walk
+        # nothing, and a virtual address is the physical address, as `gva2gpa` in `v2p` returns
+        if maps is None and force_secure is None and (is_loongarch64() or is_sparc32()):
+            if not AddrMap.get_maps(verbose=verbose) and AddrMap.v2p(address) == address:
+                size = 1 << (current_arch.ptrsize * 8)
+                maps = [AddrMap.Entry(0, size, 0, size)]
+                return p2v_from_map()
+
         if maps is None and force_secure is None and is_kgdb() and not verbose:
             maps = AddrMap.get_kgdb_kernel_mappings()
             results = [(vaddr, entry) for vaddr, entry in p2v_from_map() if is_valid_addr(vaddr)]
             if results:
                 return results
             maps = None
+
+        # get_maps() walks the tables of the kernel (EL1, or EL2 of a VHE host), but EL2 and EL3 have their own
+        if maps is None and force_secure is None and is_arm64() and not is_kgdb():
+            cpsr = get_register("$cpsr")
+            if cpsr is not None and (cpsr >> 2) & 0b11 >= 2:
+                command = "pagewalk {:d} --quiet --no-pager --no-merge --disable-color".format((cpsr >> 2) & 0b11)
+                maps = AddrMap.get_maps(verbose=verbose, command=command)
         if maps is None:
             maps = AddrMap.get_maps(force_secure=force_secure, verbose=verbose)
         if not maps:
@@ -250021,6 +250213,14 @@ class KernelPage:
 
         # FLATMEM and SPARSEMEM_VMEMMAP place the page array linearly by PFN
         if is_riscv() or is_mips() or is_ppc() or is_s390x() or is_loongarch64() or is_sparc32():
+            # but SPARSEMEM without VMEMMAP of LoongArch has a page array for each section (e.g., RAM from 0x90000000)
+            if is_loongarch64() and KernelAddressHeuristicFinder.consts():
+                layout = KernelAddressHeuristicFinder.get_sparsemem()
+                if layout:
+                    self.PAGE_SHIFT = KernelAddressHeuristicFinder.consts().PAGE_SHIFT
+                    for name, value in layout.items():
+                        setattr(self, name, value)
+                    return True
             layout = self.get_linear_page_layout()
             if layout is None:
                 self.meta.append(("err", "Could not resolve the page array"))
@@ -250047,10 +250247,10 @@ class KernelPage:
         self.sections_per_root = 1
         self.NR_MEM_SECTIONS = None
 
-        if is_arm64():
+        if is_arm64() or is_x86_64():
             configs = Kernel.config().get_configs()
             if not configs or configs.get("CONFIG_SPARSEMEM_VMEMMAP") != "y":
-                layout = KernelAddressHeuristicFinder.get_arm64_sparsemem()
+                layout = KernelAddressHeuristicFinder.get_sparsemem()
                 if layout:
                     for name, value in layout.items():
                         setattr(self, name, value)
@@ -250118,6 +250318,24 @@ class KernelPage:
                 return None
 
             self.memstart_addr = u2i(memstart_addr)
+
+            # vmemmap is indexed by the pfn itself before v4.6 (the stable kernels of v4.1 and v4.4 backport the offset),
+            # and sizeof(struct page) of SLUB is assumed 0x40 without the debug information (56 on v3.10.108),
+            # so a slab page off the array decides them
+            pair = Kernel.get_page_virt_pair()
+            if pair:
+                page, virt = pair
+                phys = AddrMap.v2p(virt)
+                if phys is not None and self.page2phys(page) != phys:
+                    for memstart_addr in (self.memstart_addr, 0):
+                        count = (phys - memstart_addr) >> self.PAGE_SHIFT
+                        if count <= 0:
+                            continue
+                        size, remainder = divmod(page - self.VMEMMAP_START, count)
+                        if remainder == 0 and 32 <= size <= 256 and size % current_arch.ptrsize == 0:
+                            self.memstart_addr = memstart_addr
+                            self.sizeof_struct_page = size
+                            break
 
         elif is_arm32():
             if KernelAddressHeuristicFinder.consts().CONFIG_FLATMEM:
@@ -250242,6 +250460,9 @@ class KernelPage:
         if not is_valid_addr(page):
             return None
 
+        if self.mode == "SPARSEMEM":
+            return self.sparse_page2phys(page)
+
         if is_x86_64():
             delta = page - self.VMEMMAP_START
             # the vmemmap region is 1TiB, above which the kernel text, modules and fixmap are
@@ -250259,15 +250480,10 @@ class KernelPage:
                 if delta % self.sizeof_struct_page != 0:
                     return None
                 pfn = (delta // self.sizeof_struct_page)
-
-            elif self.mode == "SPARSEMEM":
-                return self.sparse_page2phys(page)
             else:
                 return None
 
         elif is_arm64():
-            if self.mode == "SPARSEMEM":
-                return self.sparse_page2phys(page)
             delta = page - self.VMEMMAP_START
             if delta < 0:
                 return None
@@ -250286,9 +250502,6 @@ class KernelPage:
                 if delta % self.sizeof_struct_page != 0:
                     return None
                 pfn = (delta // self.sizeof_struct_page) + self.PHYS_PFN_OFFSET
-
-            elif self.mode == "SPARSEMEM":
-                return self.sparse_page2phys(page)
             else:
                 return None
 
@@ -250331,7 +250544,13 @@ class KernelPage:
         if self.max_pfn is not None and not self.min_pfn <= pfn < self.max_pfn:
             return None
 
-        if is_x86_64():
+        if self.mode == "SPARSEMEM":
+            biased_map = self.get_section_mem_map(pfn >> self.PFN_SECTION_SHIFT)
+            if biased_map is None:
+                return None
+            page = AddressUtil.normalize_address(biased_map + pfn * self.sizeof_struct_page)
+
+        elif is_x86_64():
             # the vmemmap region is 1TiB
             if pfn * self.sizeof_struct_page >= 1 << 40:
                 return None
@@ -250342,40 +250561,22 @@ class KernelPage:
                 if pfn < 0:
                     return None
                 page = self.mem_map + (pfn * self.sizeof_struct_page)
-
-            elif self.mode == "SPARSEMEM":
-                biased_map = self.get_section_mem_map(pfn >> self.PFN_SECTION_SHIFT)
-                if biased_map is None:
-                    return None
-                page = AddressUtil.normalize_address(biased_map + pfn * self.sizeof_struct_page)
             else:
                 return None
 
         elif is_arm64():
-            if self.mode == "SPARSEMEM":
-                biased_map = self.get_section_mem_map(pfn >> self.PFN_SECTION_SHIFT)
-                if biased_map is None:
-                    return None
-                page = AddressUtil.normalize_address(biased_map + pfn * self.sizeof_struct_page)
-            else:
-                memstart_pfn = self.memstart_addr >> self.PAGE_SHIFT
-                if pfn < memstart_pfn:
-                    return None
-                page = self.VMEMMAP_START + ((pfn - memstart_pfn) * self.sizeof_struct_page)
-                if self.VMEMMAP_END is not None and page >= self.VMEMMAP_END:
-                    return None
+            memstart_pfn = self.memstart_addr >> self.PAGE_SHIFT
+            if pfn < memstart_pfn:
+                return None
+            page = self.VMEMMAP_START + ((pfn - memstart_pfn) * self.sizeof_struct_page)
+            if self.VMEMMAP_END is not None and page >= self.VMEMMAP_END:
+                return None
 
         elif is_arm32():
             if self.mode == "FLATMEM":
                 if pfn < self.PHYS_PFN_OFFSET:
                     return None
                 page = self.mem_map + ((pfn - self.PHYS_PFN_OFFSET) * self.sizeof_struct_page)
-
-            elif self.mode == "SPARSEMEM":
-                biased_map = self.get_section_mem_map(pfn >> self.PFN_SECTION_SHIFT)
-                if biased_map is None:
-                    return None
-                page = AddressUtil.normalize_address(biased_map + pfn * self.sizeof_struct_page)
             else:
                 return None
 
@@ -251145,7 +251346,7 @@ class PageCommand(GenericCommand):
         "                       | pfn#PHYS_PFN_OFFSET+N page | --> ...",
         "                       +----------------------------+",
         "",
-        "[x86_32 / arm32 / arm64 / CONFIG_SPARSEMEM]",
+        "[x86_32 / x86_64 / arm32 / arm64 / loongarch64 / CONFIG_SPARSEMEM]",
         "* This pattern uses `mem_section[]`, i.e. multiple section-specific mem_maps.",
         "* `section_id` can be obtained from `page->flags`.",
         "* `section_mem_map` is encoded and used to locate the page descriptor array.",
@@ -251165,12 +251366,13 @@ class PageCommand(GenericCommand):
         "                                    |  flags                       |",
         "                                    +------------------------------+",
         "",
-        "* CONFIG_SPARSEMEM_EXTREME is supported on arm64.",
+        "* CONFIG_SPARSEMEM_EXTREME is supported on x86_64, arm64 and loongarch64.",
         "",
         "[riscv / mips / ppc / s390x / loongarch64 / sparc32]",
         "* The page array is assumed to be linear by PFN (CONFIG_FLATMEM or CONFIG_SPARSEMEM_VMEMMAP).",
         "* Its base and sizeof(struct page) are estimated from the struct pages of kmalloc slabs and their PFNs.",
-        "* CONFIG_SPARSEMEM without VMEMMAP is unsupported, and it is warned if some slab pages are off the array.",
+        "* CONFIG_SPARSEMEM without VMEMMAP is unsupported except loongarch64 (see above), and it is warned",
+        "  if some slab pages are off the array.",
     ])
 
     def __init__(self, *args, **kwargs):
@@ -252066,7 +252268,8 @@ class PageInfoCommand(GenericCommand):
         page_offset = KernelAddressHeuristicFinder.get_PAGE_OFFSET()
         page_offset_end = KernelAddressHeuristicFinder.get_PAGE_OFFSET_END()
         if phys is None or page_offset is None or page_offset_end is None:
-            virt_addr = Kernel.page2virt(page_addr)
+            # an alias of pkmap or vmalloc is not told from the direct map without its range
+            virt_addr = None
         else:
             # the direct map is in [PAGE_OFFSET, PAGE_OFFSET_END), unlike vmalloc, pkmap, modules or kimage aliases
             virt_addr = False
@@ -272906,6 +273109,7 @@ class KernelLocks(KernelLayoutReader):
         self.layouts = {}
         self.held = None
         self.meta = []
+        self.truncated = False
         return
 
     @functools.cached_property
@@ -273649,7 +273853,9 @@ class KernelLocks(KernelLayoutReader):
 
     def inode_file_locks(self, inode, layout):
         """Return [(level, file_lock), ...] of `inode`, where each lock is followed by the requests that it blocks
-        (level 1~) like /proc/locks, or None if a list is broken."""
+        (level 1~) like /proc/locks, or None if a list is broken. At most 0x1000 rows are returned, and `truncated`
+        tells whether the rest is left."""
+        self.truncated = False
         locks = []
         if "i_flctx" in layout:
             ctx = read_int_from_memory(inode + layout["i_flctx"], safe=True)
@@ -273664,8 +273870,11 @@ class KernelLocks(KernelLayoutReader):
         else:
             lock = read_int_from_memory(inode + layout["i_flock"], safe=True)
             while lock:
-                if lock in locks or len(locks) >= 0x1000:
+                if lock in locks:
                     return None
+                if len(locks) >= 0x1000:
+                    self.truncated = True
+                    break
                 locks.append(lock)
                 lock = read_int_from_memory(lock + layout["fl_next"], safe=True)
             if lock is None:
@@ -273676,7 +273885,8 @@ class KernelLocks(KernelLayoutReader):
         while stack:
             level, lock = stack.pop()
             if len(rows) >= 0x1000:
-                return None
+                self.truncated = True
+                break
             rows.append((level, lock))
             # a blocked request also blocks others since v4.19, but fl_block of an older one links it to the blocker
             if level and layout["blocked_requests"] == layout["blocked_member"]:
@@ -273942,11 +274152,22 @@ class KernelLocksCommand(GenericCommand, BufferingOutput):
                 func(line)
         if layout is None or self.args.meta:
             return
+        # the layout is resolved from the locks of all the files, and the task of the pid may share its files with
+        # another task (CLONE_FILES), which the list keeps instead
         if self.args.pid is not None:
-            files = [(info, file) for info, file in files if info["pid"] == self.args.pid]
+            files, _ = KernelTask.get_user_files(
+                comm_filter=self.args.filter, task_filter=self.args.task_filter, pid=self.args.pid,
+            )
         if not files:
             self.err_add_out("No task matched")
             return
+        # fl_pid of every kind of lock is the tgid of the process that requested it
+        owner_pid = None
+        if self.args.pid is not None:
+            owner_pid = self.args.pid
+            ktask = Kernel.task()
+            if ktask.lwp_available():
+                owner_pid = ktask.get_tgid(files[0][0]["task"])
         comms = {info["pid"]: info["comm"] for info, _ in files}
         # SPARC, PA-RISC and Alpha define F_RDLCK, F_WRLCK and F_UNLCK (and F_INPROGRESS of ~v3.0) in their own values
         F_RDLCK, F_WRLCK, F_UNLCK, F_INPROGRESS = 0, 1, 2, 16
@@ -274022,6 +274243,20 @@ class KernelLocksCommand(GenericCommand, BufferingOutput):
             if rows is None:
                 self.warn_add_out("Could not walk the file locks of inode {:#x}".format(file["inode"]))
                 continue
+            if resolver.truncated:
+                self.warn_add_out("Only the first {:d} file locks of inode {:#x} are shown".format(len(rows), file["inode"]))
+            if owner_pid is not None:
+                # a lock of the process and the requests that it blocks, or the lock that blocks a request of the process
+                groups = []
+                for level, lock in rows:
+                    if level == 0:
+                        groups.append([])
+                    groups[-1].append((level, lock))
+                rows = []
+                for group in groups:
+                    entries = [resolver.read_file_lock(lock, layout) for _, lock in group]
+                    if any(entry and entry["pid"] == owner_pid for entry in entries):
+                        rows += group
             if not rows:
                 continue
             inode = GefUtil.typed_struct(file["inode"], "struct inode")

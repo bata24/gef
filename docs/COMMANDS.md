@@ -11068,7 +11068,7 @@ mem_map--------------->+-struct page[]--------------+
                        | pfn#PHYS_PFN_OFFSET+N page | --> ...
                        +----------------------------+
 
-[x86_32 / arm32 / arm64 / CONFIG_SPARSEMEM]
+[x86_32 / x86_64 / arm32 / arm64 / loongarch64 / CONFIG_SPARSEMEM]
 * This pattern uses `mem_section[]`, i.e. multiple section-specific mem_maps.
 * `section_id` can be obtained from `page->flags`.
 * `section_mem_map` is encoded and used to locate the page descriptor array.
@@ -11088,12 +11088,13 @@ mem_map--------------->+-struct page[]--------------+
                                     |  flags                       |
                                     +------------------------------+
 
-* CONFIG_SPARSEMEM_EXTREME is supported on arm64.
+* CONFIG_SPARSEMEM_EXTREME is supported on x86_64, arm64 and loongarch64.
 
 [riscv / mips / ppc / s390x / loongarch64 / sparc32]
 * The page array is assumed to be linear by PFN (CONFIG_FLATMEM or CONFIG_SPARSEMEM_VMEMMAP).
 * Its base and sizeof(struct page) are estimated from the struct pages of kmalloc slabs and their PFNs.
-* CONFIG_SPARSEMEM without VMEMMAP is unsupported, and it is warned if some slab pages are off the array.
+* CONFIG_SPARSEMEM without VMEMMAP is unsupported except loongarch64 (see above), and it is warned
+  if some slab pages are off the array.
 ```
 
 ## `page from_phys`
@@ -12418,33 +12419,34 @@ Simplified dmesg structure (5.10~):
          |
 +--------+
 |
-+->+-printk_rb_static-+  +-------------------------->+-prb_desc[]----+
-   | desc_ring        |  |                       +---| state_var     |---+
-   |   count_bits     |  | +->+-printk_info[]-+  |   | ...           |   |
-   |   descs          |--+ |  | seq           |  |   +---------------+   |
-   |   infos          |----+  | ts_nsec       |  |   | state_var     |   |
-   |   head_id        |       | text_len      |  |   | ...           |   |
-   |   tail_id        |       | facility      |  |   +---------------+   |
-   |   ...            |       | flags, level  |  |   | ...           |   |
-   | text_data_ring   |       | caller_id     |  |   +---------------+<--+
-   |   size_bits      |       | dev_info      |  |   | state_var     |
-   |   data           |--+    +---------------+  |   | text_blk_lpos |
-   |   head_lpos      |  |    | seq           |  |   |   begin       |(=text block start offset)
-   |   tail_lpos      |  |    | ts_nsec       |  |   |   next        |(=text block end offset)
-   | fail             |  |    | text_len      |  |   +---------------+
-   +------------------+  |    | facility      |  |   | state_var     |
-                         |    | flags, level  |  |   | text_blk_lpos |
-+------------------------+    | caller_id     |  |   |   begin       |
-|                             | dev_info      |  |   |   next        |
-+->+-printk_record-+          +---------------+  |   +---------------+
-   | info          |          | ...           |  |
-   | text_buf      |-->text   +---------------+<-+
-   | text_buf_size |          | seq           |
-   +---------------+          | ...           |
-                              +---------------+
++->+-printk_ringbuffer-+  +-------------------------->+-prb_desc[]----+
+   | desc_ring         |  |                       +---| state_var     |---+
+   |   count_bits      |  | +->+-printk_info[]-+  |   | ...           |   |
+   |   descs           |--+ |  | seq           |  |   +---------------+   |
+   |   infos           |----+  | ts_nsec       |  |   | state_var     |   |
+   |   head_id         |       | text_len      |  |   | ...           |   |
+   |   tail_id         |       | facility      |  |   +---------------+   |
+   |   ...             |       | flags, level  |  |   | ...           |   |
+   | text_data_ring    |       | caller_id     |  |   +---------------+<--+
+   |   size_bits       |       | dev_info      |  |   | state_var     |
+   |   data            |--+    +---------------+  |   | text_blk_lpos |
+   |   head_lpos       |  |    | seq           |  |   |   begin       |(=text block start offset)
+   |   tail_lpos       |  |    | ts_nsec       |  |   |   next        |(=text block end offset)
+   | fail              |  |    | text_len      |  |   +---------------+
+   +-------------------+  |    | facility      |  |   | state_var     |
+                          |    | flags, level  |  |   | text_blk_lpos |
++-------------------------+    | caller_id     |  |   |   begin       |
+|                              | dev_info      |  |   |   next        |
++->+-printk_record-+           +---------------+  |   +---------------+
+   | info          |           | ...           |  |
+   | text_buf      |-->text    +---------------+<-+
+   | text_buf_size |           | seq           |
+   +---------------+           | ...           |
+                               +---------------+
 * prb_desc and printk_info are accessed in two ways. One is seq number based access which is simply incremented
-  and the other is id number based access by lower bit of state_var.
-  1-A. (Seq-based prb_desc): Preserving entry state and entry index (=id).
+  and the other is id number based access by the lower bits of state_var (the top 2 bits are the state).
+  The index of both arrays is the number modulo the count of prb_desc, so the next lap has another id there.
+  1-A. (Seq-based prb_desc): Preserving entry state and id.
   1-B. (Id-based prb_desc): Preserving begin and next.
   2-A. (Seq-based printk_info): Preserving text data length, time, thread ID, etc. for each entry.
   2-B. (Id-based printk_info): Preserving seq for ring buffer reuse.
@@ -12452,7 +12454,7 @@ Simplified dmesg structure (5.10~):
 Simplified dmesg structure (3.5~5.9):
 
 +-----------+
-| __log_buf |-------->+-log_buffer-----+   ^     ^
+| log_buf   |-------->+-log_buffer-----+   ^     ^
 +-----------+         | ts_nsec        |   |     |
                       | len            |-->|     |
                       | text_len       |   |     |
