@@ -9273,6 +9273,15 @@ class Checksec:
     The status by a syscall is None if it could not be executed, and False if the kernel does not support it."""
 
     @staticmethod
+    @Cache.cache_this_session(per_inferior=True)
+    def is_sde():
+        # Intel SDE is Pin with its tool, and both answer intel.name=pin, but only SDE has its commands of `monitor`
+        try:
+            return "Intel(R) SDE" in gdb.execute("monitor help", to_string=True)
+        except gdb.error:
+            return False
+
+    @staticmethod
     @Cache.cache_until_next(per_cpu=True) # the status is per thread, and `thread N` does not reset the caches
     def get_cet_status_old_interface():
         # https://lore.kernel.org/lkml/1531342544.15351.37.camel@intel.com/
@@ -47214,6 +47223,10 @@ class RegistersCommand(GenericCommand):
             if not re.fullmatch(r"\$\w+", regname):
                 warn("Invalid register: {:s}".format(regname))
                 continue
+            # nor a convenience variable (e.g., `$foo` after `set $foo = 1`), which never has the name of a register
+            if regname not in all_registers and gdb.convenience_variable(regname[1:]) is not None:
+                warn("Unknown register: {:s}".format(regname))
+                continue
 
             try:
                 reg = gdb.parse_and_eval(regname)
@@ -47458,6 +47471,7 @@ class RopperCommand(GenericCommand):
             if finder is not None:
                 sys.meta_path.append(finder)
             # doit
+            status = 0
             try:
                 # The SIGINT handler of gdb restarts the blocking calls, then Ctrl-C kills only the workers of ropper and
                 # ropper waits for them forever. The handler of Python raises KeyboardInterrupt also in the workers.
@@ -47469,11 +47483,21 @@ class RopperCommand(GenericCommand):
                 sys.argv = ["ropper"] # argparse of ropper shows it as the program name
                 ropper = sys.modules["ropper"]
                 ropper.start(argv)
-            except BaseException: # the child must not return to gdb, even by SystemExit or KeyboardInterrupt
-                pass
+            # the child must not return to gdb, even by SystemExit or KeyboardInterrupt, but tells the failure by the status
+            except SystemExit as e:
+                # e.g., 2 of an invalid option, which argparse of ropper prints
+                if isinstance(e.code, int):
+                    status = e.code
+                elif e.code is not None:
+                    status = 1
+            except KeyboardInterrupt:
+                status = 1
+            except BaseException:
+                traceback.print_exc()
+                status = 1
             sys.stdout.flush()
             sys.stderr.flush()
-            os._exit(0)
+            os._exit(status)
 
         output = None
         if capture:
@@ -47484,7 +47508,7 @@ class RopperCommand(GenericCommand):
         # gdb restarts os.waitpid on SIGINT, so poll it to get KeyboardInterrupt of Ctrl-C by time.sleep
         while True:
             try:
-                wpid, _ = os.waitpid(pid, os.WNOHANG)
+                wpid, status = os.waitpid(pid, os.WNOHANG)
                 if wpid != 0:
                     break
                 time.sleep(0.1)
@@ -47499,6 +47523,8 @@ class RopperCommand(GenericCommand):
                 except OSError:
                     pass
                 raise
+        if os.WIFSIGNALED(status) or os.WEXITSTATUS(status) != 0:
+            err("ropper failed (wait status: {:#x})".format(status))
         return output
 
     def print_help(self):
@@ -47556,7 +47582,14 @@ class RopperCommand(GenericCommand):
                 if filepath is None and is_remote_debug():
                     remote_path = Path.get_remote_filepath()
                     if remote_path:
-                        fd, remote_copy = GefUtil.mkstemp(prefix="ropper", suffix="-" + os.path.basename(remote_path))
+                        # the name may be up to NAME_MAX by itself, so it is cut to leave room for what
+                        # GefUtil.mkstemp adds ("ropper-DATETIME-XXXXXXXX-")
+                        name = os.path.basename(remote_path)
+                        name_limit = os.pathconf(GEF_TEMP_DIR, "PC_NAME_MAX")
+                        name_limit -= len("ropper-{:s}-XXXXXXXX-".format(GefUtil.now_str()))
+                        while len(os.fsencode(name)) > name_limit:
+                            name = name[:-1]
+                        fd, remote_copy = GefUtil.mkstemp(prefix="ropper", suffix="-" + name)
                         os.close(fd)
                         try:
                             gdb.execute("remote get {:s} {:s}".format(
@@ -47632,7 +47665,13 @@ class RpCommand(GenericCommand, BufferingOutput):
         if thumb:
             astr += "th"
         h = hashlib.sha256(data).hexdigest()[-16:]
-        output_file = "rp{:d}{:s}_{:s}-{:s}.txt".format(ropN, astr, os.path.basename(path), h)
+        # the name may be up to NAME_MAX by itself, so it is cut to leave room for the others of the output, which are
+        # longer than what GefUtil.mkstemp adds to the copy of the input ("rp-DATETIME-XXXXXXXX-")
+        name = os.path.basename(path)
+        name_limit = os.pathconf(GEF_TEMP_DIR, "PC_NAME_MAX") - len("rp{:d}abth_-{:s}.txt".format(ropN, h))
+        while len(os.fsencode(name)) > name_limit:
+            name = name[:-1]
+        output_file = "rp{:d}{:s}_{:s}-{:s}.txt".format(ropN, astr, name, h)
         output_path = os.path.join(GEF_TEMP_DIR, output_file)
         if not rescan and os.path.isfile(output_path):
             stat = os.stat(output_path)
@@ -47649,7 +47688,7 @@ class RpCommand(GenericCommand, BufferingOutput):
             aops += "--thumb "
         # path may be in the remote, so rp-lin reads the local copy of data.
         # rp-lin may fail or be interrupted, so its output is moved to output_path only when it succeeds.
-        with ContextManager.temporary_file(data, prefix="rp", suffix="-" + os.path.basename(path)) as input_path:
+        with ContextManager.temporary_file(data, prefix="rp", suffix="-" + name) as input_path:
             with ContextManager.temporary_file(b"", prefix="rp", suffix=".txt") as tmp_output_path:
                 cmd = "{:s} --file={:s} --rop={:d} {:s}--unique > {:s}".format(
                     shlex.quote(rp), shlex.quote(input_path), ropN, aops, shlex.quote(tmp_output_path),
@@ -47717,8 +47756,12 @@ class RpCommand(GenericCommand, BufferingOutput):
             if not os.path.isfile(file_path):
                 err("Could not find {}".format(file_path))
                 return
-            with open(file_path, "rb") as fd:
-                magic = fd.read(4)
+            try:
+                with open(file_path, "rb") as fd:
+                    magic = fd.read(4)
+            except OSError as e:
+                err("{}".format(e))
+                return
             # rp-lin also reads PE (e.g., of Wine) and Mach-O, and checks their machine by itself
             if magic == b"\x7fELF":
                 elf = Elf.get_elf(file_path)
@@ -48303,6 +48346,16 @@ class AsmListCommand(GenericCommand):
             return x86
 
         def load_x86_json():
+            # the clone of the repository has it next to gef.py (e.g., on an offline machine), which is read as is.
+            # It goes before the cache, which may be of another version of GEF (e.g., downloaded for another checkout)
+            local_x86data_js = os.path.join(os.path.dirname(GEF_FILEPATH), "asmdb", "x86data.js")
+            if os.path.isfile(local_x86data_js):
+                try:
+                    with open(local_x86data_js, "rb") as f:
+                        return parse_x86_json(f.read())
+                except (IndexError, ValueError, UnicodeDecodeError) as e:
+                    warn("Invalid instruction data in {:s}: {!s}".format(local_x86data_js, e))
+
             # GEF_TEMP_DIR has no sticky bit, so a file put by another user (e.g., root) is not reused
             x86data_js = os.path.join(GEF_TEMP_DIR, "x86data-{:d}.js".format(os.geteuid()))
             owned = os.path.isfile(x86data_js) and os.stat(x86data_js).st_uid == os.geteuid()
@@ -48313,15 +48366,6 @@ class AsmListCommand(GenericCommand):
                 except (IndexError, ValueError, UnicodeDecodeError, PermissionError):
                     # a broken cache (e.g., an HTML page of a captive portal, or a file cut by no space), so get it again
                     os.unlink(x86data_js)
-
-            # the clone of the repository has it next to gef.py (e.g., on an offline machine), which is read as is
-            local_x86data_js = os.path.join(os.path.dirname(GEF_FILEPATH), "asmdb", "x86data.js")
-            if os.path.isfile(local_x86data_js):
-                try:
-                    with open(local_x86data_js, "rb") as f:
-                        return parse_x86_json(f.read())
-                except (IndexError, ValueError, UnicodeDecodeError) as e:
-                    warn("Invalid instruction data in {:s}: {!s}".format(local_x86data_js, e))
 
             url = "https://raw.githubusercontent.com/bata24/gef/dev/asmdb/x86data.js"
             x86, error = http_get(url)
@@ -48335,12 +48379,11 @@ class AsmListCommand(GenericCommand):
                 err("Invalid instruction data: {!s}".format(e))
                 return None
 
-            # cache it after the validation, through a temporary file, since another gdb may read it
+            # cache it after the validation, through a temporary file, since another gdb may read it.
+            # The temporary file is removed if it is not moved (e.g., a directory of the same name), not left for each try
             try:
-                fd, tmp_path = GefUtil.mkstemp(prefix="x86data-")
-                with os.fdopen(fd, "wb") as f:
-                    f.write(x86)
-                os.replace(tmp_path, x86data_js)
+                with ContextManager.temporary_file(x86, prefix="x86data-") as tmp_path:
+                    os.replace(tmp_path, x86data_js)
             except OSError as e:
                 warn("Failed to cache instruction data: {!s}".format(e))
             return parsed
@@ -48567,23 +48610,36 @@ class ProcessSearchCommand(GenericCommand, BufferingOutput):
         """Return the processes, and whether they are of the remote."""
         processes = []
         if remote:
-            # It is a table of `pid user command cores` via qXfer:osdata.
+            # It is a table of `pid user command cores` via qXfer:osdata, whose cells are padded to the width of the
+            # header, and a longer one pushes the next ones (e.g., a user of 16 characters).
             try:
                 output = gdb.execute("info os processes", to_string=True).splitlines()
             except gdb.error:
                 output = []
-            # A command may have line breaks (e.g., `python3 -c` of two lines), which continue its row.
+            header = ""
+            if output:
+                header = output[0]
+            user_col = header.find(" user ") + 1
+            command_col = header.find(" command ") + 1
+            if user_col == 0 or command_col <= user_col:
+                output = []
+            # A command may have line breaks (e.g., `python3 -c` of two lines), which continue its row. A row starts
+            # with the pid padded up to the user, so a line of a command like `123456789 demo ...` continues it.
             # The MI form `-info-os processes` escapes them, but to_string of it crashes GDB 9.2.
             rows = []
             for line in output[1:]:
-                if rows and not re.match(r"\d+\s+\S+\s", line):
+                if rows and not re.fullmatch(r"\d+ +\S", line[:user_col + 1]):
                     rows[-1] += " " + line
                 else:
                     rows.append(line)
             for row in rows:
-                fields = row.split()
-                if len(fields) >= 4:
-                    processes.append({"pid": fields[0], "user": fields[1], "command": " ".join(fields[2:-1])})
+                user = row[user_col:].split(" ", 1)[0]
+                # the command is cut by the position, not split by the spaces, which it may have (e.g., `a  b`)
+                command_start = max(command_col, user_col + len(user) + 1)
+                head, _, _ = row.rstrip(" ").rpartition(" ")
+                command = head[command_start:].rstrip(" ")
+                if command:
+                    processes.append({"pid": row[:user_col].strip(), "user": user, "command": command})
             if processes:
                 return processes, True
             warn("Could not get the processes of the remote, so the local ones are shown")
@@ -48596,7 +48652,8 @@ class ProcessSearchCommand(GenericCommand, BufferingOutput):
         names = [x.lower().replace("%", "") for x in output[0].split()]
 
         for line in output[1:]:
-            fields = line.split()
+            # COMMAND keeps its spaces (e.g., an argument of `a  b`), which the regex searches
+            fields = line.split(None, len(names) - 1)
             t = {}
 
             for i, name in enumerate(names):
@@ -49652,8 +49709,8 @@ class ChecksecCommand(GenericCommand):
             return
 
         # Intel CET SHSTK status via arch_prctl
-        if is_pin():
-            # Intel SDE implements userspace CET SHSTK but old interface
+        if is_pin() and Checksec.is_sde():
+            # Intel SDE implements userspace CET SHSTK but old interface, and Pin runs the syscall on the kernel
             r = Checksec.get_cet_status_old_interface()
             if r is None:
                 msg = Color.grayify("Unknown") + " (could not execute the syscall)"
@@ -49729,8 +49786,8 @@ class ChecksecCommand(GenericCommand):
             return
 
         # Intel CET IBT status via arch_prctl
-        if is_pin():
-            # Intel SDE implements userspace CET IBT but old interface
+        if is_pin() and Checksec.is_sde():
+            # Intel SDE implements userspace CET IBT but old interface, and Pin runs the syscall on the kernel
             r = Checksec.get_cet_status_old_interface()
             if r is None:
                 msg = Color.grayify("Unknown") + " (could not execute the syscall)"
@@ -50066,12 +50123,20 @@ class ChecksecCommand(GenericCommand):
             gef_print("{:<40s}: {:s} (could not read {:s})".format("Process ASLR", Color.grayify("Unknown"), path))
             return
         personality = int(open(path).read(), 16)
-        system_aslr = int(open("/proc/sys/kernel/randomize_va_space").read())
+        # /proc/sys may not be readable apart from /proc/PID (e.g., a sandbox), as check_system_ASLR tells
+        try:
+            system_aslr = int(open("/proc/sys/kernel/randomize_va_space").read())
+            system_aslr_str = "{:d}".format(system_aslr)
+        except OSError:
+            system_aslr = None
+            system_aslr_str = "error"
         if personality & 0x0040000 or system_aslr == 0: # ADDR_NO_RANDOMIZE
             msg = Color.colorify("Disabled", "bold red")
+        elif system_aslr is None:
+            msg = Color.grayify("Unknown")
         else:
             msg = Color.colorify("Enabled", "bold green")
-        detail = "(personality: {:#x}, randomize_va_space: {:d})".format(personality, system_aslr)
+        detail = "(personality: {:#x}, randomize_va_space: {:s})".format(personality, system_aslr_str)
         gef_print("{:<40s}: {:s} {:s}".format("Process ASLR", msg, detail))
         return
 
@@ -53642,6 +53707,24 @@ class DwarfExceptionHandler:
                 if debug_elf and debug_elf.is_valid() and debug_elf.read_shdr(".note.gnu.build-id") == build_id:
                     self.debug_elf = debug_elf
                     break
+        # without build-id, gdb finds it by .gnu_debuglink, which has its name and the CRC32 of its content
+        debuglink = elf.read_shdr(".gnu_debuglink")
+        if not build_id and debuglink:
+            name = debuglink.split(b"\0")[0]
+            expected_crc = int.from_bytes(debuglink[-4:], self.endian)
+            for objfile in gdb.objfiles():
+                if objfile.owner is None or not os.path.isfile(objfile.filename): # e.g., `target:/...`
+                    continue
+                if os.fsencode(os.path.basename(objfile.filename)) != name:
+                    continue
+                crc = 0
+                with open(objfile.filename, "rb") as f:
+                    for block in iter(functools.partial(f.read, 0x100000), b""):
+                        crc = zlib.crc32(block, crc)
+                debug_elf = Elf.get_elf(objfile.filename)
+                if crc == expected_crc and debug_elf and debug_elf.is_valid():
+                    self.debug_elf = debug_elf
+                    break
         return
 
     class ErrorEntry:
@@ -57005,7 +57088,12 @@ class DwarfExceptionHandler:
             else:
                 data = data[12:]
             if ch_type == 1: # ELFCOMPRESS_ZLIB
-                data = zlib.decompress(data)
+                try:
+                    data = zlib.decompress(data)
+                except zlib.error as e:
+                    # told also if quiet like below (e.g., the truncated data)
+                    err("Could not decompress {} section: {!s}".format(shdr.sh_name, e))
+                    return None
             elif ch_type == 2: # ELFCOMPRESS_ZSTD
                 try:
                     from compression import zstd # Python 3.14+
@@ -57013,13 +57101,21 @@ class DwarfExceptionHandler:
                     # told also if quiet (e.g., unwind-info), since the section is there but cannot be read
                     err("Could not decompress {} section by zstd on this Python".format(shdr.sh_name))
                     return None
-                data = zstd.decompress(data)
+                try:
+                    data = zstd.decompress(data)
+                except zstd.ZstdError as e:
+                    err("Could not decompress {} section: {!s}".format(shdr.sh_name, e))
+                    return None
             else:
                 err("Unsupported compression type of {} section: {:#x}".format(shdr.sh_name, ch_type))
                 return None
         elif shdr.sh_name.startswith(".zdebug_") and data[:4] == b"ZLIB":
             file_offset = None
-            data = zlib.decompress(data[12:])
+            try:
+                data = zlib.decompress(data[12:])
+            except zlib.error as e:
+                err("Could not decompress {} section: {!s}".format(shdr.sh_name, e))
+                return None
 
         sec_off = shdr.sh_addr - self.load_base
         dic = {"name": section_name, "offset": file_offset, "data": data, "sec_off": sec_off}
@@ -57068,6 +57164,8 @@ class DwarfExceptionHandler:
             out += self.format_entry(eh_frame, entries, with_hexdump)
         for name in gcc_except_table_names:
             gcc_except_table = self.read_section(name)
+            if gcc_except_table is None: # e.g., out of the file, which read_section tells
+                continue
             entries = self.parse_gcc_except_table(gcc_except_table)
             out += self.format_entry(gcc_except_table, entries, with_hexdump)
         # without the section headers, only the LSDAs that the FDEs point to are known (see read_section)
@@ -57083,6 +57181,8 @@ class DwarfExceptionHandler:
         # .ARM.extab is parsed after .ARM.exidx, which refers to it
         for name in exidx_names:
             exidx = self.read_section(name)
+            if exidx is None: # e.g., out of the file, which read_section tells
+                continue
             entries = self.parse_arm_exidx(exidx)
             out += self.format_entry(exidx, entries, with_hexdump)
         for name in extab_names:
@@ -57393,10 +57493,11 @@ class UnwindInfoCommand(GenericCommand):
         handler = DwarfExceptionHandler(elf, load_bias=load_bias)
 
         # .debug_frame has the CFI of the code built without .eh_frame (e.g., -fno-asynchronous-unwind-tables -g),
-        # also in the separate debug file, and ARM EHABI has the tables in .ARM.exidx
-        sections = [".eh_frame", ".debug_frame", ".ARM.exidx"]
+        # also in the separate debug file and as .zdebug_frame (see read_section), and ARM EHABI has the tables in .ARM.exidx
+        sections = [".eh_frame", ".debug_frame", ".zdebug_frame", ".ARM.exidx"]
         if not any(elf.get_shdr(name) for name in sections):
-            if handler.debug_elf is None or not handler.debug_elf.get_shdr(".debug_frame"):
+            debug_frames = [".debug_frame", ".zdebug_frame"]
+            if handler.debug_elf is None or not any(handler.debug_elf.get_shdr(name) for name in debug_frames):
                 # an ELF without the section headers has them as PT_GNU_EH_FRAME or PT_ARM_EXIDX (see read_section)
                 table_phdr = elf.get_phdr(Elf.Phdr.PT_GNU_EH_FRAME)
                 if table_phdr is None and elf.e_machine == Elf.EM_ARM:
@@ -61818,7 +61919,11 @@ class ContextArgumentsCommand(GenericCommand):
         if not addr_obj.section.path:
             return None
         filepath = addr_obj.section.path
-        if not os.path.exists(filepath):
+        # the file only in the container is read through /proc/PID/root, as `got -f` of the path in the maps does
+        local_filepath = filepath
+        if is_container_attach():
+            local_filepath = Path.append_proc_root(filepath)
+        if not local_filepath or not os.path.exists(local_filepath):
             return None
 
         # the symbol of addr (e.g., puts@plt)
@@ -149192,12 +149297,12 @@ class MemoryCompareCommand(GenericCommand, BufferingOutput):
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("--phys1", action="store_true", help="treat LOCATION1 as a physical address.")
-    parser.add_argument("location1", metavar="LOCATION1", type=AddressUtil.parse_address,
-                        help="first address for comparison.")
+    parser.add_argument("location1", metavar="LOCATION1", help="first address for comparison.")
     parser.add_argument("--phys2", action="store_true", help="treat LOCATION2 as a physical address.")
-    parser.add_argument("location2", metavar="LOCATION2", type=AddressUtil.parse_address,
-                        help="second address for comparison.")
-    parser.add_argument("size", metavar="SIZE", type=AddressUtil.parse_address, help="the size for comparison.")
+    parser.add_argument("location2", metavar="LOCATION2", help="second address for comparison.")
+    # `0-1` is not wrapped around to a huge size
+    parser.add_argument("size", metavar="SIZE", type=lambda x: AddressUtil.parse_address(x, signed=True),
+                        help="the size for comparison.")
     parser.add_argument("-f", "--full", action="store_true", help="display the same line without omitting.")
     parser.add_argument("-t", "--telescope-like", action="store_true", help="compare the output like telescope.")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
@@ -149321,6 +149426,16 @@ class MemoryCompareCommand(GenericCommand, BufferingOutput):
                 err("Unsupported `--phys` option in this gdb mode (qemu-system, vmware and kgdb only)")
                 return
 
+        # a physical address is not truncated to the width of a virtual address (e.g., 4GiB of PAE and LPAE)
+        try:
+            args.location1 = AddressUtil.parse_address(args.location1, signed=args.phys1)
+            args.location2 = AddressUtil.parse_address(args.location2, signed=args.phys2)
+        except (gdb.error, ValueError) as e:
+            raise gdb.GdbError("Invalid argument: {}".format(e)) from None
+        if args.location1 < 0 or args.location2 < 0:
+            err("LOCATION1 and LOCATION2 must not be negative")
+            return
+
         if args.size < 0:
             err("SIZE must not be negative")
             return
@@ -149358,9 +149473,11 @@ class MemorySetCommand(GenericCommand):
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("--phys", action="store_true", help="treat TO_ADDRESS as a physical address.")
-    parser.add_argument("to_addr", metavar="TO_ADDRESS", type=AddressUtil.parse_address, help="destination of memset.")
+    parser.add_argument("to_addr", metavar="TO_ADDRESS", help="destination of memset.")
     parser.add_argument("value", metavar="VALUE", type=AddressUtil.parse_address, help="the value to write.")
-    parser.add_argument("size", metavar="SIZE", type=AddressUtil.parse_address, help="the size for memset.")
+    # `0-1` is not wrapped around to a huge size, which would be allocated before the write
+    parser.add_argument("size", metavar="SIZE", type=lambda x: AddressUtil.parse_address(x, signed=True),
+                        help="the size for memset.")
     _syntax_ = parser.format_help()
 
     _example_ = "\n".join([
@@ -149399,6 +149516,15 @@ class MemorySetCommand(GenericCommand):
                 err("Unsupported `--phys` option in this gdb mode (qemu-system and vmware only)")
                 return
 
+        # a physical address is not truncated to the width of a virtual address (e.g., 4GiB of PAE and LPAE)
+        try:
+            args.to_addr = AddressUtil.parse_address(args.to_addr, signed=args.phys)
+        except (gdb.error, ValueError) as e:
+            raise gdb.GdbError("Invalid argument: {}".format(e)) from None
+        if args.to_addr < 0:
+            err("TO_ADDRESS must not be negative")
+            return
+
         if args.size < 0:
             err("SIZE must not be negative")
             return
@@ -149422,10 +149548,12 @@ class MemoryCopyCommand(GenericCommand):
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("--phys1", action="store_true", help="treat TO_ADDRESS as a physical address.")
-    parser.add_argument("to_addr", metavar="TO_ADDRESS", type=AddressUtil.parse_address, help="destination of memcpy.")
+    parser.add_argument("to_addr", metavar="TO_ADDRESS", help="destination of memcpy.")
     parser.add_argument("--phys2", action="store_true", help="treat FROM_ADDRESS as a physical address.")
-    parser.add_argument("from_addr", metavar="FROM_ADDRESS", type=AddressUtil.parse_address, help="source of memcpy.")
-    parser.add_argument("size", metavar="SIZE", type=AddressUtil.parse_address, help="the size for memcpy.")
+    parser.add_argument("from_addr", metavar="FROM_ADDRESS", help="source of memcpy.")
+    # `0-1` is not wrapped around to a huge size
+    parser.add_argument("size", metavar="SIZE", type=lambda x: AddressUtil.parse_address(x, signed=True),
+                        help="the size for memcpy.")
     _syntax_ = parser.format_help()
 
     _example_ = "\n".join([
@@ -149503,6 +149631,16 @@ class MemoryCopyCommand(GenericCommand):
                 err("Unsupported `--phys2` option in this gdb mode (qemu-system, vmware and kgdb only)")
                 return
 
+        # a physical address is not truncated to the width of a virtual address (e.g., 4GiB of PAE and LPAE)
+        try:
+            args.to_addr = AddressUtil.parse_address(args.to_addr, signed=args.phys1)
+            args.from_addr = AddressUtil.parse_address(args.from_addr, signed=args.phys2)
+        except (gdb.error, ValueError) as e:
+            raise gdb.GdbError("Invalid argument: {}".format(e)) from None
+        if args.to_addr < 0 or args.from_addr < 0:
+            err("TO_ADDRESS and FROM_ADDRESS must not be negative")
+            return
+
         if args.size < 0:
             err("SIZE must not be negative")
             return
@@ -149522,12 +149660,12 @@ class MemorySwapCommand(GenericCommand):
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("--phys1", action="store_true", help="treat SWAP_ADDRESS1 as a physical address.")
-    parser.add_argument("swap_addr1", metavar="SWAP_ADDRESS1", type=AddressUtil.parse_address,
-                        help="swap target address.")
+    parser.add_argument("swap_addr1", metavar="SWAP_ADDRESS1", help="swap target address.")
     parser.add_argument("--phys2", action="store_true", help="treat SWAP_ADDRESS2 as a physical address.")
-    parser.add_argument("swap_addr2", metavar="SWAP_ADDRESS2", type=AddressUtil.parse_address,
-                        help="another swap target address.")
-    parser.add_argument("size", metavar="SIZE", type=AddressUtil.parse_address, help="the size for memory swap.")
+    parser.add_argument("swap_addr2", metavar="SWAP_ADDRESS2", help="another swap target address.")
+    # `0-1` is not wrapped around to a huge size
+    parser.add_argument("size", metavar="SIZE", type=lambda x: AddressUtil.parse_address(x, signed=True),
+                        help="the size for memory swap.")
     _syntax_ = parser.format_help()
 
     _example_ = "\n".join([
@@ -149556,6 +149694,14 @@ class MemorySwapCommand(GenericCommand):
             patches.append(patch)
             try:
                 patch.patch()
+                # QEMU drops a write to ROM without an error (not added to the history), where the other side is not
+                # written either
+                if size > 0 and not any(patch in history for history in PatchCommand.get_history()):
+                    raise gdb.error("Not written")
+                # the first write also changes the other side if they share the memory (e.g., two mappings of the same
+                # page of a file), whose result the second write would overwrite
+                if patch is patches[0] and MemoryCopyCommand.get_data(phys2, addr2, size) != data2:
+                    raise gdb.error("SWAP_ADDRESS2 shares the memory with SWAP_ADDRESS1")
             except Exception as error:
                 err("Write error {:#x}: {}".format(addr, error))
                 restored = True
@@ -149571,11 +149717,12 @@ class MemorySwapCommand(GenericCommand):
                         else:
                             target_mode = "virt"
                         with QemuMonitor.use_mmu_mode(target_mode) as available:
-                            if not available:
+                            # read_physmem and write_physmem also work without the physical mode (before qemu 4.1.0)
+                            if not available and not patch.phys:
                                 raise gdb.error("Could not select {:s} memory mode".format(target_mode))
-                            patch.after_data = read_memory(patch.addr, patch.length)
+                            patch.after_data = patch.read()
                             if patch.after_data != patch.before_data:
-                                write_memory(patch.addr, patch.before_data)
+                                patch.write(patch.before_data)
                         patch.remove_history()
                     except Exception as error:
                         restored = False
@@ -149597,6 +149744,16 @@ class MemorySwapCommand(GenericCommand):
             if not is_qemu_system() and not is_vmware():
                 err("Unsupported `--phys` option in this gdb mode (qemu-system and vmware only)")
                 return
+
+        # a physical address is not truncated to the width of a virtual address (e.g., 4GiB of PAE and LPAE)
+        try:
+            args.swap_addr1 = AddressUtil.parse_address(args.swap_addr1, signed=args.phys1)
+            args.swap_addr2 = AddressUtil.parse_address(args.swap_addr2, signed=args.phys2)
+        except (gdb.error, ValueError) as e:
+            raise gdb.GdbError("Invalid argument: {}".format(e)) from None
+        if args.swap_addr1 < 0 or args.swap_addr2 < 0:
+            err("SWAP_ADDRESS1 and SWAP_ADDRESS2 must not be negative")
+            return
 
         if args.size < 0:
             err("SIZE must not be negative")
@@ -149623,14 +149780,13 @@ class MemoryInsertCommand(GenericCommand):
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("--phys1", action="store_true", help="treat TO_ADDRESS as a physical address.")
-    parser.add_argument("to_addr", metavar="TO_ADDRESS", type=AddressUtil.parse_address,
-                        help="destination of meminsert.")
+    parser.add_argument("to_addr", metavar="TO_ADDRESS", help="destination of meminsert.")
     parser.add_argument("--phys2", action="store_true", help="treat FROM_ADDRESS as a physical address.")
-    parser.add_argument("from_addr", metavar="FROM_ADDRESS", type=AddressUtil.parse_address,
-                        help="source of meminsert.")
-    parser.add_argument("size1", metavar="SIZE1", type=AddressUtil.parse_address,
+    parser.add_argument("from_addr", metavar="FROM_ADDRESS", help="source of meminsert.")
+    # `0-1` is not wrapped around to a huge size
+    parser.add_argument("size1", metavar="SIZE1", type=lambda x: AddressUtil.parse_address(x, signed=True),
                         help="the pushed back size for meminsert.")
-    parser.add_argument("size2", metavar="SIZE2", type=AddressUtil.parse_address,
+    parser.add_argument("size2", metavar="SIZE2", type=lambda x: AddressUtil.parse_address(x, signed=True),
                         help="the inserted (slid) size for meminsert.")
     _syntax_ = parser.format_help()
 
@@ -149680,6 +149836,16 @@ class MemoryInsertCommand(GenericCommand):
             if not is_qemu_system() and not is_vmware() and not is_kgdb():
                 err("Unsupported `--phys2` option in this gdb mode (qemu-system, vmware and kgdb only)")
                 return
+
+        # a physical address is not truncated to the width of a virtual address (e.g., 4GiB of PAE and LPAE)
+        try:
+            args.to_addr = AddressUtil.parse_address(args.to_addr, signed=args.phys1)
+            args.from_addr = AddressUtil.parse_address(args.from_addr, signed=args.phys2)
+        except (gdb.error, ValueError) as e:
+            raise gdb.GdbError("Invalid argument: {}".format(e)) from None
+        if args.to_addr < 0 or args.from_addr < 0:
+            err("TO_ADDRESS and FROM_ADDRESS must not be negative")
+            return
 
         if args.size1 < 0 or args.size2 < 0:
             err("SIZE1 and SIZE2 must not be negative")
@@ -193797,9 +193963,12 @@ class BaseNCodec:
             return b"\0" * zeros
 
     @staticmethod
-    def encode_power(data, charset, padded=True):
+    def encode_power(data, charset, padded=True, msb_padded=False):
         bits_per_char = int(math.log2(len(charset)))
         bits = "".join("{:08b}".format(value) for value in data)
+        # Crockford encodes a number, whose zero bits are added to the most significant side (e.g., 7Z for 0xff)
+        if msb_padded:
+            bits = "0" * (-len(bits) % bits_per_char) + bits
         result = ""
         for pos in range(0, len(bits), bits_per_char):
             chunk = bits[pos:pos + bits_per_char]
@@ -193814,17 +193983,20 @@ class BaseNCodec:
         return result.encode()
 
     @staticmethod
-    def decode_power(text, charset, padded=True):
+    def decode_power(text, charset, padded=True, msb_padded=False):
         text = re.sub(r"\s", "", text)
         if not text:
             return b""
         if len(charset) == 16:
-            text = text.upper()
+            # only ASCII, since str.upper() changes also the others into ASCII (e.g., the ligature U+FB00 into "FF")
+            text = text.translate(str.maketrans(BaseNCodec.LOWER, BaseNCodec.UPPER))
         bits_per_char = int(math.log2(len(charset)))
         quantum = 8 // math.gcd(bits_per_char, 8)
         # the unpadded text is checked as the padded one
         if not padded:
-            text = text.rstrip("=")
+            # "=" is not in their charsets, and their encoders do not add it
+            if "=" in text:
+                raise ValueError("Invalid base character '='")
             text += "=" * (-len(text) % quantum)
         padding = len(text) - len(text.rstrip("="))
         payload = text.rstrip("=")
@@ -193845,6 +194017,14 @@ class BaseNCodec:
             bits += format(digit, "0{:d}b".format(bits_per_char))
         if len(bits) % 8:
             raise ValueError("Incorrect padding")
+        # the zero bits added to the most significant side (see encode_power) are removed, and also the padding
+        if msb_padded:
+            payload_bits = len(payload) * bits_per_char
+            extra = payload_bits % 8
+            if "1" in bits[:extra]:
+                raise ValueError("Non-zero padding bits")
+            bits = bits[extra:payload_bits]
+            return bytes(int(bits[pos:pos + 8], 2) for pos in range(0, len(bits), 8))
         result = bytes(int(bits[pos:pos + 8], 2) for pos in range(0, len(bits), 8))
         trim = math.ceil(padding * bits_per_char / 8)
         if trim:
@@ -193900,6 +194080,16 @@ class BaseNCodec:
         if name == "base85-zeromq" and len(data) % 4:
             raise ValueError("Z85 length must be a multiple of 4")
         charset = BaseNCodec.BASE85[name]
+        # RFC 1924 encodes an IPv6 address as a 128-bit number, not by 4 bytes
+        if name == "base85-ipv6":
+            if len(data) != 16:
+                raise ValueError("RFC 1924 length must be 16 bytes")
+            value = int.from_bytes(data, "big")
+            result = ""
+            while len(result) < 20:
+                value, digit = divmod(value, 85)
+                result = charset[digit] + result
+            return result.encode()
         xbtoa = name == "base85-xbtoa"
         checks = (0, 0, 0)
         result = ""
@@ -193946,10 +194136,21 @@ class BaseNCodec:
         if name == "base85-zeromq" and len(text) % 5:
             raise ValueError("Z85 length must be a multiple of 5")
         charset = BaseNCodec.BASE85[name]
+        # RFC 1924 decodes an IPv6 address as a 128-bit number, not by 5 characters
+        if name == "base85-ipv6":
+            if len(text) != 20:
+                raise ValueError("RFC 1924 length must be 20 characters")
+            value = int.from_bytes(BaseNCodec.decode_generic(text, charset), "big")
+            if value >> 128:
+                raise ValueError("Base85 value exceeds 128 bits")
+            return value.to_bytes(16, "big")
         xbtoa = name == "base85-xbtoa"
         expected = None
-        if name == "base85-adobe" and text.startswith("<~") and text.endswith("~>"):
-            text = text[2:-2]
+        # the start marker (<~) is optional, since the ASCII85 stream of PDF has only the end marker (~>)
+        if name == "base85-adobe" and text.endswith("~>"):
+            text = text[:-2]
+            if text.startswith("<~"):
+                text = text[2:]
         elif xbtoa:
             match = re.search(
                 r"\nxbtoa\s+[eE]nd N (\d+) ([0-9a-fA-F]+) " # codespell:ignore
@@ -194130,6 +194331,9 @@ class BaseNCodec:
         for char in text:
             value = ord(char)
             if value >= 128:
+                # the encoder always sets the bit 1 of the first byte (110sss1x), which is the bit 7 of the code point
+                if not value & 0x80:
+                    raise ValueError("Invalid base122 character {!r}".format(char))
                 bad_index = value >> 8
                 if bad_index < len(BaseNCodec.BAD122):
                     chunks.append(BaseNCodec.BAD122[bad_index])
@@ -194152,7 +194356,8 @@ class BaseNCodec:
         if name in BaseNCodec.CHARSETS:
             return BaseNCodec.encode_generic(data, BaseNCodec.CHARSETS[name])
         if name in BaseNCodec.POWER_CHARSETS:
-            return BaseNCodec.encode_power(data, BaseNCodec.POWER_CHARSETS[name], name not in BaseNCodec.UNPADDED)
+            padded = name not in BaseNCodec.UNPADDED
+            return BaseNCodec.encode_power(data, BaseNCodec.POWER_CHARSETS[name], padded, name == "base32-crockford")
         if name == "base45":
             return BaseNCodec.encode45(data)
         if name in BaseNCodec.BASE85:
@@ -194183,10 +194388,12 @@ class BaseNCodec:
         if name in BaseNCodec.CHARSETS:
             return BaseNCodec.decode_generic(text, BaseNCodec.CHARSETS[name])
         if name in BaseNCodec.POWER_CHARSETS:
-            # Crockford also accepts the lower case, I and L for 1, O for 0, and hyphens
+            # Crockford also accepts the lower case (only of ASCII like base16), I and L for 1, O for 0, and hyphens
             if name == "base32-crockford":
-                text = text.upper().replace("-", "").translate(str.maketrans("ILO", "110"))
-            return BaseNCodec.decode_power(text, BaseNCodec.POWER_CHARSETS[name], name not in BaseNCodec.UNPADDED)
+                text = text.translate(str.maketrans(BaseNCodec.LOWER, BaseNCodec.UPPER))
+                text = text.replace("-", "").translate(str.maketrans("ILO", "110"))
+            padded = name not in BaseNCodec.UNPADDED
+            return BaseNCodec.decode_power(text, BaseNCodec.POWER_CHARSETS[name], padded, name == "base32-crockford")
         if name == "base45":
             return BaseNCodec.decode45(text)
         if name in BaseNCodec.BASE85:
@@ -194345,7 +194552,16 @@ class BaseNDecodeFileCommand(BaseNDecodeCommand):
                     if args.size is None:
                         value = f.read()
                     else:
-                        value = f.read(args.size)
+                        # read() allocates the requested size first (e.g., OverflowError at 2^63), so read by blocks
+                        blocks = []
+                        remaining = args.size
+                        while remaining:
+                            block = f.read(min(remaining, 0x400000))
+                            if not block:
+                                break
+                            blocks.append(block)
+                            remaining -= len(block)
+                        value = b"".join(blocks)
                 else:
                     value = b""
         except (OSError, ValueError) as exc:
@@ -194582,7 +194798,16 @@ class BaseNEncodeFileCommand(BaseNEncodeCommand):
                     if args.size is None:
                         value = f.read()
                     else:
-                        value = f.read(args.size)
+                        # read() allocates the requested size first (e.g., OverflowError at 2^63), so read by blocks
+                        blocks = []
+                        remaining = args.size
+                        while remaining:
+                            block = f.read(min(remaining, 0x400000))
+                            if not block:
+                                break
+                            blocks.append(block)
+                            remaining -= len(block)
+                        value = b"".join(blocks)
                 else:
                     value = b""
         except (OSError, ValueError) as exc:
@@ -194902,7 +195127,7 @@ class IsMemoryZeroCommand(GenericCommand):
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("--phys", action="store_true", help="treat ADDRESS as a physical address.")
-    parser.add_argument("addr", metavar="ADDRESS", type=AddressUtil.parse_address, help="target address for checking.")
+    parser.add_argument("addr", metavar="ADDRESS", help="target address for checking.")
     parser.add_argument("size", metavar="SIZE", type=AddressUtil.parse_address, help="the size for checking.")
     _syntax_ = parser.format_help()
 
@@ -194915,6 +195140,20 @@ class IsMemoryZeroCommand(GenericCommand):
         return
 
     def memcheck(self, phys_mode, addr, size):
+
+        def read(addr, size):
+            try:
+                if phys_mode:
+                    data = read_physmem(addr, size)
+                else:
+                    data = read_memory(addr, size)
+            except (gdb.MemoryError, ValueError, OverflowError):
+                return None
+            # read_physmem returns None instead of raising an error
+            if data is None or len(data) != size:
+                return None
+            return data
+
         page_size = get_pagesize()
         start = addr
         end = addr + size
@@ -194929,21 +195168,18 @@ class IsMemoryZeroCommand(GenericCommand):
             else:
                 read_size = page_size
             read_size = min(end - current, read_size)
-            try:
-                if phys_mode:
-                    data = read_physmem(current, read_size)
-                else:
-                    data = read_memory(current, read_size)
-                if data is None or len(data) != read_size:
-                    raise gdb.MemoryError
-            except (gdb.MemoryError, ValueError, OverflowError):
-                if current == start:
+            data = read(current, read_size)
+            if data is None:
+                # the readable range may end within a page (e.g., a device of qemu-system), whose readable part is checked
+                data = GefUtil.read_readable_part(current, read_size, read)
+                if current == start and not data:
                     err("Read error {:#x}".format(current))
                     return
                 # show the result of the readable part, like seq-length
-                warn("Read error {:#x}, stopped checking there".format(current))
-                end = current
-                break
+                end = current + len(data)
+                warn("Read error {:#x}, stopped checking there".format(end))
+                if not data:
+                    break
             if data == b"\0" * len(data):
                 is_ff = False
             elif data == b"\xff" * len(data):
@@ -194994,6 +195230,15 @@ class IsMemoryZeroCommand(GenericCommand):
                 err("Unsupported `--phys` option in this gdb mode (qemu-system, vmware and kgdb only)")
                 return
 
+        # a physical address is not truncated to the width of a virtual address (e.g., 4GiB of PAE and LPAE)
+        try:
+            args.addr = AddressUtil.parse_address(args.addr, signed=args.phys)
+        except (gdb.error, ValueError) as e:
+            raise gdb.GdbError("Invalid argument: {}".format(e)) from None
+        if args.phys and args.addr < 0:
+            err("ADDRESS must not be negative")
+            return
+
         if args.size == 0:
             info("The size is zero, maybe wrong")
             return
@@ -195013,8 +195258,7 @@ class StringLengthCommand(GenericCommand):
     parser.add_argument("--phys", action="store_true", help="treat ADDRESS as a physical address.")
     parser.add_argument("--unit", type=AddressUtil.parse_address, default=1,
                         help="the size of a character (default: %(default)s).")
-    parser.add_argument("addr", metavar="ADDRESS", type=AddressUtil.parse_address,
-                        help="target address for checking.")
+    parser.add_argument("addr", metavar="ADDRESS", help="target address for checking.")
     _syntax_ = parser.format_help()
 
     _example_ = "\n".join([
@@ -195028,6 +195272,20 @@ class StringLengthCommand(GenericCommand):
         return
 
     def check(self, phys_mode, addr, unit):
+
+        def read(addr, size):
+            try:
+                if phys_mode:
+                    chunk = read_physmem(addr, size)
+                else:
+                    chunk = read_memory(addr, size)
+            except (gdb.MemoryError, ValueError, OverflowError):
+                return None
+            # read_physmem returns None instead of raising an error
+            if chunk is None or len(chunk) != size:
+                return None
+            return chunk
+
         count = 0
         data = b""
         current = addr
@@ -195037,20 +195295,12 @@ class StringLengthCommand(GenericCommand):
                 read_size = align_to_pagesize(current) - current
             else:
                 read_size = get_pagesize()
-            # read
-            try:
-                if phys_mode:
-                    chunk = read_physmem(current, read_size)
-                else:
-                    chunk = read_memory(current, read_size)
-                if chunk is None or len(chunk) != read_size:
-                    raise gdb.MemoryError
-            except (gdb.MemoryError, ValueError, OverflowError):
-                if count == 0:
-                    err("Read error {:#x}".format(current))
-                    return None
-                warn("Read error {:#x}, no NUL in the first {:#x} bytes".format(current, count))
-                return None
+            # read; the readable range may end within a page (e.g., a device of qemu-system), whose part is searched
+            chunk = read(current, read_size)
+            error_addr = None
+            if chunk is None:
+                chunk = GefUtil.read_readable_part(current, read_size, read)
+                error_addr = current + len(chunk)
             data += chunk
             # count
             pos = data.find(b"\0" * unit)
@@ -195063,6 +195313,12 @@ class StringLengthCommand(GenericCommand):
             size = len(data) - len(data) % unit
             count += size
             data = data[size:]
+            if error_addr is not None:
+                if count == 0:
+                    err("Read error {:#x}".format(error_addr))
+                    return None
+                warn("Read error {:#x}, no NUL in the first {:#x} bytes".format(error_addr, count))
+                return None
             current += read_size
 
     @Decorator.parse_args
@@ -195079,6 +195335,15 @@ class StringLengthCommand(GenericCommand):
             return
         if args.unit >= 0x100_000:
             err("Too large unit size")
+            return
+
+        # a physical address is not truncated to the width of a virtual address (e.g., 4GiB of PAE and LPAE)
+        try:
+            args.addr = AddressUtil.parse_address(args.addr, signed=args.phys)
+        except (gdb.error, ValueError) as e:
+            raise gdb.GdbError("Invalid argument: {}".format(e)) from None
+        if args.phys and args.addr < 0:
+            err("ADDRESS must not be negative")
             return
 
         length = self.check(args.phys, args.addr, args.unit)
@@ -195104,8 +195369,7 @@ class SequenceLengthCommand(GenericCommand):
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("--phys", action="store_true", help="treat ADDRESS as a physical address.")
-    parser.add_argument("addr", metavar="ADDRESS", type=AddressUtil.parse_address,
-                        help="target address for checking.")
+    parser.add_argument("addr", metavar="ADDRESS", help="target address for checking.")
     parser.add_argument("unit", metavar="UNIT", nargs="?", type=AddressUtil.parse_address, default=1,
                         help="the size for a target value (default: %(default)s).")
     _syntax_ = parser.format_help()
@@ -195120,6 +195384,20 @@ class SequenceLengthCommand(GenericCommand):
         return
 
     def check(self, phys_mode, addr, unit):
+
+        def read(addr, size):
+            try:
+                if phys_mode:
+                    chunk = read_physmem(addr, size)
+                else:
+                    chunk = read_memory(addr, size)
+            except (gdb.MemoryError, ValueError, OverflowError):
+                return None
+            # read_physmem returns None instead of raising an error
+            if chunk is None or len(chunk) != size:
+                return None
+            return chunk
+
         target = None
         data = b""
         count = 0
@@ -195130,41 +195408,39 @@ class SequenceLengthCommand(GenericCommand):
                 read_size = align_to_pagesize(current) - current
             else:
                 read_size = get_pagesize()
-            # read
-            try:
-                if phys_mode:
-                    chunk = read_physmem(current, read_size)
-                else:
-                    chunk = read_memory(current, read_size)
-                if chunk is None or len(chunk) != read_size:
-                    raise gdb.MemoryError
-                data += chunk
-            except (gdb.MemoryError, ValueError, OverflowError):
-                if target is None:
-                    err("Read error {:#x}".format(current))
-                    return None
-                warn("Read error {:#x}, stopped counting there".format(current))
-                return count, target
+            # read; the readable range may end within a page (e.g., a device of qemu-system), whose part is counted
+            chunk = read(current, read_size)
+            error_addr = None
+            if chunk is None:
+                chunk = GefUtil.read_readable_part(current, read_size, read)
+                error_addr = current + len(chunk)
+            data += chunk
             # goto next
             current += read_size
             # read page by page until a whole unit is read, so that the units in the readable pages are counted
-            if len(data) < unit:
-                continue
-            # init target
-            if target is None:
-                target = data[:unit]
-            # count; the whole units are compared at once, since a Python loop for each unit is slow for a large region
-            size = len(data) - len(data) % unit
-            if data[:size] == target * (size // unit):
-                count += size // unit
-            else:
-                for elem in slicer(data[:size], unit):
-                    if elem != target:
-                        # The length is sufficient, but the content is different.
-                        return count, target
-                    count += 1
-            # Consider the case where the length of the final element is insufficient
-            data = data[size:]
+            if len(data) >= unit:
+                # init target
+                if target is None:
+                    target = data[:unit]
+                # count; the whole units are compared at once, since a Python loop for each unit is slow for a large
+                # region
+                size = len(data) - len(data) % unit
+                if data[:size] == target * (size // unit):
+                    count += size // unit
+                else:
+                    for elem in slicer(data[:size], unit):
+                        if elem != target:
+                            # The length is sufficient, but the content is different.
+                            return count, target
+                        count += 1
+                # Consider the case where the length of the final element is insufficient
+                data = data[size:]
+            if error_addr is not None:
+                if target is None:
+                    err("Read error {:#x}".format(error_addr))
+                    return None
+                warn("Read error {:#x}, stopped counting there".format(error_addr))
+                return count, target
 
     @Decorator.parse_args
     @Decorator.only_if_gdb_running
@@ -195180,6 +195456,15 @@ class SequenceLengthCommand(GenericCommand):
             return
         if args.unit >= 0x100_000:
             err("Too large unit size")
+            return
+
+        # a physical address is not truncated to the width of a virtual address (e.g., 4GiB of PAE and LPAE)
+        try:
+            args.addr = AddressUtil.parse_address(args.addr, signed=args.phys)
+        except (gdb.error, ValueError) as e:
+            raise gdb.GdbError("Invalid argument: {}".format(e)) from None
+        if args.phys and args.addr < 0:
+            err("ADDRESS must not be negative")
             return
 
         if args.phys:
@@ -196029,6 +196314,9 @@ class IiCommand(GenericCommand):
             if pos is None:
                 # something is wrong
                 gef_print(line)
+            elif line[pos] == ":":
+                # without symbols, the colon after the address is replaced by the inserted one
+                gef_print(line[:pos] + ": " + bytecode_hex + " " + line[pos + 1:])
             else:
                 gef_print(line[:pos] + ": " + bytecode_hex + " " + line[pos:])
         return
@@ -196084,8 +196372,8 @@ class ConstGrepCommand(GenericCommand):
         except OSError as exception:
             err("Could not read {:s}: {!s}".format(path, exception))
             return None
-        content = content.replace(b"\\\n", b"GEF_MARKER")
-        content = content.replace(b"\t", b" ")
+        # the backslash of a continued line may also be followed by CRLF
+        content = content.replace(b"\r\n", b"\n")
         content = content.decode("UTF-8", errors="replace")
         return content
 
@@ -196096,8 +196384,8 @@ class ConstGrepCommand(GenericCommand):
             err("Could not find directory: {:s}".format(srcdir))
             return
         try:
-            # enclose the pattern, or `|` in it would make #define optional
-            pattern = re.compile(r"^\s*#\s*define\s+\S*(?:" + args.pattern + ")")
+            # the pattern is matched with the macro name only (e.g., `^F$` for `#define F(arg) 1`)
+            pattern = re.compile(args.pattern)
         except re.error as e:
             err("Invalid pattern: {!s}".format(e))
             return
@@ -196107,14 +196395,15 @@ class ConstGrepCommand(GenericCommand):
             elf = Elf.get_elf(Path.get_filepath())
             if elf and elf.is_valid() and elf.e_machine != Elf.get_elf("/proc/self/exe").e_machine:
                 warn("The target architecture differs from the host; use -r for the headers of the target")
+        # the line of #define, which is continued to the following lines by a backslash (not continued from the previous)
+        define = re.compile(r"^(?<!\\\n)[ \t\f\v]*#[ \t\f\v]*define[ \t\f\v]+(\w+).*(?:(?<=\\)\n.*)*", re.MULTILINE)
         for path in GefUtil.walk(srcdir):
             content = self.read_normalize(path)
             if content is None:
                 continue
-            for line in content.splitlines():
-                if pattern.search(line):
-                    line = line.replace("GEF_MARKER", "\\\n")
-                    gef_print("{:s}: {:s}".format(Color.redify(path), line))
+            for m in define.finditer(content):
+                if pattern.search(m.group(1)):
+                    gef_print("{:s}: {:s}".format(Color.redify(path), m.group(0)))
         return
 
 
@@ -255288,8 +255577,9 @@ class QemuMemoryRegionDumpCommand(GenericCommand, BufferingOutput):
                 block = read_int_from_memory(block + self.offset_block_next, safe=True)
 
         self.dumped = set()
+        # --smart shows the unique ops, so the ones shown with another AddressSpace are not shown again
+        self.seen = set()
         for root, names in spaces.items():
-            self.seen = set()
             for name in names:
                 self.quiet_info_add_out("address-space: {!s}".format(name))
             self.dump_region(root, 0)
@@ -256984,9 +257274,10 @@ class CallTraceCommand(ExecUntilCommand):
             if self.args.no_file_output:
                 return
 
+            # the same bytes as above (e.g., UTF-8 of a symbol), whose colors are removed through latin-1
             msg = String.bytes2str(msg)
             msg = Color.remove_color(msg)
-            self.output_fd.write(msg)
+            self.output_fd.write(msg.encode("latin-1"))
             self.output_fd.flush()
             return
 
@@ -257005,7 +257296,8 @@ class CallTraceCommand(ExecUntilCommand):
 
         def print_registers(regs, indent):
             if regs is None:
-                # x86_32 and m68k pass the arguments on the stack, which is read at the call (no delay slot)
+                # read at the call (no delay slot), since x86_32, x86_16 and m68k pass the arguments on the stack,
+                # and Xtensa and x64 of Wine pass them by the calling convention (e.g., call0 and PE)
                 params = []
                 for i in range(Config.get("context_args.nb_guessed_arguments")):
                     try:
@@ -257048,7 +257340,7 @@ class CallTraceCommand(ExecUntilCommand):
                         prev_prev_addr = prev_addr
                         prev_addr = current_arch.pc
 
-                        insn = get_insn()
+                        insn = self.get_current_insn()
 
                         # the delay slot runs before the target of a call or ret, so it is not the target
                         in_delay_slot = current_arch.pc == delay_slot_addr
@@ -257128,8 +257420,9 @@ class CallTraceCommand(ExecUntilCommand):
                             if not self.args.syscall_only:
                                 print_insn(insn, print_indent)
                                 if self.args.print_args:
-                                    # their function_parameters is a placeholder, so the stack is read instead
-                                    if is_x86_32() or is_m68k():
+                                    # their function_parameters is a placeholder, so the stack is read instead,
+                                    # or it differs by the calling convention, which get_ith_parameter follows
+                                    if is_x86_32() or is_x86_16() or is_m68k() or is_xtensa() or is_wine():
                                         pending_regs = (None, print_indent)
                                     else:
                                         pending_regs = (" ".join(current_arch.function_parameters), print_indent)
@@ -257182,7 +257475,7 @@ class CallTraceCommand(ExecUntilCommand):
 
                         if self.exec_step("si", insn): # use si wrapper
                             break
-                        insn = get_insn()
+                        insn = self.get_current_insn()
 
                         # $pc is not changed
                         if (
@@ -257222,7 +257515,7 @@ class CallTraceCommand(ExecUntilCommand):
     def do_invoke(self, args):
         if not self.args.no_file_output:
             fd, fname = GefUtil.mkstemp(prefix="call-trace", suffix=".log")
-            self.output_fd = os.fdopen(fd, "w")
+            self.output_fd = os.fdopen(fd, "wb")
 
         try:
             self.call_trace()
@@ -263167,8 +263460,9 @@ class AddSymbolTemporaryCommand(GenericCommand):
     parser.add_argument("function_name", metavar="FUNCTION_NAME", help="new symbol name to add.")
     parser.add_argument("function_start", metavar="START_ADDR", type=AddressUtil.parse_address,
                         help="start address to add a symbol.")
-    parser.add_argument("function_end", metavar="END_ADDR", type=AddressUtil.parse_address, nargs="?",
-                        help="end address (exclusive) to add a symbol. (default: the end of the page of START_ADDR)")
+    # the exclusive end of the last page is past the address range (e.g., 0x100000000 on 32-bit), like the default
+    parser.add_argument("function_end", metavar="END_ADDR", type=lambda x: AddressUtil.parse_address(x, signed=True),
+                        nargs="?", help="end address (exclusive) to add a symbol. (default: the end of the page of START_ADDR)")
     parser.add_argument("-q", "--quiet", action="store_true", help="enable quiet mode.")
     _syntax_ = parser.format_help()
 
@@ -263190,8 +263484,8 @@ class AddSymbolTemporaryCommand(GenericCommand):
             self.quiet_err("The function start address must be {:#x} or less".format(max_address))
             return
         if args.function_end is not None:
-            if not 0 <= args.function_end <= max_address:
-                self.quiet_err("The function end address must be {:#x} or less".format(max_address))
+            if not 0 <= args.function_end <= max_address + 1:
+                self.quiet_err("The function end address must be {:#x} or less".format(max_address + 1))
                 return
             if args.function_start >= args.function_end:
                 self.quiet_err("The function start address must be less than the function end address")
@@ -263202,14 +263496,16 @@ class AddSymbolTemporaryCommand(GenericCommand):
         if args.function_end is None:
             # the symbol covers only the section, so `<name+offset>` is shown up to the end of the page
             args.function_end = text_base + get_pagesize()
-        symbols = [(args.function_start, "T", args.function_name)]
+        # gdb looks up the name typed in host-charset (UTF-8), so `café` is not stored as Latin-1 by String.str2bytes
+        symbols = [(args.function_start, "T", args.function_name.encode("utf-8"))]
         self.quiet_info("1 entry will be added")
         sym_elf = GefUtil.create_symbol_elf(text_base, args.function_end, symbols)
         self.quiet_info("1 entry was processed")
 
-        # gdb looks up the objfiles in order, so the old one of the same name would win
-        sym_elf_path = os.path.join(GEF_TEMP_DIR, "add-symbol-temporary-{:s}.elf".format(
-            hashlib.sha256(String.str2bytes(args.function_name)).hexdigest()[:16],
+        # gdb looks up the objfiles in order, so the old one of the same name would win.
+        # The path is per gdb, since another gdb may add the same name at the same time, and removes it after loading
+        sym_elf_path = os.path.join(GEF_TEMP_DIR, "add-symbol-temporary-{:d}-{:s}.elf".format(
+            os.getpid(), hashlib.sha256(String.str2bytes(args.function_name)).hexdigest()[:16],
         ))
         # gdb holds the realpath (e.g., TMPDIR via a symlink), which remove-symbol-file also needs
         real_path = os.path.realpath(sym_elf_path)
@@ -278633,11 +278929,16 @@ class PeekPageFrameCommand(GenericCommand, BufferingOutput):
         # pagemap is of the host, where a new mapping (e.g., the first one of gdb) has "sd" in VmFlags of smaps (3.13~)
         # only if the page table tracks soft-dirty (HAVE_ARCH_SOFT_DIRTY, CONFIG_MEM_SOFT_DIRTY, and Svrsw60t59b of RISC-V)
         self.has_soft_dirty = False
-        with open("/proc/self/smaps") as smaps:
-            for line in smaps:
-                if line.startswith("VmFlags:"):
-                    self.has_soft_dirty = "sd" in line.split()
-                    break
+        try:
+            with open("/proc/self/smaps") as smaps:
+                for line in smaps:
+                    if line.startswith("VmFlags:"):
+                        self.has_soft_dirty = "sd" in line.split()
+                        break
+        except OSError:
+            # smaps needs CONFIG_PROC_PAGE_MONITOR like pagemap, whose error is told later, and may be hidden alone
+            # (e.g., by a sandbox), where soft-dirty is unknown
+            pass
         # linux32 changes the machine of uname, but not kernel.arch (6.1~)
         if os.path.exists("/proc/sys/kernel/arch"):
             machine = open("/proc/sys/kernel/arch").read().strip()
@@ -278803,8 +279104,9 @@ class PeekPageFrameCommand(GenericCommand, BufferingOutput):
             self.out.append("swapped:            {:s}".format(green_yes))
         else:
             self.out.append("swapped:            {:s}".format(red_no))
+        # bit 61 is also set for a shared anonymous page, like F of the range
         for label, key in (
-            ("file-mapped", "file_mapped"), ("soft-dirty", "soft_dirty"),
+            ("file/shared-anon", "file_mapped"), ("soft-dirty", "soft_dirty"),
             ("exclusively-mapped", "exclusive"), ("uffd-wp", "uffd_wp"), ("guard-region", "guard_region"),
         ):
             value = data[key]
@@ -278917,6 +279219,11 @@ class PeekPageFrameCommand(GenericCommand, BufferingOutput):
             err("Failed to read pid")
             return
 
+        # a range is not ignored silently, which may be given with ADDRESS by mistake
+        if args.address is not None and (args.from_addr is not None or args.to_addr is not None):
+            err("ADDRESS cannot be used with --from-addr or --to-addr")
+            return
+
         self.out = []
         self.initialize()
         if args.address is not None:
@@ -278958,7 +279265,8 @@ class PeekPageFlagsCommand(GenericCommand, BufferingOutput):
     _aliases_ = ["ppfl"]
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
-    parser.add_argument("pfn", metavar="PFN", type=AddressUtil.parse_address,
+    # a PFN of the host is not limited to the width of the target, and `0-1` is not wrapped around
+    parser.add_argument("pfn", metavar="PFN", type=lambda x: AddressUtil.parse_address(x, signed=True),
                         help="pfn of which to read flags.")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     _syntax_ = parser.format_help()
@@ -284903,16 +285211,24 @@ class GefAlias(gdb.Command):
         self._pre_defined_ = pre_defined # default alias settings of GEF
         self.__doc__ = "Alias for '{:s}'".format(Color.greenify(command))
 
-        # Inherit settings from the aliased command, which may be reached via aliases
+        # Inherit settings from the aliased command, which may be reached via aliases.
+        # The command may have arguments (e.g., `up 2`), so the longest name at its head is taken like add_alias.
+        names = sorted(set(GEF_ALIAS_INSTANCES) | set(GEF_COMMAND_INSTANCES), key=len, reverse=True)
         target = command
         seen = set()
-        while target in GEF_ALIAS_INSTANCES and target not in seen:
-            seen.add(target)
-            target = GEF_ALIAS_INSTANCES[target]._command_
-        instance = GEF_COMMAND_INSTANCES.get(target, None)
+        while True:
+            name = next((name for name in names if target == name or target.startswith(name + " ")), None)
+            if name not in GEF_ALIAS_INSTANCES or name in seen:
+                break
+            # the nearest alias has the repeat setting of its own (e.g., given by -r)
+            if force_repeat is None and not seen:
+                self._repeat_ = GEF_ALIAS_INSTANCES[name]._repeat_
+            seen.add(name)
+            target = GEF_ALIAS_INSTANCES[name]._command_
+        instance = GEF_COMMAND_INSTANCES.get(name, None)
         if instance:
-            # repeat settings
-            if force_repeat is None:
+            # repeat settings, unless taken from the alias
+            if force_repeat is None and not seen:
                 self._repeat_ = instance._repeat_
 
             # doc
@@ -285042,8 +285358,8 @@ class AliasesAddCommand(AliasesCommand):
 
     @Decorator.parse_args
     def do_invoke(self, args):
-        # GDB registers the name stripped
-        args.alias = args.alias.strip()
+        # GDB registers the name stripped, and with its words separated by a space (e.g., `info  foo` as `info foo`)
+        args.alias = " ".join(args.alias.split())
         if not args.alias or not args.command:
             self.usage()
             return
@@ -285115,7 +285431,8 @@ class AliasesRmCommand(AliasesCommand):
 
     @Decorator.parse_args
     def do_invoke(self, args):
-        self.remove_alias(args.alias)
+        # the name registered by `aliases add`
+        self.remove_alias(" ".join(args.alias.split()))
         return
 
 
