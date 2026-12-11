@@ -607,7 +607,7 @@ regdump-break 0x55555555aab9 -t "state changed" -r rax
 ### Syntax
 
 ```text
-usage: continue-for-qemu-user [-h] [-a] [N ...]
+usage: continue-for-qemu-user [-h] [-a] ...
 
 positional arguments:
   N           Ignore the current breakpoint N-1 times.
@@ -707,7 +707,7 @@ Step over machine instructions with delay-slot handling for OpenRISC 1000 and CR
 ### Syntax
 
 ```text
-usage: nexti-for-qemu-user [-h] [COUNT ...]
+usage: nexti-for-qemu-user [-h] ...
 
 positional arguments:
   COUNT       Instruction count. (default: 1)
@@ -733,7 +733,7 @@ On other targets, COUNT is passed to GDB's `nexti` command.
 ### Syntax
 
 ```text
-usage: stepi-for-kgdb [-h] [COUNT ...]
+usage: stepi-for-kgdb [-h] ...
 
 positional arguments:
   COUNT       the number of instructions to step, like `stepi`. (default: 1)
@@ -761,7 +761,7 @@ Step into machine instructions with delay-slot handling for OpenRISC 1000 and CR
 ### Syntax
 
 ```text
-usage: stepi-for-qemu-user [-h] [COUNT ...]
+usage: stepi-for-qemu-user [-h] ...
 
 positional arguments:
   COUNT       Instruction count. (default: 1)
@@ -2460,7 +2460,8 @@ A loop is cut only when the registers and written memory repeat; other loops run
 The left column is the address of each call or ret instruction.
 -a reads up to 6 arguments by the calling convention and the return register at each ret; both are guesses.
 A call tagged [not run: ...], [failed: ...] or [stopped: loop detected] is skipped by restoring the registers
-to those before the call, so its return value and memory writes are lost, and the path after it is a guess.
+to those before the call, so its return value is lost while the memory written until it stopped is kept,
+and the path after it is a guess.
 The calls in the lazy binding resolver (the loader entered from a PLT) are run without nodes, depth and limits.
 Only mmap, munmap, mremap, brk, mprotect (to read-write), madvise and the read of /proc/sys/vm/overcommit_memory
 (as 0) are emulated among syscalls; a call that issues another syscall fails at it.
@@ -16314,6 +16315,7 @@ cpp-mangle -t 'ns::Foo*'
 Uses the Itanium C++ ABI (Linux GCC/Clang). NAME is written in the form printed by `cpp-demangle`.
 Typedefs and default template arguments are not expanded (e.g., write std::basic_string<...> instead of std::string).
 Constructors and destructors are encoded as the complete object variants (C1/D1), and the others are also shown.
+`decltype(nullptr)` in template arguments is a type, and the nullptr value of GCC (LDnE) is also shown.
 A function named as its scope is a constructor unless the return type is written (e.g., `void fn2::fn2(int)`).
 An operator with one parameter in a scope is treated as a binary member operator,
 unless the scope is `std` or `(anonymous namespace)`.

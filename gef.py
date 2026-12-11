@@ -1156,6 +1156,10 @@ class Config:
                 cfg.add_section(sect)
                 old_sect = sect
 
+            # the parser strips the value, so a string with a space at either end (e.g., the path of a program) is quoted,
+            # and also the one which starts with a quote (see load)
+            if isinstance(value, str) and (value != value.strip() or value[:1] in ("'", '"')):
+                value = repr(value)
             cfg.set(sect, optname, value)
 
         # save the aliases
@@ -1181,9 +1185,22 @@ class Config:
         try:
             tmp_fd, tmp_path = tempfile.mkstemp(dir=os.path.dirname(filepath), prefix=".gef.rc-")
         except PermissionError:
-            # the directory is not writable, so the rc itself is rewritten
-            with open(filepath, "w", encoding="utf-8") as fd:
-                cfg.write(fd)
+            # the directory is not writable, so the rc itself is rewritten, and the old one is written back if it fails
+            # (e.g., by the disk quota)
+            text = io.StringIO()
+            cfg.write(text)
+            old = None
+            with contextlib.suppress(OSError):
+                with open(filepath, "rb") as fd:
+                    old = fd.read()
+            try:
+                with open(filepath, "w", encoding="utf-8") as fd:
+                    fd.write(text.getvalue())
+            except OSError:
+                if old is not None:
+                    with open(filepath, "wb") as fd:
+                        fd.write(old)
+                raise
             return
         try:
             with os.fdopen(tmp_fd, "w", encoding="utf-8") as fd:
@@ -1222,6 +1239,12 @@ class Config:
                 continue
 
             if section == "user-defined-aliases":
+                # The saved ones replace the current ones of the same names, which are not taken as the circular references
+                # (e.g., the directions of 2 aliases swapped after saving)
+                for key in cfg.options(section):
+                    alias = GEF_ALIAS_INSTANCES.get(key)
+                    if alias is not None and not alias._pre_defined_:
+                        del GEF_ALIAS_INSTANCES[key]
                 # load the aliases with the same checks as `aliases add`
                 for key in cfg.options(section):
                     # without the repeat setting, it follows the aliased command
@@ -1230,9 +1253,10 @@ class Config:
                 continue
 
             if section == "removed-aliases":
-                # remove the pre-defined aliases with the same checks as `aliases rm`
+                # remove the pre-defined aliases with the same checks as `aliases rm`, unless they are already removed
                 for key in cfg.options(section):
-                    AliasesRmCommand.remove_alias(key)
+                    if key in GEF_ALIAS_INSTANCES:
+                        AliasesRmCommand.remove_alias(key)
                 continue
 
             # load the other options
@@ -1243,9 +1267,15 @@ class Config:
                     err("Config '{:s}' is no longer in use, skipping...".format(Color.boldify(key)))
                     continue
 
+                # a string quoted by save
+                value = cfg.get(section, optname)
+                if Config.__gef_config__[key]["type"] is str and value[:1] in ("'", '"'):
+                    with contextlib.suppress(ValueError, SyntaxError):
+                        value = str(ast.literal_eval(value))
+
                 # restore type
                 try:
-                    new_value = Config.convert(key, cfg.get(section, optname))
+                    new_value = Config.convert(key, value)
                 except ValueError:
                     err("Config '{:s}' has bad value, skipping...".format(Color.boldify(key)))
                     continue
@@ -2308,9 +2338,13 @@ class AddressUtil:
             return "*{:#x}".format(location)
         if location.startswith("$"):
             return "*{:#x}".format(AddressUtil.parse_address(location))
-        # gdb.decode_line raises the error of `*EXPR` past the try of Python (e.g., `*nosuch`), so evaluate it here
+        # gdb.decode_line raises the error of `*EXPR` past the try of Python (e.g., `*nosuch`), so evaluate it here.
+        # The value is given, since evaluating it again may change it (e.g., `*($n++)`)
         if location.startswith("*"):
-            AddressUtil.parse_address(location[1:])
+            address = AddressUtil.parse_address(location[1:])
+            # before running, GDB evaluates it again when a PIE is relocated
+            if is_alive():
+                return "*{:#x}".format(address)
             return location
         # a number is read by GDB like `*NUMBER` and `$pc+10` above, not as a line number (e.g., `010` is 8, and `10`
         # is 0x10 in `set input-radix 16`)
@@ -5138,11 +5172,19 @@ class GlibcHeap:
 
         @property
         def addrof_arena_test(self):
-            return self.addrof_mmap_threshold + self.size_t.sizeof
+            if get_libc_version() >= (2, 15):
+                return self.addrof_mmap_threshold + self.size_t.sizeof
+            else:
+                # Before glibc 2.15, the presence depends on the build (PER_THREAD), like next_free of malloc_state.
+                # However, it appears to be more likely absent (e.g., i386 glibc 2.9), so None is returned.
+                return None
 
         @property
         def addrof_arena_max(self):
-            return self.addrof_arena_test + self.size_t.sizeof
+            if get_libc_version() >= (2, 15):
+                return self.addrof_arena_test + self.size_t.sizeof
+            else:
+                return None
 
         @property
         def addrof_thp_mode(self):
@@ -5178,8 +5220,10 @@ class GlibcHeap:
         def addrof_n_mmaps(self):
             if get_libc_version() >= (2, 35):
                 return self.addrof_hp_flags + self.int_t.sizeof
-            else:
+            elif get_libc_version() >= (2, 15):
                 return self.addrof_arena_max + self.size_t.sizeof
+            else:
+                return self.addrof_mmap_threshold + self.size_t.sizeof
 
         @property
         def addrof_n_mmaps_max(self):
@@ -5280,11 +5324,17 @@ class GlibcHeap:
 
         @property
         def arena_test(self):
-            return self.get_size_t(self.addrof_arena_test)
+            if get_libc_version() >= (2, 15):
+                return self.get_size_t(self.addrof_arena_test)
+            else:
+                return None
 
         @property
         def arena_max(self):
-            return self.get_size_t(self.addrof_arena_max)
+            if get_libc_version() >= (2, 15):
+                return self.get_size_t(self.addrof_arena_max)
+            else:
+                return None
 
         @property
         def thp_mode(self):
@@ -6594,7 +6644,8 @@ class GlibcHeap:
                 fmt = "{:s}(addr={!s}, heap_base={!s}, top={!s}, last_remainder={!s}, "
                 fmt += "next={!s}, next_free={!s}, system_mem={:#x})"
                 args = (arena, arena_addr, heap_base, top, last_remainder, next, next_free, system_mem)
-            except (gdb.error, TypeError):
+            # TypeError of the guessed layout and AttributeError of the debug type, both without next_free (e.g., glibc 2.9)
+            except (gdb.error, TypeError, AttributeError):
                 fmt = "{:s}(addr={!s}, heap_base={!s}, top={!s}, last_remainder={!s}, "
                 fmt += "next={!s}, system_mem={:#x})"
                 args = (arena, arena_addr, heap_base, top, last_remainder, next, system_mem)
@@ -18445,10 +18496,19 @@ class Pid:
         if not gdb_tcp_sess:
             return None
         # GDB may connect to both Pin and a helper server; keep only the selected target's endpoint.
-        connection = getattr(gdb.selected_inferior(), "connection", None)
-        if connection is not None and connection.type in ("remote", "extended-remote"):
+        connection = getattr(gdb.selected_inferior(), "connection", None) # GDB 12+
+        connection_type = getattr(connection, "type", None)
+        details = getattr(connection, "details", None)
+        if connection is None and GDB_VERSION >= (10, 0):
+            # gdb 10 and 11 connect to several targets without Inferior.connection, and `*` marks the selected one
+            for line in gdb.execute("info connections", to_string=True).splitlines():
+                fields = line.split()
+                if fields[:1] == ["*"] and len(fields) >= 4:
+                    connection_type = fields[2]
+                    details = fields[3]
+        if connection_type in ("remote", "extended-remote"):
             try:
-                host, port = connection.details.rsplit(":", 1)
+                host, port = details.rsplit(":", 1)
                 port = int(port)
             except (AttributeError, ValueError):
                 return None
@@ -18473,8 +18533,8 @@ class Pid:
                 if c["laddr"] in gdb_tcp_sess:
                     candidate.append(process["pid"])
                     break
-            # gdb 10 and older have no Inferior.connection, so another peer of GDB (e.g., another qemu) is ambiguous
-            if candidate and connection is not None:
+            # gdb 9 and older have no connection list, so another peer of GDB (e.g., another qemu) is ambiguous
+            if candidate and connection_type is not None:
                 break
         if len(candidate) == 1:
             return candidate[0]
@@ -18699,6 +18759,9 @@ class Path:
             return None
         if pid == 0: # under gdbserver, when target exited then pid is 0
             return None
+        # a relative path is from the working directory of the process (e.g., `hash file -r data.bin`)
+        if not filepath.startswith("/"):
+            return os.path.join("/proc/{}/cwd".format(pid), filepath)
         prefix = "/proc/{}/root".format(pid)
         relative_path = filepath.lstrip("/")
         return os.path.join(prefix, relative_path)
@@ -18792,7 +18855,9 @@ class Path:
         return os.path.basename(filename)
 
     @staticmethod
-    def read_remote_file(filepath, as_byte=True):
+    def read_remote_file(filepath, as_byte=True, none_on_error=False):
+        """Read a file on the target by `remote get`. Return the empty data on failure, which the callers can use as it is
+        (e.g., to search /proc/PID/status), or None with `none_on_error` to tell it from an empty file."""
         # a fixed name is removed by another gdb that runs in parallel
         tmp_fd, tmp_name = GefUtil.mkstemp(prefix="read_remote_file", suffix=".tmp")
         os.close(tmp_fd)
@@ -18806,7 +18871,9 @@ class Path:
                 data = open(tmp_name, "r", errors="backslashreplace").read()
         except gdb.error:
             # e.g., the stub of Pin does not support `remote get`
-            if as_byte:
+            if none_on_error:
+                data = None
+            elif as_byte:
                 data = b""
             else:
                 data = ""
@@ -22301,10 +22368,11 @@ class HighlightCommand(GenericCommand):
                         continue
                     if HighlightCommand.RE_SGR.fullmatch(code):
                         continue
-                # a match does not span the other CSI sequences
-                for item in pattern.finditer(plain, pos, endpos):
+                # a match does not span the other CSI sequences, nor does a lookbehind see before them,
+                # so the segment is matched as a string by itself
+                for item in pattern.finditer(plain[pos:endpos]):
                     if item.group(0):
-                        matches.append(item.span())
+                        matches.append((pos + item.start(), pos + item.end()))
                 pos = endpos
             offset = 0
             match_index = 0
@@ -22354,6 +22422,21 @@ class HighlightCommand(GenericCommand):
             text = "".join(ansi_split)
         return text
 
+    @staticmethod
+    def quote_match(match):
+        """Quote a match as `highlight remove` takes it, since it may end with spaces.
+        The other unprintable characters (e.g., tab, CR, ESC) are escaped not to break the line."""
+        chars = []
+        for char in GefUtil.quote_gdb_argument(match):
+            if char.isprintable():
+                chars.append(char)
+            else:
+                chars.append(repr(char)[1:-1])
+        # argparse takes MATCH starting with `-` as an option, since gdb.string_to_argv removes the quotes
+        if match.startswith("-"):
+            chars.insert(0, "-- ")
+        return "".join(chars)
+
     def __init__(self):
         super().__init__(prefix=True)
         self.add_setting("regex", False, "Add a match as a regex by `highlight add`")
@@ -22389,20 +22472,9 @@ class HighlightListCommand(GenericCommand, BufferingOutput):
             info("The highlight table is empty")
             return
 
-        # quote the match as `highlight remove` takes it, since it may end with spaces.
-        # The other unprintable characters (e.g., tab, CR, ESC) are escaped not to break the line.
         quoted = {}
         for match in HighlightCommand.highlight_table:
-            chars = []
-            for char in GefUtil.quote_gdb_argument(match):
-                if char.isprintable():
-                    chars.append(char)
-                else:
-                    chars.append(repr(char)[1:-1])
-            # argparse takes MATCH starting with `-` as an option, since gdb.string_to_argv removes the quotes
-            if match.startswith("-"):
-                chars.insert(0, "-- ")
-            quoted[match] = "".join(chars)
+            quoted[match] = HighlightCommand.quote_match(match)
         # a long match does not push the colors of the others
         left_pad = min(max(String.display_width(x) for x in quoted.values()), 40)
         # in the applied order
@@ -22554,6 +22626,11 @@ class HighlightRemoveCommand(GenericCommand):
         if GefUtil.has_unterminated_quote(self.command_args):
             err("Unterminated quote or backslash")
             return
+        # MATCH as shown by `highlight list`, whose escaped characters (e.g., `\t` of a tab) gdb does not take back
+        for match in HighlightCommand.highlight_table:
+            if HighlightCommand.quote_match(match) == self.command_args.strip():
+                del HighlightCommand.highlight_table[match]
+                return
         if args.match not in HighlightCommand.highlight_table:
             warn("Not in the highlight table: {:s}".format(GefUtil.quote_gdb_argument(args.match)))
             return
@@ -22753,7 +22830,8 @@ class NextiForQemuUserCommand(GenericCommand):
     _repeat_ = True
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
-    parser.add_argument("count", metavar="COUNT", nargs="*",
+    # the words after the first are taken as they are, since the expression may have one starting with `-` (e.g., `2 -$n`)
+    parser.add_argument("count", metavar="COUNT", nargs=argparse.REMAINDER,
                         help="Instruction count. (default: 1)")
     _syntax_ = parser.format_help()
 
@@ -22968,10 +23046,11 @@ class NextiForQemuUserCommand(GenericCommand):
         # `nexti` takes it as a signed 64-bit value, and does not step with a negative one
         if count >= 1 << 63:
             count -= 1 << 64
-        # then `nexti` shows the current position and the expressions of `display` without stepping
+        # then `nexti` shows the current position and the expressions of `display` without stepping.
+        # The value is given, since evaluating the expression again may change it (e.g., `$n++`)
         if count <= 0:
             try:
-                gdb.execute("nexti " + self.command_args.strip())
+                gdb.execute("nexti {:#x}".format(count))
             except gdb.error as e:
                 raise gdb.GdbError(str(e)) from None
             return
@@ -22988,7 +23067,8 @@ class StepiForQemuUserCommand(GenericCommand):
     _repeat_ = True
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
-    parser.add_argument("count", metavar="COUNT", nargs="*",
+    # the words after the first are taken as they are, since the expression may have one starting with `-` (e.g., `2 -$n`)
+    parser.add_argument("count", metavar="COUNT", nargs=argparse.REMAINDER,
                         help="Instruction count. (default: 1)")
     _syntax_ = parser.format_help()
 
@@ -23159,10 +23239,11 @@ class StepiForQemuUserCommand(GenericCommand):
         # `stepi` takes it as a signed 64-bit value, and does not step with a negative one
         if count >= 1 << 63:
             count -= 1 << 64
-        # then `stepi` shows the current position and the expressions of `display` without stepping
+        # then `stepi` shows the current position and the expressions of `display` without stepping.
+        # The value is given, since evaluating the expression again may change it (e.g., `$n++`)
         if count <= 0:
             try:
-                gdb.execute("stepi " + self.command_args.strip())
+                gdb.execute("stepi {:#x}".format(count))
             except gdb.error as e:
                 raise gdb.GdbError(str(e)) from None
             return
@@ -23181,7 +23262,8 @@ class ContinueForQemuUserCommand(GenericCommand):
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("-a", dest="all_threads", action="store_true",
                         help="Continue all stopped threads in non-stop mode.")
-    parser.add_argument("ignore_count", metavar="N", nargs="*",
+    # the words after the first are taken as they are, since the expression may have one starting with `-` (e.g., `2 -$n`)
+    parser.add_argument("ignore_count", metavar="N", nargs=argparse.REMAINDER,
                         help="Ignore the current breakpoint N-1 times.")
     _syntax_ = parser.format_help()
 
@@ -23542,7 +23624,8 @@ class StepiForKGDBCommand(GenericCommand):
     pending_restore = None # (command, state, irq) of `step`, which restore_at_stop applies
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
-    parser.add_argument("count", metavar="COUNT", nargs="*",
+    # the words after the first are taken as they are, since the expression may have one starting with `-` (e.g., `2 -$n`)
+    parser.add_argument("count", metavar="COUNT", nargs=argparse.REMAINDER,
                         help="the number of instructions to step, like `stepi`. (default: 1)")
     _syntax_ = parser.format_help()
 
@@ -25058,14 +25141,18 @@ class PrintFormatCommand(GenericCommand):
         # read at once, since reading each element up to the end of a huge range takes a long time
         mem = read_memory(self.args.location, size, safe=True)
         if mem is None:
-            # find the first unreadable page to tell how far it is readable
+            # find the first unreadable page to tell how far it is readable, and use the pages if all of them are read
+            # (e.g., a stub refusing a large read)
+            pages = []
             addr = self.args.location
             while addr < end_addr:
                 next_addr = min((addr & get_pagesize_mask_high()) + get_pagesize(), end_addr)
-                if read_memory(addr, next_addr - addr, safe=True) is None:
-                    break
+                page = read_memory(addr, next_addr - addr, safe=True)
+                if page is None:
+                    raise gdb.GdbError("Memory read error at {:#x}".format(addr))
+                pages.append(page)
                 addr = next_addr
-            raise gdb.GdbError("Memory read error at {:#x}".format(addr))
+            mem = b"".join(pages)
         return mem
 
     def parse_data(self, mem):
@@ -26345,8 +26432,9 @@ class ArgvCommand(GenericCommand, BufferingOutput):
         filename = "/proc/{:d}/cmdline".format(pid)
         self.out.append(titlify("ARGV from {:s}".format(filename)))
         if remote:
-            data = Path.read_remote_file(filename)
-            if not data:
+            # an empty one is shown like the local one
+            data = Path.read_remote_file(filename, none_on_error=True)
+            if data is None:
                 self.warn_add_out("Could not read process arguments")
                 return
         else:
@@ -26519,8 +26607,9 @@ class EnvpCommand(ArgvCommand):
         filename = "/proc/{:d}/environ".format(pid)
         self.out.append(titlify("ENVP from {:s}".format(filename)))
         if remote:
-            data = Path.read_remote_file(filename)
-            if not data:
+            # an empty one is shown like the local one (e.g., the environ of a process without variables)
+            data = Path.read_remote_file(filename, none_on_error=True)
+            if data is None:
                 self.warn_add_out("Could not read process environment")
                 return
         else:
@@ -26719,6 +26808,9 @@ class VdsoCommand(GenericCommand, BufferingOutput):
             err("Failed to parse")
             return
         shdr = elf.get_shdr(".text")
+        if shdr is None:
+            err("Could not find .text section")
+            return
 
         # QEMU user-mode VDSOs may use absolute sh_addr and p_vaddr values.
         # Subtract the PT_LOAD image base so those addresses are not rebased twice.
@@ -29458,10 +29550,18 @@ class CapabilityCommand(GenericCommand, BufferingOutput):
                 self.err_add_out("Failed to read capabilities from {:s}: {:s}".format(filepath, e.strerror))
             return
 
+        # the kernel takes another size than that of the version as invalid (get_vfs_caps_from_disk)
+        if len(raw_caps) < 4:
+            self.err_add_out("Invalid size: {:d} bytes".format(len(raw_caps)))
+            return
         magic = struct.unpack("<I", raw_caps[:4])[0]
         version = magic & ~1
         cap_eff = magic & 1
         rootid = None
+        sizes = {0x0100_0000: 12, 0x0200_0000: 20, 0x0300_0000: 24}
+        if version in sizes and len(raw_caps) != sizes[version]:
+            self.err_add_out("Invalid size: {:d} bytes for the magic value {:#x}".format(len(raw_caps), magic))
+            return
         if version == 0x0100_0000:
             cap_prm, cap_inh = struct.unpack("<II", raw_caps[4:12])
         elif version == 0x0200_0000:
@@ -29636,6 +29736,11 @@ class SmartMemoryDumpCommand(GenericCommand):
                 if e.errno in (errno.ENOSPC, errno.EDQUOT):
                     return None
                 return 0
+            except BaseException:
+                # also by Ctrl-C and MemoryError, since the name tells the whole region is saved
+                with contextlib.suppress(OSError):
+                    os.unlink(filepath)
+                raise
             if hole_size == size:
                 os.unlink(filepath)
                 warn("Memory read error; skipped: {!r} ({:s})".format(filepath, size_str))
@@ -29738,9 +29843,10 @@ class SmartMemoryDumpCommand(GenericCommand):
         if suffix:
             suffix = "_" + suffix
 
-        # only the name of the mapped file varies in length, so the rest is checked once
+        # only the name of the mapped file varies in length, so the rest is checked once.
+        # The end may be that of the address space, which has one more digit (e.g., 100000000 of 32-bit)
         width = current_arch.ptrsize * 2
-        name = "{:s}{:0{:d}x}-{:0{:d}x}_rwx_{:s}.raw".format(prefix, 0, width, 0, width, suffix)
+        name = "{:s}{:0{:d}x}-{:0{:d}x}_rwx_{:s}.raw".format(prefix, 0, width, 1 << (width * 4), width, suffix)
         if os.pathconf(args.output_dir, "PC_NAME_MAX") < len(os.fsencode(name)):
             err("Prefix and suffix are too long: {!r}".format(name))
             return
@@ -31067,7 +31173,7 @@ class SearchPatternCommand(GenericCommand):
                         help="the filter by permission. (default: %(default)s)")
     parser.add_argument("-i", "--interval", type=AddressUtil.parse_address,
                         help="the interval to skip searching from the last found position within the same section.")
-    parser.add_argument("-l", "--limit", type=AddressUtil.parse_address,
+    parser.add_argument("-l", "--limit", type=lambda x: AddressUtil.parse_address(x, signed=True),
                         help="the limit of the search result.")
     parser.add_argument("-s", "--max-region-size", type=AddressUtil.parse_address, default=0x1000_0000,
                         help="maximum search region size, also for --hex-regex ranges. (default: %(default)#x; 0: infinity)")
@@ -32073,7 +32179,11 @@ class ValueScanNextCommand(ValueScanCommand):
             packed = ValueScanCommand.pack_value(fmt, operand)
             if packed is None:
                 return
-            operands.append(struct.unpack(fmt, packed)[0])
+            # the amount of an integer may be beyond the signed range (e.g., -128 to 127 of a signed byte increased by 255)
+            if args.condition in ("increased", "decreased") and fmt[1] not in "fd":
+                operands.append(struct.unpack(fmt.upper(), packed)[0])
+            else:
+                operands.append(struct.unpack(fmt, packed)[0])
         target = None
         if args.condition not in ("changed", "unchanged", "increased", "decreased", "between"):
             target = ValueScanCommand.pack_value(fmt, args.condition)
@@ -32170,7 +32280,7 @@ class ValueScanListCommand(ValueScanCommand, BufferingOutput):
     _category_ = "03-a. Memory - Search"
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
-    parser.add_argument("-l", "--limit", type=AddressUtil.parse_address, default=0x40,
+    parser.add_argument("-l", "--limit", type=lambda x: AddressUtil.parse_address(x, signed=True), default=0x40,
                         help="the limit of the displayed candidates. (default: %(default)#x; 0: infinity)")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     _syntax_ = parser.format_help()
@@ -32255,6 +32365,10 @@ class ValueScanResetCommand(ValueScanCommand):
 
     @Decorator.parse_args
     def do_invoke(self, args):
+        # the candidates of another inferior are not shown here (see get_history), so they are kept
+        if ValueScanCommand.scan_history and not ValueScanCommand.get_history():
+            err("No candidates of this inferior")
+            return
         ValueScanCommand.scan_history = []
         ok("Value scan candidates cleared")
         return
@@ -32757,7 +32871,7 @@ class SearchMangledPtrCommand(GenericCommand):
     parser.add_argument("-s", "--start", type=AddressUtil.parse_address, help="start address of the search.")
     parser.add_argument("-l", "--length", type=AddressUtil.parse_address, help="length of the search.")
     # --limit is the name of search-pattern, whose -l is --length here
-    parser.add_argument("-m", "--max-results", "--limit", type=AddressUtil.parse_address, default=0,
+    parser.add_argument("-m", "--max-results", "--limit", type=lambda x: AddressUtil.parse_address(x, signed=True), default=0,
                         help="stop after this many matches (0: unlimited).")
     parser.add_argument("-x", "--exec-or-stack", action="store_true",
                         help="show only the values decoded into executable regions or stacks.")
@@ -33340,7 +33454,8 @@ class EditFlagsCommand(GenericCommand):
             return Color.colorify(msg, color)
 
         elements_aarch64_state = [
-            "|||| |||| |||| |||| |||| |||| |||| ||++- " + c("0x00000003 [M.SP]  Selected stack pointer (2bit)"),
+            "|||| |||| |||| |||| |||| |||| |||| |||+- " + c("0x00000001 [M.SP]  Selected stack pointer (SP_EL0:0, SP_ELx:1)"),
+            "|||| |||| |||| |||| |||| |||| |||| ||+-- " + c("0x00000002         Reserved (always 0)"),
             "|||| |||| |||| |||| |||| |||| |||| ++--- " + c("0x0000000c [M.EL]  Exception level (2bit)"),
             "|||| |||| |||| |||| |||| |||| ||||",
             "|||| |||| |||| |||| |||| |||| |||+------ " + c("0x00000010 [M.S]   Execution state (AArch64:0, AArch32:1)"),
@@ -33593,7 +33708,8 @@ class CallSyscallCommand(GenericCommand):
 
         # get syscall entry
         # name_table keeps the first entry, which is not the x32 one on x86_64
-        entry = syscall_table.name_table.get(args.syscall_name)
+        name = args.syscall_name
+        entry = syscall_table.name_table.get(name)
         if entry is not None:
             nr = entry.nr
             args_full = entry.args_full
@@ -33613,6 +33729,9 @@ class CallSyscallCommand(GenericCommand):
             if nr < 0:
                 err("Invalid syscall number")
                 return
+            # the number of a known one is warned about as its name (e.g., 57 of fork on x86_64)
+            if nr in syscall_table.nr_table:
+                name = syscall_table.nr_table[nr].name
             args_full = ["unsigned long"] * len(args.syscall_args)
 
         values = []
@@ -33653,9 +33772,9 @@ class CallSyscallCommand(GenericCommand):
         title = "{:s}({:s})".format(args.syscall_name, ", ".join(["{:#x}".format(x) for x in args.syscall_args]))
         gef_print(titlify(title))
 
-        if args.syscall_name in ("fork", "vfork", "clone", "clone3"):
+        if name in ("fork", "vfork", "clone", "clone3"):
             warn("The child continues from the injected code with the modified registers, so it is not usable")
-        elif args.syscall_name in ("execve", "execveat"):
+        elif name in ("execve", "execveat"):
             warn("The new program replaces the original state, which is not restored")
         # the record logs the injected instructions, while ExecAsm refuses to run in its replay
         if gdb.current_recording() is not None and "Record mode:" in gdb.execute("info record", to_string=True):
@@ -33686,13 +33805,13 @@ class CallSyscallCommand(GenericCommand):
         gef_print(line)
 
         # these syscalls return the second value in another register (e.g., the write end of pipe)
-        if current_arch.arch == "MIPS" and args.syscall_name == "pipe":
+        if current_arch.arch == "MIPS" and name == "pipe":
             second_register = "$v1"
-        elif current_arch.arch == "SPARC" and args.syscall_name == "pipe":
+        elif current_arch.arch == "SPARC" and name == "pipe":
             second_register = "$o1"
-        elif current_arch.arch == "SH4" and args.syscall_name == "pipe":
+        elif current_arch.arch == "SH4" and name == "pipe":
             second_register = "$r1"
-        elif current_arch.arch == "ALPHA" and args.syscall_name in ("pipe", "getxpid", "getxuid", "getxgid"):
+        elif current_arch.arch == "ALPHA" and name in ("pipe", "getxpid", "getxuid", "getxgid"):
             second_register = "$a4"
         else:
             second_register = None
@@ -33789,8 +33908,10 @@ class MmapMemoryCommand(GenericCommand):
             return
 
         # MAP_FIXED silently replaces the existing mappings
+        maps = []
         if args.location:
-            for sect in ProcessMap.get_process_maps():
+            maps = ProcessMap.get_process_maps()
+            for sect in maps:
                 if sect.page_start < args.location + args.size and args.location < sect.page_end:
                     err("It overlaps the existing mapping {:#x}-{:#x}".format(sect.page_start, sect.page_end))
                     return
@@ -33824,7 +33945,13 @@ class MmapMemoryCommand(GenericCommand):
         elif is_mips() or is_xtensa():
             flags = 0x802 # MAP_ANONYMOUS is 0x800 (0x20 is MAP_RENAME)
         if args.location:
-            flags |= map_fixed | map_fixed_noreplace
+            flags |= map_fixed_noreplace
+            # without the maps (e.g., context.disable_vmmap), the check above passes for any LOCATION,
+            # so MAP_FIXED is not given, which the older ones would take to replace a mapping there
+            if maps:
+                flags |= map_fixed
+            else:
+                warn("The mappings are unknown, so Linux before 4.17 may map it at another address")
 
         # doit
         if is_s390x():
@@ -38063,7 +38190,8 @@ class UnicornEmulateScriptCommand(GenericCommand):
                              "(e.g., __XXX_avx2 -> __XXX_sse2), as Unicorn does not support them.")
     parser.add_argument("-E", "--emulate-mmap", action="store_true",
                         help="emulate mmap/munmap/brk on a best-effort basis (e.g., for main_arena expansion).")
-    parser.add_argument("--region-size-threshold", type=AddressUtil.parse_address, default=0x4000_0000,
+    parser.add_argument("--region-size-threshold", type=lambda x: AddressUtil.parse_address(x, signed=True),
+                        default=0x4000_0000,
                         help="threshold for the size of anonymous maps to skip dumping (0: no skip). (default: %(default)#x)")
     parser.add_argument("-q", "--quiet", action="store_true", help="quiet execution.")
     _syntax_ = parser.format_help()
@@ -38806,6 +38934,11 @@ class UnicornEmulateScriptCommand(GenericCommand):
         # memory dump
         content += "def reset_memories(emu):\n"
         threshold = kwargs["region_size_threshold"]
+        # the name of the file may be up to NAME_MAX by itself, so it is cut to leave room for the address
+        prefix = filename
+        name_limit = os.pathconf(kwargs["dloc"], "PC_NAME_MAX") - len("-{:#x}.raw".format(AddressUtil.get_vmem_end()))
+        while len(os.fsencode(prefix)) > name_limit:
+            prefix = prefix[:-1]
         sp = current_arch.sp
         for sect in vmmap:
             if sect.permission == Permission.NONE:
@@ -38836,7 +38969,7 @@ class UnicornEmulateScriptCommand(GenericCommand):
                     code = GefUtil.read_memory_padded(chunk_addr, min(0x10_0000, sect.page_end - chunk_addr))
                     if code.count(0) == len(code):
                         continue
-                    loc = os.path.join(kwargs["dloc"], "{:s}-{:#x}.raw".format(filename, chunk_addr))
+                    loc = os.path.join(kwargs["dloc"], "{:s}-{:#x}.raw".format(prefix, chunk_addr))
                     with open(loc, "wb") as fdw:
                         fdw.write(bytes(code))
                     content += "    emu.mem_write({:#x}, open({!r}, 'rb').read())\n".format(chunk_addr, loc)
@@ -39062,6 +39195,9 @@ class UnicornEmulateScriptCommand(GenericCommand):
         if args.nb_insn is not None and args.nb_insn <= 0:
             err("NB_INSN must be positive")
             return
+        if args.region_size_threshold < 0:
+            err("Region size threshold must not be negative")
+            return
         # intr_hook does not take the syscall of x86_16
         if args.emulate_mmap and is_x86_16():
             err("-E is not supported on x86_16")
@@ -39177,7 +39313,8 @@ class FutureCallsCommand(GenericCommand, BufferingOutput):
         "The left column is the address of each call or ret instruction.",
         "-a reads up to 6 arguments by the calling convention and the return register at each ret; both are guesses.",
         "A call tagged [not run: ...], [failed: ...] or [stopped: loop detected] is skipped by restoring the registers",
-        "to those before the call, so its return value and memory writes are lost, and the path after it is a guess.",
+        "to those before the call, so its return value is lost while the memory written until it stopped is kept,",
+        "and the path after it is a guess.",
         "The calls in the lazy binding resolver (the loader entered from a PLT) are run without nodes, depth and limits.",
         "Only mmap, munmap, mremap, brk, mprotect (to read-write), madvise and the read of /proc/sys/vm/overcommit_memory",
         "(as 0) are emulated among syscalls; a call that issues another syscall fails at it.",
@@ -39490,14 +39627,21 @@ class FutureCallsCommand(GenericCommand, BufferingOutput):
                 # limits, as gdb steps over them
                 if resolving and reason is None and self.valid_target(target):
                     node_count, insn_count = self.node_count, self.insn_count
+                    nb_node, nb_insn = self.args.nb_node, self.args.nb_insn
                     self.node_count = 1
                     self.insn_count = 0
+                    # the limits are lifted, since walk and step check them, while a loop is still cut by its repeated state
+                    self.args.nb_node = self.args.nb_insn = math.inf
                     self.level += 1
-                    self.walk(UnicornEmulator.Node(target, insn.address), tracer, target, None, next_pc, call_sp)
-                    self.level -= 1
-                    self.node_count = node_count
-                    self.insn_count = insn_count
-                    if self.stop_reasons.intersection(("node limit reached", "instruction limit reached")):
+                    try:
+                        resolved = self.walk(UnicornEmulator.Node(target, insn.address), tracer, target, None, next_pc, call_sp)
+                    finally:
+                        # also for the summary after Ctrl+C
+                        self.level -= 1
+                        self.node_count = node_count
+                        self.insn_count = insn_count
+                        self.args.nb_node, self.args.nb_insn = nb_node, nb_insn
+                    if not resolved:
                         self.mark_truncated(parent, "lazy binding failed")
                         return False
                     continue
@@ -39703,6 +39847,10 @@ class AngrCommand(GenericCommand):
     def save_memories(self, dloc):
         """Dump all readable memory regions to files and yield their section info and file paths."""
         filename = Path.get_filename()
+        # the name of the file may be up to NAME_MAX by itself, so it is cut to leave room for the address
+        name_limit = os.pathconf(dloc, "PC_NAME_MAX") - len("-{:#x}.raw".format(AddressUtil.get_vmem_end()))
+        while len(os.fsencode(filename)) > name_limit:
+            filename = filename[:-1]
         vmmap = ProcessMap.get_process_maps_exclude_special_regions(allow_vdso=True, allow_vsyscall=True)
         for sect in vmmap:
             if sect.permission & Permission.READ:
@@ -39962,6 +40110,8 @@ class StubBreakpoint(gdb.Breakpoint):
         super().__init__(func, gdb.BP_BREAKPOINT, internal=False)
         self.func = func
         self.retval = retval
+        # the value given to one of the addresses (e.g., an overload of the function), which the others do not share
+        self.retvals = {}
         self.inline_warned = False
         # an address (e.g., the entry of SPARC) is shown with the symbol
         self.label = "'{:s}'".format(func)
@@ -40009,6 +40159,9 @@ class StubBreakpoint(gdb.Breakpoint):
         def stops_at(bp, address, test_condition=True):
             if isinstance(bp, StubBreakpoint) or bp.number <= 0 or bp.type not in bp_types:
                 return False
+            # a breakpoint of another thread (e.g., `b foo thread 2`) does not stop this one
+            if bp.thread is not None and bp.thread != gdb.selected_thread().global_num:
+                return False
             # also each location can be disabled (e.g., `disable 2.1`)
             if address not in GefUtil.get_breakpoint_addresses(bp, enabled_only=True):
                 return False
@@ -40033,6 +40186,7 @@ class StubBreakpoint(gdb.Breakpoint):
                 others.append(str(bp.number))
 
         m = "Ignoring call to {:s} ".format(self.label)
+        retval = self.retvals.get(pc, self.retval)
         function = gdb.selected_frame().function()
         returns_value = True
         if function is not None:
@@ -40040,12 +40194,12 @@ class StubBreakpoint(gdb.Breakpoint):
             ret_code = function.type.target().strip_typedefs().code
             returns_value = ret_code not in (gdb.TYPE_CODE_STRUCT, gdb.TYPE_CODE_UNION, gdb.TYPE_CODE_ARRAY)
         if returns_value:
-            m += "(setting return value to {:#x})".format(self.retval)
-            if current_arch.ptrsize == 8 or self.retval > 0xffff_ffff:
+            m += "(setting return value to {:#x})".format(retval)
+            if current_arch.ptrsize == 8 or retval > 0xffff_ffff:
                 ret_type = "unsigned long long"
             else:
                 ret_type = "unsigned int"
-            command = "return ({:s}){:#x}".format(ret_type, self.retval)
+            command = "return ({:s}){:#x}".format(ret_type, retval)
         else:
             m += "(without setting the returned struct)"
             command = "return"
@@ -40055,7 +40209,7 @@ class StubBreakpoint(gdb.Breakpoint):
             gdb.execute(command)
             # gdb discards the value for a void function, which may still return it (e.g., Go, whose DWARF has no type)
             if returns_value and function is not None and function.type.target().code == gdb.TYPE_CODE_VOID:
-                gdb.execute("set {:s} = {:#x}".format(current_arch.return_register, self.retval))
+                gdb.execute("set {:s} = {:#x}".format(current_arch.return_register, retval))
             # gdb of SPARC64 drops the stack bias (2047) from %sp of the caller of a frameless function (e.g., at the entry)
             if is_sparc64() and get_register("$sp") == sp + 0x7ff:
                 gdb.execute("set $sp = {:#x}".format(sp))
@@ -40146,14 +40300,19 @@ class StubCommand(GenericCommand):
             retval = AddressUtil.normalize_address(retval)
 
         # A second stub at the same address would `return` again from the caller, so update the existing one.
+        # One of its addresses (e.g., an overload of the function) is updated alone
         for bp in gdb.breakpoints():
             if not isinstance(bp, StubBreakpoint):
                 continue
-            if bp.func != loc and address not in GefUtil.get_breakpoint_addresses(bp):
-                continue
-            bp.retval = retval
-            info("The return value of {:s} is updated to {:#x}".format(bp.label, bp.retval))
-            return
+            if bp.func == loc:
+                bp.retval = retval
+                bp.retvals.clear()
+                info("The return value of {:s} is updated to {:#x}".format(bp.label, bp.retval))
+                return
+            if address in GefUtil.get_breakpoint_addresses(bp):
+                bp.retvals[address] = retval
+                info("The return value of {:s} at {:#x} is updated to {:#x}".format(bp.label, address, retval))
+                return
 
         new_bp = StubBreakpoint(loc, retval)
         # also the same address given in another way (e.g., `foo` and `*0x401136`), where the stub numbered first returns
@@ -40165,8 +40324,9 @@ class StubCommand(GenericCommand):
             shared = new_addresses & set(GefUtil.get_breakpoint_addresses(bp))
             if not shared:
                 continue
-            bp.retval = retval
-            info("The return value of {:s} is updated to {:#x}".format(bp.label, bp.retval))
+            for shared_address in sorted(shared):
+                bp.retvals[shared_address] = retval
+                info("The return value of {:s} at {:#x} is updated to {:#x}".format(bp.label, shared_address, retval))
             covered |= shared
         if new_addresses and new_addresses <= covered:
             new_bp.delete()
@@ -40237,8 +40397,9 @@ class CapstoneDisassembleCommand(GenericCommand):
     @Decorator.require_arch_set
     def do_invoke(self, args):
         # LOCATION is optional, so argparse takes the first KEY=VALUE as LOCATION when it is omitted.
-        # LOCATION is parsed here, since gdb evaluates such a string as an assignment (e.g., `code=4142`).
-        if args.location is not None and "=" in args.location:
+        # LOCATION is parsed here, since gdb evaluates such a string as an assignment (e.g., `code=4142`),
+        # while an expression may have `=` of a comparison (e.g., `$pc == 0 ? 0x1000 : $pc`)
+        if args.location is not None and re.match(r"\w+=(?!=)", args.location):
             args.args.insert(0, args.location)
             args.location = None
 
@@ -40607,8 +40768,9 @@ class GlibcHeapArenaCommand(GenericCommand, BufferingOutput):
             self.out.append("  trim_threshold = {:#x},".format(int(mp.trim_threshold)))
             self.out.append("  top_pad = {:#x},".format(int(mp.top_pad)))
             self.out.append("  mmap_threshold = {:#x},".format(int(mp.mmap_threshold)))
-            self.out.append("  arena_test = {:#x},".format(int(mp.arena_test)))
-            self.out.append("  arena_max = {:#x},".format(int(mp.arena_max)))
+            if get_libc_version() >= (2, 15):
+                self.out.append("  arena_test = {:#x},".format(int(mp.arena_test)))
+                self.out.append("  arena_max = {:#x},".format(int(mp.arena_max)))
             if get_libc_version() >= (2, 43):
                 self.out.append("  thp_mode = {:#x},".format(int(mp.thp_mode)))
             if get_libc_version() >= (2, 35):
@@ -40751,6 +40913,10 @@ class GlibcHeapChunkCommand(GenericCommand):
             arena = GlibcHeap.get_arena_for_chunk(chunk.chunk_base_address)
         else:
             arena = GlibcHeap.get_arena(args.arena_addr)
+            # the wrong one given is an error, also for an mmap chunk below
+            if arena is None:
+                err("No valid arena")
+                return
 
         # An mmap chunk can exist before the first arena allocation.
         # But IS_MMAPPED may be set to a chunk in the heaps (e.g., to skip memset of calloc), so the bins are also checked.
@@ -40806,7 +40972,7 @@ class GlibcHeapChunksCommand(GenericCommand, BufferingOutput):
                         help="the address or number to interpret as an arena. (default: the arena of LOCATION or main_arena)")
     parser.add_argument("-b", "--nb-byte", type=AddressUtil.parse_address,
                         help="temporarily override `heap_chunks.peek_nb_byte`.")
-    parser.add_argument("-o", "--peek-offset", type=AddressUtil.parse_address,
+    parser.add_argument("-o", "--peek-offset", type=lambda x: AddressUtil.parse_address(x, signed=True),
                         help="temporarily override `heap_chunks.peek_offset`.")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     _syntax_ = parser.format_help()
@@ -41381,15 +41547,17 @@ class GlibcHeapBinsSimpleCommand(GenericCommand):
             err("No valid arena")
             return
 
-        # system_mem is 0 until the first malloc, even if [heap] exists (e.g., sbrk by the program)
-        if arena.heap_base is None or not is_valid_addr(arena.heap_base) or arena.system_mem == 0:
-            err("Heap is not initialized")
-            return
-
         if args.all:
             arenas = GlibcHeap.get_all_arenas()
         else:
             arenas = [arena]
+
+        # with --all, the other arenas are shown even if one is not initialized (e.g., main_arena).
+        # system_mem is 0 until the first malloc, even if [heap] exists (e.g., sbrk by the program)
+        arenas = [a for a in arenas if a.heap_base is not None and is_valid_addr(a.heap_base) and a.system_mem != 0]
+        if not arenas:
+            err("Heap is not initialized")
+            return
 
         self.bins_simple(arenas)
         return
@@ -41742,15 +41910,17 @@ class GlibcHeapBinsDump:
             err("No valid arena")
             return
 
-        # system_mem is 0 until the first malloc, even if [heap] exists (e.g., sbrk by the program)
-        if arena.heap_base is None or not is_valid_addr(arena.heap_base) or arena.system_mem == 0:
-            err("Heap is not initialized")
-            return
-
         if args.all:
             arenas = GlibcHeap.get_all_arenas()
         else:
             arenas = [arena]
+
+        # with --all, the other arenas are shown even if one is not initialized (e.g., main_arena).
+        # system_mem is 0 until the first malloc, even if [heap] exists (e.g., sbrk by the program)
+        arenas = [a for a in arenas if a.heap_base is not None and is_valid_addr(a.heap_base) and a.system_mem != 0]
+        if not arenas:
+            err("Heap is not initialized")
+            return
 
         title = bin_name.replace("_", " ")
         self.out = []
@@ -41788,7 +41958,7 @@ class GlibcHeapBinsCommand(GenericCommand, GlibcHeapBinsDump, BufferingOutput):
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
     # not required, since `heap bins` alone dumps all bins
-    subparsers = parser.add_subparsers(title="command")
+    subparsers = parser.add_subparsers(title="command", dest="command")
     subparsers.add_parser("tcache")
     subparsers.add_parser("fast")
     subparsers.add_parser("unsorted")
@@ -41818,6 +41988,11 @@ class GlibcHeapBinsCommand(GenericCommand, GlibcHeapBinsDump, BufferingOutput):
     @Decorator.exclude_specific_arch(arch=("x86_16", "ARM32M"))
     @Decorator.require_arch_set
     def do_invoke(self, args):
+        # gdb gives `heap bins -v small` to this command, since the subcommand is found only right after the prefix
+        if args.command:
+            err("Use `heap bins {:s}` with the options after it".format(args.command))
+            return
+
         # parse arena
         arena = GlibcHeap.get_arena(args.arena_addr)
 
@@ -41825,15 +42000,17 @@ class GlibcHeapBinsCommand(GenericCommand, GlibcHeapBinsDump, BufferingOutput):
             err("No valid arena")
             return
 
-        # system_mem is 0 until the first malloc, even if [heap] exists (e.g., sbrk by the program)
-        if arena.heap_base is None or not is_valid_addr(arena.heap_base) or arena.system_mem == 0:
-            err("Heap is not initialized")
-            return
-
         if args.all:
             arenas = GlibcHeap.get_all_arenas()
         else:
             arenas = [arena]
+
+        # with --all, the other arenas are shown even if one is not initialized (e.g., main_arena).
+        # system_mem is 0 until the first malloc, even if [heap] exists (e.g., sbrk by the program)
+        arenas = [a for a in arenas if a.heap_base is not None and is_valid_addr(a.heap_base) and a.system_mem != 0]
+        if not arenas:
+            err("Heap is not initialized")
+            return
 
         # tcache is per thread, and several threads may share an arena (e.g., glibc.malloc.arena_max=1)
         thread_tcaches = []
@@ -41943,14 +42120,16 @@ class GlibcHeapTcachebinsCommand(GenericCommand, GlibcHeapBinsDump, BufferingOut
             err("Invalid index: {:d} (0-{:d})".format(args.index_filter, tcache_max_bins - 1))
             return
 
-        if arena.heap_base is None or not is_valid_addr(arena.heap_base):
-            err("Heap is not initialized")
-            return
-
         if args.all:
             arenas = GlibcHeap.get_all_arenas()
         else:
             arenas = [arena]
+
+        # with --all, the other arenas are shown even if one is not initialized (e.g., main_arena)
+        arenas = [a for a in arenas if a.heap_base is not None and is_valid_addr(a.heap_base)]
+        if not arenas:
+            err("Heap is not initialized")
+            return
 
         # doit
         self.out = []
@@ -42033,14 +42212,16 @@ class GlibcHeapFastbinsYCommand(GenericCommand, GlibcHeapBinsDump, BufferingOutp
             err("Invalid index: {:d} (0-{:d})".format(args.index_filter, num_fastbins - 1))
             return
 
-        if arena.heap_base is None or not is_valid_addr(arena.heap_base):
-            err("Heap is not initialized")
-            return
-
         if args.all:
             arenas = GlibcHeap.get_all_arenas()
         else:
             arenas = [arena]
+
+        # with --all, the other arenas are shown even if one is not initialized (e.g., main_arena)
+        arenas = [a for a in arenas if a.heap_base is not None and is_valid_addr(a.heap_base)]
+        if not arenas:
+            err("Heap is not initialized")
+            return
 
         # doit
         self.out = []
@@ -42088,15 +42269,17 @@ class GlibcHeapUnsortedBinsCommand(GenericCommand, GlibcHeapBinsDump, BufferingO
             err("No valid arena")
             return
 
-        # system_mem is 0 until the first malloc, even if [heap] exists (e.g., sbrk by the program)
-        if arena.heap_base is None or not is_valid_addr(arena.heap_base) or arena.system_mem == 0:
-            err("Heap is not initialized")
-            return
-
         if args.all:
             arenas = GlibcHeap.get_all_arenas()
         else:
             arenas = [arena]
+
+        # with --all, the other arenas are shown even if one is not initialized (e.g., main_arena).
+        # system_mem is 0 until the first malloc, even if [heap] exists (e.g., sbrk by the program)
+        arenas = [a for a in arenas if a.heap_base is not None and is_valid_addr(a.heap_base) and a.system_mem != 0]
+        if not arenas:
+            err("Heap is not initialized")
+            return
 
         # doit
         self.out = []
@@ -43161,7 +43344,7 @@ class GlibcHeapVisualHeapCommand(GenericCommand, BufferingOutput):
                         help="the address interpreted as the beginning of contiguous chunks. (default: arena.heap_base)")
     parser.add_argument("-a", "--arena-addr", type=AddressUtil.parse_address,
                         help="the address or number to interpret as an arena. (default: main_arena)")
-    parser.add_argument("-c", dest="max_count", type=AddressUtil.parse_address,
+    parser.add_argument("-c", dest="max_count", type=lambda x: AddressUtil.parse_address(x, signed=True),
                         help="maximum number of chunks to parse; use when the number of chunks is very large.")
     parser.add_argument("-f", "--full", action="store_true",
                         help="display the same line without omitting.")
@@ -43291,7 +43474,7 @@ class GlibcHeapVisualHeapCommand(GenericCommand, BufferingOutput):
 
     def generate_visual_heap(self, arena, dump_start, heap_end, top, max_count):
         """Generate a visual representation of the heap by iterating over chunks,
-        handling corruption and optional progress display. Return the number of the chunks before top."""
+        handling corruption and optional progress display. Return the number of the chunks including top."""
         if top is None:
             # an old heap of a thread arena ends at the end from get_heaps, since the next heap may follow it
             end = heap_end
@@ -43373,8 +43556,10 @@ class GlibcHeapVisualHeapCommand(GenericCommand, BufferingOutput):
                 self.out.append(msg)
                 break
             self.generate_visual_chunk(chunk, i, top)
-            # top is the last chunk, even if the mapping continues (e.g., heap_trim keeps mprotect_size)
+            # top is the last chunk, even if the mapping continues (e.g., heap_trim keeps mprotect_size).
+            # It is also counted for -c, which limits the chunks of the following heaps
             if addr == top:
+                i += 1
                 break
             addr += chunk.size
             i += 1
@@ -43454,7 +43639,7 @@ class GlibcHeapDumpImageCommand(GenericCommand):
                         help="the address interpreted as the beginning of contiguous chunks. (default: arena.heap_base)")
     parser.add_argument("-a", "--arena-addr", type=AddressUtil.parse_address,
                         help="the address or number to interpret as an arena. (default: main_arena)")
-    parser.add_argument("-c", dest="max_count", type=AddressUtil.parse_address,
+    parser.add_argument("-c", dest="max_count", type=lambda x: AddressUtil.parse_address(x, signed=True),
                         help="maximum number of chunks to parse; use when the number of chunks is very large.")
     parser.add_argument("-t", "--include-top", action="store_true", help="include the top chunk.")
     parser.add_argument("-s", "--save-as-png", action="store_true", help="save as png.")
@@ -43663,12 +43848,15 @@ class GlibcHeapDumpImageCommand(GenericCommand):
         font_width_px = 6
         font_height_px = 12
         # pixel dimensions of the terminal
-        term_width_px = int(term_width * font_width_px * self.args.scale)
-        term_height_px = int(term_height * font_height_px * self.args.scale)
-        # the same limit as the height of the raw image (ImageMagick 6 on Ubuntu 22.04 and older)
-        if not 0 < term_width_px <= 16000 or not 0 < term_height_px <= 16000:
-            err("Invalid scale for the terminal ({:d}x{:d} pixels)".format(term_width_px, term_height_px))
+        term_width_px = term_width * font_width_px * self.args.scale
+        term_height_px = term_height * font_height_px * self.args.scale
+        # the same limit as the height of the raw image (ImageMagick 6 on Ubuntu 22.04 and older).
+        # It is checked before int(), which fails for the infinite product of a large scale (e.g., 1e308)
+        if not 1 <= term_width_px < 16001 or not 1 <= term_height_px < 16001:
+            err("Invalid scale for the terminal ({:.0f}x{:.0f} pixels)".format(term_width_px, term_height_px))
             return None
+        term_width_px = int(term_width_px)
+        term_height_px = int(term_height_px)
         # convert option
         command_options.extend([
             "-filter Box",
@@ -43935,6 +44123,10 @@ class GlibcHeapSnapshotCommand(GenericCommand):
             os.unlink(raw_filepath)
             err("Failed to write {:s}: {!s}".format(raw_filepath, e))
             return None
+        except BaseException:
+            # also by Ctrl-C and MemoryError
+            os.unlink(raw_filepath)
+            raise
 
         # GEF_TEMP_DIR has no sticky bit, so a link put by another user must not be followed.
         base, _ = os.path.splitext(raw_filepath)
@@ -43952,6 +44144,11 @@ class GlibcHeapSnapshotCommand(GenericCommand):
             os.unlink(base + ".json")
             err("Failed to write {:s}.json: {!s}".format(base, e))
             return None
+        except BaseException:
+            # also by Ctrl-C while writing many chunks
+            os.unlink(raw_filepath)
+            os.unlink(base + ".json")
+            raise
 
         return raw_filepath
 
@@ -44480,7 +44677,7 @@ class GlibcHeapTimelineCommand(GenericCommand):
         output.querySelector('.jump-target')?.scrollIntoView({block:'center'})}
       catch(error){if(version===popupVersion&&dialog.open)output.textContent=error.message}}
     function saveHistory(){historyViews.push({selected,selectedChunk:selectedChunk?{...selectedChunk}:null,
-      dumpStart,dumpEnd,identityFilter,search:byId('eventSearch').value,
+      dumpStart,dumpEnd,dumpTitle:byId('dumpTitle').textContent,identityFilter,search:byId('eventSearch').value,
       operation:byId('operationFilter').value,follow,timelineScroll:byId('timeline').scrollTop,
       contentScroll:document.querySelector('.content').scrollTop,
       rightScroll:document.querySelector('.right').scrollTop});
@@ -44655,7 +44852,7 @@ class GlibcHeapTimelineCommand(GenericCommand):
           const now=event.chunks.find(chunk=>chunk.identity===identityFilter);
           const target=(event.targets||[]).some(item=>item.identity===identityFilter);
           if(!target&&!now&&!old)return false;
-          if(!target&&old&&now&&!chunkChanged(old,now))return false}
+          if(!target&&old&&now&&!chunkChanged(old,now)&&old.extra===now.extra)return false}
         if(query&&!event.label.toLowerCase().includes(query)&&
           !event.display_id.toLowerCase().includes(query)&&
           !event.chunks.some(chunk=>hex(event.heap_base+chunk.start_offset).includes(query)))return false;
@@ -44855,6 +45052,7 @@ class GlibcHeapTimelineCommand(GenericCommand):
     async function restoreHistory(){if(!historyViews.length)return;
       const view=historyViews.pop();byId('historyBack').hidden=!historyViews.length;
       selected=view.selected;selectedChunk=view.selectedChunk;dumpStart=view.dumpStart;dumpEnd=view.dumpEnd;
+      byId('dumpTitle').textContent=view.dumpTitle;
       identityFilter=view.identityFilter;follow=view.follow;
       byId('eventSearch').value=view.search;byId('operationFilter').value=view.operation;
       byId('clearIdentity').hidden=identityFilter===null;
@@ -45083,8 +45281,13 @@ class GlibcHeapTimelineCommand(GenericCommand):
                         group_id = request["group"]
                     result = {}
                     done = threading.Event()
+                    # the first one to take it runs or cancels the request, so that it is not done after the timeout
+                    # (e.g., GDB is busy with a long command)
+                    claim = threading.Lock()
 
                     def perform():
+                        if not claim.acquire(blocking=False):
+                            return
                         try:
                             if batch:
                                 result.update(GlibcHeapTimelineCommand.emulate_batch(state, source_number, script))
@@ -45101,7 +45304,10 @@ class GlibcHeapTimelineCommand(GenericCommand):
                     if batch:
                         timeout = 300
                     if not done.wait(timeout):
-                        result = {"error": "GDB did not complete the emulation"}
+                        if claim.acquire(blocking=False):
+                            result = {"error": "GDB did not complete the emulation"}
+                        else:
+                            done.wait()
                     status = 409
                     if (batch and "events" in result) or (not batch and "deleted" in result):
                         status = 200
@@ -45164,6 +45370,15 @@ class GlibcHeapTimelineCommand(GenericCommand):
         state = GlibcHeapTimelineCommand.states.get(event.inferior)
         if state is not None:
             GlibcHeapTimelineCommand.stop_recording(state)
+        return
+
+    @staticmethod
+    def on_inferior_deleted(event):
+        # a removed inferior cannot be selected to clear its state and the viewer (e.g., `remove-inferiors`)
+        state = GlibcHeapTimelineCommand.states.pop(event.inferior, None)
+        if state is not None:
+            GlibcHeapTimelineCommand.stop_recording(state)
+            GlibcHeapTimelineCommand.stop_server(state)
         return
 
     @staticmethod
@@ -46327,6 +46542,8 @@ class GlibcHeapTimelineCommand(GenericCommand):
                 EventHooking.gef_on_exit_hook(self.on_exit)
                 # exec replaces the program without the exit
                 gdb.events.clear_objfiles.connect(self.on_clear_objfiles)
+                if hasattr(gdb.events, "inferior_deleted"): # gdb 8.3+
+                    gdb.events.inferior_deleted.connect(self.on_inferior_deleted)
                 # Python runs the gc over all objects several times when gdb exits, and the states may have many objects
                 # (e.g., the changed chunks of a long recording), so quitting took seconds (tens of seconds under the
                 # memory pressure). The process ends anyway, so the gc skips them.
@@ -46692,7 +46909,6 @@ class GlibcHeapSnapshotCompareCommand(GenericCommand, BufferingOutput):
         return
 
     @Decorator.parse_args
-    @Decorator.exclude_specific_arch(arch=("x86_16", "ARM32M"))
     def do_invoke(self, args):
         if args.file_path is not None and args.file_path2 is not None:
             # the snapshots already have the arenas
@@ -46712,6 +46928,10 @@ class GlibcHeapSnapshotCompareCommand(GenericCommand, BufferingOutput):
                 return
             if current_arch is None:
                 err("Unsupported architecture")
+                return
+            # 2 files are compared by their own pointer size and endian, but the current memory is not of these
+            if is_x86_16() or is_arm32_cortex_m():
+                warn("This command is not supported on this architecture")
                 return
             # parse arena
             arena = GlibcHeap.get_arena(args.arena_addr)
@@ -46741,10 +46961,11 @@ class GlibcHeapSnapshotCompareCommand(GenericCommand, BufferingOutput):
             by_address = len(heaps) > 1 or len(file_paths) > 1
             for file_path in file_paths:
                 ret2 = GlibcHeapSnapshotCommand.read_snapshot(file_path)
+                # read_snapshot tells why, and the heap is not dumped for nothing (e.g., long through a remote target)
+                if ret2 is None:
+                    return
                 heap = None
                 if by_address:
-                    if ret2 is None:
-                        return
                     heap_base = None
                     if isinstance(ret2[1], dict):
                         heap_base = ret2[1].get("heap_base")
@@ -46758,7 +46979,7 @@ class GlibcHeapSnapshotCompareCommand(GenericCommand, BufferingOutput):
                 ret1 = GlibcHeapSnapshotCommand.dump_heap(arena, heap)
                 # A snapshot of another arena or process is compared as well (e.g., a rerun), but it is told.
                 # A snapshot before 2026-12-09 has no pid.
-                if ret1 is not None and ret2 is not None and isinstance(ret2[1], dict):
+                if ret1 is not None and isinstance(ret2[1], dict):
                     _, info1 = ret1
                     _, info2 = ret2
                     if info2.get("arena", info1["arena"]) != info1["arena"]:
@@ -67059,14 +67280,15 @@ class VMMapCommand(GenericCommand, BufferingOutput):
             # the local file may be mapped as another path (e.g., the remote path of gdbserver)
             binary_path = Path.get_binary_map_path()
         elif args.filter is not None:
-            # a name of a path (e.g., heap and libc) can also be a symbol of the target, so evaluate it only if unmatched
+            # a name of a path (e.g., heap and libc) can also be a symbol of the target, so evaluate it only if unmatched.
+            # The maps are looked up without the tag of the pointer (e.g., TBI of ARM64), as `xinfo` does
             if not any(args.filter in entry.path for entry in vmmap):
                 try:
-                    filter_addr1 = AddressUtil.parse_address(args.filter)
+                    filter_addr1 = Address(AddressUtil.parse_address(args.filter)).untagged_value
                 except gdb.error:
                     pass
             try:
-                filter_addr2 = int(args.filter, 0)
+                filter_addr2 = Address(int(args.filter, 0)).untagged_value
             except ValueError:
                 pass
 
@@ -67182,8 +67404,14 @@ class XFilesCommand(GenericCommand, BufferingOutput):
         for xfile in ProcessMap.get_info_files():
             start = str(ProcessMap.lookup(xfile.zone_start))
             # zone_end is the next of the last byte, which may be in the next map (e.g., writable after RELRO),
-            # so use the color of the start
-            end = AddressUtil.format_address(xfile.zone_end)
+            # so use the color of the start.
+            # It may also be the end of the address space (e.g., 0x100000000 of 32-bit), which the mask would make 0.
+            # The length is added to the start, since gdb may give the sign-extended addresses (e.g., MIPS32)
+            zone_end = AddressUtil.normalize_address(xfile.zone_start) + xfile.zone_end - xfile.zone_start
+            if AddressUtil.normalize_address(zone_end) == zone_end:
+                end = AddressUtil.format_address(zone_end)
+            else:
+                end = "{:#x}".format(zone_end)
             end = start.replace(AddressUtil.format_address(xfile.zone_start), end)
 
             if patterns:
@@ -67248,28 +67476,29 @@ class XInfoCommand(GenericCommand):
 
         if addr.section:
             page_start = ProcessMap.lookup(addr.section.page_start)
+            # the maps are looked up without the tag of the pointer (e.g., TBI of ARM64), so it is not in the offsets
             gef_print("Offset (from mapped):  {!s} + {:#x}".format(
-                page_start, addr.value - addr.section.page_start,
+                page_start, addr.untagged_value - addr.section.page_start,
             ))
 
             # the latter part of .bss is in an anonymous region (e.g., `char big[0x10000]`), so use the region of the file
-            section = ProcessMap.lookup_file_section(address)
+            section = ProcessMap.lookup_file_section(addr.untagged_value)
             if section and section.path.startswith("/"):
                 base_address = ProcessMap.get_section_load_base_address(section)
                 # a part of the file mapped alone (e.g., by mmap with an offset) has no base
                 if section.offset == 0 or base_address != section.page_start:
                     base_start = ProcessMap.lookup(base_address)
                     gef_print("Offset (from base):    {!s} + {:#x}".format(
-                        base_start, addr.value - base_start.section.page_start,
+                        base_start, addr.untagged_value - base_start.section.page_start,
                     ))
 
         if addr.info:
             zone_start = ProcessMap.lookup(addr.info.zone_start)
-            gef_print("Offset (from segment): {!s} ({:s}) + {:#x}".format(
-                zone_start, addr.info.name, addr.value - addr.info.zone_start,
+            gef_print("Offset (from section): {!s} ({:s}) + {:#x}".format(
+                zone_start, addr.info.name, addr.untagged_value - addr.info.zone_start,
             ))
 
-        sym = Symbol.format(address)
+        sym = Symbol.format(addr.untagged_value)
         if sym:
             msg = "Symbol:                {:s}".format(sym)
             gef_print(msg)
@@ -67317,7 +67546,7 @@ class XInfoCommand(GenericCommand):
             if zone.name == ".tbss":
                 continue
             if zone.zone_start <= address < zone.zone_end:
-                gef_print("Offset (from segment): {:#x} ({:s}) + {:#x}".format(
+                gef_print("Offset (from section): {:#x} ({:s}) + {:#x}".format(
                     zone.zone_start, zone.name, address - zone.zone_start,
                 ))
                 break
@@ -67414,7 +67643,7 @@ class XorMemoryCommand(GenericCommand, BufferingOutput):
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("location", metavar="LOCATION", type=AddressUtil.parse_address,
                         help="the address of data to XOR.")
-    parser.add_argument("size", metavar="SIZE", type=AddressUtil.parse_address,
+    parser.add_argument("size", metavar="SIZE", type=lambda x: AddressUtil.parse_address(x, signed=True),
                         help="the size of data to XOR.")
     parser.add_argument("key", metavar="KEY", type=String.parse_hex_string,
                         help="the XOR key as hexadecimal bytes.")
@@ -67485,9 +67714,10 @@ class XorFileCommand(GenericCommand, BufferingOutput):
     parser.add_argument("filename", metavar="FILE", help="the file to XOR.")
     parser.add_argument("key", metavar="KEY", type=String.parse_hex_string,
                         help="the XOR key as hexadecimal bytes.")
-    parser.add_argument("start", metavar="START_POS", nargs="?", default=0, type=AddressUtil.parse_address,
+    parser.add_argument("start", metavar="START_POS", nargs="?", default=0,
+                        type=lambda x: AddressUtil.parse_address(x, signed=True),
                         help="the start position to XOR. (default: %(default)s)")
-    parser.add_argument("size", metavar="SIZE", nargs="?", type=AddressUtil.parse_address,
+    parser.add_argument("size", metavar="SIZE", nargs="?", type=lambda x: AddressUtil.parse_address(x, signed=True),
                         help="the size to XOR. (default: until EOF, or up to 0x10000 for display)")
     parser.add_argument("-o", "--output", metavar="OUTPUT", help="save the result to a new file.")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
@@ -67541,8 +67771,10 @@ class XorFileCommand(GenericCommand, BufferingOutput):
 
         if args.output is not None:
             args.output = os.path.expanduser(args.output)
-            # "x" does not replace an existing destination, and needs no hard link, which vfat and exfat lack
+            # "x" does not replace an existing destination, and needs no hard link, which vfat and exfat lack.
+            # The input is opened first, since a missing one would be the new empty output of the same path
             try:
+                open(args.filename, "rb").close()
                 f = open(args.output, "xb")
             except OSError as e:
                 err(str(e))
@@ -67713,7 +67945,11 @@ class PatternCreateCommand(GenericCommand):
         if 0 <= limit <= len(pattern_str):
             warn("Not saved as a convenience variable, since it exceeds max-value-size ({:d} bytes)".format(limit))
             return
-        conv_var = GefUtil.gef_convenience(String.bytes2str(pattern_str))
+        # the bytes are given as they are, since a str is encoded by the target charset (e.g., 0xe9 to c3 a9 of UTF-8).
+        # A frame of another language (e.g., Rust) has another char type
+        with ContextManager.gdb_parameter("language", "c"):
+            char_array = GefUtil.cached_lookup_type("char").array(len(pattern_str))
+        conv_var = GefUtil.gef_convenience(gdb.Value(pattern_str + b"\0", char_array))
         ok("Saved as '{:s}'".format(conv_var))
         return
 
@@ -75902,6 +76138,12 @@ class GlibcHeapTracerCommand(GenericCommand):
         state["output_filename"] = output_filename
         state["quiet"] = quiet
         GlibcHeapTracerCommand.heap_states[inferior] = state
+        # before the breakpoints, since clean disconnects them with the last state (also after Ctrl+C while setting them),
+        # and disconnecting the ones not connected is an error
+        if len(GlibcHeapTracerCommand.heap_states) == 1:
+            EventHooking.gef_on_exit_hook(self.clean)
+            gdb.events.new_objfile.connect(self.on_new_objfile)
+            gdb.events.new_inferior.connect(self.on_new_inferior)
         names = self.set_breakpoints()
         if names:
             ok("Tracking {:s}".format(", ".join("{:s}()".format(name) for name in names)))
@@ -75909,14 +76151,9 @@ class GlibcHeapTracerCommand(GenericCommand):
             # the loader loads libc later (e.g., at `starti`), but nothing is loaded into a static binary
             auxv = Auxv.get_auxiliary_values()
             if auxv and not auxv.get("AT_BASE"):
-                del GlibcHeapTracerCommand.heap_states[inferior]
                 err("No function to trace is found; specify --malloc-addr and others")
-                return False
+                return False # cleaned by do_invoke
             warn("No function to trace is found yet, so they are set when a new objfile is loaded")
-        if len(GlibcHeapTracerCommand.heap_states) == 1:
-            EventHooking.gef_on_exit_hook(self.clean)
-            gdb.events.new_objfile.connect(self.on_new_objfile)
-            gdb.events.new_inferior.connect(self.on_new_inferior)
         return True
 
     def on_new_inferior(self, event):
@@ -75943,6 +76180,10 @@ class GlibcHeapTracerCommand(GenericCommand):
                 state[key] = dict(parent_state[key])
             for key in ("action_index", "result_width", "output_filename", "quiet"):
                 state[key] = parent_state[key]
+            # both go on with the same action numbers and addresses, so the child writes another log
+            if state["output_filename"]:
+                tmp_fd, state["output_filename"] = GefUtil.mkstemp(prefix="heap-tracer", suffix=".log")
+                os.close(tmp_fd)
             # the breakpoints of the same addresses are set at the first objfile of the child (see on_new_objfile)
             state["fork_breakpoints"] = []
             for bp in parent_state["breakpoints"]:
@@ -75953,6 +76194,8 @@ class GlibcHeapTracerCommand(GenericCommand):
         ok("{:s} - The tracked chunks of inferior {:d} are {:s} to inferior {:d}".format(
             Color.colorify("Heap-Analysis", "bold yellow"), parent.num, action, inferior.num,
         ))
+        if action == "copied" and state["output_filename"]:
+            info("Heap trace log of inferior {:d}: {:s}".format(inferior.num, os.path.abspath(state["output_filename"])))
         return
 
     def on_new_objfile(self, event):
@@ -76051,10 +76294,16 @@ class GlibcHeapTracerCommand(GenericCommand):
         else:
             output_filename = ""
 
-        if not self.setup(caller_addresses, output_filename, args.quiet):
-            # nothing is traced, so the log is not needed
-            if output_filename:
-                os.unlink(output_filename)
+        traced = False
+        try:
+            traced = self.setup(caller_addresses, output_filename, args.quiet)
+        finally:
+            # nothing is traced (also by Ctrl+C while setting the breakpoints), so the state and the log are not needed
+            if not traced:
+                self.clean(None)
+                if output_filename:
+                    os.unlink(output_filename)
+        if not traced:
             return
         if output_filename:
             info("Heap trace log: {:s}".format(os.path.abspath(output_filename)))
@@ -93223,6 +93472,15 @@ class ConvertCommand(GenericCommand, BufferingOutput):
             pass
         return
 
+    def utf16be(self, value):
+        # a non-ASCII character is not a byte (e.g., `\xc3\xa9` of UTF-8 is 00e9), but bytes that are not UTF-8
+        # (e.g., `\xff`) are taken as Latin-1, as the NULL is put before each byte
+        try:
+            text = value.decode("utf-8")
+        except UnicodeDecodeError:
+            text = value.decode("latin-1")
+        return text.encode("utf-16-be")
+
     def tohex(self, value):
         try:
             value = codecs.escape_decode(value)[0]
@@ -93231,9 +93489,9 @@ class ConvertCommand(GenericCommand, BufferingOutput):
             self.out.append("tohex:          {:s}".format(hexed))
             hexed_null = "00".join(slicer(hexed, 2)) + "00"
             self.out.append("tohex w/NULL:   {:s}".format(hexed_null))
-            # the wide string of a big-endian target has the NULL before each byte
+            # the wide string of a big-endian target has the NULL before each ASCII character
             if not Endian.is_little_endian():
-                hexed_null_be = "00" + "00".join(slicer(hexed, 2))
+                hexed_null_be = self.utf16be(value).hex()
                 self.out.append("tohex UTF-16BE: {:s}".format(hexed_null_be))
         except (binascii.Error, ValueError):
             pass
@@ -93252,9 +93510,9 @@ class ConvertCommand(GenericCommand, BufferingOutput):
             self.out.append("unhex:          {!s}".format(value))
             value_null = b"\x00".join(slicer(value, 1)) + b"\x00"
             self.out.append("unhex w/NULL:   {!s}".format(value_null))
-            # the wide string of a big-endian target has the NULL before each byte
+            # the wide string of a big-endian target has the NULL before each ASCII character
             if not Endian.is_little_endian():
-                value_null_be = b"\x00" + b"\x00".join(slicer(value, 1))
+                value_null_be = self.utf16be(value)
                 self.out.append("unhex UTF-16BE: {!s}".format(value_null_be))
         except (binascii.Error, ValueError):
             pass
@@ -93336,9 +93594,9 @@ class ConvertCommand(GenericCommand, BufferingOutput):
             self.out.append("str:            {!s}".format(value))
             value_null = b"\x00".join(slicer(value, 1)) + b"\x00"
             self.out.append("str w/NULL:     {!s}".format(value_null))
-            # the wide string of a big-endian target has the NULL before each byte
+            # the wide string of a big-endian target has the NULL before each ASCII character
             if not Endian.is_little_endian():
-                value_null_be = b"\x00" + b"\x00".join(slicer(value, 1))
+                value_null_be = self.utf16be(value)
                 self.out.append("str UTF-16BE:   {!s}".format(value_null_be))
         except ValueError:
             pass
@@ -93565,11 +93823,6 @@ class ConvertCommand(GenericCommand, BufferingOutput):
         # `set endian` does not clear the cached byte order, while it is often used to convert without a process
         for func in [Endian.get_endian, Endian.arrow_str, Endian.endian_str, p16, p32, p64, u16, u32, u64, u128]:
             Cache.clear_cache_for(func)
-        # Python 3.11+ limits the conversion between int and decimal str to 4300 digits by default
-        try:
-            sys.set_int_max_str_digits(0)
-        except AttributeError:
-            pass
         # the sections of a string decode the escapes, and a value that fails it is not a number or hex digits either
         try:
             codecs.escape_decode(value)
@@ -93577,32 +93830,42 @@ class ConvertCommand(GenericCommand, BufferingOutput):
             err("Invalid escape sequence: {}".format(e))
             return
 
-        if numeric_value is None:
-            numeric_value = value
-        self.pack(numeric_value)
-        self.pack_hex(numeric_value)
-        self.unpack(value, zero_padding)
-        self.tohex(value)
-        self.unhex(value)
-        self.byteswap(numeric_value)
-        self.bit_reverse(numeric_value)
-        self.integer(numeric_value)
-        self.signed(numeric_value)
-        self.string(value)
-        self.url_encode(value)
-        self.url_decode(value)
+        # Python 3.11+ limits the conversion between int and decimal str to 4300 digits by default,
+        # which is restored after the conversion not to lift it for the others (e.g., the Python console of gdb)
+        limit = None
+        if hasattr(sys, "set_int_max_str_digits"):
+            limit = sys.get_int_max_str_digits()
+            sys.set_int_max_str_digits(0)
+        try:
+            if numeric_value is None:
+                numeric_value = value
+            self.pack(numeric_value)
+            self.pack_hex(numeric_value)
+            self.unpack(value, zero_padding)
+            self.tohex(value)
+            self.unhex(value)
+            self.byteswap(numeric_value)
+            self.bit_reverse(numeric_value)
+            self.integer(numeric_value)
+            self.signed(numeric_value)
+            self.string(value)
+            self.url_encode(value)
+            self.url_decode(value)
 
-        if args.verbose:
-            self.unhex_xor(value)
-            self.unhex_add(value)
-            self.unhex_rol_for_each_byte(value)
-            self.unhex_rol_whole(value)
-            self.unhex_caesar(value)
-            self.string_xor(value)
-            self.string_add(value)
-            self.string_rol_for_each_byte(value)
-            self.string_rol_whole(value)
-            self.string_caesar(value)
+            if args.verbose:
+                self.unhex_xor(value)
+                self.unhex_add(value)
+                self.unhex_rol_for_each_byte(value)
+                self.unhex_rol_whole(value)
+                self.unhex_caesar(value)
+                self.string_xor(value)
+                self.string_add(value)
+                self.string_rol_for_each_byte(value)
+                self.string_rol_whole(value)
+                self.string_caesar(value)
+        finally:
+            if limit is not None:
+                sys.set_int_max_str_digits(limit)
         return
 
     @Decorator.parse_args
@@ -93742,6 +94005,7 @@ class CppMangleCommand(GenericCommand):
         "Uses the Itanium C++ ABI (Linux GCC/Clang). NAME is written in the form printed by `cpp-demangle`.",
         "Typedefs and default template arguments are not expanded (e.g., write std::basic_string<...> instead of std::string).",
         "Constructors and destructors are encoded as the complete object variants (C1/D1), and the others are also shown.",
+        "`decltype(nullptr)` in template arguments is a type, and the nullptr value of GCC (LDnE) is also shown.",
         "A function named as its scope is a constructor unless the return type is written (e.g., `void fn2::fn2(int)`).",
         "An operator with one parameter in a scope is treated as a binary member operator,",
         "unless the scope is `std` or `(anonymous namespace)`.",
@@ -93883,6 +94147,17 @@ class CppMangleCommand(GenericCommand):
             comp["code"] = self.OPERATORS.get(token)
         elif token == "(anonymous namespace)":
             comp["kind"] = "anon"
+        elif token == "[":
+            # a structured binding of C++17, e.g., `ns::[a, b]` is N2nsDC1a1bEE
+            comp["kind"] = "binding"
+            comp["names"] = [self.pop()]
+            while self.peek() == ",":
+                self.pop()
+                comp["names"].append(self.pop())
+            self.expect("]")
+            for name in comp["names"]:
+                if not self.is_identifier(name):
+                    raise ValueError("Unexpected token `{:s}`".format(name))
         elif not self.is_identifier(token):
             raise ValueError("Unexpected token `{:s}`".format(token))
         while (self.peek() or "").startswith("[abi:"):
@@ -93905,6 +94180,11 @@ class CppMangleCommand(GenericCommand):
 
     def parse_template_arg(self):
         token = self.peek()
+        # nullptr of GCC (LDnE) is printed as its type, so it is read as the value only for the variant
+        if "LDnE" in self.variant and self.tokens[self.pos:self.pos + 4] == ["decltype", "(", "nullptr", ")"]:
+            if self.peek(4) in (",", ">"):
+                self.pos += 4
+                return ("L", ("b", "Dn"), "")
         if token in ("true", "false"):
             self.pop()
             return ("L", ("b", "b"), str(int(token == "true")))
@@ -94017,6 +94297,14 @@ class CppMangleCommand(GenericCommand):
         longs = words.count("long")
         unsigned = "unsigned" in words
         others = [w for w in words if w not in ("signed", "unsigned", "short", "long", "int")]
+        # char and __int128 take only a sign and double takes only a long, so that a wrong combination
+        # (e.g., `long char` and `unsigned signed int`) is not read as another type
+        signs = words.count("signed") + words.count("unsigned")
+        extra = {"char": signs, "double": min(longs, 1), "__int128": signs}
+        if signs > 1 or ("short" in words and longs) or len(words) - len(set(words)) != max(longs - 1, 0):
+            raise ValueError("Unsupported type `{:s}`".format(" ".join(words)))
+        if others and others[0] in extra and len(words) != extra[others[0]] + 1:
+            raise ValueError("Unsupported type `{:s}`".format(" ".join(words)))
         if others == ["char"]:
             if unsigned:
                 return "h"
@@ -94199,6 +94487,8 @@ class CppMangleCommand(GenericCommand):
             return "li{:d}{:s}{:s}".format(len(comp["name"].encode("utf-8")), comp["name"], comp["tags"])
         if kind == "anon":
             return "12_GLOBAL__N_1"
+        if kind == "binding":
+            return "DC" + "".join("{:d}{:s}".format(len(name.encode("utf-8")), name) for name in comp["names"]) + "E"
         return "{:d}{:s}{:s}".format(len(comp["name"].encode("utf-8")), comp["name"], comp["tags"])
 
     def template_args(self, args, encode_type):
@@ -94346,6 +94636,9 @@ class CppMangleCommand(GenericCommand):
                 del self.tokens[start:end]
                 self.pos -= end - start
             comps = self.parse_qualified_name()
+        # the name of a destructor is that of its class, so a wrong one (e.g., `A::~B()`) is not read as `A::~A()`
+        if comps[-1]["kind"] == "dtor" and (len(comps) < 2 or comps[-1]["name"] != comps[-2]["name"]):
+            raise ValueError("Destructor `~{:s}` is not of its class".format(comps[-1]["name"]))
         if self.peek() != "(":
             return scope + self.encode_name(comps)
 
@@ -94461,10 +94754,12 @@ class CppMangleCommand(GenericCommand):
         # GCC uses C4/D4 for all the scopes of a local name, also with the other variants of the local name itself
         # (e.g., `AB::AB(int)::L::L()` is also _ZZN2ABC4EiEN1LC2Ev)
         variants = []
+        # each also with nullptr as the value (the codes of a constructor or a destructor are ignored for the other names)
         for variant in (("C2",), ("D2",), ("D0",), ("C4", "D4"), ("C4", "D4", "C2"), ("C4", "D4", "D2"), ("C4", "D4", "D0")):
-            other = self.mangle(name, is_type=args.type, variant=variant)
-            if other != mangled and other not in variants:
-                variants.append(other)
+            for nullptr in ((), ("LDnE",)):
+                other = self.mangle(name, is_type=args.type, variant=variant + nullptr)
+                if other != mangled and other not in variants:
+                    variants.append(other)
         if variants:
             gef_print("{:10s} {:s}".format("Variants:", " ".join(variants)))
         return
@@ -149592,7 +149887,8 @@ class Hash:
                 self.digest_bits = digest_bits
             self.digest_size = self.digest_bits // 8
             self.block_size = self.chunk_size
-            self.buf = bytearray()
+            # the chunks are kept as given, so that the hashes of the same input share them instead of copying
+            self.buf = []
             self.msg_len = 0  # in bytes
             self.custom = bytes(custom)
             if data:
@@ -149601,7 +149897,7 @@ class Hash:
 
         def copy(self):
             other = self.__class__(b"", custom=self.custom, digest_bits=self.digest_bits)
-            other.buf = bytearray(self.buf)
+            other.buf = list(self.buf)
             other.msg_len = self.msg_len
             return other
 
@@ -149609,7 +149905,7 @@ class Hash:
             if not isinstance(data, (bytes, bytearray, memoryview)):
                 raise TypeError("data must be bytes-like")
             self.msg_len += len(data)
-            self.buf.extend(data)
+            self.buf.append(bytes(data))
             return self
 
         def digest(self):
@@ -149621,7 +149917,7 @@ class Hash:
             return self.digest().hex()
 
         def finalize(self):
-            m = bytes(self.buf)
+            m = b"".join(self.buf)
             self.result = self.k12(m, self.custom, self.digest_size)
             return
 
@@ -149785,7 +150081,8 @@ class Hash:
             self.digest_size = self.digest_bits // 8
             self.key = key
             self.custom = custom
-            self.buf = bytearray()
+            # the chunks are kept as given, so that the hashes of the same input share them instead of copying
+            self.buf = []
             self.msg_len = 0  # in bytes
             if data:
                 self.update(data)
@@ -149793,7 +150090,7 @@ class Hash:
 
         def copy(self):
             other = self.__class__(key=self.key, data=b"", custom=self.custom, digest_bits=self.digest_bits)
-            other.buf = bytearray(self.buf)
+            other.buf = list(self.buf)
             other.msg_len = self.msg_len
             return other
 
@@ -149802,7 +150099,7 @@ class Hash:
                 raise TypeError("data must be bytes-like")
             data = bytes(data)
             self.msg_len += len(data)
-            self.buf.extend(data)
+            self.buf.append(bytes(data))
             return self
 
         def finalize(self):
@@ -149811,7 +150108,7 @@ class Hash:
         def digest(self):
             c = self.copy()
             c.finalize()
-            return c.kmac(self.key, bytes(c.buf), c.digest_size * 8, c.custom)
+            return c.kmac(self.key, b"".join(c.buf), c.digest_size * 8, c.custom)
 
         def hexdigest(self):
             return self.digest().hex()
@@ -151320,7 +151617,8 @@ class Hash:
                     raise ValueError("r must be non-negative")
                 self.r = int(r)
 
-            self.buffer = bytearray()
+            # the chunks are kept as given, so that the hashes of the same input share them instead of copying
+            self.buffer = []
             self.w = 64
             self.n = 89
             self.c = 16
@@ -151344,11 +151642,11 @@ class Hash:
         def update(self, data):
             if not isinstance(data, (bytes, bytearray, memoryview)):
                 raise TypeError("data must be bytes-like")
-            self.buffer.extend(bytes(data))
+            self.buffer.append(bytes(data))
             return self
 
         def digest(self):
-            return self.hash(self.buffer)
+            return self.hash(b"".join(self.buffer))
 
         def hexdigest(self):
             return self.digest().hex()
@@ -153893,7 +154191,8 @@ class Hash:
 
         def __init__(self, seed=0):
             self.seed = seed & 0xffff_ffff_ffff_ffff
-            self.buf = bytearray()
+            # the chunks are kept as given, so that the hashes of the same input share them instead of copying
+            self.buf = []
             return
 
         def update(self, data):
@@ -153901,7 +154200,7 @@ class Hash:
                 return self
             if not isinstance(data, (bytes, bytearray, memoryview)):
                 raise TypeError("data must be bytes-like")
-            self.buf.extend(bytes(data))
+            self.buf.append(bytes(data))
             return self
 
         def hexdigest(self):
@@ -153966,7 +154265,7 @@ class Hash:
             return h
 
         def digest(self):
-            data = self.buf
+            data = b"".join(self.buf)
             seed32 = self.seed & 0xffff_ffff
             n = len(data)
             p = 0
@@ -154022,7 +154321,7 @@ class Hash:
             return x
 
         def digest(self):
-            data = self.buf
+            data = b"".join(self.buf)
             seed = self.seed
             n = len(data)
             p = 0
@@ -154140,7 +154439,7 @@ class Hash:
         digest_size = 8
 
         def digest(self):
-            data = self.buf
+            data = b"".join(self.buf)
             n = len(data)
             seed = self.seed
             secret = self.secret_for_length(n)
@@ -154246,7 +154545,7 @@ class Hash:
         digest_size = 16
 
         def digest(self):
-            data = self.buf
+            data = b"".join(self.buf)
             n = len(data)
             seed = self.seed
             secret = self.secret_for_length(n)
@@ -154811,7 +155110,8 @@ class Hash:
             if not isinstance(data, (bytes, bytearray, memoryview)):
                 raise TypeError("data must be bytes-like")
             self.seed = seed
-            self.buf = bytearray()
+            # the chunks are kept as given, so that the hashes of the same input share them instead of copying
+            self.buf = []
             self.msg_len = 0
             self.finalized = False
             self.init_state()
@@ -154821,7 +155121,7 @@ class Hash:
 
         def copy(self):
             other = self.__class__(b"", self.seed)
-            other.buf = bytearray(self.buf)
+            other.buf = list(self.buf)
             other.msg_len = self.msg_len
             other.finalized = self.finalized
             other.set_state(self.get_state())
@@ -154833,13 +155133,13 @@ class Hash:
             if not isinstance(data, (bytes, bytearray, memoryview)):
                 raise TypeError("data must be bytes-like")
             self.msg_len += len(data)
-            self.buf.extend(data)
+            self.buf.append(bytes(data))
             return self
 
         def finalize(self):
             if self.finalized:
                 return
-            full = bytes(self.buf)
+            full = b"".join(self.buf)
             self.process_all(full)
             self.finalize_state()
             self.buf.clear()
@@ -155995,14 +156295,15 @@ class Hash:
         def __init__(self, data=b"", seed=0):
             if not isinstance(data, (bytes, bytearray, memoryview)):
                 raise TypeError("data must be bytes-like")
-            self.data = bytes(data)
+            # the chunks are kept as given, so that the hashes of the same input share them instead of copying
+            self.data = [bytes(data)]
             self.seed = seed
             return
 
         def update(self, data):
             if not isinstance(data, (bytes, bytearray, memoryview)):
                 raise TypeError("data must be bytes-like")
-            self.data += bytes(data)
+            self.data.append(bytes(data))
             return
 
         def ror32(self, x, r):
@@ -156049,7 +156350,7 @@ class Hash:
         digest_size = 4
 
         def hexdigest(self):
-            value = self.cityhash32(self.data)
+            value = self.cityhash32(b"".join(self.data))
             return f"{value:08x}"
 
         def cityhash32_fmix(self, h):
@@ -156222,9 +156523,9 @@ class Hash:
 
         def hexdigest(self):
             if self.seed:
-                value = self.cityhash64_with_seed(self.data, self.seed)
+                value = self.cityhash64_with_seed(b"".join(self.data), self.seed)
             else:
-                value = self.cityhash64(self.data)
+                value = self.cityhash64(b"".join(self.data))
             return f"{value:016x}"
 
         def shift_mix(self, x):
@@ -156379,9 +156680,9 @@ class Hash:
                     seed_lo, seed_hi = self.seed
                 else:
                     seed_lo, seed_hi = self.seed, self.seed
-                lo, hi = self.cityhash128_with_seed(self.data, seed_lo, seed_hi)
+                lo, hi = self.cityhash128_with_seed(b"".join(self.data), seed_lo, seed_hi)
             else:
-                lo, hi = self.cityhash128(self.data)
+                lo, hi = self.cityhash128(b"".join(self.data))
             return f"{lo & 0xffff_ffff_ffff_ffff:016x}{hi & 0xffff_ffff_ffff_ffff:016x}"
 
         def cityhash128_murmur(self, data, seed_lo, seed_hi):
@@ -156509,9 +156810,9 @@ class Hash:
 
         def hexdigest(self):
             if self.seed:
-                value = self.farmhash32_with_seed(self.data, self.seed)
+                value = self.farmhash32_with_seed(b"".join(self.data), self.seed)
             else:
-                value = self.farmhash32(self.data)
+                value = self.farmhash32(b"".join(self.data))
             return f"{value:08x}"
 
         def farmhash32_len13to24(self, data, seed):
@@ -156625,9 +156926,9 @@ class Hash:
 
         def hexdigest(self):
             if self.seed:
-                value = self.farmhash64_with_seed(self.data, self.seed)
+                value = self.farmhash64_with_seed(b"".join(self.data), self.seed)
             else:
-                value = self.farmhash64(self.data)
+                value = self.farmhash64(b"".join(self.data))
             return f"{value:016x}"
 
         def farmhash64_len33to64(self, data):
@@ -156733,9 +157034,9 @@ class Hash:
                     seed_lo, seed_hi = self.seed
                 else:
                     seed_lo, seed_hi = self.seed, self.seed
-                lo, hi = self.cityhash128_with_seed(self.data, seed_lo, seed_hi)
+                lo, hi = self.cityhash128_with_seed(b"".join(self.data), seed_lo, seed_hi)
             else:
-                lo, hi = self.cityhash128(self.data)
+                lo, hi = self.cityhash128(b"".join(self.data))
             # FarmHash128 is printed as high64||low64 to match common calculators
             return f"{hi:016x}{lo:016x}"
 
@@ -157042,7 +157343,8 @@ class Hash:
             if not isinstance(data, (bytes, bytearray, memoryview)):
                 raise TypeError("data must be bytes-like")
             self.seed = seed & 0xffff_ffff_ffff_ffff
-            self.buf = bytearray()
+            # the chunks are kept as given, so that the hashes of the same input share them instead of copying
+            self.buf = []
             self.msg_len = 0
             self.hash1 = 0
             self.hash2 = 0
@@ -157052,7 +157354,7 @@ class Hash:
 
         def copy(self):
             other = self.__class__(seed=self.seed)
-            other.buf = bytearray(self.buf)
+            other.buf = list(self.buf)
             other.msg_len = self.msg_len
             other.hash1 = self.hash1
             other.hash2 = self.hash2
@@ -157062,7 +157364,7 @@ class Hash:
             if not isinstance(data, (bytes, bytearray, memoryview)):
                 raise TypeError("data must be bytes-like")
             self.msg_len += len(data)
-            self.buf.extend(data)
+            self.buf.append(bytes(data))
             return self
 
         def digest(self):
@@ -157074,7 +157376,7 @@ class Hash:
             return self.digest().hex()
 
         def finalize(self):
-            h1, h2 = self.hash128(bytes(self.buf), self.seed, self.seed)
+            h1, h2 = self.hash128(b"".join(self.buf), self.seed, self.seed)
             self.hash1 = h1
             self.hash2 = h2
             return
@@ -158377,7 +158679,8 @@ class Hash:
         def __init__(self, data=b""):
             if not isinstance(data, (bytes, bytearray, memoryview)):
                 raise TypeError("data must be bytes-like")
-            self.buf = bytearray()
+            # the chunks are kept as given, so that the hashes of the same input share them instead of copying
+            self.buf = []
             self.msg_len = 0
             if data:
                 self.update(data)
@@ -158385,14 +158688,14 @@ class Hash:
 
         def copy(self):
             other = self.__class__()
-            other.buf = bytearray(self.buf)
+            other.buf = list(self.buf)
             other.msg_len = self.msg_len
             return other
 
         def update(self, data):
             if not isinstance(data, (bytes, bytearray, memoryview)):
                 raise TypeError("data must be bytes-like")
-            self.buf.extend(data)
+            self.buf.append(bytes(data))
             self.msg_len += len(data)
             return self
 
@@ -158405,7 +158708,7 @@ class Hash:
             return self.digest().hex()
 
         def finalize(self):
-            data = bytes(self.buf)
+            data = b"".join(self.buf)
             value = self.hash_uint64(data)
             self.digest_bytes = struct.pack(">Q", value)
             return
@@ -158724,7 +159027,8 @@ class Hash:
                 if not isinstance(seed, int):
                     raise TypeError("seed must be int")
                 self.seed = seed & self.mask
-            self.buf = bytearray()
+            # the chunks are kept as given, so that the hashes of the same input share them instead of copying
+            self.buf = []
             self.msg_len = 0
             self.result = 0
             if data:
@@ -158733,7 +159037,7 @@ class Hash:
 
         def copy(self):
             other = self.__class__(seed=self.seed)
-            other.buf = bytearray(self.buf)
+            other.buf = list(self.buf)
             other.msg_len = self.msg_len
             other.result = self.result
             return other
@@ -158742,7 +159046,7 @@ class Hash:
             if not isinstance(data, (bytes, bytearray, memoryview)):
                 raise TypeError("data must be bytes-like")
             self.msg_len += len(data)
-            self.buf.extend(data)
+            self.buf.append(bytes(data))
             return self
 
         def sum(self):
@@ -158759,7 +159063,7 @@ class Hash:
             return format(self.sum(), "0{}x".format(width))
 
         def finalize(self):
-            data = bytes(self.buf)
+            data = b"".join(self.buf)
             self.result = self.hash(data) & self.mask
             return
 
@@ -159797,7 +160101,8 @@ class Hash:
         def __init__(self, data=b""):
             if not isinstance(data, (bytes, bytearray, memoryview)):
                 raise TypeError("data must be bytes-like")
-            self.buf = bytearray()
+            # the chunks are kept as given, so that the hashes of the same input share them instead of copying
+            self.buf = []
             self.msg_len = 0
             self.h = b""
             self.ensure_table()
@@ -159807,7 +160112,7 @@ class Hash:
 
         def copy(self):
             other = self.__class__()
-            other.buf = bytearray(self.buf)
+            other.buf = list(self.buf)
             other.msg_len = self.msg_len
             other.h = self.h
             return other
@@ -159816,7 +160121,7 @@ class Hash:
             if not isinstance(data, (bytes, bytearray, memoryview)):
                 raise TypeError("data must be bytes-like")
             self.msg_len += len(data)
-            self.buf.extend(data)
+            self.buf.append(bytes(data))
             return self
 
         def digest(self):
@@ -159902,7 +160207,7 @@ class Hash:
         digest_size = 32
 
         def finalize(self):
-            full = self.compute(bytes(self.buf), bytes([0x01] * 64))
+            full = self.compute(b"".join(self.buf), bytes([0x01] * 64))
             self.h = full[:32][::-1]
             return
 
@@ -159910,7 +160215,7 @@ class Hash:
         digest_size = 64
 
         def finalize(self):
-            full = self.compute(bytes(self.buf), bytes(64))
+            full = self.compute(b"".join(self.buf), bytes(64))
             self.h = full[::-1]
             return
 
@@ -160319,7 +160624,8 @@ class Hash:
         def __init__(self, data=b""):
             if not isinstance(data, (bytes, bytearray, memoryview)):
                 raise TypeError("data must be bytes-like")
-            self.buf = bytearray()
+            # the chunks are kept as given, so that the hashes of the same input share them instead of copying
+            self.buf = []
             if data:
                 self.update(data)
             return
@@ -160327,12 +160633,13 @@ class Hash:
         def update(self, data):
             if not isinstance(data, (bytes, bytearray, memoryview)):
                 raise TypeError("data must be bytes-like")
-            self.buf += data
+            self.buf.append(bytes(data))
             return self
 
         def digest(self):
-            h = len(self.buf)
-            for c in self.buf:
+            buf = b"".join(self.buf)
+            h = len(buf)
+            for c in buf:
                 h = ((h << 5) ^ (h >> 27) ^ c) & 0xffff_ffff
             return h.to_bytes(4, "big")
 
@@ -160442,7 +160749,8 @@ class Hash:
             if not isinstance(data, (bytes, bytearray, memoryview)):
                 raise TypeError("data must be bytes-like")
             self.seed = seed & 0xffff_ffff_ffff_ffff
-            self.buf = bytearray()
+            # the chunks are kept as given, so that the hashes of the same input share them instead of copying
+            self.buf = []
             if data:
                 self.update(data)
             return
@@ -160450,11 +160758,11 @@ class Hash:
         def update(self, data):
             if not isinstance(data, (bytes, bytearray, memoryview)):
                 raise TypeError("data must be bytes-like")
-            self.buf.extend(data)
+            self.buf.append(bytes(data))
             return self
 
         def digest(self):
-            return self.digest_bytes(bytes(self.buf))
+            return self.digest_bytes(b"".join(self.buf))
 
         def hexdigest(self):
             return self.digest().hex()
@@ -163056,7 +163364,8 @@ class Hash:
         def __init__(self, data=b"", seed=0):
             if not isinstance(data, (bytes, bytearray, memoryview)):
                 raise TypeError("data must be bytes-like")
-            self.buf = bytearray()
+            # the chunks are kept as given, so that the hashes of the same input share them instead of copying
+            self.buf = []
             self.msg_len = 0
             self.seed = seed
             self.value = 0
@@ -163066,7 +163375,7 @@ class Hash:
 
         def copy(self):
             other = self.__class__(seed=self.seed)
-            other.buf = bytearray(self.buf)
+            other.buf = list(self.buf)
             other.msg_len = self.msg_len
             other.value = self.value
             return other
@@ -163109,12 +163418,12 @@ class Hash:
         def update(self, data):
             if not isinstance(data, (bytes, bytearray, memoryview)):
                 raise TypeError("data must be bytes-like")
-            self.buf.extend(data)
+            self.buf.append(bytes(data))
             self.msg_len += len(data)
             return self
 
         def finalize(self):
-            message = bytes(self.buf)
+            message = b"".join(self.buf)
             self.value = self.compute_value(message, self.seed)
             return
 
@@ -163150,7 +163459,8 @@ class Hash:
         def __init__(self, data=b""):
             if not isinstance(data, (bytes, bytearray, memoryview)):
                 raise TypeError("data must be bytes-like")
-            self.buf = bytearray()
+            # the chunks are kept as given, so that the hashes of the same input share them instead of copying
+            self.buf = []
             self.msg_len = 0
             self.value = 0
             if data:
@@ -163159,7 +163469,7 @@ class Hash:
 
         def copy(self):
             other = self.__class__()
-            other.buf = bytearray(self.buf)
+            other.buf = list(self.buf)
             other.msg_len = self.msg_len
             other.value = self.value
             return other
@@ -163174,12 +163484,12 @@ class Hash:
         def update(self, data):
             if not isinstance(data, (bytes, bytearray, memoryview)):
                 raise TypeError("data must be bytes-like")
-            self.buf.extend(data)
+            self.buf.append(bytes(data))
             self.msg_len += len(data)
             return self
 
         def finalize(self):
-            message = bytes(self.buf)
+            message = b"".join(self.buf)
             length = len(message)
 
             index = 0
@@ -168872,7 +169182,8 @@ class Hash:
         def __init__(self, data=b""):
             if not isinstance(data, (bytes, bytearray, memoryview)):
                 raise TypeError("data must be bytes-like")
-            self.buf = bytearray()
+            # the chunks are kept as given, so that the hashes of the same input share them instead of copying
+            self.buf = []
             self.msg_len = 0
             self.finalized = False
             self.result = b""
@@ -168884,7 +169195,7 @@ class Hash:
 
         def copy(self):
             other = self.__class__()
-            other.buf = bytearray(self.buf)
+            other.buf = list(self.buf)
             other.msg_len = self.msg_len
             other.finalized = self.finalized
             other.result = bytes(self.result)
@@ -168895,7 +169206,7 @@ class Hash:
                 raise ValueError("hash already finalized")
             if not isinstance(data, (bytes, bytearray, memoryview)):
                 raise TypeError("data must be bytes-like")
-            self.buf.extend(data)
+            self.buf.append(bytes(data))
             self.msg_len += len(data)
             return self
 
@@ -168910,7 +169221,7 @@ class Hash:
         def finalize(self):
             if self.finalized:
                 return
-            self.result = self.hash_bytes(bytes(self.buf))
+            self.result = self.hash_bytes(b"".join(self.buf))
             self.finalized = True
             return
 
@@ -169521,7 +169832,8 @@ class Hash:
             if not isinstance(data, (bytes, bytearray, memoryview)):
                 raise TypeError("data must be bytes-like")
             self.seed = int(seed)
-            self.buf = bytearray()
+            # the chunks are kept as given, so that the hashes of the same input share them instead of copying
+            self.buf = []
             self.msg_len = 0
             self.final_state = None
             if data:
@@ -169530,7 +169842,7 @@ class Hash:
 
         def copy(self):
             other = self.__class__(seed=self.seed)
-            other.buf = bytearray(self.buf)
+            other.buf = list(self.buf)
             other.msg_len = self.msg_len
             if self.final_state is None:
                 other.final_state = None
@@ -169541,7 +169853,7 @@ class Hash:
         def update(self, data):
             if not isinstance(data, (bytes, bytearray, memoryview)):
                 raise TypeError("data must be bytes-like")
-            self.buf.extend(data)
+            self.buf.append(bytes(data))
             self.msg_len += len(data)
             self.final_state = None
             return self
@@ -169555,7 +169867,7 @@ class Hash:
             return self.digest().hex()
 
         def finalize(self):
-            self.final_state = self.gxhash_state(bytes(self.buf), self.seed)
+            self.final_state = self.gxhash_state(b"".join(self.buf), self.seed)
             return
 
         def gxhash_state(self, data, seed):
@@ -169754,7 +170066,8 @@ class Hash:
             if not isinstance(seed, int):
                 raise TypeError("seed must be int")
             self.seed = seed
-            self.buf = bytearray()
+            # the chunks are kept as given, so that the hashes of the same input share them instead of copying
+            self.buf = []
             self.msg_len = 0
             if data:
                 self.update(data)
@@ -169763,12 +170076,12 @@ class Hash:
         def update(self, data):
             if not isinstance(data, (bytes, bytearray, memoryview)):
                 raise TypeError("data must be bytes-like")
-            self.buf.extend(data)
+            self.buf.append(bytes(data))
             self.msg_len += len(data)
             return self
 
         def digest(self):
-            h = self.hash_bytes(bytes(self.buf), self.seed)
+            h = self.hash_bytes(b"".join(self.buf), self.seed)
             return struct.pack(">Q", h)
 
         def hexdigest(self):
@@ -172459,7 +172772,8 @@ class Hash:
             if not isinstance(data, (bytes, bytearray, memoryview)):
                 raise TypeError("data must be bytes-like")
             self.digest_size = self.digest_bits // 8
-            self.data = bytearray()
+            # the chunks are kept as given, so that the hashes of the same input share them instead of copying
+            self.data = []
             self.ensure_mul_tables()
             if data:
                 self.update(data)
@@ -172467,13 +172781,13 @@ class Hash:
 
         def copy(self):
             other = self.__class__()
-            other.data = bytearray(self.data)
+            other.data = list(self.data)
             return other
 
         def update(self, data):
             if not isinstance(data, (bytes, bytearray, memoryview)):
                 raise TypeError("data must be bytes-like")
-            self.data.extend(data)
+            self.data.append(bytes(data))
             return self
 
         def digest(self):
@@ -172781,7 +173095,7 @@ class Hash:
             return bytes(out)
 
         def finalize(self):
-            out = self.hash_reference_bytes(bytes(self.data))
+            out = self.hash_reference_bytes(b"".join(self.data))
             return out
 
     class Cheetah224(CheetahBase):
@@ -185517,7 +185831,8 @@ class Hash:
             self.bs2 = self.bs >> 1
             self.size = self.size4 >> 2
             self.size1 = self.size - 1
-            self.buf = bytearray()
+            # the chunks are kept as given, so that the hashes of the same input share them instead of copying
+            self.buf = []
             self.reset()
             if data:
                 self.update(data)
@@ -185525,18 +185840,18 @@ class Hash:
 
         def copy(self):
             other = self.__class__()
-            other.buf = bytearray(self.buf)
+            other.buf = list(self.buf)
             return other
 
         def update(self, data):
             if not isinstance(data, (bytes, bytearray, memoryview)):
                 raise TypeError("data must be bytes-like")
-            self.buf.extend(bytes(data))
+            self.buf.append(bytes(data))
             return self
 
         def digest(self):
             other = self.copy()
-            return other.hash(bytes(other.buf))
+            return other.hash(b"".join(other.buf))
 
         def hexdigest(self):
             return self.digest().hex()
@@ -186271,24 +186586,25 @@ class Hash:
         def __init__(self, data=b""):
             if not isinstance(data, (bytes, bytearray, memoryview)):
                 raise TypeError("data must be bytes-like")
-            self.buf = bytearray()
+            # the chunks are kept as given, so that the hashes of the same input share them instead of copying
+            self.buf = []
             if data:
                 self.update(data)
             return
 
         def copy(self):
             other = self.__class__()
-            other.buf = bytearray(self.buf)
+            other.buf = list(self.buf)
             return other
 
         def update(self, data):
             if not isinstance(data, (bytes, bytearray, memoryview)):
                 raise TypeError("data must be bytes-like")
-            self.buf.extend(data)
+            self.buf.append(bytes(data))
             return self
 
         def digest(self):
-            return self.sum(bytes(self.buf))
+            return self.sum(b"".join(self.buf))
 
         def hexdigest(self):
             return self.digest().hex()
@@ -186408,7 +186724,8 @@ class Hash:
                 raise TypeError("data must be bytes-like")
             if not isinstance(seed, int):
                 raise TypeError("seed must be int")
-            self.data = bytearray()
+            # the chunks are kept as given, so that the hashes of the same input share them instead of copying
+            self.data = []
             self.seed = seed & 0xffff_ffff
             if data:
                 self.update(data)
@@ -186416,17 +186733,17 @@ class Hash:
 
         def copy(self):
             other = self.__class__(seed=self.seed)
-            other.data = bytearray(self.data)
+            other.data = list(self.data)
             return other
 
         def update(self, data):
             if not isinstance(data, (bytes, bytearray, memoryview)):
                 raise TypeError("data must be bytes-like")
-            self.data.extend(data)
+            self.data.append(bytes(data))
             return self
 
         def digest(self):
-            return self.hash(bytes(self.data), self.seed)
+            return self.hash(b"".join(self.data), self.seed)
 
         def hexdigest(self):
             return self.digest().hex()
@@ -188146,20 +188463,22 @@ class HashCommand(GenericCommand):
         for elem in self.get_hash_factories():
             if isinstance(elem, str):
                 category = elem
+                # -s of hash test is another flag (--failed-only), so hash test does not give `filtered`
                 if filtered and self.args.smart and category != "hashlib":
                     break
                 yield elem
                 continue
 
             hname, digest_size, factory = elem
-            if filtered and not self.should_be_displayed(hname, digest_size):
+            # also without `filtered`, so that the others are not created (e.g., the build of CFFI)
+            if not self.should_be_displayed(hname, digest_size):
                 continue
             if hname.startswith("FSB-"):
                 try:
                     __import__("gmpy2")
                 except ImportError as e:
                     # the unavailable one is yielded with the exception, to be reported by hash test
-                    if skipped and self.should_be_displayed(hname, digest_size):
+                    if skipped:
                         yield (hname, e)
                     continue
             try:
@@ -188167,7 +188486,7 @@ class HashCommand(GenericCommand):
             except Exception as e:
                 # e.g., md5 is disabled in the FIPS mode of OpenSSL
                 if category in ("hashlib", "MD5/SHA1/SHA256 n-times"):
-                    if skipped and self.should_be_displayed(hname, digest_size):
+                    if skipped:
                         yield (hname, e)
                     continue
                 raise
@@ -188208,8 +188527,9 @@ class HashCommand(GenericCommand):
         if not self.args.filter:
             return True
 
+        # the case is also ignored with the separators (e.g., `sha-256` matches SHA-256)
         for filt in self.args.filter:
-            if filt.search(hname):
+            if re.search(filt.pattern, hname, filt.flags | re.IGNORECASE):
                 return True
 
         def norm(x):
@@ -188240,7 +188560,7 @@ class HashMemoryCommand(HashCommand, BufferingOutput):
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("location", metavar="LOCATION", type=AddressUtil.parse_address,
                         help="start address for hash calculation.")
-    parser.add_argument("size", metavar="SIZE", type=AddressUtil.parse_address,
+    parser.add_argument("size", metavar="SIZE", type=lambda x: AddressUtil.parse_address(x, signed=True),
                         help="the size for hash calculation.")
     parser.add_argument("-f", "--filter", metavar="REGEX", type=re.compile, default=[], action="append",
                         help="filter by REGEX pattern. the case and separators (-, /) are also ignored.")
@@ -188375,9 +188695,10 @@ class HashFileCommand(HashCommand, BufferingOutput):
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("filename", metavar="FILE",
                         help="the filepath for hash calculation on the GDB host (or on the target by -r).")
-    parser.add_argument("start", metavar="START_POS", nargs="?", default=0, type=AddressUtil.parse_address,
+    parser.add_argument("start", metavar="START_POS", nargs="?", default=0,
+                        type=lambda x: AddressUtil.parse_address(x, signed=True),
                         help="the start position for hash calculation.")
-    parser.add_argument("size", metavar="SIZE", nargs="?", type=AddressUtil.parse_address,
+    parser.add_argument("size", metavar="SIZE", nargs="?", type=lambda x: AddressUtil.parse_address(x, signed=True),
                         help="the size for hash calculation.")
     parser.add_argument("-f", "--filter", metavar="REGEX", type=re.compile, default=[], action="append",
                         help="filter by REGEX pattern. the case and separators (-, /) are also ignored.")
@@ -188428,6 +188749,11 @@ class HashFileCommand(HashCommand, BufferingOutput):
                     for chunk_pos in chunks:
                         chunk_size = min(end_pos - chunk_pos, step)
                         data = f.read(chunk_size)
+                        # the file was shortened after its size was read, so the hashes would not be of the range shown
+                        if len(data) < chunk_size:
+                            pbar.close()
+                            err("File was shortened while reading: {:s}".format(filename))
+                            return None
                         for i, (_, hname, _) in enumerate(hash_funcs):
                             if not self.args.quiet:
                                 pbar.set_description(hname)
@@ -188510,8 +188836,8 @@ class HashFileCommand(HashCommand, BufferingOutput):
         with contextlib.ExitStack() as stack:
             if args.remote and is_remote_debug() and not is_pin() and not is_wine():
                 # gdbserver and qemu-user (8.1 or later, under its -L) send the file, which is read twice below
-                data = Path.read_remote_file(args.filename)
-                if not data:
+                data = Path.read_remote_file(args.filename, none_on_error=True)
+                if data is None:
                     err("Could not read {:s} on the target".format(args.filename))
                     return
                 filename = stack.enter_context(ContextManager.temporary_file(data, prefix=self._cmdline_))
@@ -188519,6 +188845,10 @@ class HashFileCommand(HashCommand, BufferingOutput):
                 del data
             elif args.remote and is_container_attach():
                 filename = path = Path.append_proc_root(args.filename)
+            elif args.remote and is_remote_debug() and Pid.get_pid() is None:
+                # Pin, SDE and Wine have no vFile, so the file is read on this host, where the process may not be
+                err("Could not read {:s} on the target, whose process is not found on this host".format(args.filename))
+                return
             if not os.path.exists(filename):
                 err("File not found")
                 return
@@ -191310,6 +191640,11 @@ class HashTestCommand(HashCommand, BufferingOutput):
             byte = bit // 8
             elapsed = end_time_real - start_time_real
 
+            # the length of NHash depends on the input, so it is checked with the result
+            if self.args.length_filter is not None:
+                if self.args.length_filter != byte:
+                    continue
+
             if hasattr(hfunc, "USE_CFFI"):
                 if hfunc.USE_CFFI:
                     cffi = " (CFFI=True)"
@@ -191449,8 +191784,15 @@ class HashKnownCollisionCommand(HashCommand, BufferingOutput):
         self.out.append("data2: {:s}".format(data2_hex_colored))
 
         bold_yellow = lambda x: Color.colorify(x, "bold yellow")
-        self.out.append("{:13s}: {:s}".format(hash_name + "(data1)", bold_yellow(hashlib.new(hash_name, data1).hexdigest())))
-        self.out.append("{:13s}: {:s}".format(hash_name + "(data2)", bold_yellow(hashlib.new(hash_name, data2).hexdigest())))
+        try:
+            digest1 = hashlib.new(hash_name, data1).hexdigest()
+            digest2 = hashlib.new(hash_name, data2).hexdigest()
+        except ValueError as e:
+            # e.g., md5 is disabled in the FIPS mode of OpenSSL, which does not stop the other examples
+            self.warn_add_out("{:s}: Skipped (unavailable: {!s})".format(hash_name, e))
+        else:
+            self.out.append("{:13s}: {:s}".format(hash_name + "(data1)", bold_yellow(digest1)))
+            self.out.append("{:13s}: {:s}".format(hash_name + "(data2)", bold_yellow(digest2)))
         self.out.append("sha256(data1): {:s}".format(hashlib.sha256(data1).hexdigest()))
         self.out.append("sha256(data2): {:s}".format(hashlib.sha256(data2).hexdigest()))
         return
@@ -192351,7 +192693,7 @@ class CrcMemoryCommand(CrcCommand):
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("location", metavar="LOCATION", type=AddressUtil.parse_address,
                         help="start address for crc calculation.")
-    parser.add_argument("size", metavar="SIZE", type=AddressUtil.parse_address,
+    parser.add_argument("size", metavar="SIZE", type=lambda x: AddressUtil.parse_address(x, signed=True),
                         help="the size for crc calculation.")
     parser.add_argument("-f", "--filter", metavar="REGEX", type=re.compile, default=[], action="append",
                         help="filter by REGEX pattern. the case is ignored and the aliases also match.")
@@ -192422,9 +192764,10 @@ class CrcFileCommand(CrcCommand):
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("filename", metavar="FILE",
                         help="the filepath for crc calculation on the GDB host (or on the target by -r).")
-    parser.add_argument("start", metavar="START_POS", nargs="?", default=0, type=AddressUtil.parse_address,
+    parser.add_argument("start", metavar="START_POS", nargs="?", default=0,
+                        type=lambda x: AddressUtil.parse_address(x, signed=True),
                         help="the start position for crc calculation.")
-    parser.add_argument("size", metavar="SIZE", nargs="?", type=AddressUtil.parse_address,
+    parser.add_argument("size", metavar="SIZE", nargs="?", type=lambda x: AddressUtil.parse_address(x, signed=True),
                         help="the size for crc calculation.")
     parser.add_argument("-f", "--filter", metavar="REGEX", type=re.compile, default=[], action="append",
                         help="filter by REGEX pattern. the case is ignored and the aliases also match.")
@@ -192458,8 +192801,8 @@ class CrcFileCommand(CrcCommand):
         with contextlib.ExitStack() as stack:
             if args.remote and is_remote_debug() and not is_pin() and not is_wine():
                 # gdbserver and qemu-user (8.1 or later, under its -L) send the file
-                data = Path.read_remote_file(args.filename)
-                if not data:
+                data = Path.read_remote_file(args.filename, none_on_error=True)
+                if data is None:
                     err("Could not read {:s} on the target".format(args.filename))
                     return
                 filename = stack.enter_context(ContextManager.temporary_file(data, prefix=self._cmdline_))
@@ -192467,6 +192810,10 @@ class CrcFileCommand(CrcCommand):
                 del data
             elif args.remote and is_container_attach():
                 filename = path = Path.append_proc_root(args.filename)
+            elif args.remote and is_remote_debug() and Pid.get_pid() is None:
+                # Pin, SDE and Wine have no vFile, so the file is read on this host, where the process may not be
+                err("Could not read {:s} on the target, whose process is not found on this host".format(args.filename))
+                return
             if not os.path.exists(filename):
                 err("File not found")
                 return
@@ -233144,7 +233491,7 @@ class UclibcNgVisualHeapCommand(UclibcNgHeapDumpCommand, BufferingOutput):
                         help="the address interpreted as the beginning of contiguous chunks. (default: heap base)")
     parser.add_argument("--malloc_state", type=AddressUtil.parse_address,
                         help="use specific address for malloc_state.")
-    parser.add_argument("-c", dest="max_count", type=AddressUtil.parse_address,
+    parser.add_argument("-c", dest="max_count", type=lambda x: AddressUtil.parse_address(x, signed=True),
                         help="maximum number of chunks to parse; use when the number of chunks is very large.")
     parser.add_argument("-f", "--full", action="store_true",
                         help="display the same line without omitting.")
@@ -233504,7 +233851,7 @@ class UclibcNgChunksCommand(UclibcNgHeapDumpCommand, BufferingOutput):
                         help="use specific address for malloc_state.")
     parser.add_argument("-b", "--nb-byte", type=AddressUtil.parse_address, default=0,
                         help="hexdump N first byte(s) from the chunk base.")
-    parser.add_argument("-o", "--peek-offset", type=AddressUtil.parse_address, default=0,
+    parser.add_argument("-o", "--peek-offset", type=lambda x: AddressUtil.parse_address(x, signed=True), default=0,
                         help="the offset to start dumping from when using --nb-byte.")
     parser.add_argument("-s", "--safe-linking-decode", action="store_true",
                         help="decode Safe-Linking fastbin links during traversal and display (default: plain links).")
@@ -234049,7 +234396,6 @@ class UclibcNgSnapshotCompareCommand(UclibcNgSnapshotCommand, GlibcHeapSnapshotC
     ])
 
     @Decorator.parse_args
-    @Decorator.exclude_specific_arch(arch=("x86_16", "ARM32M"))
     def do_invoke(self, args):
         if args.file_path is not None and args.file_path2 is not None:
             # the snapshots already have the states of the chunks
@@ -234066,6 +234412,10 @@ class UclibcNgSnapshotCompareCommand(UclibcNgSnapshotCommand, GlibcHeapSnapshotC
                 return
             if is_qemu_system() or is_kgdb() or is_vmware() or is_wine():
                 warn("This command is not supported in the current GDB mode")
+                return
+            # 2 files are compared by their own pointer size and endian, but the current memory is not of these
+            if is_x86_16() or is_arm32_cortex_m():
+                warn("This command is not supported on this architecture")
                 return
             if args.file_path is None and not hasattr(UclibcNgSnapshotCommand, "last_dumped_filepath"):
                 err("No snapshot has been taken; run uclibc-ng-snapshot or specify FILE_PATH")
@@ -234113,7 +234463,7 @@ class UclibcNgDumpImageCommand(UclibcNgHeapDumpCommand, GlibcHeapDumpImageComman
                         help="the address interpreted as the beginning of contiguous chunks. (default: heap base)")
     parser.add_argument("--malloc_state", type=AddressUtil.parse_address,
                         help="use specific address for malloc_state.")
-    parser.add_argument("-c", dest="max_count", type=AddressUtil.parse_address,
+    parser.add_argument("-c", dest="max_count", type=lambda x: AddressUtil.parse_address(x, signed=True),
                         help="maximum number of chunks to parse; use when the number of chunks is very large.")
     parser.add_argument("-t", "--include-top", action="store_true", help="include the top chunk.")
     parser.add_argument("-p", "--save-as-png", action="store_true", help="save as png.")
@@ -280345,7 +280695,7 @@ class XRefTelescopeCommand(SearchPatternCommand, BufferingOutput):
     parser.add_argument("pattern", metavar="PATTERN", help="search pattern.")
     parser.add_argument("depth", metavar="DEPTH", nargs="?", type=int, default=1,
                         help="max recursive depth. (default: %(default)s)")
-    parser.add_argument("-l", "--limit", type=AddressUtil.parse_address,
+    parser.add_argument("-l", "--limit", type=lambda x: AddressUtil.parse_address(x, signed=True),
                         help="the limit of the matches in all depths.")
     parser.add_argument("-s", "--max-region-size", type=AddressUtil.parse_address, default=0x1000_0000,
                         help="maximum search region size. (default: %(default)#x; 0: infinity)")
@@ -281732,7 +282082,17 @@ class TypesCommand(GenericCommand, BufferingOutput):
                 if self.args.verbose:
                     # dt strips a typedef, so it is given the declared name (e.g., `typedef struct foo foo_t` -> `foo_t`)
                     if type_name.startswith("typedef "):
-                        dt_name = type_name.split()[-1]
+                        # the last word, which is not split by a space in brackets (e.g., `Holder<int, long>::Inner` of C++
+                        # and `(anonymous namespace)::foo_t`)
+                        depth = 0
+                        start = len(type_name)
+                        while start > 0 and (type_name[start - 1] != " " or depth > 0):
+                            start -= 1
+                            if type_name[start] in ">)":
+                                depth += 1
+                            elif type_name[start] in "<(":
+                                depth -= 1
+                        dt_name = type_name[start:]
                     else:
                         dt_name = type_name
                     try:
@@ -281864,14 +282224,15 @@ class GefHelpCommand(GenericCommand, BufferingOutput):
             # Adjust the position assuming there are multiple lines
             doc = ("\n{:<{:d}s}  ".format("", maxlen)).join(doc).rstrip()
 
-            # alias
-            if hasattr(instance._aliases_, "__iter__"):
-                if not instance._aliases_:
-                    aliases = ""
-                elif isinstance(instance._aliases_, str):
-                    aliases = " (alias: {:s})".format(instance._aliases_)
-                else:
-                    aliases = " (alias: {:s})".format(", ".join(instance._aliases_))
+            # alias, except for the ones removed or redefined by `aliases`
+            names = []
+            if isinstance(instance._aliases_, str):
+                names = [instance._aliases_]
+            elif hasattr(instance._aliases_, "__iter__"):
+                names = instance._aliases_
+            names = [x for x in names if getattr(GEF_ALIAS_INSTANCES.get(x), "_command_", None) == cmdline]
+            if names:
+                aliases = " (alias: {:s})".format(", ".join(names))
             else:
                 aliases = ""
 
@@ -282132,8 +282493,14 @@ class GefRestoreCommand(GenericCommand):
     def do_invoke(self, args):
         GefRestoreCommand.rc_unread = False
         if not os.path.exists(GEF_RC):
-            self.quiet_info("Could not find {:s}, GEF uses default settings".format(GEF_RC))
+            # the settings changed by `gef config` are kept
+            if any(setting["value"] != setting["original"] for setting in Config.__gef_config__.values()):
+                self.quiet_info("Could not find {:s}, the current settings are kept".format(GEF_RC))
+            else:
+                self.quiet_info("Could not find {:s}, GEF uses default settings".format(GEF_RC))
             return
+
+        follow_child = Config.get("gef.follow_child")
 
         try:
             Config.load(GEF_RC)
@@ -282146,9 +282513,11 @@ class GefRestoreCommand(GenericCommand):
             err("Invalid configuration in {:s}: {!s}".format(GEF_RC, e))
             return
 
-        # follow mode
+        # follow mode, which is set only by the setting (e.g., not to change the one of .gdbinit at the startup)
         if Config.get("gef.follow_child"):
             gdb.execute("set follow-fork-mode child")
+        elif follow_child:
+            gdb.execute("set follow-fork-mode parent")
 
         self.quiet_ok("Configuration from '{:s}' restored".format(Color.colorify(GEF_RC, "bold blue")))
         return
@@ -282234,6 +282603,13 @@ class GefReloadCommand(GenericCommand):
         history_epochs = PatchCommand.history_epochs
         last_tag = PatchCommand.last_tag
         fork_histories = PatchCommand.fork_histories
+        split_panes = GefTmuxSetupCommand.split_panes
+        saved_configs = GefTmuxSetupCommand.saved_configs
+        reset_panes = GefTmuxSetupCommand.reset_panes
+        # the arch given by `gef set-arch`, unless another one has been resolved since (e.g., `inferior N`)
+        arch_str = None
+        if current_arch is not None and current_arch is GefSetArchCommand.arch:
+            arch_str = GefSetArchCommand.arch_str
 
         EventHandler.disconnect()
         Cache.reset_gef_caches(all=True)
@@ -282275,8 +282651,19 @@ class GefReloadCommand(GenericCommand):
         new.PatchCommand.history_epochs = history_epochs
         new.PatchCommand.last_tag = last_tag
         new.PatchCommand.fork_histories = fork_histories
+        # the panes split before are killed by `gef tmux-setup -r` and at the exit of the new GEF
+        new.GefTmuxSetupCommand.split_panes = split_panes
+        new.GefTmuxSetupCommand.saved_configs = saved_configs
+        if split_panes:
+            import atexit
+            atexit.unregister(reset_panes)
+            atexit.register(new.GefTmuxSetupCommand.reset_panes)
 
-        if current_arch is None:
+        if arch_str is not None:
+            set_arch(arch_str)
+            new.GefSetArchCommand.arch_str = arch_str
+            new.GefSetArchCommand.arch = current_arch
+        elif current_arch is None:
             set_arch()
 
         # restore `c` only if it is the wrapper registered for qemu-user or pin before the reload
@@ -282303,6 +282690,10 @@ class GefResetCacheCommand(GenericCommand):
     @Decorator.parse_args
     def do_invoke(self, args):
         Cache.reset_gef_caches(all=True)
+        # the outputs which some commands keep for -c (e.g., symbols and types)
+        for instance in GEF_COMMAND_INSTANCES.values():
+            if hasattr(instance, "cache_source"):
+                instance.cache_source = None
 
         if args.hard:
             GefUtil.rmdir(GEF_TEMP_DIR, verbose=True, keep_root=True)
@@ -282358,6 +282749,13 @@ class GefResetBreakpointsCommand(GenericCommand):
 
         if not args.commit:
             warn('This dry run mode skips deleting breakpoints; add "--commit" to proceed')
+            return
+
+        # heap timeline cannot record without its breakpoints, so it is stopped as `heap timeline stop` does
+        for state in GlibcHeapTimelineCommand.states.values():
+            if state["enabled"]:
+                GlibcHeapTimelineCommand.stop_recording(state)
+                info("Heap timeline recording stopped. Viewer: {:s}".format(state["url"]))
         return
 
 
@@ -282658,11 +283056,27 @@ class GefAvailableCommandListCommand(GenericCommand, BufferingOutput):
         }
         # instance is the class of a command which could not be loaded
         if isinstance(instance, type):
-            method = delegates.get(instance)
+            cls = instance
         else:
-            method = delegates.get(type(instance))
+            cls = type(instance)
+        method = delegates.get(cls)
         if method is not None:
             decorators = decorators + getattr(instance, method).gef_decorators
+        # the programs which do_invoke looks for first, like ModuleLoader for the packages
+        programs = {
+            GefTmuxSetupCommand: "tmux",
+            GlibcHeapDumpImageCommand: "convert",
+            UclibcNgDumpImageCommand: "convert",
+            VisualDumpCommand: "convert",
+            RpCommand: "rp-lin",
+            OneGadgetCommand: "one_gadget",
+            DiffOutputColordiffCommand: "colordiff",
+            DiffOutputGitDiffCommand: "git",
+            KtypesCommand: "bpftool",
+            KtypesLoadCommand: "bpftool",
+        }
+        if cls in programs:
+            decorators = decorators + [("GefUtil.which", (programs[cls],))]
         return decorators
 
     @staticmethod
@@ -282762,6 +283176,15 @@ class GefAvailableCommandListCommand(GenericCommand, BufferingOutput):
                 expected = True
                 reason = "Cannot import `{:s}`".format(import_name)
                 requirement = "install `{:s}` for GDB's Python".format(package)
+            elif name == "GefUtil.which":
+                try:
+                    GefUtil.which(args[0])
+                    checker = lambda: True
+                except FileNotFoundError:
+                    checker = lambda: False
+                expected = True
+                reason = "Cannot find `{:s}`".format(args[0])
+                requirement = "install `{:s}`".format(args[0])
             elif name.startswith(("Decorator.only_if_", "Decorator.require_", "Decorator.exclude_", "ModuleLoader.load_")):
                 unchecked.append("Could not evaluate {:s}".format(name))
                 continue
@@ -283062,6 +283485,9 @@ class GefSetArchCommand(GenericCommand):
 
     _note_ = "The architecture is detected again when the inferior or its architecture in GDB changes."
 
+    arch_str = None # the ARCH given last, which `gef reload` sets again while `arch` is used
+    arch = None
+
     def arch_listup(self):
         fmt = "{:12s} {:s}"
         legend = ["Arch", "Available names (Case insensitive)"]
@@ -283101,6 +283527,9 @@ class GefSetArchCommand(GenericCommand):
             if set_arch(arch_str) is None:
                 err("Failed to set the architecture")
                 return
+            # kept by `gef reload` while it is used
+            GefSetArchCommand.arch_str = arch_str
+            GefSetArchCommand.arch = current_arch
             # e.g., MIPSN32 for `gef set-arch mips64` on 32-bit gdb
             name = current_arch.__class__.__name__
             info("Set {:s} (arch: {!s}, mode: {!s})".format(name, current_arch.arch, current_arch.mode))
@@ -283155,7 +283584,14 @@ class GefStatusCommand(GenericCommand):
             kgdb_forced = ""
         gef_print("{:30s}  ->  {!s}{:s}".format("is_kgdb()", is_kgdb(), kgdb_forced))
         gef_print("{:30s}  ->  {!s}".format("is_kdb()", is_kdb()))
-        gef_print("{:30s}  ->  {!s}".format("is_qiling()", is_qiling()))
+        # Qiling is told by its maps, which a stub without the file transfer cannot give (see is_qiling)
+        qiling_unknown = ""
+        if is_qiling() is False and is_remote_debug() and not is_qemu():
+            pid = Pid.get_pid(remote=True)
+            if pid is not None and pid >= 42000:
+                if Path.read_remote_file("/proc/{:d}/maps".format(pid), none_on_error=True) is None:
+                    qiling_unknown = " (the maps cannot be read)"
+        gef_print("{:30s}  ->  {!s}{:s}".format("is_qiling()", is_qiling(), qiling_unknown))
         gef_print("{:30s}  ->  {!s}".format("is_vmware()", is_vmware()))
         gef_print("{:30s}  ->  {!s}".format("is_in_kernel()", is_in_kernel()))
         gef_print("{:30s}  ->  {!s}".format("is_in_secure()", is_in_secure()))
@@ -283260,9 +283696,10 @@ class GefVersionCommand(GenericCommand):
         if os.path.exists("/etc/os-release"):
             content = open("/etc/os-release").read()
             for line in content.splitlines():
-                r = re.search(r'PRETTY_NAME="(.+)"', line)
+                # the value may be quoted by `'` or not quoted (e.g., PRETTY_NAME=Alpine), and a comment line is not taken
+                r = re.match(r"PRETTY_NAME=([\"']?)(.+)\1$", line.rstrip())
                 if r:
-                    return r.group(1)
+                    return r.group(2)
 
         if os.path.exists("/etc/issue.net"):
             content = open("/etc/issue.net").read().strip()
@@ -283292,7 +283729,8 @@ class GefVersionCommand(GenericCommand):
             return "Not found"
 
     def system_libc_version(self):
-        res = GefUtil.gef_execute_external(["cat", "/proc/self/maps"], as_list=True)
+        # the maps of GDB itself, not of another program (e.g., cat of static BusyBox)
+        res = open("/proc/self/maps").read().splitlines()
         libc_targets = ("libc-2.", "libc.so.6", "libuClibc-", "ld-musl-")
         for line in res:
             if not any(kw in line for kw in libc_targets):
@@ -283337,8 +283775,11 @@ class GefVersionCommand(GenericCommand):
     def gef_version(self):
         dt = datetime.datetime.fromtimestamp(GEF_MTIME)
         # the blob name of git finds the commit by `git log --find-object=BLOB`
-        data = open(GEF_FILEPATH, "rb").read()
-        if hashlib.sha1(data).hexdigest() == GEF_SHA1:
+        try:
+            data = open(GEF_FILEPATH, "rb").read()
+        except OSError: # e.g., moved after loading
+            data = None
+        if data is not None and hashlib.sha1(data).hexdigest() == GEF_SHA1:
             blob = hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
         else:
             blob = "unknown, changed since loading"
@@ -283541,6 +283982,9 @@ class GefCheckUpdateCommand(GenericCommand):
             cache = json.loads(open(cache_path, "rb").read())
         except (OSError, ValueError):
             cache = {}
+        # the JSON of another form (e.g., null) is also discarded
+        if not isinstance(cache, dict):
+            cache = {}
 
         # the same request as http_get, which gives neither the ETag nor 304
         req = urllib.request.Request(gef_remote)
@@ -283577,6 +284021,7 @@ class GefCheckUpdateCommand(GenericCommand):
             hash_gef_remote = hashlib.sha1(gef_remote_data).hexdigest()
             # through a temporary file, since another gdb may read it
             if etag:
+                tmp_path = None
                 try:
                     fd, tmp_path = GefUtil.mkstemp(prefix="check-update-")
                     with os.fdopen(fd, "w") as f:
@@ -283584,6 +284029,9 @@ class GefCheckUpdateCommand(GenericCommand):
                     os.replace(tmp_path, cache_path)
                 except OSError as e:
                     warn("Failed to cache the ETag: {!s}".format(e))
+                    if tmp_path is not None:
+                        with contextlib.suppress(OSError):
+                            os.unlink(tmp_path)
 
         hash_gef_local = hashlib.sha1(open(GEF_FILEPATH, "rb").read()).hexdigest()
 
@@ -283595,7 +284043,7 @@ class GefCheckUpdateCommand(GenericCommand):
             info("No update")
         else:
             info("Local gef differs from remote, try `python3 {:s} --upgrade` (local changes will be lost)".format(
-                GEF_FILEPATH,
+                shlex.quote(GEF_FILEPATH),
             ))
         return
 
@@ -283636,11 +284084,11 @@ class GefTmuxSetupCommand(GenericCommand):
     @staticmethod
     def reset_panes():
         """Reset tmux panes used by GEF, killing relevant panes and clearing related configurations."""
-        # list panes in the window of gdb, which may not be the current window
+        # list the panes of all windows, since a split pane may be moved to another window (e.g., `break-pane`)
         tmux = GefUtil.which("tmux")
         gdb_pane = os.getenv("TMUX_PANE")
         res = subprocess.check_output([
-            tmux, "list-panes", "-t", gdb_pane, "-F#{pane_id}:#{pane_tty}"
+            tmux, "list-panes", "-a", "-F#{pane_id}:#{pane_tty}"
         ]).decode("utf-8").strip()
 
         # kill panes split by this command or tmux_setup.py, not the ones of the user (e.g., redirected by hand)
@@ -283653,11 +284101,12 @@ class GefTmuxSetupCommand(GenericCommand):
                 continue
             subprocess.run([tmux, "kill-pane", "-t", pane_id])
 
-        # reset config redirected to the panes
+        # reset config redirected to the panes, to the value before the split (e.g., a tty given by the user)
         split_ttys = set(GefTmuxSetupCommand.split_panes.values())
         for config in GefTmuxSetupCommand.get_redirect_configs():
             if Config.get(config) in split_ttys:
-                Config.set(config, "")
+                before, _ = GefTmuxSetupCommand.saved_configs.get(config, ("", None))
+                Config.set(config, before)
         GefTmuxSetupCommand.split_panes.clear()
         GefTmuxSetupCommand.saved_configs.clear()
         Cache.reset_gef_caches(all=True)
@@ -283675,7 +284124,10 @@ class GefTmuxSetupCommand(GenericCommand):
         # the values which `gef save` writes instead of the ttys split by this command (kept from the previous run)
         saved_configs = {}
         for config in GefTmuxSetupCommand.get_redirect_configs():
-            before, _ = GefTmuxSetupCommand.saved_configs.get(config, (Config.get(config), None))
+            # also the one changed after the previous run (e.g., redirected to another tty by hand)
+            before, after = GefTmuxSetupCommand.saved_configs.get(config, (None, None))
+            if Config.get(config) != after:
+                before = Config.get(config)
             saved_configs[config] = before
 
         # reset previous settings
