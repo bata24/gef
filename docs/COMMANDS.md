@@ -8710,7 +8710,7 @@ Go mheap dumper.
 ### Syntax
 
 ```text
-usage: go-heap-dump [-h] [-hh] [--mheap MHEAP] [--mspan MSPAN] [-d] [-n] [-v]
+usage: go-heap-dump [-h] [-hh] [--mheap MHEAP | --mspan MSPAN] [-d] [-n] [-v]
 
 options:
   -h, --help          show this help message and exit
