@@ -2357,14 +2357,19 @@ class AddressUtil:
         try:
             gdb.decode_line(location)
         except gdb.error:
+            # before running, GDB evaluates it again when a PIE is relocated, so it is only checked by whatis,
+            # which does not evaluate it (e.g., `($n++)+0`)
+            if not is_alive():
+                try:
+                    gdb.execute("whatis {:s}".format(location), to_string=True)
+                except gdb.error:
+                    return location
+                return "*" + location
             try:
                 address = AddressUtil.parse_address(location)
             except (gdb.error, ValueError):
                 return location
-            # before running, GDB evaluates it again when a PIE is relocated
-            if is_alive():
-                return "*{:#x}".format(address)
-            return "*" + location
+            return "*{:#x}".format(address)
         return location
 
     @staticmethod
@@ -18756,11 +18761,14 @@ class Pid:
                         connection = getattr(gdb.selected_inferior(), "connection", None)
                         if connection is not None:
                             sockets = set()
+                            unix_path = "/proc/{:d}/net/unix".format(os.getpid())
                             try:
-                                with open("/proc/{:d}/net/unix".format(os.getpid())) as fd:
+                                # a path is not escaped (e.g., CR and LF of a socket of another process), so split only
+                                # at LF, and a line after LF of a path has no fixed columns
+                                with open(unix_path, newline="\n", errors="surrogateescape") as fd:
                                     for line in fd.readlines()[1:]:
                                         columns = line.rstrip("\n").split(maxsplit=7)
-                                        if columns[5] == "03" and columns[7:] == [connection.details]:
+                                        if len(columns) == 8 and columns[5] == "03" and columns[7] == connection.details:
                                             sockets.add("socket:[{:s}]".format(columns[6]))
                                 for openfd in os.listdir("/proc/{:d}/fd".format(pid)):
                                     if os.readlink("/proc/{:d}/fd/{:s}".format(pid, openfd)) in sockets:
@@ -20936,7 +20944,9 @@ class UnicornKeystoneCapstone:
         """Assembly encoding function based on keystone."""
         import multiprocessing
         keystone = sys.modules["keystone"]
-        code = String.str2bytes(code)
+        # UTF-8 like an assembler reading a source file. String.str2bytes takes Latin-1 only if all characters fit it,
+        # so the bytes of `.ascii "é"` would change by a comment of a CJK character
+        code = code.encode("utf-8")
         addr = kwargs.get("addr", 0x1000)
 
         # `asm "[]"` returns no response
@@ -24932,19 +24942,25 @@ class DisplayTypeCommand(GenericCommand, BufferingOutput):
 
     @Decorator.parse_args
     def display_type(self, args):
+        # like ptype, a type in the selected frame (e.g., a local struct) is found before the global one of the same name
+        try:
+            block = gdb.selected_frame().block()
+        except (gdb.error, RuntimeError):
+            block = None
+
         # lookup type, not by the result before `set case-sensitive`
         Cache.clear_cache_for(GefUtil.cached_lookup_type)
-        tp = GefUtil.cached_lookup_type(args.type)
+        tp = GefUtil.cached_lookup_type(args.type, block)
         if not args.type.startswith(("struct ", "union ", "enum ", "class ")):
             if tp is None:
-                tp = GefUtil.cached_lookup_type("struct {:s}".format(args.type))
+                tp = GefUtil.cached_lookup_type("struct {:s}".format(args.type), block)
             if tp is None:
-                tp = GefUtil.cached_lookup_type("union {:s}".format(args.type))
+                tp = GefUtil.cached_lookup_type("union {:s}".format(args.type), block)
             if tp is None:
-                tp = GefUtil.cached_lookup_type("enum {:s}".format(args.type))
+                tp = GefUtil.cached_lookup_type("enum {:s}".format(args.type), block)
         if tp is None:
-            # like ptype, a type in the selected frame (e.g., a local struct) or with the qualifiers and the declarators
-            # (e.g., `const struct foo *`), which gdb.lookup_type does not find
+            # like ptype, a type with the qualifiers and the declarators (e.g., `const struct foo *`),
+            # which gdb.lookup_type does not find
             for prefix in ["", "struct ", "union ", "enum "]:
                 try:
                     tp = gdb.parse_and_eval("({:s}{:s} *) 0".format(prefix, args.type)).type.target()
@@ -24965,7 +24981,7 @@ class DisplayTypeCommand(GenericCommand, BufferingOutput):
                 while re.fullmatch(r"\[.+; \d+\]", type_name):
                     type_name = type_name[1:type_name.rindex(";")]
                 type_name = re.sub(r"^(\[\d+\])+", "", type_name)
-                tp = GefUtil.cached_lookup_type(type_name)
+                tp = GefUtil.cached_lookup_type(type_name, block)
                 if tp is None:
                     try:
                         tp = gdb.parse_and_eval("({:s} *) 0".format(type_name)).type.target()
@@ -25124,9 +25140,12 @@ class BreakRelativeVirtualAddressCommand(GenericCommand):
         if expression.startswith("--"):
             expression = expression[2:]
         # the quotes around the whole expression are removed like the other commands (e.g., `brva "$ofs + 0x10"`),
-        # but not the quotes of a part (e.g., `brva 'a'+1`, where 'a' is 0x61 in C)
+        # but not the quotes of a part (e.g., `brva 'a'+1`, where 'a' is 0x61 in C) or of a character (e.g., `brva '7'`),
+        # including an escape sequence (e.g., `brva '\x41'`)
         word = args.offset[0]
-        if len(args.offset) == 1 and expression.strip() in ['"' + word + '"', "'" + word + "'"]:
+        quoted = expression.strip()
+        is_char = re.fullmatch(r"'(.|\\.+)'", quoted)
+        if len(args.offset) == 1 and quoted in ['"' + word + '"', "'" + word + "'"] and not is_char:
             expression = word
         try:
             offset = AddressUtil.parse_address(expression, signed=True)
@@ -28698,9 +28717,10 @@ class ProcInfoCommand(GenericCommand):
                 0x0d: "BOUND_INACTIVE",
             }
         elif proto in ["udp", "udp6", "udplite", "udplite6", "icmp", "icmp6"]:
+            # a datagram socket is TCP_CLOSE until connect(), even if it is bound, and ss shows it as UNCONN
             dic = {
                 0x01: "ESTABLISHED",
-                0x07: "LISTEN",
+                0x07: "UNCONN",
             }
         elif proto in ["unix"]:
             dic = {
@@ -28821,13 +28841,17 @@ class ProcInfoCommand(GenericCommand):
                 continue # e.g., ipv6.disable=1
             if prot == "unix":
                 entries[prot] = []
-                # the path is not escaped (e.g., spaces and CR), so split only at "\n"
-                for line in data.decode("utf-8", "surrogateescape").split("\n")[1:]:
+                # the path is not escaped (e.g., spaces, CR and LF), so split only at LF, and a line without the fixed
+                # columns (Num to Inode) is the rest of the path of the previous line
+                for line in data.decode("utf-8", "surrogateescape").split("\n")[1:-1]:
+                    if not re.match(r"[0-9a-fA-F]+:(?: [0-9A-F]{8}){3} [0-9A-F]{4} [0-9A-F]{2} +\d+( |$)", line):
+                        if entries[prot]:
+                            entries[prot][-1][-1] += "\n" + line
+                        continue
                     entry = line.split(maxsplit=6)
                     # the path follows Inode after a space, and may start with spaces
-                    if len(entry) == 7:
-                        inode, _, path = entry[6].partition(" ")
-                        entry[6:] = [inode, path]
+                    inode, _, path = entry[6].partition(" ")
+                    entry[6:] = [inode, path]
                     entries[prot].append(entry)
             else:
                 lines = data.decode("utf-8", "backslashreplace").splitlines()
@@ -28844,16 +28868,7 @@ class ProcInfoCommand(GenericCommand):
                 elif proto == "packet":
                     _, _, _, protocol, ifindex, _, _, _, inode, *_ = proto_entry
                 elif proto == "unix":
-                    if (
-                        len(proto_entry) < 7 or not proto_entry[6].isdigit()
-                        or not re.fullmatch(r"[0-9a-fA-F]+:", proto_entry[0])
-                    ):
-                        continue
-                    _, _, _, flags, _, state, inode, *path = proto_entry
-                    if path:
-                        path = path[0]
-                    else:
-                        path = ""
+                    _, _, _, flags, _, state, inode, path = proto_entry
 
                 # check if socket
                 inode = int(inode)
@@ -28871,7 +28886,7 @@ class ProcInfoCommand(GenericCommand):
                 # make extra info
                 if proto in ["tcp", "tcp6", "udp", "udp6", "udplite", "udplite6", "icmp", "icmp6"]:
                     local = ProcInfoCommand.parse_ip_port(local, proto)
-                    if state == "LISTEN":
+                    if state in ["LISTEN", "UNCONN"]:
                         extra_info[inode] = "{:14s}  {:s}:{:d} ({:s})".format(
                             "[{:s}]".format(proto),
                             *local, state,
@@ -29275,7 +29290,12 @@ class ProcDumpCommand(GenericCommand, BufferingOutput):
         for line in data.split("\n")[:-1]:
             # split only at the first ":" (Name may contain it), and keep the fields split by tabs (e.g., Uid)
             k, _, v = line.partition(":")
-            v = self.escape_unprintable(v.strip().replace("\t", " "))
+            if k == "Name":
+                # only the tab after ":" is removed, since the thread name may start or end with spaces
+                v = v[1:]
+            else:
+                v = v.strip()
+            v = self.escape_unprintable(v.replace("\t", " "))
             self.out.append("{:30s} {:s}".format(k.strip() + ":", v))
         return
 
@@ -29287,16 +29307,17 @@ class ProcDumpCommand(GenericCommand, BufferingOutput):
     @staticmethod
     def format_columns(rows):
         """Align the fields of the rows to the widest of each column, like `column -t`."""
+        # the width is of the terminal, where a wide character (e.g., CJK of a mount point) takes 2 columns
         widths = []
         for row in rows:
             for i, field in enumerate(row):
                 if i < len(widths):
-                    widths[i] = max(widths[i], len(field))
+                    widths[i] = max(widths[i], String.display_width(field))
                 else:
-                    widths.append(len(field))
+                    widths.append(String.display_width(field))
         lines = []
         for row in rows:
-            fields = ["{:{:d}s}".format(field, width) for field, width in zip(row, widths)]
+            fields = [field + " " * (width - String.display_width(field)) for field, width in zip(row, widths)]
             lines.append("  ".join(fields).rstrip())
         return lines
 
@@ -29329,18 +29350,23 @@ class ProcDumpCommand(GenericCommand, BufferingOutput):
 
     def dump_unix(self, path):
         data = open(path, "rb").read().decode("utf-8", "surrogateescape")
-        # Path is the last column, which is not escaped (e.g., spaces, CR and "\"), so it is shown like cmdline,
+        # Path is the last column, which is not escaped (e.g., spaces, CR, LF and "\"), so it is shown like cmdline,
         # where a raw byte 0xff differs from the literal "\xff"
         rows = []
         for i, line in enumerate(data.split("\n")[:-1]):
+            # a line without the fixed columns (Num to Inode) is the rest of the previous Path after LF
+            if i > 1 and not re.match(r"[0-9a-fA-F]+:(?: [0-9A-F]{8}){3} [0-9A-F]{4} [0-9A-F]{2} +\d+( |$)", line):
+                rows[-1][-1] += "\n" + line
+                continue
             row = line.split(None, 6)
             # Path follows Inode after a space, and may start with spaces
             if len(row) == 7:
                 inode, _, sock_path = row[6].partition(" ")
-                if i > 0 and sock_path:
-                    sock_path = String.repr_os_path(sock_path)
                 row[6:] = [inode, sock_path]
             rows.append(row)
+        for row in rows[1:]:
+            if len(row) == 8 and row[7]:
+                row[7] = String.repr_os_path(row[7])
         self.out.extend(self.format_columns(rows))
         return
 
@@ -30103,11 +30129,19 @@ class HijackFdCommand(GenericCommand):
                 mode = 0o666
                 # open does not exist in aarch64. So use openat instead of open.
                 fd, error = self.call_syscall("openat", [AT_FDCWD, stack_addr, flags, mode])
-                # a file that cannot be written can still be the input (e.g., /etc/hostname or on a read-only mount)
+                # a file that cannot be read can still be the output (e.g., a log of mode 0222)
+                only = None
                 if error is not None and error.split()[0] in ("-13", "-30"): # EACCES, EROFS (the same on all arches)
+                    self.quiet_info("Trying to open {:s} write-only".format(Color.boldify(self.args.new_output)))
+                    flags = (flags & ~self.O_RDWR) | self.O_WRONLY
+                    fd, error = self.call_syscall("openat", [AT_FDCWD, stack_addr, flags, mode])
+                    only = "write"
+                # a file that cannot be written can still be the input (e.g., /etc/hostname or on a read-only mount)
+                if error is not None and error.split()[0] in ("-13", "-30"):
                     self.quiet_info("Trying to open {:s} read-only".format(Color.boldify(self.args.new_output)))
-                    flags &= ~(self.O_APPEND | self.O_CREAT | self.O_RDWR) # O_RDONLY is 0
+                    flags &= ~(self.O_APPEND | self.O_CREAT | self.O_WRONLY) # O_RDONLY is 0
                     fd, error = self.call_syscall("openat", [AT_FDCWD, stack_addr, flags, 0])
+                    only = "read"
                 if error is None:
                     open_fd = fd
 
@@ -30116,6 +30150,11 @@ class HijackFdCommand(GenericCommand):
                 return None
 
             self.quiet_info("Opened {:s} as fd #{:d}".format(Color.boldify(self.args.new_output), open_fd))
+            # whether OLD_FD is read or written is unknown (e.g., stdin of a terminal is opened read-write)
+            if only == "write":
+                warn("Opened {:s} write-only, so fd #{:d} cannot be read".format(self.args.new_output, self.args.old_fd))
+            elif only == "read":
+                warn("Opened {:s} read-only, so fd #{:d} cannot be written".format(self.args.new_output, self.args.old_fd))
             success = True
             return open_fd
         finally:
@@ -30227,6 +30266,7 @@ class HijackFdCommand(GenericCommand):
         self.SOCK_STREAM = 1
         self.O_APPEND = 0o2000
         self.O_CREAT = 0o100
+        self.O_WRONLY = 0o1
         self.O_RDWR = 0o2
         # a 32-bit target needs it for a file over 2GiB, since only 64-bit native openat adds it (force_o_largefile)
         self.O_LARGEFILE = 0o100000
@@ -30574,13 +30614,15 @@ class XtapCommand(GenericCommand):
                 entry_marker = get_register("$x7") == 0 # x7 is 0 at the entry stop and 1 at the exit stop
         # a return of -ENOSYS on x86 looks like an entry, but it transfers nothing
         is_return = not entry_marker
+        # a thread out of the tapped syscalls is not kept (e.g., many short-lived threads)
         if name == pending_name and name in self.hooked_set and is_return:
-            self.in_syscall_by_thread[tid] = None
+            self.in_syscall_by_thread.pop(tid, None)
             return name, False
 
-        self.in_syscall_by_thread[tid] = name
         if name is None or name not in self.hooked_set:
+            self.in_syscall_by_thread.pop(tid, None)
             return None
+        self.in_syscall_by_thread[tid] = name
         return name, True
 
     def handle_entry(self, name, tid):
@@ -30742,6 +30784,8 @@ class XtapCommand(GenericCommand):
             self.err = e
         finally:
             self.teardown_catchpoints()
+            self.in_syscall_by_thread = {}
+            self.pending_by_thread = {}
             Cache.reset_gef_caches()
             warn("xtap stopped, catchpoints removed")
 
@@ -31388,9 +31432,9 @@ class SearchPatternCommand(GenericCommand):
             else:
                 break
 
-    def search_pattern_by_address(self, pattern, start_address, end_address, overrun=False):
+    def search_pattern_by_address(self, pattern, start_address, end_address, overrun_end=None):
         """Search for a pattern within a range defined by arguments, and yield (address, data) of each match.
-        With overrun, a match may run over end_address into the following readable memory."""
+        With overrun_end, a match may run over end_address into the following readable memory up to overrun_end."""
         if start_address >= end_address:
             return
 
@@ -31405,14 +31449,19 @@ class SearchPatternCommand(GenericCommand):
             ofs = len(pattern) - 1
             pattern = re.escape(pattern)
 
-        # a match from the end may run over it into the adjacent region (e.g., the regions split by mprotect), which is
-        # also dumped
+        # a match from the end may run over it into the adjacent regions (e.g., the regions split by mprotect), which is
+        # also dumped. A match of --hex-regex may be of any length, so they are read up to MAX_REGION_SIZE
         read_end = end_address
-        if overrun:
-            read_end += max(ofs, 0x10)
+        if overrun_end:
+            if self.args.hex_regex:
+                read_end = overrun_end
+                if self.args.max_region_size:
+                    read_end = min(read_end, start_address + self.args.max_region_size)
+            else:
+                read_end = min(end_address + max(ofs, 0x10), overrun_end)
 
         if self.args.hex_regex:
-            step = end_address - start_address
+            step = read_end - start_address
         elif is_qemu_system():
             step = 0x10 * get_pagesize()
         else:
@@ -31521,9 +31570,13 @@ class SearchPatternCommand(GenericCommand):
                 locations[:] = [(start, data)]
                 yield start, data
 
-            # the converted mem of --hex-regex is not used for the boundaries
+            # the converted mem of --hex-regex is not used for the boundaries.
+            # The last ofs bytes may be over some chunks (e.g., the pages read one by one around an unreadable page)
             if not self.args.hex_regex:
-                old_mem = mem
+                if len(mem) < ofs:
+                    old_mem = (old_mem + mem)[-ofs:]
+                else:
+                    old_mem = mem
         return
 
     def process_by_address(self, patterns, start, end):
@@ -31593,8 +31646,8 @@ class SearchPatternCommand(GenericCommand):
         return
 
     def search_pattern_by_section(self, pattern, sections):
-        """Search for a pattern within the selected sections, which are [(section, overrun), ...]."""
-        for section, overrun in sections:
+        """Search for a pattern within the selected sections, which are [(section, overrun_end), ...]."""
+        for section, overrun_end in sections:
             # too big
             if self.args.max_region_size != 0:
                 if section.size > self.args.max_region_size:
@@ -31610,7 +31663,7 @@ class SearchPatternCommand(GenericCommand):
             if self.args.verbose:
                 self.print_section(section)
             shown = self.args.verbose
-            for loc in self.search_pattern_by_address(pattern, section.page_start, section.page_end, overrun=overrun):
+            for loc in self.search_pattern_by_address(pattern, section.page_start, section.page_end, overrun_end=overrun_end):
                 if not shown:
                     self.print_section(section)
                     shown = True
@@ -31691,10 +31744,13 @@ class SearchPatternCommand(GenericCommand):
             if not ProcessMap.is_target_region(section_name, section.path):
                 continue
 
-            # a match may run over the end into the adjacent readable region (e.g., the regions split by mprotect)
-            following = maps_generator[i + 1:i + 2]
-            overrun = bool(following) and following[0].page_start == section.page_end and following[0].is_readable()
-            sections.append((section, overrun))
+            # a match may run over the end into the adjacent readable regions (e.g., the regions split by mprotect)
+            overrun_end = section.page_end
+            for following in maps_generator[i + 1:]:
+                if following.page_start != overrun_end or not following.is_readable():
+                    break
+                overrun_end = following.page_end
+            sections.append((section, overrun_end))
 
         if not sections:
             err("Could not find the readable region to search")
@@ -33323,12 +33379,15 @@ class SearchCfiGadgetsCommand(GenericCommand, BufferingOutput):
             if not self.exec_search(maps):
                 info("No gadgets found")
                 return
-            # save
+            # save through a temporary file, so that a failure (e.g., no space) leaves no broken file and shows the output.
+            # os.replace also replaces a file put by another user
             if output_path:
-                if os.path.exists(output_path):
-                    os.unlink(output_path)
-                with open(output_path, "w") as fdw:
-                    fdw.write("\n".join(self.out).rstrip())
+                data = "\n".join(self.out).rstrip().encode()
+                try:
+                    with ContextManager.temporary_file(data, prefix="cfi-") as tmp_path:
+                        os.replace(tmp_path, output_path)
+                except OSError as e:
+                    warn("Failed to cache the result: {!s}".format(e))
 
         # output
         self.print_output()
@@ -48151,10 +48210,14 @@ class DisassembleCommand(GenericCommand):
                 return
         else:
             insns = " ".join(args.hex_code)
-        # also accept the output of asm (e.g., `\x48\x8b\x00`) and `0x90, 0x90`
-        insns = re.sub(r"\\x|0x|,", "", "".join(insns.split()), flags=re.IGNORECASE)
+        # also accept the output of asm (e.g., `\x48\x8b\x00`) and `0x90, 0x90`. An element of an odd number of digits is
+        # rejected, since it would be joined with the next one (e.g., `0x9,0x0` is not 0x90)
+        elements = re.split(r"\\x|0x|,|\s", insns, flags=re.IGNORECASE)
+        if any(len(x) % 2 for x in elements):
+            err("Invalid format")
+            return
         try:
-            insns = binascii.unhexlify(insns)
+            insns = binascii.unhexlify("".join(elements))
         except ValueError: # binascii.Error, or a non-ASCII character
             err("Invalid format")
             return
@@ -49631,6 +49694,9 @@ class ElfInfoCommand(GenericCommand, BufferingOutput):
                 except FileNotFoundError:
                     err("Could not find readelf")
                     return
+                # a relative path may start with "-" (an option) or "@" (a file of options), so it is given with "./"
+                if not os.path.isabs(local_filepath):
+                    local_filepath = os.path.join(".", local_filepath)
                 # the output goes through gef_print to apply the settings of the pager (e.g., gef.always_no_pager)
                 try:
                     self.out = GefUtil.gef_execute_external([readelf, "-a", "--wide", local_filepath], as_list=True)
@@ -61036,12 +61102,14 @@ class ContextMemoryAccessCommand(GenericCommand):
                 # the base of fs and gs is added by context_memory_access2 (e.g., `xlat BYTE PTR fs:[rbx]`)
                 if re.search(r"\b[fg]s:", ",".join(operands)):
                     return
-                if is_x86_64():
-                    operands = ["[rbx+al]"]
-                elif is_x86_32():
-                    operands = ["[ebx+al]"]
-                else:
-                    operands = ["[bx+al]"]
+                bits = current_arch.bit_length
+                # the address-size prefix (0x67) switches the base (e.g., `67 d7` is `xlat BYTE PTR [ebx]` on x86_64)
+                if 0x67 in insn_here.opcodes[:-1]:
+                    if bits == 32:
+                        bits = 16
+                    else:
+                        bits = 32
+                operands = ["[{:s}+al]".format({16: "bx", 32: "ebx", 64: "rbx"}[bits])]
             # maskmovdqu writes [rdi], which is not shown
             elif mnemonic in ["maskmovq", "maskmovdqu", "vmaskmovdqu"]:
                 if is_x86_64():
@@ -67048,11 +67116,8 @@ class ExtraAddCommand(ExtraCommand):
         if not argv or argv in (["-h"], ["--help"]):
             self.usage()
             return
-        command = self.command_args.strip()
         # argv[0] is not used, since gdb.string_to_argv also drops the backslashes and the quotes in it (e.g., echo\n)
-        if len(argv) == 1 and len(command) >= 2:
-            if command[0] in "\"'" and command[-1] == command[0]:
-                command = command[1:-1].strip()
+        command = GefUtil.strip_whole_quotes(self.command_args)
         if not command:
             self.usage()
             return
@@ -91118,19 +91183,21 @@ class MmxSetCommand(GenericCommand):
             p64(value), # db value (not executed)
         ]
 
-        # ExecAsm runs the code in the innermost frame, so do not take $pc and $sp from an outer frame selected by `up`
-        gdb.newest_frame().select()
-        if is_x86_64():
-            regs = {"$rax": current_arch.pc + 18} # points to value
-        else:
-            regs = {"$eax": current_arch.pc + 17} # points to value
+        # ExecAsm runs the code in the innermost frame, so do not take $pc and $sp from an outer frame selected by `up`,
+        # which is selected again after it
+        with ContextManager.selected_thread():
+            gdb.newest_frame().select()
+            if is_x86_64():
+                regs = {"$rax": current_arch.pc + 18} # points to value
+            else:
+                regs = {"$eax": current_arch.pc + 17} # points to value
 
-        # fnstenv writes 28 bytes at $sp - 0x100, which ExecAsm does not restore (e.g., on a stack moved to .bss)
-        env_addr = current_arch.sp - 0x100
-        env = read_memory(env_addr, 28, safe=True)
-        ret = ExecAsm(codes, regs=regs, step=len(codes) - 1).exec_code(check_complete=True)
-        if env is not None and read_memory(env_addr, len(env)) != env:
-            write_memory(env_addr, env)
+            # fnstenv writes 28 bytes at $sp - 0x100, which ExecAsm does not restore (e.g., on a stack moved to .bss)
+            env_addr = current_arch.sp - 0x100
+            env = read_memory(env_addr, 28, safe=True)
+            ret = ExecAsm(codes, regs=regs, step=len(codes) - 1).exec_code(check_complete=True)
+            if env is not None and read_memory(env_addr, len(env)) != env:
+                write_memory(env_addr, env)
         return ret
 
     @Decorator.parse_args
@@ -93486,7 +93553,8 @@ class ErrnoCommand(GenericCommand, BufferingOutput):
                 raise gdb.GdbError("Invalid argument: {}".format(e)) from None
 
         for val in vals:
-            if val > 0xffff:
+            # a negative value of a 16-bit target is not over 0xffff (e.g., 0xfffe of x86_16)
+            if val > 0xffff or (current_arch is not None and current_arch.ptrsize == 2):
                 # 64-bit without the architecture, but an int in a 64-bit register (e.g., $rax after `finish`)
                 # is not sign-extended
                 if current_arch is None or current_arch.ptrsize == 8:
@@ -195523,7 +195591,7 @@ class MultiLineCommand(GenericCommand):
 
     _note_ = "\n".join([
         "`;` in `\"...\"`, in a C character literal (e.g., `';'`) or after `\\` does not separate the commands.",
-        "The quotes and `\\` are passed to GDB as they are, except the quotes around the whole arguments.",
+        "The quotes and `\\` are passed to GDB as they are, except the quotes around the whole arguments and `\\\"` in them.",
         "The rest is skipped after a GDB error, but not after a GEF command that only prints an error.",
     ])
 
@@ -233935,13 +234003,13 @@ class UclibcNgHeapDumpCommand(GenericCommand, BufferingOutput):
             malloc_state["morecore_properties_flags"] += ["MORECORE_CONTIGUOUS_BIT"]
         if is_64bit():
             current += 4 # pad
-        malloc_state["mmaped_mem"] = read_int_from_memory(current)
+        malloc_state["mmapped_mem"] = read_int_from_memory(current)
         current += current_arch.ptrsize
         malloc_state["sbrked_mem"] = read_int_from_memory(current)
         current += current_arch.ptrsize
         malloc_state["max_sbrked_mem"] = read_int_from_memory(current)
         current += current_arch.ptrsize
-        malloc_state["max_mmaped_mem"] = read_int_from_memory(current)
+        malloc_state["max_mmapped_mem"] = read_int_from_memory(current)
         current += current_arch.ptrsize
         malloc_state["max_total_mem"] = read_int_from_memory(current)
         current += current_arch.ptrsize
@@ -234278,10 +234346,10 @@ class UclibcNgHeapDumpCommand(GenericCommand, BufferingOutput):
         self.verbose_add_out("pagesize:            {:#x}".format(malloc_state.pagesize))
         mp_flags = "|".join(malloc_state.morecore_properties_flags)
         self.verbose_add_out("morecore_properties: {:#x} ({:s})".format(malloc_state.morecore_properties, mp_flags))
-        self.verbose_add_out("mmaped_mem:          {:#x}".format(malloc_state.mmaped_mem))
+        self.verbose_add_out("mmapped_mem:         {:#x}".format(malloc_state.mmapped_mem))
         self.verbose_add_out("sbrked_mem:          {:#x}".format(malloc_state.sbrked_mem))
         self.verbose_add_out("max_sbrked_mem:      {:#x}".format(malloc_state.max_sbrked_mem))
-        self.verbose_add_out("max_mmaped_mem:      {:#x}".format(malloc_state.max_mmaped_mem))
+        self.verbose_add_out("max_mmapped_mem:     {:#x}".format(malloc_state.max_mmapped_mem))
         self.verbose_add_out("max_total_mem:       {:#x}".format(malloc_state.max_total_mem))
         self.verbose_add_out("(heap_base):         {:#x}".format(malloc_state.heap_base))
         return
@@ -235043,10 +235111,10 @@ class UclibcNgArenaCommand(UclibcNgHeapDumpCommand, BufferingOutput):
             self.out.append("  max_n_mmaps = {:#x},".format(malloc_state.max_n_mmaps))
             self.out.append("  pagesize = {:#x},".format(malloc_state.pagesize))
             self.out.append("  morecore_properties = {:#x},".format(malloc_state.morecore_properties))
-            self.out.append("  mmapped_mem = {:#x},".format(malloc_state.mmaped_mem))
+            self.out.append("  mmapped_mem = {:#x},".format(malloc_state.mmapped_mem))
             self.out.append("  sbrked_mem = {:#x},".format(malloc_state.sbrked_mem))
             self.out.append("  max_sbrked_mem = {:#x},".format(malloc_state.max_sbrked_mem))
-            self.out.append("  max_mmapped_mem = {:#x},".format(malloc_state.max_mmaped_mem))
+            self.out.append("  max_mmapped_mem = {:#x},".format(malloc_state.max_mmapped_mem))
             self.out.append("  max_total_mem = {:#x},".format(malloc_state.max_total_mem))
             self.out.append("}")
         return
@@ -239127,11 +239195,16 @@ class CpuidCommand(GenericCommand, BufferingOutput):
         # Hypervisor Information
         # like cpuid_base_hypervisor() of Linux; e.g., KVM moves to 0x40000100 when Hyper-V enlightenments are enabled
         for base in range(0x4000_0000, 0x4001_0000, 0x100):
-            valid_max_cpuid, ebx, ecx, edx = self.execute_cpuid(base)
+            eax, ebx, ecx, edx = self.execute_cpuid(base)
+            signature = p32(ebx) + p32(ecx) + p32(edx)
+            # old KVM returns 0, which means base + 1 (Documentation/virt/kvm/x86/cpuid.rst)
+            valid_max_cpuid = eax
+            if eax == 0 and signature == b"KVMKVMKVM\0\0\0":
+                valid_max_cpuid = base + 1
             if not base <= valid_max_cpuid <= base + 0xff:
                 break
-            self.hypervisor = p32(ebx) + p32(ecx) + p32(edx)
-            self.make_out(base, None, valid_max_cpuid, ebx, ecx, edx)
+            self.hypervisor = signature
+            self.make_out(base, None, eax, ebx, ecx, edx)
             for id in range(base + 1, valid_max_cpuid + 1):
                 eax, ebx, ecx, edx = self.execute_cpuid(id)
                 self.make_out(id, None, eax, ebx, ecx, edx)
@@ -256289,8 +256362,10 @@ class ExecUntilCommand(GenericCommand):
         gdb.execute(command)
         if not is_alive():
             return True
-        # SIGTRAP sent by timeout to qemu-user or pin is taken as the end of the stepi
-        if TimeoutCommand.expired:
+        # SIGTRAP sent by timeout to qemu-user or pin is taken as the end of the stepi, and so is the timeout of KGDB,
+        # which is not interrupted. The others are stopped by SIGINT, which may come at the next stepi, so it must not be
+        # left to the next command (e.g., `interrupt-after` stopped at once).
+        if TimeoutCommand.expired and (is_qemu_user() or is_pin() or is_kgdb()):
             return True
         return ExecUntilCommand.is_user_stop(self.stop_event)
 
@@ -257056,6 +257131,15 @@ class ExecUntilUserCodeCommand(ExecUntilCommand):
                     return True # as is_in_kernel() takes it
                 # bit 2 is V of the H extension (e.g., 4 for VU-mode)
                 return (priv & 0b11) == 0
+            # and for Secure, EL3, EL2 without VHE and Hyp of ARM (e.g., OP-TEE and the hypervisor called by the kernel)
+            if is_arm32() or is_arm64():
+                cpsr = get_register(current_arch.flag_register)
+                if cpsr is None:
+                    return True # as is_in_kernel() takes it
+                # an AArch32 mode has bit 4, also on ARM64 (e.g., a compat process), where USR is 0b10000
+                if cpsr & 0b10000:
+                    return (cpsr & 0b11111) == 0b10000
+                return ((cpsr >> 2) & 0b11) == 0 # PSTATE.EL
             return not is_in_kernel()
         for p in self.code_addrs:
             if p.page_start <= insn.address < p.page_end:
@@ -281698,8 +281782,10 @@ class XRefTelescopeCommand(SearchPatternCommand, BufferingOutput):
                     pattern = "".join(["\\x" + pattern[i:i + 2] for i in range(len(pattern) - 2, 0, -2)])
 
             locs = []
-            for section, overrun in self.sections:
-                matches = self.search_pattern_by_address(pattern, section.page_start, section.page_end, overrun=overrun)
+            for section, overrun_end in self.sections:
+                matches = self.search_pattern_by_address(
+                    pattern, section.page_start, section.page_end, overrun_end=overrun_end,
+                )
                 for loc, _ustr in matches:
                     locs.append(loc)
                 if self.check_limit():
@@ -281808,10 +281894,13 @@ class XRefTelescopeCommand(SearchPatternCommand, BufferingOutput):
                     section.page_start, section.page_end, section.size, args.max_region_size,
                 ))
                 continue
-            # a match may run over the end into the adjacent readable region (e.g., the regions split by mprotect)
-            following = maps[i + 1:i + 2]
-            overrun = bool(following) and following[0].page_start == section.page_end and following[0].is_readable()
-            self.sections.append((section, overrun))
+            # a match may run over the end into the adjacent readable regions (e.g., the regions split by mprotect)
+            overrun_end = section.page_end
+            for following in maps[i + 1:]:
+                if following.page_start != overrun_end or not following.is_readable():
+                    break
+                overrun_end = following.page_end
+            self.sections.append((section, overrun_end))
 
         self.xref_telescope(args.pattern, args.depth, [args.pattern])
         # the references of all depths may be many, so they are not kept after the command
@@ -282600,7 +282689,10 @@ class FiletypeMemoryCommand(GenericCommand):
             try:
                 gef_print(titlify("file {!r}".format(filepath)))
                 file_command = GefUtil.which("file")
-                GefUtil.os_system("{:s} {:s}".format(shlex.quote(file_command), shlex.quote(filepath)))
+                # Ctrl+C is consumed by os.system, so it is judged by the execution result like vdump
+                ret = GefUtil.os_system("{:s} {:s}".format(shlex.quote(file_command), shlex.quote(filepath)))
+                if os.WIFSIGNALED(ret) or os.WEXITSTATUS(ret) == 128 + signal.SIGINT:
+                    return
             except FileNotFoundError as e:
                 warn("{}".format(e))
 
@@ -286016,11 +286108,12 @@ class GefUtil:
 
     @staticmethod
     def strip_whole_quotes(args):
-        """Return the arguments without the quotes around the whole (e.g., `"x/4xg $rax; x/4xg $rbx"`).
+        """Return the arguments without the quotes around the whole (e.g., `"x/4xg $rax; x/4xg $rbx"`), restoring
+        the escaped quotes of the same kind in them (e.g., `"printf \\"%d\\n\\", 1"`) but not the other backslashes.
         gdb.string_to_argv is not used, since it also drops the quotes and the backslashes in them (e.g., `p"a"`)."""
         args = args.strip()
         if re.fullmatch(r"\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'", args):
-            return args[1:-1].strip()
+            return args[1:-1].replace("\\" + args[0], args[0]).strip()
         return args
 
     @staticmethod
@@ -286518,10 +286611,13 @@ class GefUtil:
 
     @staticmethod
     @Cache.cache_until_next(per_inferior=True)
-    def cached_lookup_type(type_name):
-        """Look up a GDB type by name and strip typedefs, returning None on failure."""
+    def cached_lookup_type(type_name, block=None):
+        """Look up a GDB type by name (from BLOCK outward if given) and strip typedefs, returning None on failure."""
         try:
-            return gdb.lookup_type(type_name).strip_typedefs()
+            # gdb.lookup_type refuses None as the block
+            if block is None:
+                return gdb.lookup_type(type_name).strip_typedefs()
+            return gdb.lookup_type(type_name, block).strip_typedefs()
         except RuntimeError:
             return None
 

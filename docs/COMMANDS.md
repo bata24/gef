@@ -696,7 +696,7 @@ multi-line x/4xg $rax; ---t TAG; x/4xg $rbx  # `---t TAG`: bold white line (`=`)
 
 ```text
 `;` in `"..."`, in a C character literal (e.g., `';'`) or after `\` does not separate the commands.
-The quotes and `\` are passed to GDB as they are, except the quotes around the whole arguments.
+The quotes and `\` are passed to GDB as they are, except the quotes around the whole arguments and `\"` in them.
 The rest is skipped after a GDB error, but not after a GEF command that only prints an error.
 ```
 
