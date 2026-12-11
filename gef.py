@@ -22821,6 +22821,25 @@ class CalleeEntryBreakpoint(gdb.Breakpoint):
         return False
 
 
+class RecursiveCallBreakpoint(gdb.Breakpoint):
+    """Breakpoint at a call, which lets the breakpoint at the return address skip the returns of the recursive calls."""
+
+    def __init__(self, loc, return_bp, sp):
+        self.return_bp = return_bp
+        self.sp = sp
+        super().__init__("*{:#x}".format(loc), gdb.BP_BREAKPOINT, internal=True)
+        # the call of another thread does not tell the recursion of this call
+        self.thread = gdb.selected_thread().global_num
+        return
+
+    def stop(self):
+        self.enabled = False
+        # the recursive call returns to the same address with a lower $sp than this call
+        if self.return_bp.is_valid():
+            self.return_bp.sp = self.sp
+        return False
+
+
 @register_command
 class NextiForQemuUserCommand(GenericCommand):
     """Step over machine instructions with delay-slot handling for OpenRISC 1000 and CRIS under qemu-user."""
@@ -194910,8 +194929,36 @@ class MultiLineCommand(GenericCommand):
         return
 
     def complete(self, text, word):
-        # the command after the last `;`
-        return GefUtil.complete_command(text.split(";")[-1].lstrip(), word)
+        # the command after the last `;`, also in the quotes around the whole arguments
+        text = text.lstrip()
+        if text[:1] in ("'", '"'):
+            text = text[1:]
+        return GefUtil.complete_command(self.split_commands(text)[-1].lstrip(), word)
+
+    @staticmethod
+    def split_commands(command_args):
+        commands = []
+        start = 0
+        quote = None
+        escaped = False
+        for index, char in enumerate(command_args):
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif quote:
+                if char == quote:
+                    quote = None
+            elif char == "\"":
+                quote = char
+            # `'` is also an apostrophe (e.g., `echo don't\n`), so only a C character literal (e.g., `';'`) is quoted
+            elif char == "'" and re.match(r"'(?:\\.[^'\\]*|[^'\\])'", command_args[index:]):
+                quote = char
+            elif char == ";":
+                commands.append(command_args[start:index])
+                start = index + 1
+        commands.append(command_args[start:])
+        return commands
 
     def do_command(self, commands):
         cmd = commands.strip()
@@ -194958,31 +195005,7 @@ class MultiLineCommand(GenericCommand):
             self.usage()
             return
 
-        commands = []
-        if len(argv) == 1:
-            command_args = argv[0]
-        else:
-            command_args = self.command_args
-        start = 0
-        quote = None
-        escaped = False
-        for index, char in enumerate(command_args):
-            if escaped:
-                escaped = False
-            elif char == "\\":
-                escaped = True
-            elif quote:
-                if char == quote:
-                    quote = None
-            elif char == "\"":
-                quote = char
-            # `'` is also an apostrophe (e.g., `echo don't\n`), so only a C character literal (e.g., `';'`) is quoted
-            elif char == "'" and re.match(r"'(?:\\.[^'\\]*|[^'\\])'", command_args[index:]):
-                quote = char
-            elif char == ";":
-                commands.append(command_args[start:index])
-                start = index + 1
-        commands.append(command_args[start:])
+        commands = self.split_commands(GefUtil.strip_whole_quotes(self.command_args))
         for command in commands:
             if self.do_command(command) is False:
                 break
@@ -195017,10 +195040,7 @@ class TimeCommand(GenericCommand):
         start_time_real = time.perf_counter()
         start_time_proc = time.process_time()
 
-        if len(argv) == 1:
-            cmd = argv[0].strip()
-        else:
-            cmd = self.command_args.strip()
+        cmd = GefUtil.strip_whole_quotes(self.command_args)
         if not cmd:
             self.usage()
             return
@@ -195109,12 +195129,18 @@ class TimeoutCommand(GenericCommand):
         return
 
     # This is run in the main thread at each resume
-    def on_resume(self, resumed, handled, event):
+    def on_resume(self, resumed, handled, stop_time, event):
         resumed.set()
         handled.clear()
+        stop_time[0] = None
         return
 
-    def watch(self, seconds, pid, stopped, resumed, handled):
+    # This is run in the main thread at each stop, after gef's stop handler (e.g., drawing the context)
+    def on_stop(self, stop_time, event):
+        stop_time[0] = time.monotonic()
+        return
+
+    def watch(self, seconds, pid, stopped, resumed, handled, stop_time):
         import threading
 
         if stopped.wait(seconds):
@@ -195130,10 +195156,16 @@ class TimeoutCommand(GenericCommand):
             gdb.post_event(functools.partial(gdb.post_event, interrupt))
             if stopped.wait(0.1):
                 break
+            if sent_sigint:
+                continue
             # After a resume, wait for the command to process the stop (e.g., drawing the context).
             # KeyboardInterrupt would break it, and while waiting, gef's hooks on continue/stop events consume it.
-            if resumed.is_set() or sent_sigint:
-                continue
+            # But the command may go on long without resuming it again (e.g., a loop after `si`), so it is sent 2 seconds
+            # after the stop.
+            if resumed.is_set():
+                last_stop = stop_time[0]
+                if last_stop is None or time.monotonic() - last_stop < 2:
+                    continue
             # The main thread is running without waiting for the inferior (e.g., a loop in gef command, connecting
             # to a remote). Unlike _thread.interrupt_main(), the real SIGINT also stops a blocking system call.
             signal.pthread_kill(threading.main_thread().ident, signal.SIGINT)
@@ -195167,10 +195199,8 @@ class TimeoutCommand(GenericCommand):
             err("Invalid seconds")
             return
 
-        if len(argv) == 2:
-            cmd = argv[1].strip()
-        else:
-            _, cmd = self.command_args.strip().split(maxsplit=1)
+        _, cmd = self.command_args.strip().split(maxsplit=1)
+        cmd = GefUtil.strip_whole_quotes(cmd)
         if not cmd:
             self.usage()
             return
@@ -195186,11 +195216,15 @@ class TimeoutCommand(GenericCommand):
         stopped = threading.Event()
         resumed = threading.Event()
         handled = threading.Event()
-        thread = threading.Thread(target=self.watch, args=(seconds, pid, stopped, resumed, handled), daemon=True)
+        # the time of the last stop, or None while running
+        stop_time = [None]
+        thread_args = (seconds, pid, stopped, resumed, handled, stop_time)
+        thread = threading.Thread(target=self.watch, args=thread_args, daemon=True)
         thread.start()
         try:
-            with EventHooking.temporary("cont", functools.partial(self.on_resume, resumed, handled)):
-                gdb.execute(cmd)
+            with EventHooking.temporary("cont", functools.partial(self.on_resume, resumed, handled, stop_time)):
+                with EventHooking.temporary("stop", functools.partial(self.on_stop, stop_time)):
+                    gdb.execute(cmd)
         except gdb.error as e:
             gef_print(e)
         finally:
@@ -195224,7 +195258,9 @@ class SaveOutputCommand(GenericCommand):
     def get_save_directory():
         directory = os.path.join(GEF_TEMP_DIR, "diff-{:d}".format(os.geteuid()))
         if not os.path.lexists(directory):
-            os.mkdir(directory, 0o700)
+            # another gdb may create it at the same time
+            with contextlib.suppress(FileExistsError):
+                os.mkdir(directory, 0o700)
         # GEF_TEMP_DIR has no sticky bit, so a directory or a link put by another user must not be used.
         st = os.lstat(directory)
         if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid():
@@ -195239,10 +195275,7 @@ class SaveOutputCommand(GenericCommand):
             return
 
         # parse command
-        if len(argv) == 1:
-            cmd = argv[0].strip()
-        else:
-            cmd = self.command_args.strip()
+        cmd = GefUtil.strip_whole_quotes(self.command_args)
         if not cmd:
             self.usage()
             return
@@ -195268,6 +195301,7 @@ class SaveOutputCommand(GenericCommand):
         dloc = self.get_save_directory()
         if dloc is None:
             return
+        tmp_path = None
         try:
             tmp_fd, tmp_path = GefUtil.mkstemp(dir=dloc, suffix=".txt")
             with os.fdopen(tmp_fd, "w", encoding="utf-8") as f:
@@ -195276,6 +195310,11 @@ class SaveOutputCommand(GenericCommand):
                 f.write(cmd)
         except OSError as e:
             err("Failed to save the output: {!s}".format(e))
+            # diffo would list the partial pair
+            if tmp_path is not None:
+                for path in (tmp_path, tmp_path[:-4] + ".cmd"):
+                    with contextlib.suppress(OSError):
+                        os.unlink(path)
             return
         info("The output is saved to {:s}.(txt|cmd)".format(tmp_path[:-4]))
         return
@@ -195315,14 +195354,19 @@ class DiffOutputCommand(GenericCommand):
             if not name.endswith(".txt"):
                 continue
             path = os.path.join(dloc, name)
-            if not stat.S_ISREG(os.lstat(path).st_mode):
+            # another gdb may remove them (e.g., `diffo clear`)
+            try:
+                if not stat.S_ISREG(os.lstat(path).st_mode):
+                    continue
+                if not os.path.isfile(path[:-4] + ".cmd"):
+                    warn("Missing command file for {:s}; use `diffo clear --all` to remove it".format(path))
+                    continue
+                mtime = os.path.getmtime(path[:-4] + ".cmd")
+            except FileNotFoundError:
                 continue
-            if not os.path.isfile(path[:-4] + ".cmd"):
-                warn("Missing command file for {:s}; use `diffo clear --all` to remove it".format(path))
-                continue
-            saved_files.append(path)
+            saved_files.append((mtime, path))
 
-        return sorted(saved_files, key=lambda x:os.path.getmtime(x[:-4] + ".cmd"))
+        return [path for _, path in sorted(saved_files)]
 
     @Decorator.parse_args
     def do_invoke(self, args):
@@ -195374,6 +195418,9 @@ class DiffOutputColordiffCommand(DiffOutputCommand):
         if result.returncode != 1:
             err("Failed to diff: {:s}".format(output))
             return None
+        # the option may hide the lines (e.g., --old-line-format= --new-line-format= --unchanged-line-format=)
+        if not output:
+            return "Different, but colordiff printed nothing"
         return output
 
     @Decorator.parse_args
@@ -195449,6 +195496,9 @@ class DiffOutputGitDiffCommand(DiffOutputCommand):
         if result.returncode != 1:
             err("Failed to diff: {:s}".format(output))
             return None
+        # an external diff of the git config may print nothing here (e.g., a GUI viewer)
+        if not output:
+            return "Different, but git diff printed nothing"
         return output
 
     @Decorator.parse_args
@@ -195507,13 +195557,19 @@ class DiffOutputListCommand(DiffOutputCommand):
         legend = ["#", "mtime", "path", max_path, "size", "command"]
         gef_print(GefUtil.make_legend(fmt.format(*legend)))
 
-        for idx, path in enumerate(file_list):
-            size = os.path.getsize(path)
-            mtime = datetime.datetime.fromtimestamp(os.path.getmtime(path))
-            # saveo writes the command in UTF-8
-            cmd = open(path[:-4] + ".cmd", encoding="utf-8", errors="replace").read()
+        idx = 0
+        for path in file_list:
+            # another gdb may remove them, and the next `diffo list` does not count them
+            try:
+                size = os.path.getsize(path)
+                mtime = datetime.datetime.fromtimestamp(os.path.getmtime(path))
+                # saveo writes the command in UTF-8
+                cmd = open(path[:-4] + ".cmd", encoding="utf-8", errors="replace").read()
+            except FileNotFoundError:
+                continue
             # str(mtime) has no microseconds part if it is 0
             gef_print("{:<3d}  {!s:26s}  {:{:d}s}  {:<7d}  {:s}".format(idx, mtime, path, max_path, size, cmd))
+            idx += 1
         return
 
 
@@ -195547,8 +195603,12 @@ class DiffOutputClearCommand(DiffOutputCommand):
             # including a file without the pair, which `diffo list` does not show
             for name in os.listdir(dloc):
                 path = os.path.join(dloc, name)
-                if name.endswith((".txt", ".cmd")) and stat.S_ISREG(os.lstat(path).st_mode):
-                    paths.append(path)
+                if not name.endswith((".txt", ".cmd")):
+                    continue
+                # another gdb may remove it at the same time
+                with contextlib.suppress(FileNotFoundError):
+                    if stat.S_ISREG(os.lstat(path).st_mode):
+                        paths.append(path)
         elif args.n:
             saved_files = self.get_saved_files()
             if any(i < 0 or i >= len(saved_files) for i in args.n):
@@ -195562,9 +195622,13 @@ class DiffOutputClearCommand(DiffOutputCommand):
             self.usage()
             return
 
+        removed = 0
         for path in paths:
-            os.unlink(path)
-        info("Removed {:d} files".format(len(paths)))
+            # another gdb may remove it at the same time
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(path)
+                removed += 1
+        info("Removed {:d} files".format(removed))
         return
 
 
@@ -220608,7 +220672,8 @@ class SsmallocHeapDumpCommand(GenericCommand, BufferingOutput):
         # so the sizes come from the structs and the element types of the arrays.
         if global_only:
             structures = {"gpool": "gpool_s"}
-            sizes = {}
+            # CHUNK_SIZE is also used to find global_pool without the symbol
+            sizes = {"sizeof_dchunk": "dchunk_s"}
             arrays = [
                 ("MAX_CORE_ID", "gpool_s", "free_dc_head", "sizeof_queue"),
                 ("MAX_CORE_ID", "gpool_s", "free_lh_head", "sizeof_queue"),
@@ -220778,7 +220843,8 @@ class SsmallocHeapDumpCommand(GenericCommand, BufferingOutput):
             return None
         start, _ = tls_range
         start = max(start, tls - 0x10000)
-        values = slice_unpack(read_memory(start, tls - start), current_arch.ptrsize)
+        # the window may hold the guard pages of an adjacent thread stack (MADV_GUARD_INSTALL), which are read as zero
+        values = slice_unpack(GefUtil.read_memory_padded(start, tls - start), current_arch.ptrsize)
         for val in reversed(values):
             if self.is_lheap_candidate(val):
                 return val
@@ -221559,7 +221625,8 @@ class SfmallocHeapDumpCommand(GenericCommand, BufferingOutput):
             return None
         start, _ = tls_range
         start = max(start, tls - 0x10000)
-        data = read_memory(start, tls - start)
+        # the window may hold the guard pages of an adjacent thread stack (MADV_GUARD_INSTALL), which are read as zero
+        data = GefUtil.read_memory_padded(start, tls - start)
         for addr in range((tls - self.sizeof_tlh) & ~0x3f, start - 1, -0x40):
             offset = addr - start
             tlh = self.read_tlh(addr, data[offset:offset + self.sizeof_tlh])
@@ -221579,7 +221646,7 @@ class SfmallocHeapDumpCommand(GenericCommand, BufferingOutput):
 
     def get_tlh_list(self):
         if self.args.tlh is not None:
-            return [(gdb.selected_thread().num, self.read_tlh(self.args.tlh))]
+            return [(None, self.read_tlh(self.args.tlh))]
 
         if self.args.all:
             threads = None
@@ -221720,7 +221787,11 @@ class SfmallocHeapDumpCommand(GenericCommand, BufferingOutput):
         return
 
     def dump_tlh(self, thread_num, tlh):
-        self.out.append(titlify("l_tlh @ {:#x} (Thread Id:{:d})".format(tlh.addr, thread_num), color="bold", msg_color="bold"))
+        if thread_num is None:
+            title = "l_tlh @ {:#x}".format(tlh.addr)
+        else:
+            title = "l_tlh @ {:#x} (Thread Id:{:d})".format(tlh.addr, thread_num)
+        self.out.append(titlify(title, color="bold", msg_color="bold"))
         self.out.append("thread_id: {:#x}, hazard_ptr: {:#x}".format(tlh.thread_id, tlh.hazard_ptr))
         self.dump_blk_list(tlh)
         self.dump_free_pb_list(tlh)
@@ -222401,7 +222472,11 @@ class RpmallocHeapDumpCommand(GenericCommand, BufferingOutput):
         return
 
     def dump_heap(self, thread_num, heap):
-        self.out.append(titlify("heap @ {:#x} (Thread Id:{:d})".format(heap.addr, thread_num), color="bold", msg_color="bold"))
+        if thread_num is None:
+            title = "heap @ {:#x}".format(heap.addr)
+        else:
+            title = "heap @ {:#x} (Thread Id:{:d})".format(heap.addr, thread_num)
+        self.out.append(titlify(title, color="bold", msg_color="bold"))
         if heap.version.startswith("v1"):
             self.dump_heap_v1(heap)
         else:
@@ -222492,7 +222567,7 @@ class RpmallocHeapDumpCommand(GenericCommand, BufferingOutput):
                 else:
                     err("Cannot read heap_t at {:#x}".format(args.heap))
                 return
-            heap_list = [(gdb.selected_thread().num, heap)]
+            heap_list = [(None, heap)]
         else:
             try:
                 heap_list = self.get_heap_list()
@@ -222991,7 +223066,10 @@ class TbbmallocHeapDumpCommand(GenericCommand, BufferingOutput):
         freed_address_color = Config.get("theme.heap_chunk_address_freed")
         ptrsize = current_arch.ptrsize
 
-        title = "TLSData @ {:#x} (Thread Id:{:d})".format(tls.addr, thread_num)
+        if thread_num is None:
+            title = "TLSData @ {:#x}".format(tls.addr)
+        else:
+            title = "TLSData @ {:#x} (Thread Id:{:d})".format(tls.addr, thread_num)
         self.out.append(titlify(title, color="bold", msg_color="bold"))
         self.out.append("memPool: {:#x}, currCacheIdx: {:#x}".format(tls.memPool, tls.currCacheIdx))
         for index in range(self.NUM_BLOCK_BINS):
@@ -223156,7 +223234,7 @@ class TbbmallocHeapDumpCommand(GenericCommand, BufferingOutput):
             if tls is None:
                 err("Failed to parse TLSData at {:#x}".format(args.tls))
                 return
-            tls_list = [(gdb.selected_thread().num, tls)]
+            tls_list = [(None, tls)]
         else:
             try:
                 tls_list = self.get_tls_list()
@@ -225245,7 +225323,10 @@ class MeshHeapDumpCommand(GenericCommand, BufferingOutput):
         return
 
     def dump_heap(self, thread_num, heap, gh):
-        title = "ThreadLocalHeap @ {:#x} (Thread Id:{:d})".format(heap.addr, thread_num)
+        if thread_num is None:
+            title = "ThreadLocalHeap @ {:#x}".format(heap.addr)
+        else:
+            title = "ThreadLocalHeap @ {:#x} (Thread Id:{:d})".format(heap.addr, thread_num)
         self.out.append(titlify(title, color="bold", msg_color="bold"))
         self.out.append("layout: {:s}, _current: {:#x}, _global: {:#x}, _next: {:#x}, _prev: {:#x}, page_size: {:#x}".format(
             heap.layout, heap.current, heap.global_heap, heap.next, heap.prev, heap.page_size,
@@ -225330,7 +225411,7 @@ class MeshHeapDumpCommand(GenericCommand, BufferingOutput):
                 else:
                     err("Cannot read ThreadLocalHeap at {:#x}".format(args.heap))
                 return
-            heap_list = [(gdb.selected_thread().num, heap)]
+            heap_list = [(None, heap)]
         else:
             try:
                 heap_list = self.get_heap_list()
@@ -225910,7 +225991,10 @@ class StreamflowHeapDumpCommand(GenericCommand, BufferingOutput):
         return
 
     def dump_local_heap(self, thread_num, local_heap):
-        title = "local_heap @ {:#x} (Thread Id:{:d})".format(local_heap, thread_num)
+        if thread_num is None:
+            title = "local_heap @ {:#x}".format(local_heap)
+        else:
+            title = "local_heap @ {:#x} (Thread Id:{:d})".format(local_heap, thread_num)
         self.out.append(titlify(title, color="bold", msg_color="bold"))
         heap = self.read_local_heap(local_heap)
         for cl, size in enumerate(self.class_to_size):
@@ -226004,7 +226088,7 @@ class StreamflowHeapDumpCommand(GenericCommand, BufferingOutput):
         self.out = []
 
         if args.heap is not None:
-            heap_list = [(gdb.selected_thread().num, args.heap)]
+            heap_list = [(None, args.heap)]
         else:
             try:
                 heap_list = self.get_local_heap_list(args.all)
@@ -226341,10 +226425,24 @@ class SupermallocHeapDumpCommand(GenericCommand, BufferingOutput):
         # .data and .bss of each module are a writable file mapping and the following anonymous mappings
         regions = []
         for m in ProcessMap.get_process_maps():
-            if not m.is_writable():
+            if is_core_file():
+                # the maps of a core file are read-only if the core file cannot be read,
+                # so its writable load sections are used instead
+                if ProcessMap.lookup_range(m.page_start) is None:
+                    continue
+            elif not m.is_writable():
                 continue
             if m.path.startswith("/"):
                 regions.append([m.path, m.page_start, m.page_end])
+                # such maps have only the file mappings, so the writable load sections that follow (e.g., .bss) are added
+                while ProcessMap.process_lookup_address(regions[-1][2]) is None:
+                    following = ProcessMap.lookup_range(regions[-1][2])
+                    if following is None:
+                        break
+                    start, end = following
+                    if end - start >= 0x1000000:
+                        break
+                    regions[-1][2] = end
             elif m.path == "" and regions and regions[-1][2] == m.page_start and m.size < 0x1000000:
                 regions[-1][2] = m.page_end
         return regions
@@ -226483,7 +226581,7 @@ class SupermallocHeapDumpCommand(GenericCommand, BufferingOutput):
 
     def get_thread_cache_list(self):
         if self.args.cache is not None:
-            return [(gdb.selected_thread().num, self.args.cache)]
+            return [(None, self.args.cache)]
 
         if self.args.all:
             threads = None
@@ -226570,7 +226668,10 @@ class SupermallocHeapDumpCommand(GenericCommand, BufferingOutput):
         return
 
     def dump_thread_cache(self, thread_num, addr):
-        title = "cache_for_thread @ {:#x} (Thread Id:{:d})".format(addr, thread_num)
+        if thread_num is None:
+            title = "cache_for_thread @ {:#x}".format(addr)
+        else:
+            title = "cache_for_thread @ {:#x} (Thread Id:{:d})".format(addr, thread_num)
         self.out.append(titlify(title, color="bold", msg_color="bold"))
         self.dump_cache("cache_for_thread", addr, self.read_caches(addr, 1)[0])
         return
@@ -228094,7 +228195,8 @@ class JemallocHeapDumpCommand(GenericCommand, BufferingOutput):
 
     def detect_version(self):
         if self.args.jemalloc_version:
-            m = re.match(r"(\d+)\.(\d+)(?:\.(\d+))?", self.args.jemalloc_version)
+            # e.g., "5.3", "5.3.0", or the embedded version string "5.3.0-0-g54eaed1d8b"
+            m = re.fullmatch(r"(\d+)\.(\d+)(?:\.(\d+)(?:-\d+-g[0-9a-f]+)?)?", self.args.jemalloc_version)
             if not m:
                 return None, None
             return (int(m.group(1)), int(m.group(2)), int(m.group(3) or 0)), self.args.jemalloc_version
@@ -228556,17 +228658,21 @@ class MozjemallocHeapDumpCommand(GenericCommand, BufferingOutput):
             step = 2
         else:
             step = self.ptrsize
-        best, best_count = None, 0
-        for page in (0x400, 0x800, 0x1000, 0x2000, 0x4000, 0x8000, 0x10000):
-            for map_offset in range(self.ptrsize * 2, self.ptrsize * 9, step):
-                count = 0
-                for chunk, _ in self.chunks[:8]:
-                    runs = self.decode_map(chunk, map_offset, page)
-                    if runs is not None:
-                        count += sum(1 for _, _, bits in runs if bits & 0x3 == 0x1)
-                if count > best_count:
-                    best, best_count = (map_offset, page), count
-        return best
+        # chunks may have no small run (e.g., only large allocations), so the next 8 chunks are tried until one has it
+        for i in range(0, len(self.chunks), 8):
+            best, best_count = None, 0
+            for page in (0x400, 0x800, 0x1000, 0x2000, 0x4000, 0x8000, 0x10000):
+                for map_offset in range(self.ptrsize * 2, self.ptrsize * 9, step):
+                    count = 0
+                    for chunk, _ in self.chunks[i:i + 8]:
+                        runs = self.decode_map(chunk, map_offset, page)
+                        if runs is not None:
+                            count += sum(1 for _, _, bits in runs if bits & 0x3 == 0x1)
+                    if count > best_count:
+                        best, best_count = (map_offset, page), count
+            if best is not None:
+                return best
+        return None
 
     def make_run_layout(self, diag, has_list):
         # arena_run_t: [mMagic, mNumFree (MOZ_DIAGNOSTIC_ASSERT_ENABLED)], [mRunListElem (Firefox 134~)],
@@ -228940,7 +229046,11 @@ class MozjemallocHeapDumpCommand(GenericCommand, BufferingOutput):
 
     def locate_address(self, target):
         for arena, ordered in sorted(self.ordered.items()):
+            if self.args.arena is not None and arena != self.args.arena:
+                continue
             for index, (runs, _) in sorted(ordered.items()):
+                if self.args.bin_index is not None and index != self.args.bin_index:
+                    continue
                 for record in runs:
                     b = record["bin"]
                     if not record["run"] <= target < record["run"] + b["run_size"]:
@@ -228960,8 +229070,14 @@ class MozjemallocHeapDumpCommand(GenericCommand, BufferingOutput):
                     ))
                     self.out.append("state:      {:s}".format(self.region_state(record, region)))
                     return
+        # large allocations, free runs and huge allocations have no bin
+        if self.args.bin_index is not None:
+            self.out.append("{:#x} is not found in any run of bin[{:d}]".format(target, self.args.bin_index))
+            return
         for kind, table in (("large", self.large), ("free run", self.free_runs)):
             for arena, entries in sorted(table.items()):
+                if self.args.arena is not None and arena != self.args.arena:
+                    continue
                 for addr, size in entries:
                     if addr <= target < addr + size:
                         self.out.append("address:    {:#x}".format(target))
@@ -228969,6 +229085,8 @@ class MozjemallocHeapDumpCommand(GenericCommand, BufferingOutput):
                         self.out.append("{:11s} {:#x}-{:#x} (+{:#x})".format(kind + ":", addr, addr + size, target - addr))
                         return
         for node, addr, size, arena in self.huge:
+            if self.args.arena is not None and arena != self.args.arena:
+                continue
             if addr <= target < addr + size:
                 self.out.append("address:    {:#x}".format(target))
                 self.out.append("arena:      {:#x}".format(arena))
@@ -229032,9 +229150,10 @@ class MuslHeapDumpCommand(GenericCommand, BufferingOutput):
     parser.add_argument("address", nargs="?", type=AddressUtil.parse_address,
                         help="an address inside the mallocng slot to find.")
     parser.add_argument("-hh", "--help-simple", action="store_true", help="show help without ASCII diagram.")
-    parser.add_argument("--malloc-context", type=AddressUtil.parse_address,
-                        help="use a specific mallocng context address.")
-    parser.add_argument("--mal", type=AddressUtil.parse_address, help="use a specific address of mal (the legacy malloc).")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--malloc-context", type=AddressUtil.parse_address,
+                       help="use a specific mallocng context address.")
+    group.add_argument("--mal", type=AddressUtil.parse_address, help="use a specific address of mal (the legacy malloc).")
     parser.add_argument("-i", "--active-idx", metavar="IDX", type=int,
                         help="the active index (mallocng, 0-47) or the bin index (the legacy malloc, 0-63) of dump target.")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
@@ -230330,7 +230449,7 @@ class BmallocHeapDumpCommand(GenericCommand, BufferingOutput):
             base = self.args.cache
             if not self.is_cache(base):
                 return None, "Not a Cache: {:#x}".format(base)
-            return [(gdb.selected_thread().num, base)], None
+            return [(None, base)], None
         if self.args.all:
             threads = None
         else:
@@ -230404,13 +230523,18 @@ class BmallocHeapDumpCommand(GenericCommand, BufferingOutput):
         """Return the nodes of a circular List (its m_root is at `sentinel`) and an error message.
         ListNode is {prev, next}; the list is empty when next points back to the sentinel."""
         nodes = []
+        current = sentinel
         node = read_int_from_memory(sentinel + self.ptrsize, safe=True)
-        while node is not None and node != sentinel:
+        while node != sentinel:
+            # the next of the current node is not readable (e.g., missing in a core file)
+            if node is None:
+                return nodes, "{:#x} (unreadable)".format(current)
             if node in nodes:
                 return nodes, "{:#x} (loop detected)".format(node)
             if len(nodes) >= self.LIST_LOOP_MAX or not is_valid_addr(node):
                 return nodes, "{:#x} (corrupted)".format(node)
             nodes.append(node)
+            current = node
             node = read_int_from_memory(node + self.ptrsize, safe=True)
         return nodes, None
 
@@ -230568,8 +230692,13 @@ class BmallocHeapDumpCommand(GenericCommand, BufferingOutput):
         freed_address_color = Config.get("theme.heap_chunk_address_freed")
 
         heap = read_int_from_memory(cache, safe=True)
+        if thread_num is None:
+            # given by --cache
+            thread = "?"
+        else:
+            thread = "{:d}".format(thread_num)
         self.out.append(titlify(
-            "Cache @ {:#x} (Thread Id {:d}, Heap {:#x})".format(cache, thread_num, heap), color="bold", msg_color="bold"
+            "Cache @ {:#x} (Thread Id {:s}, Heap {:#x})".format(cache, thread, heap), color="bold", msg_color="bold"
         ))
         bumps = self.read_bump_allocators(cache)
         for sc, (ptr, size, remaining) in enumerate(bumps):
@@ -230821,9 +230950,14 @@ class LibpasHeapDumpCommand(GenericCommand, BufferingOutput):
             if self.is_size_directory(directory, i):
                 yield i, allocator, directory
 
-    def derive_layout(self, tlc):
+    def derive_layout(self, cache_list):
         """Derive the compact-heap base and the overaligned scale from the live local allocators."""
-        directories = [directory for _, _, directory in self.each_allocator(tlc)]
+        # a cache may have no live local allocator, so the directories of all caches are used
+        directories = []
+        for _, tlc in cache_list:
+            for _, _, directory in self.each_allocator(tlc):
+                if directory not in directories:
+                    directories.append(directory)
         self.base = 0
         self.over = 8
         # the base is exported (in .dynsym even if stripped), and is derived only when it is not found
@@ -231039,7 +231173,7 @@ class LibpasHeapDumpCommand(GenericCommand, BufferingOutput):
         freed_color = Config.get("theme.heap_chunk_address_freed")
 
         if thread_num is None:
-            # found only from the list of the nodes
+            # given by --cache, or found only from the list of the nodes
             thread = "?"
         else:
             thread = "{:d}".format(thread_num)
@@ -231141,7 +231275,7 @@ class LibpasHeapDumpCommand(GenericCommand, BufferingOutput):
         if self.args.cache is not None:
             if not self.is_tlc(self.args.cache):
                 return None, "Not a thread_local_cache: {:#x}".format(self.args.cache)
-            return [(gdb.selected_thread().num, self.args.cache)], None
+            return [(None, self.args.cache)], None
         if self.args.all:
             threads = None
         else:
@@ -231187,7 +231321,7 @@ class LibpasHeapDumpCommand(GenericCommand, BufferingOutput):
             err(error)
             return
 
-        if not self.derive_layout(cache_list[0][1]):
+        if not self.derive_layout(cache_list):
             err("Could not derive the compact-heap base from the local allocators of the cache")
             return
 
@@ -232100,12 +232234,22 @@ class ObmallocHeapDumpCommand(GenericCommand, BufferingOutput):
             if m.size >= 0x1000000:
                 continue
             module_end = m.page_end
-            if not m.is_writable():
+            # the maps of a core file are read-only if the core file cannot be read, so self.maps is used
+            if not self.is_writable(m.page_start):
                 continue
             if regions and regions[-1][1] == m.page_start:
                 regions[-1][1] = m.page_end
             else:
                 regions.append([m.page_start, m.page_end])
+            # such maps have only the file mappings, so the writable load sections that follow (e.g., .bss) are added
+            while ProcessMap.process_lookup_address(regions[-1][1]) is None:
+                following = ProcessMap.lookup_range(regions[-1][1])
+                if following is None:
+                    break
+                start, end = following
+                if end - start >= 0x1000000:
+                    break
+                regions[-1][1] = end
         return regions
 
     def scan_states(self):
@@ -232320,9 +232464,10 @@ class NewlibHeapDumpCommand(GenericCommand, BufferingOutput):
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("-hh", "--help-simple", action="store_true", help="show help without ASCII diagram.")
-    parser.add_argument("--av", type=AddressUtil.parse_address, help="use specific address for __malloc_av_.")
-    parser.add_argument("--free-list", type=AddressUtil.parse_address,
-                        help="use specific address for __malloc_free_list (the nano malloc).")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--av", type=AddressUtil.parse_address, help="use specific address for __malloc_av_.")
+    group.add_argument("--free-list", type=AddressUtil.parse_address,
+                       help="use specific address for __malloc_free_list (the nano malloc).")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     parser.add_argument("-v", "--verbose", action="store_true", help="display also empty bins.")
     _syntax_ = parser.format_help()
@@ -254775,6 +254920,10 @@ class StringsContinueCommand(GenericCommand):
                 addr = get_register(regname)
             except (gdb.error, ValueError):
                 continue
+            # $sp and $fp of SPARC64 are the stack minus BIAS, like dereference
+            if is_sparc64() and regname in ("$sp", "$fp") and addr is not None:
+                if addr & 1:
+                    addr += 0x7ff
             if previous_registers.get(regname) == addr:
                 continue
             previous_registers[regname] = addr
@@ -254789,9 +254938,17 @@ class StringsContinueCommand(GenericCommand):
         strings = {}
         for regname, addr in changed:
             if addr not in strings:
-                string = read_cstring_from_memory(addr, max_length=max_length, safe=True)
                 # a string longer than max_length is truncated with `[...]`, so compare the bytes in memory
                 raw = read_cstring_from_memory(addr, max_length=max_length, safe=True, raw=True)
+                string = None
+                if raw:
+                    # the bytes after max_length are not checked, unlike read_cstring_from_memory that checks the bytes
+                    # read up to the page boundary
+                    string = String.bytes2str(raw[:max_length])
+                    if any(x not in String.STRING_PRINTABLE for x in string):
+                        string = None
+                    elif len(raw) > max_length:
+                        string += "[...]"
                 strings[addr] = (string, raw)
             string, raw = strings[addr]
 
@@ -254855,6 +255012,11 @@ class StringsContinueCommand(GenericCommand):
 
                         self.dump_new_strings(seen, previous_registers, args.min_length, args.max_length)
                         if ExecUntilCommand.is_user_stop(stop_event):
+                            stopped = True
+                            break
+                        # SIGTRAP sent by timeout to qemu-user or pin is taken as the end of the step. The others are
+                        # stopped by SIGINT, which may come at the next step, so it must not be left to the next command.
+                        if TimeoutCommand.expired and (is_qemu_user() or is_pin()):
                             stopped = True
                             break
         except KeyboardInterrupt:
@@ -254967,13 +255129,18 @@ class XUntilCommand(GenericCommand):
                     disassemble = Disasm.gef_disassemble
                 # the next of a branch with the delay slot is after the slot (e.g., the return address of `jal` of MIPS)
                 insn = next(disassemble(current_arch.pc, 1))
+                nb_insn = 2
                 if self.is_delayed_branch(insn):
-                    stop_addr = list(disassemble(current_arch.pc, 3))[2].address
-                    # `bsrc`, `jsrc`, `basc` and `jasc` of CRISv32 return over the 32-bit context word after the delay slot
-                    if is_cris() and insn.mnemonic in ["bsrc", "jsrc", "basc", "jasc"]:
-                        stop_addr += 4
-                else:
-                    stop_addr = list(disassemble(current_arch.pc, 2))[1].address
+                    nb_insn = 3
+                insns = list(disassemble(current_arch.pc, nb_insn))
+                # an unreadable one is not listed (e.g., at the end of the mapping), and it is never reached
+                if len(insns) < nb_insn:
+                    err("Cannot access memory at address {:#x}".format(insns[-1].address + insns[-1].size))
+                    return
+                stop_addr = insns[-1].address
+                # `bsrc`, `jsrc`, `basc` and `jasc` of CRISv32 return over the 32-bit context word after the delay slot
+                if is_cris() and insn.mnemonic in ["bsrc", "jsrc", "basc", "jasc"]:
+                    stop_addr += 4
                 # gdb warns about the LSB of Thumb, and finds the mode from the symbols or the current frame
                 if is_arm32() or is_arm32_cortex_m():
                     stop_addr &= ~1
@@ -254985,6 +255152,16 @@ class XUntilCommand(GenericCommand):
         # `until` command has a bug(?) because sometimes fail,
         # so we should use `tbreak` and `continue` instead of `until`.
         bp = SimpleInternalTemporaryBreakpoint(loc=stop_addr)
+        call_bp = None
+        # The delay slot may change $sp (e.g., `mov.l r4,@-r15` of SH4), so it is not checked.
+        if args.address is None and current_arch.is_call(insn) and not self.is_delayed_branch(insn):
+            # gdb steps over the breakpoint at $pc by `stepi`, which needs register 18 that qemu-cris lacks on CRISv10
+            if is_cris():
+                pass
+            else:
+                # A recursive call returns to the same address first, with a lower $sp. But $sp is checked only after
+                # the call runs again, since the callee may also lower it (e.g., `call __SEH_prolog4` of x86).
+                call_bp = RecursiveCallBreakpoint(loc=current_arch.pc, return_bp=bp, sp=current_arch.sp)
         try:
             # gdb moves a breakpoint in an IT block of Thumb to the `it` instruction (gdb 13.1~ reports it)
             if args.address is None and stop_addr not in GefUtil.get_breakpoint_addresses(bp):
@@ -254999,6 +255176,8 @@ class XUntilCommand(GenericCommand):
         finally:
             if bp.is_valid():
                 bp.delete()
+            if call_bp is not None and call_bp.is_valid():
+                call_bp.delete()
         return
 
 
@@ -255026,27 +255205,40 @@ class XSkipCommand(GenericCommand):
             return
 
         try:
+            # capstone reads MIPS16e and microMIPS (the PC has the ISA bit) as MIPS32, so they are read by gdb
+            if is_mips() and current_arch.pc & 1 and Disasm.use_capstone():
+                disassemble = Disasm.gdb_disassemble
+            else:
+                disassemble = Disasm.gef_disassemble
+            # the last one is to stop at, and an unreadable one is not listed (e.g., at the end of the mapping)
+            insns = list(disassemble(current_arch.pc, args.count + 1))
+            if len(insns) <= args.count:
+                addr = current_arch.pc
+                if insns:
+                    addr = insns[-1].address + insns[-1].size
+                err("Cannot access memory at address {:#x}".format(addr))
+                return
+
             delay_slot = False
             if current_arch.has_delay_slot or current_arch.has_ret_delay_slot:
                 # when stopped at a delay slot (e.g., by `si` of SPARC), the pending branch is also skipped
                 insn = get_insn_prev()
                 if insn is not None and XUntilCommand.is_delayed_branch(insn):
                     delay_slot = True
-                for insn in Disasm.gef_disassemble(current_arch.pc, args.count):
+                for insn in insns[:-1]:
                     if XUntilCommand.is_delayed_branch(insn):
                         delay_slot = True
             if delay_slot:
                 warn("Since this is a delay slot enabled architecture, there may be side effects. Please be careful.")
 
-            pc = current_arch.pc
-            for _ in range(args.count):
-                pc = Disasm.gef_instruction_n(pc, 1).address
+            pc = insns[-1].address
+            # the next of it may be unreadable, but it is after the fixed-length one
             if is_hppa32():
                 gdb.execute("set $pcoqh = {:#x}".format(pc))
-                gdb.execute("set $pcoqt = {:#x}".format(Disasm.gef_instruction_n(pc, 1).address))
+                gdb.execute("set $pcoqt = {:#x}".format(pc + insns[-1].size))
             elif is_sparc():
                 gdb.execute("set $pc = {:#x}".format(pc))
-                gdb.execute("set $npc = {:#x}".format(Disasm.gef_instruction_n(pc, 1).address))
+                gdb.execute("set $npc = {:#x}".format(pc + insns[-1].size))
             elif is_x86_16():
                 # current_arch.pc is the linear address of CS:IP, but $pc is IP
                 gdb.execute("set $pc = {:#x}".format(pc - current_arch.real2phys("$cs", 0)))
@@ -255114,9 +255306,6 @@ class InterruptAfterCommand(GenericCommand):
         if pid:
             os.kill(pid, signal.SIGTRAP)
             return
-        # It does not work without the PID, as warned at the start
-        if is_qemu_user() or is_pin():
-            return
         # Ctrl+C does not work for KGDB (docs/SUPPORTED-MODE.md)
         if is_kgdb():
             warn("KGDB may not be interrupted; if so, use `echo g > /proc/sysrq-trigger` on the target")
@@ -255145,6 +255334,7 @@ class InterruptAfterCommand(GenericCommand):
 
     @Decorator.parse_args
     @Decorator.only_if_gdb_running
+    @Decorator.exclude_specific_gdb_mode(mode=("core",))
     def do_invoke(self, args):
         if not math.isfinite(args.seconds):
             err("Invalid seconds")
@@ -255160,7 +255350,8 @@ class InterruptAfterCommand(GenericCommand):
         if is_qemu_user() or is_pin():
             pid = Pid.get_pid()
             if pid is None:
-                warn("Could not get the PID of qemu-user or pin, so the inferior cannot be interrupted")
+                err("Could not get the PID of qemu-user or pin, so the inferior cannot be interrupted")
+                return
 
         fmt = "{:s} Interrupting in {{:.1f}} seconds".format(Color.colorify("[+]", "bold blue"))
         # Not kept in self, since a late posted event may run while the next invocation is waiting
@@ -255228,6 +255419,7 @@ class ContinueAfterCommand(GenericCommand):
 
     @Decorator.parse_args
     @Decorator.only_if_gdb_running
+    @Decorator.exclude_specific_gdb_mode(mode=("core",))
     def do_invoke(self, args):
         if not math.isfinite(args.seconds):
             err("Invalid seconds")
@@ -255604,7 +255796,8 @@ class ExecUntilIndirectBranchCommand(ExecUntilCommand):
             operand = re.sub(r"<[^>]*>", "", X86.get_mnemonic_operands(insn, operands)[1]).strip()
             if "[" in operand or operand.startswith("*") or re.search(r"\b(?:cs|ds|es|fs|gs|ss):", operand, re.I):
                 return True
-            return operand.lstrip("%") in [reg.lstrip("$") for reg in current_arch.general_registers]
+            # also the 16-bit ones, which general_registers lacks (e.g., `jmp ax` of x86_32 with the operand-size prefix)
+            return bool(re.fullmatch(r"[er]?(?:[abcd]x|[sd]i|[sb]p)|r(?:[89]|1[0-5])[dw]?", operand.lstrip("%")))
         return False
 
     @Decorator.parse_args
@@ -255720,6 +255913,9 @@ class ExecUntilSyscallCommand(ExecUntilCommand):
                 # x86_64 also uses the 32-bit table for `int 0x80`
                 if is_x86_64():
                     names += list(Syscall.get_syscall_table("X86", "Emulated-32").name_table)
+                # ARM also uses the table of OABI for `svc 0x9000NN` (e.g., socketcall and ipc), like Syscall.get_arm_oabi_nr
+                elif is_arm32() and not (is_emulated32() or is_in_secure()):
+                    names += list(Syscall.get_syscall_table("ARM", "OABI").name_table)
                 for name in args.filter + args.ignore:
                     if name not in names:
                         err("Could not find the system call `{:s}`".format(name))
@@ -255797,6 +255993,11 @@ class ExecUntilMemaccessCommand(ExecUntilCommand):
         operand = re.sub(r"<[^>]*>", "", ",".join(operands))
         mnemo = insn.mnemonic.lower()
         if is_x86():
+            # AT&T has no mark of an absolute address (e.g., `mov 0x1234,%eax`), unlike `ds:0x1234` of Intel
+            if gdb.parameter("disassembly-flavor") == "att":
+                with ContextManager.gdb_parameter("disassembly-flavor", "intel"):
+                    insn = next(Disasm.gdb_disassemble(insn.address, nb_insn=1), insn)
+                operands = insn.split_last_operands(insn.operands)[0]
             mnemo, operand = X86.get_mnemonic_operands(insn, operands)
             operand = re.sub(r"<[^>]*>", "", operand)
             if mnemo in ("lea", "leaw", "leal", "leaq") or mnemo.startswith("nop"):
@@ -256148,6 +256349,13 @@ class ExecUntilUserCodeCommand(ExecUntilCommand):
     def is_target_insn(self, insn):
         # the return to the user space (e.g., from a syscall or an exception)
         if is_qemu_system() or is_vmware():
+            # is_in_kernel() is false also for M-mode of RISC-V (e.g., the SBI firmware called by the kernel)
+            if is_riscv():
+                priv = get_register("priv")
+                if priv is None:
+                    return True # as is_in_kernel() takes it
+                # bit 2 is V of the H extension (e.g., 4 for VU-mode)
+                return (priv & 0b11) == 0
             return not is_in_kernel()
         for p in self.code_addrs:
             if p.page_start <= insn.address < p.page_end:
@@ -256225,7 +256433,8 @@ class ExecUntilLibcCodeCommand(ExecUntilCommand):
         self.args.skip_lib = False
 
         maps = ProcessMap.get_process_maps()
-        libc_pattern = r"libc-2\.\d+\.so|libc\.so(?:\.6)?|libuClibc-.*\.so|(?:ld-musl|libc\.musl)-[\w-]+\.so\.1"
+        # libc.so.6.1 is for Alpha, and libc.so.0 is for uClibc
+        libc_pattern = r"libc-2\.\d+\.so|libc\.so(?:\.6(?:\.1)?|\.0)?|libuClibc-.*\.so|(?:ld-musl|libc\.musl)-[\w-]+\.so\.1"
         libc_pattern = "(?:{})".format(libc_pattern) + r"(?: \(deleted\))?"
         libc_addrs = []
         for p in maps:
@@ -284987,6 +285196,15 @@ class GefUtil:
         if quote or escaped:
             return True
         return False
+
+    @staticmethod
+    def strip_whole_quotes(args):
+        """Return the arguments without the quotes around the whole (e.g., `"x/4xg $rax; x/4xg $rbx"`).
+        gdb.string_to_argv is not used, since it also drops the quotes and the backslashes in them (e.g., `p"a"`)."""
+        args = args.strip()
+        if re.fullmatch(r"\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'", args):
+            return args[1:-1].strip()
+        return args
 
     @staticmethod
     def read_memory_padded(addr, length, chunk_size=None):

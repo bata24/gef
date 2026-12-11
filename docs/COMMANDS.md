@@ -9215,7 +9215,7 @@ musl heap reusable chunks viewer (mallocng and the legacy malloc).
 ### Syntax
 
 ```text
-usage: musl-heap-dump [-h] [-hh] [--malloc-context MALLOC_CONTEXT] [--mal MAL] [-i IDX] [-n] [-v] [{ctx,unused,find}] [address]
+usage: musl-heap-dump [-h] [-hh] [--malloc-context MALLOC_CONTEXT | --mal MAL] [-i IDX] [-n] [-v] [{ctx,unused,find}] [address]
 
 positional arguments:
   {ctx,unused,find}     dump mode (default: unused).
@@ -9305,7 +9305,7 @@ newlib heap free-list viewer (the default malloc and the nano malloc).
 ### Syntax
 
 ```text
-usage: newlib-heap-dump [-h] [-hh] [--av AV] [--free-list FREE_LIST] [-n] [-v]
+usage: newlib-heap-dump [-h] [-hh] [--av AV | --free-list FREE_LIST] [-n] [-v]
 
 options:
   -h, --help            show this help message and exit
