@@ -100701,8 +100701,13 @@ class KernelAddressHeuristicFinder:
                     KernelAddressHeuristicFinderUtil.arm32_movw_movt_ldr(res),
                     KernelAddressHeuristicFinderUtil.arm32_ldr_pc_relative(res),
                     KernelAddressHeuristicFinderUtil.arm32_movw_movt(res),
-                    # Older ARM32 kernels load a section anchor 8 bytes before chrdevs.
-                    (x + 8 for x in KernelAddressHeuristicFinderUtil.arm32_ldr_pc_relative(res)),
+                    # Older ARM32 kernels load the section anchor cdev_lock before chrdevs, whose distance depends
+                    # on spinlock_t (8 bytes, or 12 bytes with break_lock of CONFIG_GENERIC_LOCKBREAK on v3.0)
+                    (
+                        x + offset
+                        for x in KernelAddressHeuristicFinderUtil.arm32_ldr_pc_relative(res)
+                        for offset in range(current_arch.ptrsize, 0x40, current_arch.ptrsize)
+                    ),
                 )
             elif is_riscv():
                 mnemonic = "lw"
@@ -103037,7 +103042,9 @@ class KernelAddressHeuristicFinder:
                 elif is_mips32():
                     g = KernelAddressHeuristicFinderUtil.mips_lui_use(res)
                 elif is_ppc32():
-                    g = KernelAddressHeuristicFinderUtil.ppc_addis_use(res)
+                    # GCC may build 4 bytes before the table to load `lh.next` by `lwz r8,4(r5)`, then the table by
+                    # `addi r10,r10,4` (v5.12 of UP, whose slot is 8 bytes)
+                    g = KernelAddressHeuristicFinderUtil.ppc_addis_use(res, follow_addi=True)
                 elif is_sparc32():
                     g = KernelAddressHeuristicFinderUtil.sparc32_sethi_use(res)
                 for x in g:
@@ -107069,10 +107076,17 @@ class KernelAddressHeuristicFinder:
             res = KernelAddressHeuristicFinderUtil.disassemble_until_next_symbol(addr, 100)
             direct_heads = ()
             if is_x86_64():
-                # Static vmap_nodes[]: find_vmap_area reads busy.root.rb_node directly.
-                direct_heads = (
-                    root + current_arch.ptrsize
-                    for root in KernelAddressHeuristicFinderUtil.x64_qword_ptr_disp_load(res, read_valid=True)
+                # Static vmap_nodes[]: find_vmap_area reads busy.root.rb_node directly,
+                # or via the node base made by `lea` (e.g., `lea rbx,[rax-0x7c07b700]` for `single` of UP v7.2).
+                direct_heads = itertools.chain(
+                    (
+                        root + current_arch.ptrsize
+                        for root in KernelAddressHeuristicFinderUtil.x64_qword_ptr_disp_load(res, read_valid=True)
+                    ),
+                    filter(None, (
+                        busy_head(node, 5)
+                        for node in KernelAddressHeuristicFinderUtil.x64_lea_reg_const(res, read_valid=True)
+                    )),
                 )
                 g = itertools.chain(
                     KernelAddressHeuristicFinderUtil.x64_qword_ptr_rip_base(res, read_valid=True),
@@ -107189,7 +107203,12 @@ class KernelAddressHeuristicFinder:
 
         if is_riscv() or is_mips() or is_ppc() or is_s390x() or is_loongarch64() or is_sparc32():
             purge_list = KernelAddressHeuristicFinder.get_purge_vmap_area_list()
-            for name in ("__purge_vmap_area_lazy", "alloc_vmap_area", "free_vmap_area_noflush"):
+            names = ["__purge_vmap_area_lazy", "alloc_vmap_area", "free_vmap_area_noflush"]
+            # v6.9~ has no global busy list, and insert_vmap_area_augment() may build the list by itself
+            # (`lui s2,0xc189f; addi s2,s2,1604` of RV32 v7.2.7 built by clang)
+            if "6.9" <= kversion:
+                names.append("insert_vmap_area_augment")
+            for name in names:
                 for addr in Ksym.get_addrs(name, match="split"):
                     res = KernelAddressHeuristicFinderUtil.disassemble_until_next_symbol(addr, 1000)
                     if is_riscv():
@@ -119732,7 +119751,9 @@ class KernelIpcs:
             for first in wait_lists:
                 for second in wait_lists:
                     size = second - first
-                    if size < ptr * 8 or first >= size or first + size * 2 not in wait_lists:
+                    # the smallest is 7 pointers, the header, count and wait_list of rwsem, and top, id_free and layers
+                    # of idr (e.g., 0x38 of x86_64 v3.0 with CONFIG_SMP=n, whose spinlock_t is empty)
+                    if size < ptr * 7 or first >= size or first + size * 2 not in wait_lists:
                         continue
                     # idr follows rwsem; lockdep may extend rwsem after wait_list.
                     if Ksym.get_addr("idr_find_slowpath"):
@@ -119760,6 +119781,10 @@ class KernelIpcs:
                 for second in offsets[first_pos + 1:]:
                     size = second - first
                     if ptr * 8 <= size and first < size and first + size * 2 in offset_set:
+                        # an empty rwsem.wait_list points to itself, which looks like an entry
+                        # (e.g., +0x18 of ARM64 v4.18, whose idr_rt.rnode is +0x38)
+                        if any(first + size * index - delta in wait_lists for index in range(3) for delta in (0, ptr)):
+                            continue
                         if not marked and not any(
                             wait + ptr * 2 <= first and wait < size and
                             wait + size in wait_lists and wait + size * 2 in wait_lists
@@ -119793,7 +119818,7 @@ class KernelIpcs:
                 self.sysvipc_uninitialized = True
                 self.meta.append(("info", "SYSVIPC is enabled, but ipc_ids is not initialized"))
                 return None
-            self.meta.append(("err", "Could not find ipc_namespace->ids[0].ipcs_idr.idr_rt.xa_head"))
+            self.meta.append(("err", "Could not find ipc_namespace->ids[0].{:s}".format(member)))
             self.meta.append(("err", "Not recognized sizeof(struct ipc_ids)"))
             self.meta.append(("err", "SYSVIPC is enabled, but the ipc_ids layout could not be determined"))
             return None
@@ -136638,6 +136663,7 @@ class KernelCharDevice:
         """Return [(device, name, class_name, major, minor, region_name, cdev, ops, misc_fops), ...] of the device nodes
         (struct device with devt) except for the block devices, or None if devices_kset is unavailable.
         cdev is None if `cdev_addrs` is None, and ops is None if cdev or `off_ops` is None.
+        region_name is ??? if `regions` is None (chrdevs is not resolved).
         misc_fops is the fops of struct miscdevice for a misc device, or None.
 
         struct miscdevice {
@@ -136709,11 +136735,14 @@ class KernelCharDevice:
         nodes = []
         for device, name, devt, class_name in sorted(kdev.devices, key=lambda x: (x[2], x[0])):
             major, minor = KernelDevice.split_devt(devt)
-            region_name = KernelCharDevice.find_region(regions, major, minor)
+            if regions is None:
+                region_name = "???"
+            else:
+                region_name = KernelCharDevice.find_region(regions, major, minor)
             cdev = find_cdev(major, minor)
             if class_name == "block":
                 continue
-            if class_name == "???" and region_name is None and not cdev:
+            if class_name == "???" and region_name in (None, "???") and not cdev:
                 # the class is unknown, and the block devices are not in the registries of the character devices
                 continue
             if cdev == 0:
@@ -136823,15 +136852,19 @@ class KernelCharacterDevicesCommand(GenericCommand, BufferingOutput):
         self.kcdev.initialize()
 
         chrdev_addrs = self.kcdev.get_chrdev_list()
-        # the reason is not quiet, since nothing is shown without chrdevs
-        self.print_meta(loud_err=chrdev_addrs is None)
-        if chrdev_addrs is None:
+        # the reason is not quiet, since nothing is shown without chrdevs (but the nodes are, without their ranges)
+        self.print_meta(loud_err=chrdev_addrs is None and not args.nodes)
+        if chrdev_addrs is None and not args.nodes:
             return
         # the ranges of chrdevs[] are listed even if cdev_map or the offset of ops is unknown
         cdev_addrs = self.kcdev.get_cdev_list()
         self.print_meta()
 
-        merged, regions = self.kcdev.merge_devices(chrdev_addrs, cdev_addrs or [])
+        merged, regions = self.kcdev.merge_devices(chrdev_addrs or [], cdev_addrs or [])
+        if chrdev_addrs is None:
+            # no cdev is in the ranges without chrdevs, which is told already
+            self.kcdev.pop_meta()
+            regions = None
         self.print_meta()
 
         # add ops info
@@ -206194,6 +206227,8 @@ class KernelIpcsCommand(GenericCommand, BufferingOutput):
 
         if args.meta:
             self.quiet_info("Number of ipc_ns: {:d}".format(len(ipc_ns_list)))
+            for reason in result["incomplete"]:
+                self.quiet_warn("Incomplete: {:s}".format(reason))
             # the layouts of the IPC objects are resolved with the objects themselves
             self.kipcs.layout_meta = {}
             getters = [self.kipcs.get_semaphores, self.kipcs.get_messages, self.kipcs.get_shared_memory]
@@ -208234,8 +208269,9 @@ class VmallocDumpCommand(GenericCommand, BufferingOutput):
             ))
 
             # dump chunks
-            # VM_IOREMAP maps device registers, whose reads may have side effects (QEMU dies reading the ARM GIC)
-            dumpable = used and va_end > va_start and not (flags or 0) & 0x1
+            # VM_IOREMAP maps device registers, whose reads may have side effects (QEMU dies reading the ARM GIC),
+            # and the unreadable flags may have it
+            dumpable = used and va_end > va_start and flags is not None and not flags & 0x1
             if self.args.hexdump_used and dumpable:
                 # The guard page, the pages of VM_SPARSE not populated yet and the unused part of vmap_block
                 # are not mapped, so read page by page up to the first unreadable one
@@ -252315,6 +252351,14 @@ class HighMemDumpCommand(GenericCommand, BufferingOutput):
             self.out.append("page:{:#010x}  virt:{:s}  users:{:d}".format(page, virt_str, users))
         return
 
+    def sort_entries(self, entries):
+        """Sort `entries` ([(page, virt, ...), ...]) by -s or -S in place, where an unknown page or virt is the last."""
+        if self.args.sort_by_virt:
+            entries.sort(key=lambda x: (x[1] is None, x[1] or 0))
+        elif self.args.sort_by_page:
+            entries.sort(key=lambda x: (x[0] is None, x[0] or 0))
+        return
+
     def get_users(self, pkmap_count, entries):
         # kunmap_high() only decrements pkmap_count[PKMAP_NR(virt)] to 1, and flush_all_zero_pkmaps() removes the entry
         # on the next round of the pkmap
@@ -252473,6 +252517,7 @@ class HighMemDumpCommand(GenericCommand, BufferingOutput):
                     phys = AddrMap.v2p(virt)
                     if phys is not None:
                         entries.append((Kernel.phys2page(phys), virt, cpu, idx))
+            self.sort_entries(entries)
             self.quiet_add_out(titlify("the KMAP area of the fixmap (kmap_local_page() and kmap_atomic())"))
             for page, virt, cpu, idx in entries:
                 virt_str = Color.colorify_hex(virt, Config.get("theme.heap_page_address"))
@@ -252540,6 +252585,7 @@ class HighMemDumpCommand(GenericCommand, BufferingOutput):
                         if cpu is not None:
                             virt = fixaddr_top - ((begin + slots * cpu + idx) << consts.PAGE_SHIFT)
                         entries.append((page, virt, cpu, idx, task, pid, comm))
+                self.sort_entries(entries)
                 self.quiet_add_out(titlify("the kmap_local_page() mappings saved by the preempted tasks"))
                 for page, virt, cpu, idx, task, pid, comm in entries:
                     page_str, virt_str, cpu_str = "-", "-", "-"
@@ -270169,7 +270215,13 @@ class KernelProcfs(KernelLayoutReader):
                 self.meta.append(("warn", "The debug information does not match proc_root"))
             self.layout = self.resolve_layout()
             if self.layout is None:
-                message = "Could not resolve the layout (CONFIG_RANDSTRUCT=y needs the debug information)"
+                # the heuristic may also fail without RANDSTRUCT, which the config tells
+                configs = Kernel.config().get_configs()
+                keys = ("CONFIG_RANDSTRUCT", "CONFIG_GCC_PLUGIN_RANDSTRUCT")
+                if configs and not any(configs.get(key) == "y" for key in keys):
+                    message = "Could not resolve the layout"
+                else:
+                    message = "Could not resolve the layout (CONFIG_RANDSTRUCT=y needs the debug information)"
                 self.meta.append(("err", message))
                 return None
             self.meta.append(("info", "layout: heuristic"))
@@ -270330,6 +270382,9 @@ class KernelProcfs(KernelLayoutReader):
                     continue
                 if ops not in members:
                     members[ops] = self.read_words(ops, current_arch.ptrsize * 10) or []
+                    # a function of Thumb-2 is pointed to with bit 0 (e.g., proc_lookup+1)
+                    if is_arm32():
+                        members[ops] = [word & ~1 for word in members[ops]]
                 for key, (window, addresses) in functions.items():
                     if set(members[ops][window]) & addresses:
                         votes[(key, offset)] += 1
@@ -270411,45 +270466,48 @@ class KernelProcfsCommand(GenericCommand, BufferingOutput):
     ])
 
     def append_entry(self, pde, path, label, prefix):
-        mode = self.kprocfs.read_mode(pde)
-        if mode is None:
-            mode_text = "?"
-        else:
-            mode_text = KernelPath.mode_string(mode)
-        cells = []
-        for key in ["proc_iops", "proc_ops"]:
-            value = read_int_from_memory(pde + self.kprocfs.layout[key], safe=True)
-            if value is None:
-                cells.append("?")
-            else:
-                cells.append("{:#018x}".format(value))
-        iops_text, ops_text = cells
-        self.out.append("{:#018x} {:10s} {:18s} {:18s} {:s}".format(pde, mode_text, iops_text, ops_text, label))
-        self.seen.add(pde)
+        # depth first by a stack, since a deep tree exceeds the recursion limit of Python
+        stack = [(pde, None, path, label, prefix)]
+        while stack:
+            pde, parent_pde, path, label, prefix = stack.pop()
+            if parent_pde is not None:
+                if len(self.seen) >= KernelProcfs.MAX_ENTRIES:
+                    self.warn_add_out("Stopped at the entry limit ({:#x})".format(KernelProcfs.MAX_ENTRIES))
+                    self.limit_reached = True
+                    return
+                parent = read_int_from_memory(pde + self.kprocfs.layout["parent"], safe=True)
+                if parent != parent_pde or pde in self.seen:
+                    # not followed; the child is not linked consistently
+                    self.out.append("{:#018x} {:10s} {:18s} {:18s} {:s} [broken link]".format(pde, "?", "?", "?", label))
+                    continue
 
-        children, broken = self.kprocfs.read_children(pde)
-        if broken:
-            self.warn_add_out("The children of {:s} are incomplete".format(path))
-        entries = sorted((self.kprocfs.read_name(child) or "?", child) for child in children)
-        for index, (name, child) in enumerate(entries):
-            # the ancestors stop too, without warning again
-            if self.limit_reached:
-                return
-            if len(self.seen) >= KernelProcfs.MAX_ENTRIES:
-                self.warn_add_out("Stopped at the entry limit ({:#x})".format(KernelProcfs.MAX_ENTRIES))
-                self.limit_reached = True
-                return
-            if index == len(entries) - 1:
-                tree, next_prefix = "└── ", prefix + "    "
+            mode = self.kprocfs.read_mode(pde)
+            if mode is None:
+                mode_text = "?"
             else:
-                tree, next_prefix = "├── ", prefix + "│   "
-            parent = read_int_from_memory(child + self.kprocfs.layout["parent"], safe=True)
-            if parent != pde or child in self.seen:
-                # not followed; the child is not linked consistently
-                self.out.append("{:#018x} {:10s} {:18s} {:18s} {:s}{:s}{:s} [broken link]".format(
-                    child, "?", "?", "?", prefix, tree, name))
-                continue
-            self.append_entry(child, path + "/" + name, prefix + tree + name, next_prefix)
+                mode_text = KernelPath.mode_string(mode)
+            cells = []
+            for key in ["proc_iops", "proc_ops"]:
+                value = read_int_from_memory(pde + self.kprocfs.layout[key], safe=True)
+                if value is None:
+                    cells.append("?")
+                else:
+                    cells.append("{:#018x}".format(value))
+            iops_text, ops_text = cells
+            self.out.append("{:#018x} {:10s} {:18s} {:18s} {:s}".format(pde, mode_text, iops_text, ops_text, label))
+            self.seen.add(pde)
+
+            children, broken = self.kprocfs.read_children(pde)
+            if broken:
+                self.warn_add_out("The children of {:s} are incomplete".format(path))
+            entries = sorted((self.kprocfs.read_name(child) or "?", child) for child in children)
+            # pushed in reverse, so that the first child is shown first
+            for index, (name, child) in reversed(list(enumerate(entries))):
+                if index == len(entries) - 1:
+                    tree, next_prefix = "└── ", prefix + "    "
+                else:
+                    tree, next_prefix = "├── ", prefix + "│   "
+                stack.append((child, pde, path + "/" + name, prefix + tree + name, next_prefix))
         return
 
     def dump_tree(self, root, path, title):
@@ -271424,6 +271482,7 @@ class KernelCgroup(KernelLayoutReader):
         layout = self.controllers.get(controller)
         if layout is None:
             return None
+        # an unreadable value is shown as ?, not as 0 that is a valid setting (e.g., pids.max)
         items = []
         if controller == "cpuset":
             for name in ["cpus", "mems", "effective_cpus", "effective_mems"]:
@@ -271446,15 +271505,25 @@ class KernelCgroup(KernelLayoutReader):
                 items.append("{:s}={:s}".format(name, KernelPerCpu.format_cpus(values)))
         elif controller == "cpu":
             if layout["shares"] is not None:
-                shares = (read_int_from_memory(css + layout["shares"], safe=True) or 0) >> layout["shift"]
-                items.append("shares={:d} weight={:d}".format(shares, (shares * 100 + 512) // 1024))
-            if layout["period"] is not None:
-                period = read_int64_from_memory(css + layout["period"], safe=True) or 0
-                quota = read_int64_from_memory(css + layout["quota"], safe=True) or 0
-                if quota == self.RUNTIME_INF:
-                    items.append("quota=max period={:d}".format(period // 1000))
+                shares = read_int_from_memory(css + layout["shares"], safe=True)
+                if shares is None:
+                    items.append("shares=? weight=?")
                 else:
-                    items.append("quota={:d} period={:d}".format(quota // 1000, period // 1000))
+                    shares >>= layout["shift"]
+                    items.append("shares={:d} weight={:d}".format(shares, (shares * 100 + 512) // 1024))
+            if layout["period"] is not None:
+                period = read_int64_from_memory(css + layout["period"], safe=True)
+                quota = read_int64_from_memory(css + layout["quota"], safe=True)
+                if quota is None:
+                    items.append("quota=?")
+                elif quota == self.RUNTIME_INF:
+                    items.append("quota=max")
+                else:
+                    items.append("quota={:d}".format(quota // 1000))
+                if period is None:
+                    items.append("period=?")
+                else:
+                    items.append("period={:d}".format(period // 1000))
         elif controller == "memory":
             if layout["res_counter"]:
                 usage = read_int64_from_memory(css + layout["usage"], safe=True)
@@ -271464,40 +271533,63 @@ class KernelCgroup(KernelLayoutReader):
                 usage = read_int_from_memory(css + layout["usage"], safe=True)
                 limit = read_int_from_memory(css + layout["max"], safe=True)
                 scale = KernelAddressHeuristicFinder.consts().PAGE_SIZE
-            if limit == layout["unlimited"]:
+            if limit is None:
+                items.append("max=?")
+            elif limit == layout["unlimited"]:
                 items.append("max=max")
             else:
-                items.append("max={:d}".format((limit or 0) * scale))
-            items.append("current={:d}".format((usage or 0) * scale))
+                items.append("max={:d}".format(limit * scale))
+            if usage is None:
+                items.append("current=?")
+            else:
+                items.append("current={:d}".format(usage * scale))
         elif controller == "pids":
             limit = read_int64_from_memory(css + layout["limit"], safe=True)
-            if limit == layout["unlimited"]:
+            counter = read_int64_from_memory(css + layout["counter"], safe=True)
+            if limit is None:
+                items.append("max=?")
+            elif limit == layout["unlimited"]:
                 items.append("max=max")
             else:
-                items.append("max={:d}".format(limit or 0))
-            items.append("current={:d}".format(read_int64_from_memory(css + layout["counter"], safe=True) or 0))
+                items.append("max={:d}".format(limit))
+            if counter is None:
+                items.append("current=?")
+            else:
+                items.append("current={:d}".format(counter))
         elif controller == "devices":
             exceptions = []
             for node in self.read_list(css + layout["list"]) or []:
                 item = node - layout["item"]
                 numbers = []
                 for value in [read_int32_from_memory(item, safe=True), read_int32_from_memory(item + 4, safe=True)]:
-                    if value == 0xffffffff:
+                    if value is None:
+                        numbers.append("?")
+                    elif value == 0xffffffff:
                         numbers.append("*")
                     else:
                         numbers.append(str(value))
-                access = read_int16_from_memory(item + 10, safe=True) or 0
-                access = "".join(c for bit, c in [(2, "r"), (4, "w"), (1, "m")] if access & bit)
+                access = read_int16_from_memory(item + 10, safe=True)
+                if access is None:
+                    access = "?"
+                else:
+                    access = "".join(c for bit, c in [(2, "r"), (4, "w"), (1, "m")] if access & bit)
                 device_type = self.DEVICE_TYPES.get(read_int16_from_memory(item + 8, safe=True), "?")
                 exceptions.append("{:s} {:s}:{:s} {:s}".format(device_type, numbers[0], numbers[1], access))
-            if layout["behavior"] is None or read_int32_from_memory(css + layout["behavior"], safe=True) == layout["deny"]:
+            behavior = None
+            if layout["behavior"] is not None:
+                behavior = read_int32_from_memory(css + layout["behavior"], safe=True)
+            if layout["behavior"] is None or behavior == layout["deny"]:
                 items.append("default=deny")
+            elif behavior is None:
+                items.append("default=?")
             else:
                 items.append("default=allow")
             items.append("exceptions={:s}".format(",".join(exceptions) or "none"))
         elif controller == "freezer":
-            state = read_int32_from_memory(css + layout["state"], safe=True) or 0
-            if layout["flags"]:
+            state = read_int32_from_memory(css + layout["state"], safe=True)
+            if state is None:
+                items.append("state=?")
+            elif layout["flags"]:
                 # CGROUP_FROZEN, and CGROUP_FREEZING_SELF | CGROUP_FREEZING_PARENT
                 if state & 8:
                     items.append("state=FROZEN")
@@ -271509,36 +271601,43 @@ class KernelCgroup(KernelLayoutReader):
                 items.append("state={:s}".format({0: "THAWED", 1: "FREEZING", 2: "FROZEN"}.get(state, "?")))
         return " ".join(items)
 
-    def walk_tree(self, hierarchy, cgroup, parent, depth, path, label, prefix):
-        hierarchy["cgroups"].append({"cgroup": cgroup, "parent": parent, "depth": depth, "path": path, "label": label})
-        self.paths[cgroup] = (hierarchy, path)
-        if self.layout.get("cgrp_children") is None:
-            return
-        children = self.get_children(cgroup)
-        if children is None:
-            self.warnings.append("The children of {:s} are incomplete".format(path))
-            return
-        entries = []
-        for child in children:
-            name = self.get_cgroup_name(child) or "?"
-            if not name.isprintable():
-                name = name.encode("unicode_escape").decode()
-            entries.append((name, child))
-        entries.sort()
-        for index, (name, child) in enumerate(entries):
-            if len(self.paths) >= self.MAX_CGROUPS:
-                self.warnings.append("Stopped at the cgroup limit ({:#x})".format(self.MAX_CGROUPS))
-                return
-            if index == len(entries) - 1:
-                tree, next_prefix = "└── ", prefix + "    "
-            else:
-                tree, next_prefix = "├── ", prefix + "│   "
-            if read_int_from_memory(child + self.layout["cgrp_parent"], safe=True) != cgroup or child in self.paths:
-                self.warnings.append("{:#x} under {:s} is not linked consistently".format(child, path))
+    def walk_tree(self, hierarchy, root):
+        # depth first by a stack, since a deep hierarchy exceeds the recursion limit of Python
+        stack = [(root, None, 0, None, "/", "/", "")]
+        while stack:
+            cgroup, parent, depth, parent_path, path, label, prefix = stack.pop()
+            if parent is not None:
+                if len(self.paths) >= self.MAX_CGROUPS:
+                    self.warnings.append("Stopped at the cgroup limit ({:#x})".format(self.MAX_CGROUPS))
+                    return
+                if read_int_from_memory(cgroup + self.layout["cgrp_parent"], safe=True) != parent or cgroup in self.paths:
+                    self.warnings.append("{:#x} under {:s} is not linked consistently".format(cgroup, parent_path))
+                    continue
+
+            hierarchy["cgroups"].append({"cgroup": cgroup, "parent": parent, "depth": depth, "path": path, "label": label})
+            self.paths[cgroup] = (hierarchy, path)
+            if self.layout.get("cgrp_children") is None:
                 continue
-            self.walk_tree(
-                hierarchy, child, cgroup, depth + 1, path.rstrip("/") + "/" + name, prefix + tree + name, next_prefix
-            )
+            children = self.get_children(cgroup)
+            if children is None:
+                self.warnings.append("The children of {:s} are incomplete".format(path))
+                continue
+            entries = []
+            for child in children:
+                name = self.get_cgroup_name(child) or "?"
+                if not name.isprintable():
+                    name = name.encode("unicode_escape").decode()
+                entries.append((name, child))
+            entries.sort()
+            # pushed in reverse, so that the first child is walked first
+            for index, (name, child) in reversed(list(enumerate(entries))):
+                if index == len(entries) - 1:
+                    tree, next_prefix = "└── ", prefix + "    "
+                else:
+                    tree, next_prefix = "├── ", prefix + "│   "
+                stack.append((
+                    child, cgroup, depth + 1, path, path.rstrip("/") + "/" + name, prefix + tree + name, next_prefix,
+                ))
         return
 
     def initialize(self, threads=False):
@@ -271605,7 +271704,7 @@ class KernelCgroup(KernelLayoutReader):
         self.hierarchies = []
         for root in roots:
             hierarchy = {"cgrp": root, "cgroups": [], "bound": [], "base": None, "static": False, "id": None, "name": ""}
-            self.walk_tree(hierarchy, root, None, 0, "/", "/", "")
+            self.walk_tree(hierarchy, root)
             for index in range(layout["nr_subsys"]):
                 if self.get_css(root, index):
                     hierarchy["bound"].append(index)
