@@ -1635,7 +1635,7 @@ usage: comment add [-h] LOCATION ...
 
 positional arguments:
   LOCATION    the address to attach the comment to.
-  COMMENT     the comment to display next to the instruction in the code pane.
+  COMMENT     the comment to display next to the instruction in the code pane, taken as written (e.g., quotes, spaces, `-` and `#`).
 
 options:
   -h, --help  show this help message and exit
@@ -1645,7 +1645,7 @@ options:
 
 ```gdb
 comment add $pc check the return value
-comment add main+0x10 rax -> buf, --force is not set   # taken as written (e.g., quotes, spaces and `-`)
+comment add main+0x10 rax -> buf, --force is not set
 ```
 
 ### Notes
@@ -2998,7 +2998,7 @@ Display TLS base address. Requires glibc.
 ### Syntax
 
 ```text
-usage: tls [-h] [-a] [-i THREAD_ID] [-s] [-v] [-V] [-n]
+usage: tls [-h] [-a | -i THREAD_ID] [-s] [-v] [-V] [-n]
 
 options:
   -h, --help            show this help message and exit
