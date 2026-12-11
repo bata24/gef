@@ -49969,7 +49969,7 @@ class KernelChecksecCommand(GenericCommand):
         try:
             resolver = Kernel.config()
             kconfig = resolver.get_configs()
-            # get_config() reads the configs module again, which may be unloaded after get_configs() is cached
+            # get_config() also has the lines of `is not set`, and tells where the config is
             configs = resolver.get_config()
         except gdb.error:
             return
@@ -96137,6 +96137,21 @@ class KernelAddressHeuristicFinderUtil:
         """Disassemble up to `count` instructions from `addr`, dropping what belongs to the next symbol.
         A window wide enough for a KCOV build overruns a short function, and the
         constants of the neighbors are indistinguishable from the ones of the anchor."""
+        if is_arm32():
+            # gdb (arm-dis.c) carries the IT block state of the previous disassembly over, which adds a condition to the
+            # 2nd-5th instructions of Thumb-2 (e.g., `movweq`). Disassembling 5 instructions consumes it, unless they end
+            # in an IT block, which is disassembled to its end too.
+            n = 5
+            while True:
+                lines = gdb.execute("x/{:d}i {:#x}".format(n, addr), to_string=True).splitlines()
+                end = 0
+                for i, line in enumerate(lines):
+                    m = re.search(r":\s+(it[te]{0,3})\s", line)
+                    if m:
+                        end = max(end, i + len(m.group(1)))
+                if end <= n:
+                    break
+                n = end
         res = gdb.execute("x/{:d}i {:#x}".format(count, addr), to_string=True)
         end = Ksym.get_next_addr(addr)
         if end is None:
@@ -106162,8 +106177,8 @@ class KernelAddressHeuristicFinder:
                     # log_first_idx is the int from which the most records are walked: devkmsg_log is usually 0,
                     # which is the first record (the same value) until the ring wraps, and then the newest one.
                     # It is read first, so the later one wins a tie.
-                    data = KernelDmesgLegacyRing.read_log_buf()
-                    if data is None:
+                    log_buf = KernelDmesgLegacyRing.get_log_buf()
+                    if log_buf is None:
                         return None
                     g = list(dict.fromkeys(g))
                     best = None
@@ -106174,9 +106189,9 @@ class KernelAddressHeuristicFinder:
                         if is_32bit() and x % 8 == 4 and x - 4 in g:
                             continue
                         value = read_int32_from_memory(x, safe=True)
-                        if value is None or value >= len(data):
+                        if value is None or value >= log_buf[1]:
                             continue
-                        count = len(KernelDmesgLegacyRing.walk_indexes(data, value))
+                        count = len(KernelDmesgLegacyRing.walk_indexes(log_buf, value))
                         if best is None or count >= best[0]:
                             best = (count, x)
                     if best is not None:
@@ -106306,10 +106321,10 @@ class KernelAddressHeuristicFinder:
                     # log_next_idx is the int reached the last by the records from log_first_idx, where clear_idx
                     # is kept between them. clear_idx is read first, so the later one wins a tie (`dmesg -c`).
                     first = KernelAddressHeuristicFinder.get_log_first_idx()
-                    data = KernelDmesgLegacyRing.read_log_buf()
-                    if not first or data is None:
+                    log_buf = KernelDmesgLegacyRing.get_log_buf()
+                    if not first or log_buf is None:
                         return None
-                    indexes = KernelDmesgLegacyRing.walk_indexes(data, read_int32_from_memory(first))
+                    indexes = KernelDmesgLegacyRing.walk_indexes(log_buf, read_int32_from_memory(first))
                     g = list(dict.fromkeys(g))
                     best = None
                     for x in g:
@@ -110141,7 +110156,8 @@ class KernelConfig:
             ))
         return None
 
-    @Cache.cache_this_session(per_inferior=True, until_new_objfile=True)
+    # cached like get_config(), which is found later after the configs module is loaded
+    @Cache.cache_this_session(cache_None=False, per_inferior=True, until_new_objfile=True)
     def get_configs(self):
         """Return the embedded config as a dict, or None if unavailable."""
         result = self.get_config()
@@ -110152,7 +110168,12 @@ class KernelConfig:
             match = re.match(r"^(CONFIG_\w+)=(.*)$", line)
             if match:
                 configs[match.group(1)] = match.group(2)
-        return configs or None
+        if not configs:
+            return None
+        # the module may be unloaded or loaded at another address by the next stop
+        if self.module_addr is not None:
+            return Cache.Uncached(configs)
+        return configs
 
 
 class KernelLayout:
@@ -117530,24 +117551,28 @@ class KernelPipe:
         return None
 
     def get_pipe_files(self):
-        """Return ([(file, inode), ...], {file: [(comm, pid, fd), ...]}, error) of the pipes opened by the user
-        processes. A struct file shared by some fds (e.g., dup or fork) appears once with all of its owners."""
+        """Return ([(file, inode), ...] of the anonymous pipes, [(file, inode), ...] of the named FIFOs,
+        {file: [(comm, pid, fd), ...]}, error) opened by the user processes. A struct file shared by some fds
+        (e.g., dup or fork) appears once with all of its owners."""
         files, error = KernelTask.get_user_files()
         if files is None:
-            return None, None, error
+            return None, None, None, error
         offset_i_mode = Kernel.path().get_offset_i_mode()
         pipe_files = []
+        fifo_files = []
         owners = {}
         for info, file in files:
+            target = pipe_files
             if not file["path"].startswith("pipe:["):
-                # a named FIFO (mkfifo) also has inode->i_pipe while it is open
+                # a named FIFO (mkfifo) also has inode->i_pipe while a process opens it for reading or writing
                 mode = read_int16_from_memory(file["inode"] + offset_i_mode, safe=True)
                 if mode is None or mode & 0o170000 != 0o010000: # S_IFIFO
                     continue
+                target = fifo_files
             if file["file"] not in owners:
-                pipe_files.append((file["file"], file["inode"]))
+                target.append((file["file"], file["inode"]))
             owners.setdefault(file["file"], []).append((info["comm"], info["pid"], file["fd"]))
-        return pipe_files, owners, None
+        return pipe_files, fifo_files, owners, None
 
     def get_pipe(self, inode):
         """Return the pipe of `inode` as a dict. "buffers" is None if the ring state is unexpected."""
@@ -118187,7 +118212,9 @@ class KernelPipe:
         if self.get_header_offsets()[0] is not None:
             candidates = [self.get_header_offsets()[0]]
         else:
-            candidates = [current_arch.ptrsize * i for i in range(3, 0x40)]
+            # ~v3.9 has no mutex, and the spinlock_t of UP is empty, so wait_queue_head_t may be only the list_head
+            # (e.g., nrbufs is +0x10 of x86_64 v3.0 with CONFIG_SMP=n)
+            candidates = [current_arch.ptrsize * i for i in range(2, 0x40)]
 
         for offset in candidates:
             offsets = self.get_header_offsets(offset)
@@ -121667,7 +121694,19 @@ class KernelSeccomp:
 
         ret = self.get_offset_seccomp(offset_signal)
         if ret is None:
-            self.meta.append(("err", "Could not find task_struct->seccomp"))
+            # without the debug info, only a task that has a filter tells the layout, and a task without the flag is not
+            # dumped, so it is resolved again when a task enters the seccomp mode
+            enabled = [self.is_enabled(task, offset_stack) for task in self.task_addrs]
+            if all(x is False for x in enabled):
+                self.meta.append(("info", "No task is in the seccomp mode"))
+                return True
+            count = enabled.count(True)
+            if count:
+                # the strict mode has no filter
+                msg = "Could not find task_struct->seccomp from the filters of {:d} seccomp tasks".format(count)
+                self.meta.append(("err", msg))
+            else:
+                self.meta.append(("err", "Could not find task_struct->seccomp"))
             return None
         self.offset_seccomp, self.offset_filter, self.has_filter_count = ret
         self.meta.append(("info", "offsetof(task_struct, seccomp): {:#x}".format(self.offset_seccomp)))
@@ -128775,7 +128814,19 @@ class KernelTask:
         else:
             current = {}
         if include_current:
-            tasks = tasks[:1] + [task for task in current if task not in tasks] + tasks[1:]
+            # the current task of a CPU may be out of the list (e.g., the idle task of a secondary CPU), but a running
+            # thread is listed only with `threads`, since the list has its process
+            offset_group_leader = getattr(self, "offset_group_leader", None)
+            if offset_group_leader is None:
+                offset_group_leader = self.get_offset_group_leader(self.offset_pid, self.offset_kcanary)
+            extra = []
+            for task in current:
+                if task in tasks:
+                    continue
+                if not threads and read_int_from_memory(task + offset_group_leader, safe=True) in tasks:
+                    continue
+                extra.append(task)
+            tasks = tasks[:1] + extra + tasks[1:]
         if threads:
             tasks = self.add_lwp_task(tasks)
         if self.enabled.get("namespaces", False):
@@ -128806,6 +128857,11 @@ class KernelTask:
 
     def get_task_info(self, task, *, all_ids=False, comm_filter=None, task_filter=None, user_only=False):
         comm = KernelTask.read_comm(task + self.offset_comm)
+        if comm is None:
+            # an unreadable comm matches no filter
+            if comm_filter:
+                return None
+            comm = "???"
         if not GefUtil.matches_regex(comm, comm_filter):
             return None
         if task_filter and task not in task_filter:
@@ -129054,6 +129110,8 @@ class KernelTask:
             try:
                 pid = read_int32_from_memory(task + self.offset_pid)
                 comm = KernelTask.read_comm(task + self.offset_comm)
+                if comm is None:
+                    continue
                 if cred:
                     task_cred = read_int_from_memory(task + self.offset_cred)
                     real_cred = read_int_from_memory(task + self.offset_real_cred)
@@ -129395,29 +129453,36 @@ class KernelTask:
     @staticmethod
     def get_user_files(comm_filter=None, task_filter=None, pid=None):
         """Return ([(task info, file details), ...], error) of the open files of every user process.
-        The filters (and `pid`) are applied before the paths are resolved, and a thread in `task_filter` is scanned
-        by itself, as is the task of `pid` that shares its files with another task (CLONE_FILES)."""
+        The filters (and `pid`) are applied before the paths are resolved, and a thread in `task_filter` (or of `pid`)
+        is scanned by itself. Every process that shares the files with another (CLONE_FILES) has them."""
         ktask = Kernel.task()
         if not ktask.initialize(files=True, threads=True):
             return None, next((line for level, line in reversed(ktask.meta) if level == "err"), "Could not list tasks")
         if "files" in ktask.disabled:
             return None, "Could not list the file descriptors: {:s}".format(ktask.disabled["files"])
         result = []
-        scanned = set()
+        scanned = {}
+        seen = set()
         tasks = ktask.get_tasks(
             threads=ktask.enabled["threads"], comm_filter=comm_filter, task_filter=task_filter, user_only=True,
         )
         for info in tasks:
             if pid is not None and info["pid"] != pid:
                 continue
-            # threads share the files of their process, which the leader that exited alone (pthread_exit) has dropped,
-            # so the first task that has them is scanned
             files_struct = read_int_from_memory(info["task"] + ktask.offset_files, safe=True)
-            if not files_struct or files_struct in scanned:
+            if not files_struct:
                 continue
-            scanned.add(files_struct)
-            files, _ = ktask.get_file_details(info["task"])
-            result += [(info, file) for file in files]
+            # threads share the files of their process, which the leader that exited alone (pthread_exit) has dropped,
+            # so the first task that has them is used, and another process may share them (CLONE_FILES)
+            leader = info["task"]
+            if info["is_thread"]:
+                leader = read_int_from_memory(info["task"] + ktask.offset_group_leader, safe=True)
+            if (files_struct, leader) in seen:
+                continue
+            seen.add((files_struct, leader))
+            if files_struct not in scanned:
+                scanned[files_struct], _ = ktask.get_file_details(info["task"])
+            result += [(info, file) for file in scanned[files_struct]]
         return result, None
 
     def get_sighands(self, task):
@@ -133697,6 +133762,10 @@ class KernelLoadCommand(GenericCommand):
         if results[0][1] == "mismatch":
             results[0] = ("build ID", "MISMATCH", results[0][2])
             mismatched = True
+        # neither does another linux_banner, which has the version and the build (e.g., the host and the time)
+        if results[1][1] == "mismatch" and results[0][1] != "match":
+            results[1] = ("linux_banner", "MISMATCH", results[1][2])
+            mismatched = True
         return results, mismatched
 
     def get_slide_from_vector(self, elf):
@@ -133824,7 +133893,7 @@ class KernelLoadCommand(GenericCommand):
         if self.vectors_elf is not None:
             paths.append(self.vectors_elf)
         # add-symbol-file names the objfile like the main symbol file of the same file. remove-symbol-file removes the
-        # first added one of the name and never the main one, so it is repeated as many times as the added ones.
+        # first added one of the name and never the main one, so it is repeated as many times as the old ones.
         counts = {}
         for objfile in gdb.objfiles():
             if os.path.realpath(objfile.filename) in paths:
@@ -133835,13 +133904,6 @@ class KernelLoadCommand(GenericCommand):
             if os.path.realpath(main_path) == paths[0]:
                 warn("The main symbol file is the same vmlinux without the KASLR offset, whose symbols are found too")
                 info("Discard it by `symbol-file` and run `kload` again, or `break` also gets the locations without the offset")
-        for filename, count in counts.items():
-            for _ in range(count):
-                gdb.execute("remove-symbol-file {:s}".format(GefUtil.quote_gdb_argument(filename)), to_string=True)
-        if self.vectors_elf is not None:
-            if os.path.exists(self.vectors_elf):
-                os.unlink(self.vectors_elf)
-            self.vectors_elf = None
 
         # s390x moves .amode31.{text,ex_table,data} below 2GB and zeroes the original ones (v5.14~), and then
         # relocate_amode31_section() adds the distance to the pointers in .amode31.refs (e.g., __samode31 to _samode31)
@@ -133877,6 +133939,15 @@ class KernelLoadCommand(GenericCommand):
         info("Execute `{:s}`".format(cmd))
         gdb.execute(cmd)
         self.loaded_path = paths[0]
+
+        # the old ones are removed after the new one is added, so that a failure keeps them
+        for filename, count in counts.items():
+            for _ in range(count):
+                gdb.execute("remove-symbol-file {:s}".format(GefUtil.quote_gdb_argument(filename)), to_string=True)
+        if self.vectors_elf is not None:
+            if os.path.exists(self.vectors_elf):
+                os.unlink(self.vectors_elf)
+            self.vectors_elf = None
 
         # early_trap_init() copies .vectors and .stubs to the vector pages, which devicemaps_init() maps at 0xffff0000
         # and 0xffff1000 (v4.9~ links them there). So the symbols of their low addresses (e.g., vector_irq) are added
@@ -134111,6 +134182,7 @@ class KernelModuleCommand(GenericCommand, BufferingOutput):
         else:
             # a name is up to MODULE_NAME_LEN - 1 (55 on 64-bit), so the column fits the longest one shown
             names = [self.kmod.get_name(module) for module in self.module_addrs]
+            names = [name for name in names if name is not None]
             name_width = max([24] + [len(name) for name in names if GefUtil.matches_regex(name, self.args.filter)])
             if not self.args.quiet:
                 fmt = "{:<18s} {:<{nw}s} {:<18s} {:<18s} {:s}"
@@ -134123,6 +134195,11 @@ class KernelModuleCommand(GenericCommand, BufferingOutput):
         targets = []
         for module in ProgressBar(self.module_addrs, disable=not progress):
             name_string = self.kmod.get_name(module)
+            if name_string is None:
+                # an unreadable name matches no filter, and the symbols are named by it
+                if self.args.filter or self.args.apply_symbol:
+                    continue
+                name_string = "???"
             if not GefUtil.matches_regex(name_string, self.args.filter):
                 continue
 
@@ -134177,6 +134254,9 @@ class KernelModuleCommand(GenericCommand, BufferingOutput):
         for func, line in Kernel.export_meta(self, meta):
             func(line)
         if self.module_addrs == []:
+            # the symbols added by -a are removed after the last module is unloaded
+            if args.apply_symbol:
+                self.parse_module()
             self.quiet_err("Could not find any modules")
             return
         self.quiet_info("Num of modules: {:d}".format(len(self.module_addrs)))
@@ -134432,7 +134512,7 @@ class KernelModuleLoadCommand(GenericCommand):
         if self.args.name in self.loaded_paths:
             paths.append(self.loaded_paths[self.args.name])
         # add-symbol-file names the objfile like the main symbol file of the same file. remove-symbol-file removes the
-        # first added one of the name and never the main one, so it is repeated as many times as the added ones.
+        # first added one of the name and never the main one, so it is repeated as many times as the old ones.
         counts = {}
         for objfile in gdb.objfiles():
             if os.path.realpath(objfile.filename) in paths:
@@ -134443,15 +134523,16 @@ class KernelModuleLoadCommand(GenericCommand):
             if os.path.realpath(main_path) == paths[0]:
                 self.quiet_warn("The main symbol file is the same file without relocation, whose symbols are found too")
                 self.quiet_info("Discard it by `symbol-file` and run `kmod-load` again")
-        for filename, count in counts.items():
-            for _ in range(count):
-                gdb.execute("remove-symbol-file {:s}".format(GefUtil.quote_gdb_argument(filename)), to_string=True)
 
         arguments = ['-s {:s} {:#x}'.format(GefUtil.quote_gdb_argument(name), addr) for name, addr in loaded]
         command = "add-symbol-file {:s} {:s}".format(GefUtil.quote_gdb_argument(self.args.path), " ".join(arguments))
         self.quiet_info("Execute `{:s}`".format(command))
         gdb.execute(command, to_string=True)
         self.loaded_paths[self.args.name] = paths[0]
+        # the old ones are removed after the new one is added, so that a failure keeps them
+        for filename, count in counts.items():
+            for _ in range(count):
+                gdb.execute("remove-symbol-file {:s}".format(GefUtil.quote_gdb_argument(filename)), to_string=True)
 
         # unneeded, but for convenience
         names = {name.replace(".", "").replace("-", ""): addr for name, addr in loaded}
@@ -138181,7 +138262,7 @@ class KernelOperationsCommand(GenericCommand, BufferingOutput):
         if members_table is None:
             return
         members = members_table[args.name]
-        if args.address:
+        if args.address is not None:
             layout = self.get_layout(args.name, kversion, android)
             if layout is None:
                 return
@@ -138192,7 +138273,7 @@ class KernelOperationsCommand(GenericCommand, BufferingOutput):
 
         # print
         self.out = []
-        if args.address:
+        if args.address is not None:
             # show permission
             if not args.quiet:
                 klayout = Kernel.layout()
@@ -138292,7 +138373,8 @@ class KernelSysctlCommand(GenericCommand, BufferingOutput):
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("-hh", "--help-simple", action="store_true", help="show help without ASCII diagram.")
-    parser.add_argument("-f", "--filter", action="append", type=re.compile, default=[], help="REGEXP filter.")
+    # compiled in do_invoke(), since -e takes it as a name (e.g., with `[`)
+    parser.add_argument("-f", "--filter", action="append", default=[], help="REGEXP filter.")
     parser.add_argument("-s", "--skip-symlink", action="store_true",
                         help="do not follow the symlinks to the sets of the namespaces (e.g., net.*).")
     parser.add_argument("-e", "--exact", action="store_true", help="use exact match.")
@@ -138352,8 +138434,8 @@ class KernelSysctlCommand(GenericCommand, BufferingOutput):
 
         if self.args.exact:
             for filt in self.args.filter:
-                if filt.pattern == procname:
-                    self.exact_found.add(filt.pattern)
+                if filt == procname:
+                    self.exact_found.add(filt)
                     return True
             return False
 
@@ -138413,7 +138495,7 @@ class KernelSysctlCommand(GenericCommand, BufferingOutput):
                 if row is not None:
                     rows.append(row)
                 # -f can be given more than once
-                if self.args.exact and len(self.exact_found) == len({x.pattern for x in self.args.filter}):
+                if self.args.exact and len(self.exact_found) == len(set(self.args.filter)):
                     break
         except gdb.MemoryError:
             error = "Memory read error; sysctl scan incomplete"
@@ -138460,6 +138542,12 @@ class KernelSysctlCommand(GenericCommand, BufferingOutput):
         if args.exact and not args.filter:
             err("Filter string is needed")
             return
+        if not args.exact:
+            try:
+                args.filter = [re.compile(filt) for filt in args.filter]
+            except re.error as e:
+                err("Invalid regex: {!s}".format(e))
+                return
 
         self.quiet_info("Wait for memory scan")
         ret = self.initialize(force=args.rescan)
@@ -138753,7 +138841,8 @@ class KernelPathCommand(GenericCommand, BufferingOutput):
             status = path_info.status
             if len(targets) > 1 and status == "normal":
                 status = "ambiguous"
-            path = kpath.decorate_path(path_info, dentry) or "???"
+            # a name may have LF or ESC
+            path = ProcDumpCommand.escape_unprintable(kpath.decorate_path(path_info, dentry) or "???")
             if kpath.is_unlinked(dentry):
                 path += " (deleted)"
             self.out.append(
@@ -138763,7 +138852,7 @@ class KernelPathCommand(GenericCommand, BufferingOutput):
 
     def dump_without_mount(self, dentry):
         path_info = self.kpath.get_dentry_path_info(dentry)
-        path = self.kpath.decorate_path(path_info, dentry) or "???"
+        path = ProcDumpCommand.escape_unprintable(self.kpath.decorate_path(path_info, dentry) or "???")
         if self.kpath.is_unlinked(dentry):
             path += " (deleted)"
         self.out.append("{:#018x} {:18s} {:18s} {:12s} {:s}".format(dentry, "-", "-", path_info.status, path))
@@ -139008,7 +139097,9 @@ class KernelVfsCommand(GenericCommand, BufferingOutput):
         vfsmnt = read_int_from_memory(file + kpath.offset_file_mnt)
         dentry = read_int_from_memory(file + kpath.offset_file_dentry)
         self.out.append("struct file {:#018x}".format(file))
-        self.out.append("└─ struct path f_path {:#018x}".format(file + kpath.offset_file_mnt))
+        # CONFIG_RANDSTRUCT may put mnt after dentry in struct path
+        offset_mnt, _ = kpath.get_offset_path()
+        self.out.append("└─ struct path f_path {:#018x}".format(file + kpath.offset_file_mnt - offset_mnt))
         self.dump_path(vfsmnt, dentry, "   ")
         return
 
@@ -139269,11 +139360,6 @@ class KernelMount:
                 if flags is not None and flags & 0x4000:
                     self.namespaces[mount]["internal"] = True
                     self.namespaces.move_to_end(mount)
-        count = 0
-        for info in self.namespaces.values():
-            if not info["internal"]:
-                count += 1
-        self.meta.append(("info", "Number of mount namespaces: {:d}".format(count)))
 
         offset_mnt_devname = self.kfs.get_offset_mnt_devname(root_mount)
         if offset_mnt_devname is None:
@@ -139345,6 +139431,12 @@ class KernelMount:
                 # (e.g., the kernel threads of v7.3, whose root is an internal mount)
                 if mnt_ns and is_valid_addr(mnt_ns):
                     info["mnt_ns"] = mnt_ns
+        # a detached tree and an internal mount are in no mount namespace
+        count = 0
+        for info in self.namespaces.values():
+            if not info["internal"] and not info["detached"]:
+                count += 1
+        self.meta.append(("info", "Number of mount namespaces: {:d}".format(count)))
 
         if self.offset_mnt_t_flags is not None:
             self.propagation_flag_source = "mnt_t_flags (debug information)"
@@ -139565,6 +139657,7 @@ class KernelMount:
         No symbolic link is followed, and a name that is not cached (e.g., never looked up, or reclaimed) is not found.
         initialize_task_roots() must succeed beforehand."""
         kpath = self.kpath
+        kfs = Kernel.file_system()
         if root is None:
             # pid 1 may have another root than init_task after switch_root (e.g., from an initramfs)
             root, _, error = self.find_task_root(pid=1, safe=True)
@@ -139572,27 +139665,56 @@ class KernelMount:
                 return None, error
         vfsmnt, dentry = root
 
-        offsets = kpath.get_offset_d_children(dentry)
-        if offsets is None:
-            return None, "Could not find the list of the children of a dentry"
-        offset_d_children, offset_d_child = offsets
-        if kpath.get_offset_mnt_mounts(vfsmnt - kpath.offset_mount_mnt) is None:
-            return None, "Could not find mount->mnt_mounts"
-
-        # ".." is resolved lexically, as no symbolic link is followed anyway
+        offsets = None
+        # no symbolic link is followed, so ".." goes back to the name before it, which must be found too
+        # (e.g., /missing/../etc)
+        parents = []
         looked_up = ""
-        for name in os.path.normpath(pathname).split("/"):
-            if not name:
+        for name in pathname.split("/"):
+            if name in ("", ".", ".."):
+                # each of them follows a directory (e.g., /etc/passwd/ is ENOTDIR), and the first is the root
+                if parents:
+                    inode = read_int_from_memory(dentry + kpath.offset_d_inode, safe=True)
+                    mode = None
+                    if inode:
+                        mode = read_int16_from_memory(inode + kpath.offset_i_mode, safe=True)
+                    if mode is not None and mode & 0o170000 != 0o040000: # S_IFDIR
+                        return None, "{:s} is not a directory".format(looked_up)
+                if name == ".." and parents:
+                    vfsmnt, dentry, looked_up = parents.pop()
                 continue
+            # only a name needs the list of the children (e.g., not `/` of a task chrooted into an empty directory)
+            if offsets is None:
+                offsets = kpath.get_offset_d_children(dentry)
+                if offsets is None:
+                    return None, "Could not find the list of the children of a dentry"
+                if kpath.get_offset_mnt_mounts(vfsmnt - kpath.offset_mount_mnt) is None:
+                    return None, "Could not find mount->mnt_mounts"
+                # super_block->s_type, which tells the filesystems that ignore the case
+                if kfs.offset_s_type is None:
+                    kfs.initialize()
+            offset_d_children, offset_d_child = offsets
+            parents.append((vfsmnt, dentry, looked_up))
             looked_up += "/" + name
             children = kpath.walk_dentry_list(
                 dentry + offset_d_children, offset_d_child, kpath.offset_d_parent, dentry, max_entries=0x10000,
             )
             if children is None:
                 return None, "Could not read the children of {:s}".format(os.path.dirname(looked_up))
+            # vfat, msdos and exfat compare the names ignoring the case (e.g., /efi finds EFI)
+            fstype = None
+            inode = read_int_from_memory(dentry + kpath.offset_d_inode, safe=True)
+            if inode and kpath.offset_i_sb is not None:
+                super_block = read_int_from_memory(inode + kpath.offset_i_sb, safe=True)
+                if super_block:
+                    fstype = kfs.get_fstype_name(super_block)
             found = None
             for child in children:
-                if kpath.get_dentry_name(child) != name:
+                child_name = kpath.get_dentry_name(child)
+                if fstype in ("vfat", "msdos", "exfat"):
+                    if child_name.lower() != name.lower():
+                        continue
+                elif child_name != name:
                     continue
                 # a negative dentry caches a name that does not exist
                 if not read_int_from_memory(child + kpath.offset_d_inode, safe=True):
@@ -139613,11 +139735,16 @@ class KernelMount:
             while vfsmnt not in seen:
                 seen.add(vfsmnt)
                 top = None
-                children, _ = self.get_children(vfsmnt - kpath.offset_mount_mnt)
+                children, broken = self.get_children(vfsmnt - kpath.offset_mount_mnt)
                 for child in children:
                     if read_int_from_memory(child + kpath.offset_mount_mnt_mountpoint, safe=True) == dentry:
                         top = child
                 if top is None:
+                    # the mount on it may be behind the broken list
+                    if broken:
+                        return None, "The child list of mount {:#x} is broken, which may hide the mount on {:s}".format(
+                            vfsmnt - kpath.offset_mount_mnt, looked_up,
+                        )
                     break
                 vfsmnt = top + kpath.offset_mount_mnt
                 dentry = read_int_from_memory(vfsmnt + kpath.offset_vfsmount_mnt_root)
@@ -139926,7 +140053,8 @@ class KernelMountCommand(GenericCommand, BufferingOutput):
         return ret
 
     def make_row(self, info, mark):
-        path = info.path_info.path or "???"
+        # a directory name of the mount point may have LF or ESC
+        path = ProcDumpCommand.escape_unprintable(info.path_info.path or "???")
         if info.path_info.status != "normal":
             path += " ({:s})".format(info.path_info.status)
 
@@ -144813,8 +144941,8 @@ class KernelDmesgLegacyRing(KernelDmesgRing):
     partial_warning = "Partial dump: the printk log ring contains unreadable or corrupt records"
 
     @staticmethod
-    def read_log_buf():
-        """Return the bytes of the active log_buf found by the heuristic, or None."""
+    def get_log_buf():
+        """Return (the address, the length) of the active log_buf found by the heuristic, or None."""
         length_addr = KernelAddressHeuristicFinder.get_log_buf_len()
         if not length_addr:
             return None
@@ -144825,24 +144953,29 @@ class KernelDmesgLegacyRing(KernelDmesgRing):
         buf = KernelAddressHeuristicFinder.get_log_buffer(length)
         if not buf:
             return None
-        return read_memory(buf, length, safe=True)
+        return buf, length
 
     @staticmethod
-    def walk_indexes(data, idx):
-        """Return the indexes of the records from `idx` in the order of the ring `data` (log_buf), without the layout
-        of the header: `u16 len, text_len, dict_len` follow `u64 ts_nsec`, and the header is 16 to 24 bytes long.
-        The last one is where the walk stops (not a record), unless the walk comes back to an index."""
+    def walk_indexes(log_buf, idx):
+        """Return the indexes of the records from `idx` in the order of the ring `log_buf` (the address and the length),
+        without the layout of the header: `u16 len, text_len, dict_len` follow `u64 ts_nsec`, and the header is 16 to
+        24 bytes long. The last one is where the walk stops (not a record), unless the walk comes back to an index.
+        Only the headers on the walk are read, since the ring may be up to 2GB."""
+        buf, length = log_buf
         indexes = []
         seen = set()
-        while idx not in seen and idx + 16 <= len(data):
+        while idx not in seen and idx + 16 <= length:
             indexes.append(idx)
             seen.add(idx)
-            rec_len, text_len, dict_len = slice_unpack(data[idx + 8:idx + 14], 2)
+            data = read_memory(buf + idx + 8, 6, safe=True)
+            if data is None:
+                break
+            rec_len, text_len, dict_len = slice_unpack(data, 2)
             if rec_len == 0:
                 # the wrap marker, or the rest of the ring that is not used yet
                 idx = 0
                 continue
-            if rec_len % 4 or rec_len > len(data) - idx or not 16 <= rec_len - text_len - dict_len < 32:
+            if rec_len % 4 or rec_len > length - idx or not 16 <= rec_len - text_len - dict_len < 32:
                 break
             idx += rec_len
         return indexes
@@ -144901,10 +145034,11 @@ class KernelDmesgLegacyRing(KernelDmesgRing):
                     return -1
                 if text_len:
                     text = read_memory(base + header_size, min(text_len, 8))
-                    # the text may be any bytes, but usually begins with a printable character (also of UTF-8, e.g.,
-                    # Japanese), while a wrong header size points to the zero padding or caller_id (e.g., 0x01 of T1)
+                    # the text may be any bytes but NUL, and usually begins with a printable character (also of UTF-8,
+                    # e.g., Japanese), while a wrong header size points to the zero padding or caller_id, whose upper
+                    # bytes are 0 (e.g., `2c 00 00 00` of T44)
                     char = text[:4].decode("utf-8", errors="replace")[0]
-                    if char != "\ufffd" and (char >= " " or char in "\t\n\r"):
+                    if b"\0" not in text and char != "\ufffd" and (char >= " " or char in "\t\n\r"):
                         score += 1
                 else:
                     # an empty text also has the length of the header
@@ -204842,16 +204976,18 @@ class KernelPipeCommand(GenericCommand, BufferingOutput):
             return
 
         self.kpipe = Kernel.pipe()
-        pipe_files, owners, error = self.kpipe.get_pipe_files()
+        pipe_files, fifo_files, owners, error = self.kpipe.get_pipe_files()
         if pipe_files is None:
             self.quiet_err(error)
             return
-        if not pipe_files:
+        if not pipe_files and not fifo_files:
             self.quiet_info("Nothing to dump")
             return
-        self.quiet_info("Num of pipe: {:d}".format(len({x[1] for x in pipe_files})))
+        self.quiet_info("Num of pipe: {:d}".format(len({x[1] for x in pipe_files + fifo_files})))
 
-        ret = self.kpipe.initialize(pipe_files, force=args.rescan)
+        # a named FIFO that no process opens for reading or writing (e.g., only by O_PATH) has no i_pipe,
+        # so the layout is resolved from the anonymous pipes if any
+        ret = self.kpipe.initialize(pipe_files or fifo_files, force=args.rescan)
         if args.meta or not ret:
             for func, line in Kernel.export_meta(self, self.kpipe.meta):
                 func(line)
@@ -204862,8 +204998,10 @@ class KernelPipeCommand(GenericCommand, BufferingOutput):
             return
 
         # dump
+        if pipe_files:
+            fifo_files = [x for x in fifo_files if read_int_from_memory(x[1] + self.kpipe.offset_i_pipe, safe=True)]
         self.out = []
-        self.dump_pipe(pipe_files, owners)
+        self.dump_pipe(pipe_files + fifo_files, owners)
         self.print_output(check_terminal_size=True)
         return
 
@@ -263626,6 +263764,12 @@ class KernelLsm:
             g = KernelAddressHeuristicFinderUtil.ppc_addis_use(res, follow_addi=True)
         elif is_s390x():
             g = KernelAddressHeuristicFinderUtil.s390x_larl_use(res)
+            # old GCC (e.g., Debian's v4.9) sets %r13 to the literal pool, and compares the node with the head in it
+            # (e.g., `cg %r12,0(%r13)`), so the pooled heads are taken first
+            pool = next(KernelAddressHeuristicFinderUtil.s390x_larl_use(res, reg=r"%r13"), None)
+            if pool is not None:
+                pooled = [read_int_from_memory(pool + int(x), safe=True) for x in re.findall(r"\b(\d+)\(%r13\)", res)]
+                g = itertools.chain(pooled, g)
         elif is_loongarch64():
             g = KernelAddressHeuristicFinderUtil.loongarch_pcalau12i_use(res, follow_addi=True)
         elif is_sparc32():
@@ -265507,20 +265651,20 @@ class KernelLsm:
                             return "", "domain={:s}".format(self.format_label_ptr(domain, ""))
         return None
 
-    def get_task_files(self, task, limit=0x400):
-        """Return [(fd, file), ...] of the task."""
+    def get_task_files(self, task, limit=None):
+        """Return ([(fd, file), ...], [warning, ...]) of the task, up to `limit` files if given."""
         # the fd array is read in bulk at the slots set in `open_fds`
         try:
-            entries, _ = self.task_command.get_open_files(task)
+            entries, warnings = self.task_command.get_open_files(task)
         except (gdb.MemoryError, OverflowError):
-            return []
+            return [], ["Could not read the file descriptors"]
         ret = []
         for fd, file, _ in entries:
             if is_valid_addr(file):
                 ret.append((fd, file))
-                if len(ret) >= limit:
+                if len(ret) == limit:
                     break
-        return ret
+        return ret, warnings
 
     def get_file_inode(self, file):
         task_command = self.task_command
@@ -265640,7 +265784,8 @@ class KernelLsm:
                     if files_struct in scanned:
                         continue
                     scanned.add(files_struct)
-                    for _, file in self.get_task_files(task[0]):
+                    task_files, _ = self.get_task_files(task[0], limit=0x400)
+                    for _, file in task_files:
                         files.append(file)
                     if len(files) >= 0x400:
                         break
@@ -265860,6 +266005,13 @@ class KernelLsmCommand(GenericCommand, BufferingOutput):
             ))
         return
 
+    @staticmethod
+    def format_blob(blob):
+        # the security pointer may be unreadable, which is not NULL
+        if blob is None:
+            return "?"
+        return AddressUtil.format_address(blob)
+
     def format_parts(self, kind, obj, blob, indent):
         lines = []
         if blob:
@@ -265913,16 +266065,17 @@ class KernelLsmCommand(GenericCommand, BufferingOutput):
         offsets = self.klsm.security_offsets
         self.out.append('task: {:s} (pid: {:d}, comm: "{:s}")'.format(AddressUtil.format_address(task), pid, comm))
         self.out.append(
-            "    cred->security  {:s} (cred: {:s})".format(
-                AddressUtil.format_address(cred_blob or 0), AddressUtil.format_address(cred),
-            )
+            "    cred->security  {:s} (cred: {:s})".format(self.format_blob(cred_blob), AddressUtil.format_address(cred))
         )
         self.out.extend(self.format_parts("cred", cred, cred_blob, " " * 8))
         if "task" in offsets:
-            self.out.append("    task->security  {:s}".format(AddressUtil.format_address(task_blob or 0)))
+            self.out.append("    task->security  {:s}".format(self.format_blob(task_blob)))
             self.out.extend(self.format_parts("task", task, task_blob, " " * 8))
         if "file" in offsets or "inode" in offsets:
-            for fd, file in self.klsm.get_task_files(task):
+            task_files, warnings = self.klsm.get_task_files(task)
+            for warning in warnings:
+                self.warn_add_out(warning)
+            for fd, file in task_files:
                 inode = self.klsm.get_file_inode(file)
                 self.out.append(
                     "    fd {:<3d} {:s} (file: {:s}, inode: {:s})".format(
@@ -265935,7 +266088,7 @@ class KernelLsmCommand(GenericCommand, BufferingOutput):
                 for kind, member, obj in [("file", "f_security", file), ("inode", "i_security", inode)]:
                     if kind in offsets and obj:
                         blob = read_int_from_memory(obj + offsets[kind], safe=True)
-                        self.out.append("        {:s}  {:s}".format(member, AddressUtil.format_address(blob or 0)))
+                        self.out.append("        {:s}  {:s}".format(member, self.format_blob(blob)))
                         self.out.extend(self.format_parts(kind, obj, blob, " " * 12))
         self.out.append("")
         return
@@ -265950,9 +266103,9 @@ class KernelLsmCommand(GenericCommand, BufferingOutput):
             if "task" not in self.klsm.security_offsets:
                 task_blob_str = "-"
             else:
-                task_blob_str = AddressUtil.format_address(task_blob or 0)
+                task_blob_str = self.format_blob(task_blob)
             self.out.append(fmt.format(
-                AddressUtil.format_address(task), str(pid), comm, AddressUtil.format_address(cred_blob or 0), task_blob_str,
+                AddressUtil.format_address(task), str(pid), comm, self.format_blob(cred_blob), task_blob_str,
                 " ".join(self.get_labels(task, cred, cred_blob, task_blob)),
             ))
         return
@@ -274251,8 +274404,8 @@ class KernelLocksCommand(GenericCommand, BufferingOutput):
                 func(line)
         if layout is None or self.args.meta:
             return
-        # the layout is resolved from the locks of all the files, and the task of the pid may share its files with
-        # another task (CLONE_FILES), which the list keeps instead
+        # the layout is resolved from the locks of all the files, and the task of the pid may be a thread, whose files
+        # the list keeps under another thread of its process
         if self.args.pid is not None:
             files, _ = KernelTask.get_user_files(
                 comm_filter=self.args.filter, task_filter=self.args.task_filter, pid=self.args.pid,
