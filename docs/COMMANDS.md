@@ -4177,7 +4177,7 @@ Search ASCII strings recursively from a location or all userland regions.
 ### Syntax
 
 ```text
-usage: strings [-h] [-f FILTER] [-e EXCLUDE] [-d DEPTH] [-r RANGE] [-s] [-m MINLEN] [-n] [-q] [LOCATION] [END_LOCATION]
+usage: strings [-h] [-f FILTER] [-e EXCLUDE] [-d DEPTH] [-r RANGE] [-s] [-m MINLEN] [--region-size-threshold REGION_SIZE_THRESHOLD] [-n] [-q] [LOCATION] [END_LOCATION]
 
 positional arguments:
   LOCATION              the start location to search for. (default: all userland regions)
@@ -4192,6 +4192,8 @@ options:
   -r, --range RANGE     search range for the recursive search. (default: 64)
   -s, --skip-save       do not save the output.
   -m, --minlen MINLEN   minimum string length. (default: 7)
+  --region-size-threshold REGION_SIZE_THRESHOLD
+                        threshold for the size of anonymous maps to skip searching (0: no skip). (default: 0x40000000)
   -n, --no-pager        do not use the pager.
   -q, --quiet           disable the progress bar.
 ```

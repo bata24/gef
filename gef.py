@@ -114,6 +114,7 @@ import sys
 import tempfile
 import time
 import traceback
+import warnings
 import zlib
 
 
@@ -2287,8 +2288,9 @@ class AddressUtil:
         return int(m.group(1), 16)
 
     @staticmethod
-    def parse_address(addr, signed=False):
-        """Parse an address (or a signed value if `signed` is True) and return it as an Integer."""
+    def parse_address(addr, signed=False, phys=False):
+        """Parse an address (or a signed value if `signed` is True) and return it as an Integer.
+        A physical address (`phys` is True) is not truncated to the width of a virtual address (e.g., 4GiB of PAE)."""
         # gdb reads a number without a prefix in `set input-radix` (e.g., `10` is 0x10 in radix 16)
         if gdb.parameter("input-radix") == 10:
             try:
@@ -2296,7 +2298,7 @@ class AddressUtil:
             except ValueError:
                 number = None
             if number is not None:
-                if signed or current_arch is None:
+                if signed or phys or current_arch is None:
                     return number
                 # a number wider than the address is evaluated below like an expression of the same value (e.g.,
                 # 0x100001000 on 32-bit), but a negative one is kept for the callers rejecting it (e.g., `-l -1`)
@@ -2329,6 +2331,10 @@ class AddressUtil:
         # a wider integer than the address is not wrapped to another address (e.g., 0x1100b1000 of a 64-bit `$wide`
         # on 32-bit), except the sign-extended one (e.g., 0xffffffff80001000 of a 64-bit register of MIPS n32)
         if value.type.strip_typedefs().code == gdb.TYPE_CODE_INT and value.type.sizeof > current_arch.ptrsize:
+            # but a physical address may be above the width (e.g., 4GiB of PAE and LPAE). The one of a type of the width
+            # is taken as unsigned below like a virtual address (e.g., 0x80001000 of `$eax` of int32_t on i386)
+            if phys:
+                return int(value)
             mask = AddressUtil.get_vmem_end_mask()
             number = int(value)
             if number > mask and (number | (mask >> 1)) != (1 << (value.type.sizeof * 8)) - 1:
@@ -10961,45 +10967,14 @@ class X86(Architecture):
     def encode_cookie_legacy(self, value, cookie):
         return rol(value ^ cookie, 9, 32)
 
-    def get_fs(self):
-        # fastest path
-        fs = get_register("$fs_base")
-        if fs is not None:
-            return fs
-        if is_rr(): # unsupported ptrace and ExecAsm when rr
+    def get_tls_entry_base(self, selector):
+        """Return the base of the TLS entry of the GDT that a selector of fs or gs points to, or None."""
+        # e.g., None of a running thread. The selector of the LDT (TI bit) has no TLS entry (e.g., the TEB of Wine), but
+        # the same index may be of a TLS entry of the GDT.
+        if not selector or selector & 0b100:
             return None
-        # fast path
-        if not is_remote_debug() and not is_in_kernel() and not is_qiling():
-            PTRACE_ARCH_PRCTL = 30
-            ARCH_GET_FS = 0x1003
-            pid, lwpid, tid = gdb.selected_thread().ptid
-            ppvoid = ctypes.POINTER(ctypes.c_void_p)
-            value = ppvoid(ctypes.c_void_p())
-            value.contents.value = 0
-            libc = ctypes.CDLL("libc.so.6")
-            ret = libc.ptrace(PTRACE_ARCH_PRCTL, lwpid, value, ARCH_GET_FS)
-            if ret == 0: # success
-                return value.contents.value or 0
-            # the 32-bit kernel has no PTRACE_ARCH_PRCTL, but reads the TLS entry of the GDT like get_gs
-            selector = get_register("$fs")
-            # the selector of the LDT (TI bit) has no TLS entry (e.g., the TEB of Wine)
-            if selector & 0b100:
-                return None
-            PTRACE_GET_THREAD_AREA = 25
-            index = selector >> 3 # the selector has the index of the GDT entry above bit 3
-            user_desc = ctypes.create_string_buffer(16) # entry_number, base_addr, limit, flags
-            ret = libc.ptrace(PTRACE_GET_THREAD_AREA, lwpid, index, user_desc)
-            if ret == 0: # success
-                return u32(user_desc.raw[4:8])
-        return None
-
-    def get_gs(self):
-        # fastest path
-        gs = get_register("$gs_base")
-        if gs is not None:
-            return gs
-        if is_rr(): # unsupported ptrace and ExecAsm when rr
-            return None
+        index = selector >> 3 # the selector has the index of the GDT entry above bit 3
+        _, lwpid, _ = gdb.selected_thread().ptid
         if is_core_file():
             # gdb does not read NT_386_TLS of a core file, which follows NT_PRSTATUS of each thread
             # and has user_desc[] (entry_number, base_addr, limit, flags) of the TLS entries in the GDT
@@ -11008,12 +10983,6 @@ class X86(Architecture):
             if not r:
                 return None
             data = Elf.get_elf(r.group(1)).read_phdr(Elf.Phdr.PT_NOTE)
-            _, lwpid, _ = gdb.selected_thread().ptid
-            selector = get_register("$gs")
-            # the selector of the LDT (TI bit) has no TLS entry, but the same index may be of a TLS entry of the GDT
-            if selector & 0b100:
-                return None
-            index = selector >> 3 # the selector has the index of the GDT entry above bit 3
             note_lwpid = None
             pos = 0
             while pos + 12 <= len(data):
@@ -11029,8 +10998,60 @@ class X86(Architecture):
                             return base_addr
             # gcore of older gdb (e.g., 17.1) does not write NT_386_TLS
             return None
+        PTRACE_GET_THREAD_AREA = 25
+        user_desc = ctypes.create_string_buffer(16) # entry_number, base_addr, limit, flags
+        libc = ctypes.CDLL("libc.so.6")
+        ret = libc.ptrace(PTRACE_GET_THREAD_AREA, lwpid, index, user_desc)
+        if ret == 0: # success
+            return u32(user_desc.raw[4:8])
+        return None
+
+    def get_fs(self):
+        # fastest path, but not a convenience variable of the same name (e.g., `set $fs_base = ...` without the register)
+        if gdb.convenience_variable("fs_base") is None:
+            fs = get_register("$fs_base")
+            if fs is not None:
+                return fs
+        if is_rr(): # unsupported ptrace and ExecAsm when rr
+            return None
+        if is_core_file():
+            return self.get_tls_entry_base(get_register("$fs"))
         # fast path
         if not is_remote_debug() and not is_in_kernel() and not is_qiling():
+            # The TLS entry of the GDT is read first, since the 32-bit kernel has no PTRACE_ARCH_PRCTL, and ARCH_GET_FS of
+            # the 64-bit kernel 4.19 and before returns 0 for a nonzero selector of a 32-bit process.
+            fs = self.get_tls_entry_base(get_register("$fs"))
+            if fs is not None:
+                return fs
+            PTRACE_ARCH_PRCTL = 30
+            ARCH_GET_FS = 0x1003
+            pid, lwpid, tid = gdb.selected_thread().ptid
+            ppvoid = ctypes.POINTER(ctypes.c_void_p)
+            value = ppvoid(ctypes.c_void_p())
+            value.contents.value = 0
+            libc = ctypes.CDLL("libc.so.6")
+            ret = libc.ptrace(PTRACE_ARCH_PRCTL, lwpid, value, ARCH_GET_FS)
+            if ret == 0: # success
+                return value.contents.value or 0
+        return None
+
+    def get_gs(self):
+        # fastest path, but not a convenience variable of the same name (e.g., `set $gs_base = ...` without the register)
+        if gdb.convenience_variable("gs_base") is None:
+            gs = get_register("$gs_base")
+            if gs is not None:
+                return gs
+        if is_rr(): # unsupported ptrace and ExecAsm when rr
+            return None
+        if is_core_file():
+            return self.get_tls_entry_base(get_register("$gs"))
+        # fast path
+        if not is_remote_debug() and not is_in_kernel() and not is_qiling():
+            # The TLS entry of the GDT is read first, since the 32-bit kernel has no PTRACE_ARCH_PRCTL, and ARCH_GET_GS of
+            # the 64-bit kernel 4.19 and before returns 0 for a nonzero selector of a 32-bit process.
+            gs = self.get_tls_entry_base(get_register("$gs"))
+            if gs is not None:
+                return gs
             PTRACE_ARCH_PRCTL = 30
             ARCH_GET_GS = 0x1004
             pid, lwpid, tid = gdb.selected_thread().ptid
@@ -11041,17 +11062,6 @@ class X86(Architecture):
             ret = libc.ptrace(PTRACE_ARCH_PRCTL, lwpid, value, ARCH_GET_GS)
             if ret == 0: # success
                 return value.contents.value or 0
-            # the 32-bit kernel has no PTRACE_ARCH_PRCTL, but reads the TLS entry of the GDT
-            selector = get_register("$gs")
-            # the selector of the LDT (TI bit) has no TLS entry, but the same index may be of a TLS entry of the GDT
-            if selector & 0b100:
-                return None
-            PTRACE_GET_THREAD_AREA = 25
-            index = selector >> 3 # the selector has the index of the GDT entry above bit 3
-            user_desc = ctypes.create_string_buffer(16) # entry_number, base_addr, limit, flags
-            ret = libc.ptrace(PTRACE_GET_THREAD_AREA, lwpid, index, user_desc)
-            if ret == 0: # success
-                return u32(user_desc.raw[4:8])
         return None
 
     def get_ith_parameter(self, i, in_func=True, sp=None):
@@ -16631,6 +16641,22 @@ class QemuMonitor:
         return [(start, end) for start, end, _, _ in QemuMonitor.get_mtree_regions("memory")]
 
     @staticmethod
+    def is_unassigned_physical_range(paddr, size):
+        """Return True if a part of the physical range has no RAM, ROM or device, which QEMU reads as 0x00 without an error
+        (e.g., after the end of the RAM). Return False if it is unknown (e.g., without `monitor info mtree -f`)."""
+        ranges = QemuMonitor.get_physical_memory_ranges()
+        if not ranges:
+            return False
+        current = paddr
+        end = paddr + size
+        while current < end:
+            region_end = next((stop for start, stop in ranges if start <= current < stop), None)
+            if region_end is None:
+                return True
+            current = region_end
+        return False
+
+    @staticmethod
     @Cache.cache_this_session(per_inferior=True)
     def get_cpu_property(name):
         """Return the QOM property `name` of the first CPU that has it, decoded from the JSON of `monitor qom-get`.
@@ -18818,7 +18844,7 @@ class Path:
     """A collection of utility functions that obtain a path."""
 
     @staticmethod
-    def append_proc_root(filepath):
+    def append_proc_root(filepath, resolve_links=False):
         if filepath is None:
             return None
         pid = Pid.get_pid()
@@ -18826,10 +18852,42 @@ class Path:
             return None
         if pid == 0: # under gdbserver, when target exited then pid is 0
             return None
+        prefix = "/proc/{}/root".format(pid)
+        if resolve_links:
+            # the kernel follows an absolute link under /proc/PID/root from the root of gdb, not of the process
+            # (e.g., /etc/localtime of a container attached), so the links are followed here (up to 40 like Linux)
+            if filepath.startswith("/"):
+                base = prefix
+            else:
+                base = "/proc/{}/cwd".format(pid)
+            names = []
+            parts = filepath.split("/")
+            links = 0
+            while parts:
+                part = parts.pop(0)
+                if part in ("", "."):
+                    continue
+                if part == "..":
+                    # .. of the root is the root, but that of the working directory is left to the kernel
+                    if names and names[-1] != "..":
+                        names.pop()
+                    elif base != prefix:
+                        names.append(part)
+                    continue
+                path = os.path.join(base, *names, part)
+                if links < 40 and os.path.islink(path):
+                    links += 1
+                    link = os.readlink(path)
+                    if link.startswith("/"):
+                        base = prefix
+                        names = []
+                    parts = link.split("/") + parts
+                    continue
+                names.append(part)
+            return os.path.join(base, *names)
         # a relative path is from the working directory of the process (e.g., `hash file -r data.bin`)
         if not filepath.startswith("/"):
             return os.path.join("/proc/{}/cwd".format(pid), filepath)
-        prefix = "/proc/{}/root".format(pid)
         relative_path = filepath.lstrip("/")
         return os.path.join(prefix, relative_path)
 
@@ -57067,13 +57125,16 @@ class DwarfExceptionHandler:
 
         elf = self.elf
         shdr = elf.get_shdr(section_name)
+        # the old GNU format of the compressed section (e.g., `objcopy --compress-debug-sections=zlib-gnu`), which is
+        # looked up in the main file before the separate debug file, which may have no CFI
+        if shdr is None and section_name.startswith(".debug_"):
+            shdr = elf.get_shdr(".z" + section_name[1:])
         # the separate debug file (see __init__) has .debug_frame, and SHT_NOBITS in place of the allocated sections
         if (shdr is None or shdr.sh_type == Elf.Shdr.SHT_NOBITS) and self.debug_elf:
             elf = self.debug_elf
             shdr = elf.get_shdr(section_name)
-        # the old GNU format of the compressed section (e.g., `objcopy --compress-debug-sections=zlib-gnu`)
-        if shdr is None and section_name.startswith(".debug_"):
-            shdr = elf.get_shdr(".z" + section_name[1:])
+            if shdr is None and section_name.startswith(".debug_"):
+                shdr = elf.get_shdr(".z" + section_name[1:])
 
         # An ELF without the section headers (e.g., `llvm-objcopy --strip-sections`) still has .eh_frame_hdr as
         # PT_GNU_EH_FRAME, and .eh_frame at its eh_frame_ptr, which libgcc reads, and ARM EHABI has .ARM.exidx as
@@ -62538,7 +62599,8 @@ class ContextSourceCommand(GenericCommand):
 
         # the binary built in the container has the path in it
         if is_container_attach() and not os.path.exists(fpath):
-            proc_root_path = Path.append_proc_root(fpath)
+            # the path may have an absolute link in the container (e.g., the source directory linked to another)
+            proc_root_path = Path.append_proc_root(fpath, resolve_links=True)
             # the warning tells the path in the binary, not the one with /proc/PID/root
             if proc_root_path and os.path.exists(proc_root_path):
                 fpath = proc_root_path
@@ -63576,7 +63638,7 @@ class HexdumpCommand(GenericCommand, BufferingOutput):
 
         # a physical address is not truncated to the width of a virtual address (e.g., 4GiB of PAE and LPAE)
         try:
-            args.location = AddressUtil.parse_address(args.location, signed=args.phys)
+            args.location = AddressUtil.parse_address(args.location, phys=args.phys)
         except (gdb.error, ValueError) as e:
             raise gdb.GdbError("Invalid argument: {}".format(e)) from None
         if args.phys and args.location < 0:
@@ -63811,7 +63873,7 @@ class HexdumpFlexibleCommand(GenericCommand, BufferingOutput):
 
         # a physical address is not truncated to the width of a virtual address (e.g., 4GiB of PAE and LPAE)
         try:
-            args.location = AddressUtil.parse_address(args.location, signed=args.phys)
+            args.location = AddressUtil.parse_address(args.location, phys=args.phys)
         except (gdb.error, ValueError) as e:
             raise gdb.GdbError("Invalid argument: {}".format(e)) from None
         if args.phys and args.location < 0:
@@ -64234,7 +64296,7 @@ class PatchCommand(GenericCommand):
         # a physical address is not truncated to the width of a virtual address (e.g., 4GiB of PAE and LPAE)
         if not self.args.phys:
             return AddressUtil.parse_address(location)
-        address = AddressUtil.parse_address(location, signed=True)
+        address = AddressUtil.parse_address(location, phys=True)
         if address < 0:
             raise ValueError("Negative physical address: {:s}".format(location))
         return address
@@ -64485,6 +64547,10 @@ class PatchCommand(GenericCommand):
             # a physical address has no symbol, and it may be above the target width (e.g., ARM32 LPAE)
             if self.phys:
                 return "{:#0{:d}x} (phys)".format(self.addr, current_arch.ptrsize * 2 + 2)
+            # the linear address of x86_16 is wider than the 16-bit pointer
+            if is_x86_16():
+                address = ProcessMap.lookup(self.addr).long_fmt(memalign_size=2.5)
+                return "{:s} {:s}".format(address, Symbol.format(self.addr)).rstrip()
             return Symbol.format(self.addr, show_address=True)
 
         def a(self, verbose=False):
@@ -64611,7 +64677,11 @@ class PatchCommand(GenericCommand):
                     self.remove_history(redo=True)
                 else:
                     PatchCommand.clear_redo_history()
-                self.after_data = self.read()
+                # The memory may hold the written bytes, so the patch stays in the history to be undone, like revert that
+                # keeps it. The redo stops there not to apply the later patches on the unknown memory.
+                if written is None:
+                    raise gdb.error("Memory could not be checked after the write")
+                self.after_data = written
 
             # print
             if self.after_data[:len(data)] != data:
@@ -66804,7 +66874,7 @@ class DereferenceCommand(GenericCommand):
         if args.location is not None:
             # a physical address is not truncated to the width of a virtual address (e.g., 4GiB of PAE and LPAE)
             try:
-                args.location = AddressUtil.parse_address(args.location, signed=args.phys)
+                args.location = AddressUtil.parse_address(args.location, phys=args.phys)
             except (gdb.error, ValueError) as e:
                 raise gdb.GdbError("Invalid argument: {}".format(e)) from None
             if args.phys and args.location < 0:
@@ -89922,7 +89992,8 @@ class MagicCommand(GenericCommand):
             jump_size = gdb.lookup_type("struct _IO_jump_t").sizeof
         except gdb.error:
             jump_size = current_arch.ptrsize * 21
-        gdb.execute("dereference {:#x} {:d} --no-pager".format(vtable, jump_size // current_arch.ptrsize))
+        # the count is passed in hex, which `set input-radix` does not change
+        gdb.execute("dereference {:#x} {:#x} --no-pager".format(vtable, jump_size // current_arch.ptrsize))
         return
 
     def magic(self):
@@ -91894,6 +91965,9 @@ class FpuCommand(GenericCommand):
         # the vector group of ARM64 also has v0-v31 and their views (e.g., q0 and s0), and thousands of slices of za of SME
         if self.args.vector and is_arm64():
             regnames = [regname for regname in regnames if re.fullmatch(r"z\d+|p\d+|ffr", regname)]
+            if not regnames:
+                err("Could not find SVE registers (v0-v31 of NEON are shown without --vector)")
+                return False
         if not regnames:
             err("Could not find {:s} registers".format(groups[0]))
             return False
@@ -146504,10 +146578,13 @@ class StringsCommand(GenericCommand, BufferingOutput):
     parser.add_argument("-f", "--filter", action="append", type=re.compile, default=[], help="REGEXP include filter.")
     parser.add_argument("-e", "--exclude", action="append", type=re.compile, default=[], help="REGEXP exclude filter.")
     parser.add_argument("-d", "--depth", type=int, default=0, help="recursive depth. (default: %(default)s)")
-    parser.add_argument("-r", "--range", type=AddressUtil.parse_address, default=0x40,
+    parser.add_argument("-r", "--range", type=lambda x: AddressUtil.parse_address(x, signed=True), default=0x40,
                         help="search range for the recursive search. (default: %(default)s)")
     parser.add_argument("-s", "--skip-save", action="store_true", help="do not save the output.")
     parser.add_argument("-m", "--minlen", type=int, default=7, help="minimum string length. (default: %(default)s)")
+    parser.add_argument("--region-size-threshold", type=lambda x: AddressUtil.parse_address(x, signed=True),
+                        default=0x4000_0000,
+                        help="threshold for the size of anonymous maps to skip searching (0: no skip). (default: %(default)#x)")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     parser.add_argument("-q", "--quiet", action="store_true", help="disable the progress bar.")
     _syntax_ = parser.format_help()
@@ -146523,9 +146600,12 @@ class StringsCommand(GenericCommand, BufferingOutput):
 
     def strings(self, data, len_threshold):
         strings_result = []
-        # a C string may have the tab and the newline (e.g., `usage: %s <file>\n`)
-        for m in re.finditer(b"[\t\n\r\x20-\x7E]+\x00", data):
-            s = m.group(0).rstrip(b"\0")
+        # a C string may have the tab and the newline (e.g., `usage: %s <file>\n`).
+        # NUL is checked after the match, since a long run without it takes the square of the length in the pattern
+        for m in re.finditer(b"[\t\n\r\x20-\x7E]+", data):
+            if data[m.end():m.end() + 1] != b"\0":
+                continue
+            s = m.group(0)
             if len(s) >= len_threshold:
                 strings_result.append((m.span(0)[0], String.bytes2str(s)))
         return strings_result
@@ -146541,16 +146621,27 @@ class StringsCommand(GenericCommand, BufferingOutput):
         else:
             queue_iter = queue
 
-        for location, search_range, depth in queue_iter:
+        # the parts of a range are inserted after it, so that the items are searched in the order of the depths, which
+        # seen_addr relies on to follow a pointer with the most remaining depth
+        for index, (location, search_range, depth) in enumerate(queue_iter):
+            # a large range (e.g., a heap of GBs) is read by blocks, not at once
+            range_end = location + search_range
+            if search_range > 0x100_0000:
+                queue.insert(index + 1, (location + 0x100_0000, search_range - 0x100_0000, depth))
+                if show_progress:
+                    queue_iter.total = len(queue)
+                search_range = 0x100_0000
+
             # get data
             data = read_memory(location, search_range, safe=True)
             if data is None:
-                # search the readable pages later, if the range crosses an unreadable one (e.g., the end of a mapping).
+                # search the readable pages next, if the range crosses an unreadable one (e.g., the end of a mapping).
                 # Each of them is smaller than the range, so they are not split forever
                 reader = functools.partial(read_memory, safe=True)
                 end = location + search_range
                 chunks = GefUtil.iter_readable_chunks(location, end, search_range, reader, merge_adjacent=True)
                 unreadable_start = None
+                next_index = index + 1
                 for chunk_addr, chunk in chunks:
                     if chunk is None:
                         if unreadable_start is None:
@@ -146559,7 +146650,8 @@ class StringsCommand(GenericCommand, BufferingOutput):
                     if unreadable_start is not None:
                         unreadable.append((unreadable_start, chunk_addr, depth))
                         unreadable_start = None
-                    queue.append((chunk_addr, len(chunk), depth))
+                    queue.insert(next_index, (chunk_addr, len(chunk), depth))
+                    next_index += 1
                     if show_progress:
                         queue_iter.total = len(queue)
                 if unreadable_start is not None:
@@ -146567,12 +146659,19 @@ class StringsCommand(GenericCommand, BufferingOutput):
                 continue
 
             data = bytearray(data)
-            try:
-                # read extra
-                while data and (data[-1] in range(0x20, 0x7f) or data[-1] in b"\t\n\r"):
-                    data += read_memory(location + len(data), 1)
-            except gdb.MemoryError:
-                pass
+            if location + search_range < range_end:
+                # the string at the end of a block is searched from its start with the next block, unless the whole
+                # block is in a string
+                size = len(data.rstrip(b"\t\n\r" + bytes(range(0x20, 0x7f)))) or len(data)
+                queue[index + 1] = (location + size, range_end - location - size, depth)
+                data = data[:size]
+            else:
+                try:
+                    # read extra
+                    while data and (data[-1] in range(0x20, 0x7f) or data[-1] in b"\t\n\r"):
+                        data += read_memory(location + len(data), 1)
+                except gdb.MemoryError:
+                    pass
 
             # search for string
             for offset, cstr in self.strings(data, self.args.minlen):
@@ -146598,6 +146697,11 @@ class StringsCommand(GenericCommand, BufferingOutput):
                 if addr in seen_addr:
                     continue
                 if is_valid_addr(addr):
+                    # a tagged pointer (e.g., TBI of ARM64), which gdb reads without the tag, is followed by its address,
+                    # so that the strings are not found again at the tagged addresses
+                    addr = ProcessMap.lookup(addr).untagged_value
+                    if addr in seen_addr:
+                        continue
                     queue.append((addr, self.args.range, depth - 1))
                     seen_addr.add(addr)
                     if show_progress:
@@ -146608,10 +146712,18 @@ class StringsCommand(GenericCommand, BufferingOutput):
                 # keep a string in a line
                 escaped = cstr.replace("\t", "\\t").replace("\n", "\\n").replace("\r", "\\r")
                 self.out.append("{!s}: {:s}".format(ProcessMap.lookup(address), escaped))
-        # the unreadable parts of the specified ranges (not of the recursive ones, which often cross the end of a mapping)
+        # the unreadable parts of the specified ranges (not of the recursive ones, which often cross the end of a mapping),
+        # which may continue to the next block
+        ranges = []
         for start, end, depth in unreadable:
-            if depth == self.args.depth:
-                self.warn_add_out("Cannot read {:#x}-{:#x}".format(start, end))
+            if depth != self.args.depth:
+                continue
+            if ranges and ranges[-1][1] == start:
+                ranges[-1][1] = end
+                continue
+            ranges.append([start, end])
+        for start, end in ranges:
+            self.warn_add_out("Cannot read {:#x}-{:#x}".format(start, end))
         return
 
     @Decorator.parse_args
@@ -146620,27 +146732,58 @@ class StringsCommand(GenericCommand, BufferingOutput):
         if args.depth < 0:
             err("Invalid depth")
             return
+        if args.range <= 0:
+            err("Invalid range")
+            return
+        if args.region_size_threshold < 0:
+            err("Region size threshold must not be negative")
+            return
         if args.location is None:
-            if is_qemu_system() or is_kgdb() or is_in_kernel():
+            # the VMware stub has no maps of the process, even if it is stopped in userland
+            if is_qemu_system() or is_kgdb() or is_vmware() or is_in_kernel():
                 err("Searching all regions is only supported in userland")
                 return
             maps = ProcessMap.get_process_maps_exclude_special_regions()
-            # ptrace reads even the reservations of `---p` (e.g., the arena of glibc), which have no string
-            queue = [(m.page_start, m.size, args.depth) for m in maps if m.is_readable()]
+            sp = current_arch.sp
+            queue = []
+            for m in maps:
+                # ptrace reads even the reservations of `---p` (e.g., the arena of glibc), which have no string
+                if not m.is_readable():
+                    continue
+                # a huge anonymous map (e.g., the shadow memory of ASAN) takes hours to read and fills the page table
+                # of the target, but the one with sp is the stack of this thread
+                if args.region_size_threshold and m.path == "" and m.size >= args.region_size_threshold:
+                    if sp is None or sp < m.page_start or m.page_end <= sp:
+                        warn("Skipped a large anonymous map {:#x}-{:#x} (see --region-size-threshold)".format(
+                            m.page_start, m.page_end,
+                        ))
+                        continue
+                queue.append((m.page_start, m.size, args.depth))
+            # e.g., context.disable_vmmap
+            if not queue:
+                err("Could not find the readable region to search")
+                return
         else:
+            # LOCATION out of the address space (e.g., -0x1000) is wrapped like hexdump
+            args.location &= AddressUtil.get_vmem_end_mask()
+            # the tag (e.g., TBI of ARM64), which gdb drops in reading, is not of the address, whose region ends the range
+            # and whose strings are also found by the untagged pointers
+            location = ProcessMap.lookup(args.location).untagged_value
             if args.end_location is not None:
-                if args.end_location < args.location:
+                end_location = ProcessMap.lookup(args.end_location).untagged_value
+                if end_location < location:
                     err("Invalid END_LOCATION")
                     return
-                first_range = args.end_location - args.location
+                first_range = end_location - location
             else:
-                loc = ProcessMap.lookup(args.location)
+                loc = ProcessMap.lookup(location)
                 # the section is None without vmmap (e.g., qemu-system, KGDB and a core file without mappings)
                 if loc.valid and loc.section:
-                    first_range = loc.section.page_end - args.location
+                    first_range = loc.section.page_end - location
                 else:
-                    first_range = get_pagesize()
-            queue = [(args.location, first_range, args.depth)]
+                    # the end over the address space is not read (e.g., -1)
+                    first_range = min(get_pagesize(), AddressUtil.get_vmem_end() - location)
+            queue = [(location, first_range, args.depth)]
 
         self.out = []
         self.search_ascii(queue)
@@ -147263,6 +147406,9 @@ class ExecAsm:
     # True while a breakpoint records in its stop(), where a thread made after the stop looks stopped,
     # but stepping fails and leaves the injected registers (e.g., `heap timeline`)
     in_bp_stop = False
+    # True while executing the code and restoring the stop, whose stops are not of the commands stepping the program
+    # (e.g., the internal breakpoint of restore_breakpoint_stop for get_tls of Wine during call-trace)
+    executing = False
 
     class ExecutionExitedError(gdb.GdbError):
         pass
@@ -147878,6 +148024,7 @@ class ExecAsm:
                 with ContextManager.gdb_parameter("scheduler-locking", "on"), ContextManager.gdb_parameter("language", "c"), \
                         ContextManager.gdb_parameter("backtrace limit", "1"), \
                         ContextManager.gdb_parameter("suppress-cli-notifications", "on", ignore_error=True):
+                    ExecAsm.executing = True
                     try:
                         ret = run_injected_code()
                     except gdb.error:
@@ -147885,7 +148032,10 @@ class ExecAsm:
                             raise
                         ret = None
                     finally:
-                        restore_execution_state()
+                        try:
+                            restore_execution_state()
+                        finally:
+                            ExecAsm.executing = False
         return ret
 
     def is_complete(self):
@@ -148091,7 +148241,8 @@ class TlsCommand(GenericCommand, BufferingOutput):
     parser = argparse.ArgumentParser(prog=_cmdline_)
     group = parser.add_mutually_exclusive_group()
     group.add_argument("-a", "--all", action="store_true", help="show all TLS address.")
-    group.add_argument("-i", "--thread-id", type=AddressUtil.parse_address, help="show specific TLS address.")
+    # the thread number of GDB is decimal regardless of `set input-radix`, like `thread` and the list of -a
+    group.add_argument("-i", "--thread-id", type=int, help="show specific TLS address.")
     parser.add_argument("-s", "--symbol-hint", action="store_true", help="show hints if symbol is available (x64/x86 only).")
     parser.add_argument("-v", "--verbose", action="count", default=1, help="show more entries (+16).")
     parser.add_argument("-V", "--more-verbose", action="count", default=0, help="show more entries (+256).")
@@ -148175,20 +148326,29 @@ class TlsCommand(GenericCommand, BufferingOutput):
 
         n_entries = (16 * self.args.verbose) + (256 * self.args.more_verbose)
 
-        self.out.append(titlify("TLS-{:#x}".format(current_arch.ptrsize * n_entries)))
-        r = gdb.execute("dereference $tls-{:#x} {:d} --no-pager".format(
-            current_arch.ptrsize * n_entries, n_entries,
+        # The numbers are passed in hex, which `set input-radix` does not change, and not as an expression, which the
+        # language may refuse (e.g., `$tls-0x80` of Modula-2).
+        # The lines before the TLS start in its mapping if before it is unmapped (e.g., 0x780 bytes after the start of the
+        # mapping for the main thread of x86-64), since dereference shows only an error for an unreadable start.
+        start = tls - current_arch.ptrsize * n_entries
+        if not is_valid_addr(start):
+            section = ProcessMap.process_lookup_address(tls)
+            if section is not None:
+                start = max(start, section.page_start)
+        self.out.append(titlify("TLS-{:#x}".format(tls - start)))
+        r = gdb.execute("dereference {:#x} {:#x} --no-pager".format(
+            start, (tls - start) // current_arch.ptrsize,
         ), to_string=True)
         self.out.extend(r.rstrip().splitlines())
 
         self.out.append(titlify("TLS"))
         if self.args.symbol_hint and is_x86():
             args_string = self.get_varnames()
-            r = gdb.execute("dereference $tls {:d} --no-pager {}".format(n_entries, args_string), to_string=True)
+            r = gdb.execute("dereference {:#x} {:#x} --no-pager {}".format(tls, n_entries, args_string), to_string=True)
         else:
             if self.args.symbol_hint:
                 warn("-s is ignored because it is supported only on x64/x86")
-            r = gdb.execute("dereference $tls {:d} --no-pager".format(n_entries), to_string=True)
+            r = gdb.execute("dereference {:#x} {:#x} --no-pager".format(tls, n_entries), to_string=True)
         self.out.extend(r.rstrip().splitlines())
         return
 
@@ -148278,11 +148438,14 @@ class GsbaseCommand(GenericCommand):
     @Decorator.only_if_specific_arch(arch=("x86_32", "x86_64"))
     def do_invoke(self, args):
         gsbase = current_arch.get_gs()
-        if gsbase is None and is_x86_32() and is_remote_debug() and not is_rr() and not is_in_kernel():
+        selector = get_register("$gs")
+        # e.g., None of a running thread, and the selector of the LDT (TI bit) that has no TLS entry of the GDT
+        is_gdt = selector is not None and (selector & 0b100) == 0
+        if gsbase is None and is_gdt and is_x86_32() and is_remote_debug() and not is_rr() and not is_in_kernel():
             # gdbserver does not show $gs_base of x86_32, so get_thread_area(2) reads the TLS entry of the GDT
             # (get_gs does not run it, since the context calls get_gs at each stop)
             sp = current_arch.sp
-            index = get_register("$gs") >> 3 # the selector has the index of the GDT entry above bit 3
+            index = selector >> 3 # the selector has the index of the GDT entry above bit 3
             user_desc = struct.pack("<IIII", index, 0, 0, 0) # entry_number, base_addr, limit, flags
             with ContextManager.temporary_memory(sp, user_desc):
                 syscall_table = Syscall.get_syscall_table()
@@ -149426,10 +149589,23 @@ class MemoryCompareCommand(GenericCommand, BufferingOutput):
 
         return from1data, from2data
 
+    def format_location(self, addr, phys):
+        # a physical address has no maps, and it may be above the target width (e.g., 4GiB of PAE and LPAE)
+        if phys:
+            return "{:#0{:d}x}".format(addr, current_arch.ptrsize * 2 + 2)
+        # the linear address of x86_16 is wider than the 16-bit pointer
+        if is_x86_16():
+            return ProcessMap.lookup(addr).long_fmt(memalign_size=2.5)
+        return str(ProcessMap.lookup(addr))
+
     def memcmp_telescope_like(self, from1data, from2data):
         unpack = GefUtil.get_unpack()
         diff_found = False
         asterisk = False
+        # the columns are as wide as the last line, like dereference
+        last_idx = self.args.size // current_arch.ptrsize - 1
+        offset_width = max(7, len("{:+#x}".format(last_idx * current_arch.ptrsize)))
+        index_width = max(4, len("{:+d}".format(last_idx)))
 
         for pos in range(0, self.args.size, current_arch.ptrsize):
             f1_bin = from1data[pos : pos + current_arch.ptrsize]
@@ -149449,14 +149625,14 @@ class MemoryCompareCommand(GenericCommand, BufferingOutput):
 
             # mark the differing line like the bytes of hexdump_diff, since -f shows the same lines too.
             # the value is not boldified, since its color would replace the bold (see Color.colorify)
-            offset = "{:+#07x}|{:+04d}".format(pos, pos // current_arch.ptrsize)
+            offset = "{:+#0{:d}x}|{:+0{:d}d}".format(pos, offset_width, pos // current_arch.ptrsize, index_width)
             if f1_bin != f2_bin:
                 diff_found = True
                 offset = Color.boldify(offset)
 
-            addr1 = ProcessMap.lookup(self.args.location1 + pos)
-            addr2 = ProcessMap.lookup(self.args.location2 + pos)
-            self.out.append("{!s}|{:s}: {:s}  |  {!s}|{:s}: {:s}".format(
+            addr1 = self.format_location(self.args.location1 + pos, self.args.phys1)
+            addr2 = self.format_location(self.args.location2 + pos, self.args.phys2)
+            self.out.append("{:s}|{:s}: {:s}  |  {:s}|{:s}: {:s}".format(
                 addr1, offset, f1_hex.long_fmt(),
                 addr2, offset, f2_hex.long_fmt(),
             ))
@@ -149471,8 +149647,8 @@ class MemoryCompareCommand(GenericCommand, BufferingOutput):
     def memcmp(self, from1data, from2data):
         lines = GefUtil.hexdump_diff(
             from1data, from2data,
-            lambda pos: ProcessMap.lookup(self.args.location1 + pos),
-            lambda pos: ProcessMap.lookup(self.args.location2 + pos),
+            lambda pos: self.format_location(self.args.location1 + pos, self.args.phys1),
+            lambda pos: self.format_location(self.args.location2 + pos, self.args.phys2),
             full=self.args.full,
         )
 
@@ -149496,8 +149672,8 @@ class MemoryCompareCommand(GenericCommand, BufferingOutput):
 
         # a physical address is not truncated to the width of a virtual address (e.g., 4GiB of PAE and LPAE)
         try:
-            args.location1 = AddressUtil.parse_address(args.location1, signed=args.phys1)
-            args.location2 = AddressUtil.parse_address(args.location2, signed=args.phys2)
+            args.location1 = AddressUtil.parse_address(args.location1, phys=args.phys1)
+            args.location2 = AddressUtil.parse_address(args.location2, phys=args.phys2)
         except (gdb.error, ValueError) as e:
             raise gdb.GdbError("Invalid argument: {}".format(e)) from None
         if args.location1 < 0 or args.location2 < 0:
@@ -149542,7 +149718,9 @@ class MemorySetCommand(GenericCommand):
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("--phys", action="store_true", help="treat TO_ADDRESS as a physical address.")
     parser.add_argument("to_addr", metavar="TO_ADDRESS", help="destination of memset.")
-    parser.add_argument("value", metavar="VALUE", type=AddressUtil.parse_address, help="the value to write.")
+    # a signed byte (e.g., 0x90 of `$al` of int8_t) is not sign-extended to the pointer width
+    parser.add_argument("value", metavar="VALUE", type=lambda x: AddressUtil.parse_address(x, signed=True),
+                        help="the value to write.")
     # `0-1` is not wrapped around to a huge size, which would be allocated before the write
     parser.add_argument("size", metavar="SIZE", type=lambda x: AddressUtil.parse_address(x, signed=True),
                         help="the size for memset.")
@@ -149586,7 +149764,7 @@ class MemorySetCommand(GenericCommand):
 
         # a physical address is not truncated to the width of a virtual address (e.g., 4GiB of PAE and LPAE)
         try:
-            args.to_addr = AddressUtil.parse_address(args.to_addr, signed=args.phys)
+            args.to_addr = AddressUtil.parse_address(args.to_addr, phys=args.phys)
         except (gdb.error, ValueError) as e:
             raise gdb.GdbError("Invalid argument: {}".format(e)) from None
         if args.to_addr < 0:
@@ -149599,11 +149777,11 @@ class MemorySetCommand(GenericCommand):
         if args.size == 0:
             info("The size is zero, maybe wrong")
 
-        if args.value < 0 or 256 <= args.value:
-            err("Wrong value (it must be 0x00-0xff)")
+        if not AddressUtil.fits_width(args.value, 8):
+            err("Wrong value (it must be 0x00-0xff, or -0x80-0x7f as a signed byte)")
             return
 
-        self.memset(args.phys, args.to_addr, args.value, args.size)
+        self.memset(args.phys, args.to_addr, args.value & 0xff, args.size)
         return
 
 
@@ -149701,8 +149879,8 @@ class MemoryCopyCommand(GenericCommand):
 
         # a physical address is not truncated to the width of a virtual address (e.g., 4GiB of PAE and LPAE)
         try:
-            args.to_addr = AddressUtil.parse_address(args.to_addr, signed=args.phys1)
-            args.from_addr = AddressUtil.parse_address(args.from_addr, signed=args.phys2)
+            args.to_addr = AddressUtil.parse_address(args.to_addr, phys=args.phys1)
+            args.from_addr = AddressUtil.parse_address(args.from_addr, phys=args.phys2)
         except (gdb.error, ValueError) as e:
             raise gdb.GdbError("Invalid argument: {}".format(e)) from None
         if args.to_addr < 0 or args.from_addr < 0:
@@ -149815,8 +149993,8 @@ class MemorySwapCommand(GenericCommand):
 
         # a physical address is not truncated to the width of a virtual address (e.g., 4GiB of PAE and LPAE)
         try:
-            args.swap_addr1 = AddressUtil.parse_address(args.swap_addr1, signed=args.phys1)
-            args.swap_addr2 = AddressUtil.parse_address(args.swap_addr2, signed=args.phys2)
+            args.swap_addr1 = AddressUtil.parse_address(args.swap_addr1, phys=args.phys1)
+            args.swap_addr2 = AddressUtil.parse_address(args.swap_addr2, phys=args.phys2)
         except (gdb.error, ValueError) as e:
             raise gdb.GdbError("Invalid argument: {}".format(e)) from None
         if args.swap_addr1 < 0 or args.swap_addr2 < 0:
@@ -149907,8 +150085,8 @@ class MemoryInsertCommand(GenericCommand):
 
         # a physical address is not truncated to the width of a virtual address (e.g., 4GiB of PAE and LPAE)
         try:
-            args.to_addr = AddressUtil.parse_address(args.to_addr, signed=args.phys1)
-            args.from_addr = AddressUtil.parse_address(args.from_addr, signed=args.phys2)
+            args.to_addr = AddressUtil.parse_address(args.to_addr, phys=args.phys1)
+            args.from_addr = AddressUtil.parse_address(args.from_addr, phys=args.phys2)
         except (gdb.error, ValueError) as e:
             raise gdb.GdbError("Invalid argument: {}".format(e)) from None
         if args.to_addr < 0 or args.from_addr < 0:
@@ -189232,6 +189410,8 @@ class HashMemoryCommand(HashCommand, BufferingOutput):
         if args.size < 0:
             err("Size must be >= 0")
             return
+        # LOCATION out of the address space (e.g., -0x1000) is wrapped like hexdump
+        args.location &= AddressUtil.get_vmem_end_mask()
         self.out = []
         self.out.append("Address: {:#x}".format(args.location))
         self.out.append("Size: {:#x}".format(args.size))
@@ -189389,8 +189569,16 @@ class HashFileCommand(HashCommand, BufferingOutput):
         # gdb completes the path with ~ left
         filename = os.path.expanduser(args.filename)
         path = filename
+        # gdbserver --multi also sends the file before any process (e.g., before `run` and after `kill`)
+        try:
+            is_extended_remote = gdb.selected_inferior().connection.type == "extended-remote"
+        except AttributeError:
+            # before gdb 11.x (no Inferior.connection), or no connection (None)
+            res = gdb.execute("maintenance print target-stack", to_string=True)
+            is_extended_remote = "extended-remote" in res
+        remote = is_remote_debug() or is_extended_remote
         with contextlib.ExitStack() as stack:
-            if args.remote and is_remote_debug() and not is_pin() and not is_wine():
+            if args.remote and remote and not is_pin() and not is_wine():
                 # gdbserver and qemu-user (8.1 or later, under its -L) send the file, which is read twice below
                 data = Path.read_remote_file(args.filename, none_on_error=True)
                 if data is None:
@@ -189400,7 +189588,7 @@ class HashFileCommand(HashCommand, BufferingOutput):
                 path = args.filename
                 del data
             elif args.remote and is_container_attach():
-                filename = path = Path.append_proc_root(args.filename)
+                filename = path = Path.append_proc_root(args.filename, resolve_links=True)
             elif args.remote and is_remote_debug() and Pid.get_pid() is None:
                 # Pin, SDE and Wine have no vFile, so the file is read on this host, where the process may not be
                 err("Could not read {:s} on the target, whose process is not found on this host".format(args.filename))
@@ -189512,14 +189700,19 @@ class HashValueCommand(HashCommand, BufferingOutput):
 
     @Decorator.parse_args
     def do_invoke(self, args):
+        # the escapes in the quotes are kept also on older GDB (e.g., `'\x41'`)
+        args.value = GefUtil.raw_argument(self.command_args, args.value)
         if args.hex: # "41414141" -> b"\x41\x41\x41\x41"
             value = GefUtil.fromhex_ignore_invalid(args.value)
             if value is None:
                 return
         else:
             try:
-                value = codecs.escape_decode(args.value)[0]
-            except (binascii.Error, ValueError):
+                # an unsupported escape (e.g., `\q`) is an error, not kept as it is with a warning shown only once
+                with warnings.catch_warnings():
+                    warnings.simplefilter("error", DeprecationWarning)
+                    value = codecs.escape_decode(args.value)[0]
+            except (binascii.Error, ValueError, DeprecationWarning):
                 err('Could not decode "\\xXX" encoded string')
                 return
 
@@ -192764,6 +192957,10 @@ class JsonCommand(GenericCommand, BufferingOutput):
             out.append(token)
             if token in ("{", "["):
                 depth += 1
+                # the indents take the square of the depth (e.g., 5GB for 50000). json.loads() refuses it at the recursion
+                # limit until Python 3.11, but at the C stack later (e.g., 8000 of 3.13 and 50000 or more of 3.14)
+                if depth > sys.getrecursionlimit():
+                    raise RecursionError("Too deeply nested JSON")
             elif token == ":":
                 out.append(" ")
             prev = token
@@ -192839,6 +193036,8 @@ class JsonMemoryCommand(JsonCommand):
         if args.max_read <= 0:
             err("--max-read must be > 0")
             return
+        # LOCATION out of the address space (e.g., -0x1000) is wrapped like hexdump
+        args.location &= AddressUtil.get_vmem_end_mask()
 
         j = self.read_json(args.location, args.max_read)
         if j is None:
@@ -192851,15 +193050,21 @@ class JsonMemoryCommand(JsonCommand):
         try:
             text = j.decode(encoding)
         except UnicodeDecodeError as e:
-            # the data after JSON may not be a text, so JSON must end before it
-            text = j[:e.start].decode(encoding)
+            # the data after JSON may not be a text, so JSON must end before it.
+            # The position of utf-8-sig is after the BOM, which its decoder removes first
+            start = e.start
+            if encoding == "utf-8-sig":
+                start += len(codecs.BOM_UTF8)
+            text = j[:start].decode(encoding)
 
         try:
-            # JSON in a buffer with the length may be followed by other data than NUL (e.g., std::string)
-            _, end = json.JSONDecoder(parse_int=str, parse_float=str).raw_decode(text, len(text) - len(text.lstrip()))
+            # JSON in a buffer with the length may be followed by other data than NUL (e.g., std::string).
+            # The whitespace of JSON is only these 4, unlike str.strip() (e.g., 0x1f and U+00A0 are the data)
+            whitespace = " \t\n\r"
+            _, end = json.JSONDecoder(parse_int=str, parse_float=str).raw_decode(text, len(text) - len(text.lstrip(whitespace)))
             json_size = len(text[:end].encode(encoding))
             # the whitespace after JSON is not the data, but the undecodable data is (`00 20` of UTF-16BE is a space)
-            if text[end:].strip() or len(text.encode(encoding)) < len(j):
+            if text[end:].strip(whitespace) or len(text.encode(encoding)) < len(j):
                 warn("The data after JSON is ignored (at {:#x})".format(args.location + json_size))
                 text = text[:end]
             jstr = self.format_json(text)
@@ -192898,6 +193103,8 @@ class JsonValueCommand(JsonCommand):
 
     @Decorator.parse_args
     def do_invoke(self, args):
+        # the escapes in the quotes are kept also on older GDB (e.g., `'{"a": "\n"}'`)
+        args.value = GefUtil.raw_argument(self.command_args, args.value)
         try:
             jstr = self.format_json(args.value)
         except ValueError as e:
@@ -193309,6 +193516,8 @@ class CrcMemoryCommand(CrcCommand):
         if args.size < 0:
             err("Invalid size")
             return
+        # LOCATION out of the address space (e.g., -0x1000) is wrapped like hexdump
+        args.location &= AddressUtil.get_vmem_end_mask()
         crc_funcs = self.get_valid_crc_funcs()
         if not crc_funcs:
             return
@@ -193369,8 +193578,16 @@ class CrcFileCommand(CrcCommand):
         # gdb completes the path with ~ left
         filename = os.path.expanduser(args.filename)
         path = filename
+        # gdbserver --multi also sends the file before any process (e.g., before `run` and after `kill`)
+        try:
+            is_extended_remote = gdb.selected_inferior().connection.type == "extended-remote"
+        except AttributeError:
+            # before gdb 11.x (no Inferior.connection), or no connection (None)
+            res = gdb.execute("maintenance print target-stack", to_string=True)
+            is_extended_remote = "extended-remote" in res
+        remote = is_remote_debug() or is_extended_remote
         with contextlib.ExitStack() as stack:
-            if args.remote and is_remote_debug() and not is_pin() and not is_wine():
+            if args.remote and remote and not is_pin() and not is_wine():
                 # gdbserver and qemu-user (8.1 or later, under its -L) send the file
                 data = Path.read_remote_file(args.filename, none_on_error=True)
                 if data is None:
@@ -193380,7 +193597,7 @@ class CrcFileCommand(CrcCommand):
                 path = args.filename
                 del data
             elif args.remote and is_container_attach():
-                filename = path = Path.append_proc_root(args.filename)
+                filename = path = Path.append_proc_root(args.filename, resolve_links=True)
             elif args.remote and is_remote_debug() and Pid.get_pid() is None:
                 # Pin, SDE and Wine have no vFile, so the file is read on this host, where the process may not be
                 err("Could not read {:s} on the target, whose process is not found on this host".format(args.filename))
@@ -193461,14 +193678,19 @@ class CrcValueCommand(CrcCommand):
 
     @Decorator.parse_args
     def do_invoke(self, args):
+        # the escapes in the quotes are kept also on older GDB (e.g., `'\x41'`)
+        args.value = GefUtil.raw_argument(self.command_args, args.value)
         if args.hex: # "41414141" -> b"\x41\x41\x41\x41"
             value = GefUtil.fromhex_ignore_invalid(args.value)
             if value is None:
                 return
         else:
             try:
-                value = codecs.escape_decode(args.value)[0]
-            except (binascii.Error, ValueError):
+                # an unsupported escape (e.g., `\q`) is an error, not kept as it is with a warning shown only once
+                with warnings.catch_warnings():
+                    warnings.simplefilter("error", DeprecationWarning)
+                    value = codecs.escape_decode(args.value)[0]
+            except (binascii.Error, ValueError, DeprecationWarning):
                 err('Could not decode "\\xXX" encoded string')
                 return
 
@@ -194068,21 +194290,24 @@ class BaseNCodec:
             text += "=" * (-len(text) % quantum)
         padding = len(text) - len(text.rstrip("="))
         payload = text.rstrip("=")
-        if (
-            "=" in payload or len(text) % quantum or padding >= quantum
-            or len(payload) * bits_per_char % 8 >= bits_per_char
-        ):
-            raise ValueError("Incorrect padding")
-        bits = ""
+        # the characters are checked before the length, so that an invalid one alone is not taken as the padding.
+        # The bits are joined after, since `+=` copies a str that the generators below refer to (Python 3.11+)
+        chunks = []
         for char in text:
             if char == "=":
-                bits += "0" * bits_per_char
+                chunks.append("0" * bits_per_char)
                 continue
             try:
                 digit = charset.index(char)
             except ValueError as exc:
                 raise ValueError("Invalid base character {!r}".format(char)) from exc
-            bits += format(digit, "0{:d}b".format(bits_per_char))
+            chunks.append(format(digit, "0{:d}b".format(bits_per_char)))
+        bits = "".join(chunks)
+        if (
+            "=" in payload or len(text) % quantum or padding >= quantum
+            or len(payload) * bits_per_char % 8 >= bits_per_char
+        ):
+            raise ValueError("Incorrect padding")
         if len(bits) % 8:
             raise ValueError("Incorrect padding")
         # the zero bits added to the most significant side (see encode_power) are removed, and also the padding
@@ -194118,12 +194343,13 @@ class BaseNCodec:
         result = bytearray()
         for pos in range(0, len(text), 3):
             block = text[pos:pos + 3]
-            if len(block) == 1:
-                raise ValueError("Incorrect base45 length")
+            # the characters are checked before the length, so that an invalid one alone is not taken as the length
             try:
                 value = sum(BaseNCodec.BASE45.index(char) * 45 ** i for i, char in enumerate(block))
             except ValueError as exc:
                 raise ValueError("Invalid base45 character") from exc
+            if len(block) == 1:
+                raise ValueError("Incorrect base45 length")
             if len(block) == 2:
                 if value > 255:
                     raise ValueError("Invalid base45 value")
@@ -194160,28 +194386,30 @@ class BaseNCodec:
             return result.encode()
         xbtoa = name == "base85-xbtoa"
         checks = (0, 0, 0)
-        result = ""
+        # the blocks are joined after, since `+=` copies a str that the comprehension below refers to (Python 3.11)
+        blocks = []
         padding = -len(data) % 4
         for pos in range(0, len(data), 4):
             block = data[pos:pos + 4]
             if xbtoa:
                 checks = BaseNCodec.update_xbtoa(checks, block.ljust(4, b"\0"))
             if len(block) == 4 and block == b"\0\0\0\0" and charset.endswith("stu"):
-                result += "z"
+                blocks.append("z")
                 continue
             # xbtoa does not truncate the last block, so it is also z if all zero
             if xbtoa and block.ljust(4, b"\0") == b"\0\0\0\0":
-                result += "z"
+                blocks.append("z")
                 continue
             if len(block) == 4 and block == b"    " and xbtoa:
-                result += "y"
+                blocks.append("y")
                 continue
             value = int.from_bytes(block.ljust(4, b"\0"), "big")
             encoded = ""
             while len(encoded) < 5:
                 value, digit = divmod(value, 85)
                 encoded = charset[digit] + encoded
-            result += encoded
+            blocks.append(encoded)
+        result = "".join(blocks)
         if not xbtoa and padding:
             result = result[:-padding]
         if name == "base85-adobe":
@@ -194548,6 +194776,8 @@ class BaseNDecodeMemoryCommand(BaseNDecodeCommand):
         if args.size < 0:
             err("SIZE must not be negative")
             return
+        # LOCATION out of the address space (e.g., -0x1000) is wrapped like hexdump
+        args.location &= AddressUtil.get_vmem_end_mask()
 
         self.out = []
         self.out.append("Address: {:#x}".format(args.location))
@@ -194581,9 +194811,10 @@ class BaseNDecodeFileCommand(BaseNDecodeCommand):
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("filename", metavar="FILE", help="the filepath for baseN decoding.")
-    parser.add_argument("start", metavar="START_POS", nargs="?", default=0, type=AddressUtil.parse_address,
+    parser.add_argument("start", metavar="START_POS", nargs="?", default=0,
+                        type=lambda x: AddressUtil.parse_address(x, signed=True),
                         help="the start position for baseN decoding.")
-    parser.add_argument("size", metavar="SIZE", nargs="?", type=AddressUtil.parse_address,
+    parser.add_argument("size", metavar="SIZE", nargs="?", type=lambda x: AddressUtil.parse_address(x, signed=True),
                         help="the size for baseN decoding.")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     _syntax_ = parser.format_help()
@@ -194681,14 +194912,19 @@ class BaseNDecodeValueCommand(BaseNDecodeCommand):
 
     @Decorator.parse_args
     def do_invoke(self, args):
+        # the escapes in the quotes are kept also on older GDB (e.g., `'\x41'`)
+        args.value = GefUtil.raw_argument(self.command_args, args.value)
         if args.hex: # "41414141" -> b"\x41\x41\x41\x41"
             value = GefUtil.fromhex_ignore_invalid(args.value)
             if value is None:
                 return
         else:
             try:
-                value = codecs.escape_decode(args.value)[0]
-            except (binascii.Error, ValueError):
+                # an unsupported escape (e.g., `\q`) is an error, not kept as it is with a warning shown only once
+                with warnings.catch_warnings():
+                    warnings.simplefilter("error", DeprecationWarning)
+                    value = codecs.escape_decode(args.value)[0]
+            except (binascii.Error, ValueError, DeprecationWarning):
                 err('Could not decode "\\xXX" encoded string')
                 return
 
@@ -194780,6 +195016,8 @@ class BaseNEncodeMemoryCommand(BaseNEncodeCommand):
         if args.size < 0:
             err("SIZE must not be negative")
             return
+        # LOCATION out of the address space (e.g., -0x1000) is wrapped like hexdump
+        args.location &= AddressUtil.get_vmem_end_mask()
 
         self.out = []
         self.out.append("Address: {:#x}".format(args.location))
@@ -194827,9 +195065,10 @@ class BaseNEncodeFileCommand(BaseNEncodeCommand):
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("filename", metavar="FILE", help="the filepath for baseN encoding.")
-    parser.add_argument("start", metavar="START_POS", nargs="?", default=0, type=AddressUtil.parse_address,
+    parser.add_argument("start", metavar="START_POS", nargs="?", default=0,
+                        type=lambda x: AddressUtil.parse_address(x, signed=True),
                         help="the start position for baseN encoding.")
-    parser.add_argument("size", metavar="SIZE", nargs="?", type=AddressUtil.parse_address,
+    parser.add_argument("size", metavar="SIZE", nargs="?", type=lambda x: AddressUtil.parse_address(x, signed=True),
                         help="the size for baseN encoding.")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     _syntax_ = parser.format_help()
@@ -194941,14 +195180,19 @@ class BaseNEncodeValueCommand(BaseNEncodeCommand):
 
     @Decorator.parse_args
     def do_invoke(self, args):
+        # the escapes in the quotes are kept also on older GDB (e.g., `'\x41'`)
+        args.value = GefUtil.raw_argument(self.command_args, args.value)
         if args.hex: # "41414141" -> b"\x41\x41\x41\x41"
             value = GefUtil.fromhex_ignore_invalid(args.value)
             if value is None:
                 return
         else:
             try:
-                value = codecs.escape_decode(args.value)[0]
-            except (binascii.Error, ValueError):
+                # an unsupported escape (e.g., `\q`) is an error, not kept as it is with a warning shown only once
+                with warnings.catch_warnings():
+                    warnings.simplefilter("error", DeprecationWarning)
+                    value = codecs.escape_decode(args.value)[0]
+            except (binascii.Error, ValueError, DeprecationWarning):
                 err('Could not decode "\\xXX" encoded string')
                 return
 
@@ -195038,6 +195282,8 @@ class MorseDecodeMemoryCommand(MorseDecodeCommand):
         if args.size < 0:
             err("SIZE must not be negative")
             return
+        # LOCATION out of the address space (e.g., -0x1000) is wrapped like hexdump
+        args.location &= AddressUtil.get_vmem_end_mask()
 
         gef_print("Address: {:#x}".format(args.location))
         gef_print("Size: {:#x}".format(args.size))
@@ -195144,6 +195390,8 @@ class MorseEncodeMemoryCommand(MorseEncodeCommand):
         if args.size > 0x10_0000:
             err("Maximum read size is 1 MiB; split the range")
             return
+        # LOCATION out of the address space (e.g., -0x1000) is wrapped like hexdump
+        args.location &= AddressUtil.get_vmem_end_mask()
 
         gef_print("Address: {:#x}".format(args.location))
         gef_print("Size: {:#x}".format(args.size))
@@ -195196,7 +195444,9 @@ class IsMemoryZeroCommand(GenericCommand):
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("--phys", action="store_true", help="treat ADDRESS as a physical address.")
     parser.add_argument("addr", metavar="ADDRESS", help="target address for checking.")
-    parser.add_argument("size", metavar="SIZE", type=AddressUtil.parse_address, help="the size for checking.")
+    # `0-1` is not wrapped around to a huge size, and a size of 4GiB or more is not refused on 32-bit (e.g., --phys)
+    parser.add_argument("size", metavar="SIZE", type=lambda x: AddressUtil.parse_address(x, signed=True),
+                        help="the size for checking.")
     _syntax_ = parser.format_help()
 
     _example_ = "\n".join([
@@ -195210,6 +195460,9 @@ class IsMemoryZeroCommand(GenericCommand):
     def memcheck(self, phys_mode, addr, size):
 
         def read(addr, size):
+            # QEMU reads an unassigned physical address as 0x00 (e.g., after the end of the RAM), which is not checked
+            if phys_mode and is_qemu_system() and QemuMonitor.is_unassigned_physical_range(addr, size):
+                return None
             try:
                 if phys_mode:
                     data = read_physmem(addr, size)
@@ -195279,6 +195532,9 @@ class IsMemoryZeroCommand(GenericCommand):
         if phys_mode:
             # do not truncate a physical address to the width of a virtual address (e.g., PAE and LPAE)
             found_addr = "{:#x}".format(nonzero_addr)
+        elif is_x86_16():
+            # the linear address of x86_16 is wider than the 16-bit pointer
+            found_addr = ProcessMap.lookup(nonzero_addr).long_fmt(memalign_size=2.5)
         else:
             found_addr = ProcessMap.lookup(nonzero_addr)
         info("{:#x} - {:#x} is {:s}".format(start, end, Color.colorify("NON-ZERO", "bold red")))
@@ -195300,12 +195556,16 @@ class IsMemoryZeroCommand(GenericCommand):
 
         # a physical address is not truncated to the width of a virtual address (e.g., 4GiB of PAE and LPAE)
         try:
-            args.addr = AddressUtil.parse_address(args.addr, signed=args.phys)
+            args.addr = AddressUtil.parse_address(args.addr, phys=args.phys)
         except (gdb.error, ValueError) as e:
             raise gdb.GdbError("Invalid argument: {}".format(e)) from None
-        if args.phys and args.addr < 0:
-            err("ADDRESS must not be negative")
-            return
+        if args.phys:
+            if args.addr < 0:
+                err("ADDRESS must not be negative")
+                return
+        else:
+            # ADDRESS out of the address space (e.g., -0x1000) is wrapped like hexdump
+            args.addr &= AddressUtil.get_vmem_end_mask()
 
         if args.size == 0:
             info("The size is zero, maybe wrong")
@@ -195342,6 +195602,9 @@ class StringLengthCommand(GenericCommand):
     def check(self, phys_mode, addr, unit):
 
         def read(addr, size):
+            # QEMU reads an unassigned physical address as 0x00 (e.g., after the end of the RAM), which is not a NUL
+            if phys_mode and is_qemu_system() and QemuMonitor.is_unassigned_physical_range(addr, size):
+                return None
             try:
                 if phys_mode:
                     chunk = read_physmem(addr, size)
@@ -195407,12 +195670,16 @@ class StringLengthCommand(GenericCommand):
 
         # a physical address is not truncated to the width of a virtual address (e.g., 4GiB of PAE and LPAE)
         try:
-            args.addr = AddressUtil.parse_address(args.addr, signed=args.phys)
+            args.addr = AddressUtil.parse_address(args.addr, phys=args.phys)
         except (gdb.error, ValueError) as e:
             raise gdb.GdbError("Invalid argument: {}".format(e)) from None
-        if args.phys and args.addr < 0:
-            err("ADDRESS must not be negative")
-            return
+        if args.phys:
+            if args.addr < 0:
+                err("ADDRESS must not be negative")
+                return
+        else:
+            # ADDRESS out of the address space (e.g., -0x1000) is wrapped like hexdump
+            args.addr &= AddressUtil.get_vmem_end_mask()
 
         length = self.check(args.phys, args.addr, args.unit)
         if length is None:
@@ -195454,6 +195721,9 @@ class SequenceLengthCommand(GenericCommand):
     def check(self, phys_mode, addr, unit):
 
         def read(addr, size):
+            # QEMU reads an unassigned physical address as 0x00 (e.g., after the end of the RAM), which is not counted
+            if phys_mode and is_qemu_system() and QemuMonitor.is_unassigned_physical_range(addr, size):
+                return None
             try:
                 if phys_mode:
                     chunk = read_physmem(addr, size)
@@ -195528,16 +195798,23 @@ class SequenceLengthCommand(GenericCommand):
 
         # a physical address is not truncated to the width of a virtual address (e.g., 4GiB of PAE and LPAE)
         try:
-            args.addr = AddressUtil.parse_address(args.addr, signed=args.phys)
+            args.addr = AddressUtil.parse_address(args.addr, phys=args.phys)
         except (gdb.error, ValueError) as e:
             raise gdb.GdbError("Invalid argument: {}".format(e)) from None
-        if args.phys and args.addr < 0:
-            err("ADDRESS must not be negative")
-            return
+        if args.phys:
+            if args.addr < 0:
+                err("ADDRESS must not be negative")
+                return
+        else:
+            # ADDRESS out of the address space (e.g., -0x1000) is wrapped like hexdump
+            args.addr &= AddressUtil.get_vmem_end_mask()
 
         if args.phys:
             # do not truncate a physical address to the width of a virtual address (e.g., PAE and LPAE)
             addr = "{:#x}".format(args.addr)
+        elif is_x86_16():
+            # the linear address of x86_16 is wider than the 16-bit pointer
+            addr = ProcessMap.lookup(args.addr).long_fmt(memalign_size=2.5)
         else:
             addr = ProcessMap.lookup(args.addr)
         info("Check from {!s} in units of {:s} bytes".format(
@@ -195552,6 +195829,8 @@ class SequenceLengthCommand(GenericCommand):
         size = args.unit * count
         if args.phys:
             end = "{:#x}".format(args.addr + size)
+        elif is_x86_16():
+            end = ProcessMap.lookup(args.addr + size).long_fmt(memalign_size=2.5)
         else:
             end = ProcessMap.lookup(args.addr + size)
 
@@ -207363,7 +207642,7 @@ class KernelIpcsCommand(GenericCommand, BufferingOutput):
                 messages, incomplete = self.kipcs.get_message_entries(item["messages"], item["q_qnum"])
                 for current in messages:
                     self.out.append("msg_msg: {:#x}".format(current))
-                    res = gdb.execute("dereference -n {:#x} 8".format(current), to_string=True)
+                    res = gdb.execute("dereference -n {:#x} 0x8".format(current), to_string=True)
                     self.out.append(res.rstrip())
                 for reason in incomplete:
                     self.warn_add_out("Incomplete: {:s}".format(reason))
@@ -256282,6 +256561,10 @@ class ExecUntilCommand(GenericCommand):
         raise ValueError("check_jump_taken: unexpected filter combination")
 
     def remember_stop(self, event):
+        # a stop of ExecAsm is not of this execution, and closing the silenced output there would be undone by
+        # redirect_output of ExecAsm (e.g., get_tls of Wine during call-trace)
+        if ExecAsm.executing:
+            return
         self.stop_event = event
         # the commands of a breakpoint run after the stop handler, but before exec-until checks the stop
         Cache.reset_gef_caches(gdb_dcache=False)
@@ -258476,7 +258759,7 @@ class KernelAllocTracerOutput:
             err("Invalid address")
             return
         # the first 0x40 bytes
-        gdb.execute("dereference -n {:#x} {:d}".format(loc, 0x40 // current_arch.ptrsize))
+        gdb.execute("dereference -n {:#x} {:#x}".format(loc, 0x40 // current_arch.ptrsize))
         return
 
     @staticmethod
@@ -286115,6 +286398,22 @@ class GefUtil:
         if re.fullmatch(r"\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'", args):
             return args[1:-1].replace("\\" + args[0], args[0]).strip()
         return args
+
+    @staticmethod
+    def raw_argument(args, arg):
+        """Return `arg` of gdb.string_to_argv(args) taken again from the raw arguments, since older GDB (e.g., 12.1) also
+        drops the backslashes in the quotes (e.g., `'\\x41'` as `x41`), which GDB 17 keeps as the shell does."""
+        if gdb.string_to_argv("'\\a'") == ["\\a"]:
+            return arg
+        try:
+            raw_argv = shlex.split(args, comments=False)
+        except ValueError: # an unterminated quote, which gdb.string_to_argv closes silently
+            return arg
+        argv = gdb.string_to_argv(args)
+        # the same one in another argument (e.g., the REGEX of `-f`) cannot be told
+        if len(raw_argv) != len(argv) or argv.count(arg) != 1:
+            return arg
+        return raw_argv[argv.index(arg)]
 
     @staticmethod
     def read_memory_padded(addr, length, chunk_size=None):
