@@ -86564,8 +86564,8 @@ class Syscall:
             if line.startswith("#"):
                 continue
             entry = line.split()
-            if len(entry) == 3: # it is unimplemented
-                continue
+            if len(entry) == 3: # it is unimplemented, and the kernel puts sys_ni_syscall there (scripts/syscalltbl.sh)
+                entry.append("sys_ni_syscall")
             entry[0] = int(entry[0])
             table.append(entry)
         return table
@@ -86764,8 +86764,8 @@ class Syscall:
         else:
             return None
 
-        Table = collections.namedtuple("Table", "arch mode args_register nr_table name_table")
-        syscall_table = Table(arch, mode, args_register, {}, {})
+        Table = collections.namedtuple("Table", "arch mode args_register nr_table name_table ni_table")
+        syscall_table = Table(arch, mode, args_register, {}, {}, {})
 
         # example:
         #   syscall_table.arch: 'X86'
@@ -86785,8 +86785,13 @@ class Syscall:
         #   syscall_table.name_table["read"].args_full: ['unsigned int fd', ...]
         #   syscall_table.name_table["read"].args: ['fd', ...]
         #   syscall_table.name_table["write"] ...
+        #   syscall_table.ni_table[156]: '_sysctl'
         Entry = collections.namedtuple("Entry", "nr name ret_regs arg_regs args_full args")
         for nr, name, args_full in sorted(syscall_list, key=lambda x: x[0]):
+            # the unimplemented ones keep only the name, which old kernels may implement (e.g., _sysctl of x86_64 ~v5.8)
+            if args_full is None:
+                syscall_table.ni_table[nr] = name
+                continue
             # make entry
             args = []
             for p in args_full:
@@ -86934,6 +86939,10 @@ class SyscallX86_64(Syscall):
                 continue
             # common case
             if func == "sys_ni_syscall":
+                if abi in ["common", "64"]:
+                    syscall_list.append([nr, name, None])
+                if abi in ["common", "x32"]:
+                    syscall_list.append([nr + __X32_SYSCALL_BIT, name, None])
                 continue
             if func not in sc_def:
                 err("Not found: {:s}".format(func))
@@ -87038,6 +87047,7 @@ class SyscallX86_32Emulated(Syscall):
                 continue
             # common case
             if func == "sys_ni_syscall":
+                syscall_list.append([nr, name, None])
                 continue
             if func not in sc_def:
                 err("Not found: {:s}".format(func))
@@ -87128,6 +87138,7 @@ class SyscallX86_32Native(Syscall):
                 continue
             # common case
             if func == "sys_ni_syscall":
+                syscall_list.append([nr, name, None])
                 continue
             if func not in sc_def:
                 err("Not found: {:s}".format(func))
@@ -87169,6 +87180,7 @@ class SyscallARM64(Syscall):
                 continue
             # common case
             if func == "sys_ni_syscall":
+                syscall_list.append([nr, name, None])
                 continue
             if func not in sc_def:
                 err("Not found: {:s}".format(func))
@@ -87260,6 +87272,7 @@ class SyscallARM32Emulated(Syscall):
                 continue
             # common case
             if func == "sys_ni_syscall":
+                syscall_list.append([nr, name, None])
                 continue
             if func not in sc_def:
                 err("Not found: {:s}".format(func))
@@ -87330,6 +87343,7 @@ class SyscallARM32Native(Syscall):
                 continue
             # common case
             if func == "sys_ni_syscall":
+                syscall_list.append([nr, name, None])
                 continue
             if func not in sc_def:
                 err("Not found: {:s}".format(func))
@@ -87402,6 +87416,7 @@ class SyscallMIPS32(Syscall):
                 continue
             # common case
             if func == "sys_ni_syscall":
+                syscall_list.append([nr, name, None])
                 continue
             if func not in sc_def:
                 err("Not found: {:s}".format(func))
@@ -87472,6 +87487,7 @@ class SyscallMIPSN32(Syscall):
                 continue
             # common case
             if func == "sys_ni_syscall":
+                syscall_list.append([nr, name, None])
                 continue
             if func not in sc_def:
                 err("Not found: {:s}".format(func))
@@ -87531,6 +87547,7 @@ class SyscallMIPS64(Syscall):
                 continue
             # common case
             if func == "sys_ni_syscall":
+                syscall_list.append([nr, name, None])
                 continue
             if func not in sc_def:
                 err("Not found: {:s}".format(func))
@@ -87619,6 +87636,7 @@ class SyscallPPC32(Syscall):
                 continue
             # common case
             if func == "sys_ni_syscall":
+                syscall_list.append([nr, name, None])
                 continue
             if func not in sc_def:
                 err("Not found: {:s}".format(func))
@@ -87676,6 +87694,7 @@ class SyscallPPC64(Syscall):
                 continue
             # common case
             if func == "sys_ni_syscall":
+                syscall_list.append([nr, name, None])
                 continue
             if func not in sc_def:
                 err("Not found: {:s}".format(func))
@@ -87744,6 +87763,7 @@ class SyscallSPARC32(Syscall):
                 continue
             # common case
             if func in ["sys_ni_syscall", "sys_nis_syscall"]:
+                syscall_list.append([nr, name, None])
                 continue
             if func not in sc_def:
                 err("Not found: {:s}".format(func))
@@ -87838,6 +87858,7 @@ class SyscallSPARC64(Syscall):
                 continue
             # common case
             if func in ["sys_ni_syscall", "sys_nis_syscall"]:
+                syscall_list.append([nr, name, None])
                 continue
             if func not in sc_def:
                 err("Not found: {:s}".format(func))
@@ -87886,6 +87907,7 @@ class SyscallRISCV32(Syscall):
                 continue
             # common case
             if func == "sys_ni_syscall":
+                syscall_list.append([nr, name, None])
                 continue
             if func not in sc_def:
                 err("Not found: {:s}".format(func))
@@ -87934,6 +87956,7 @@ class SyscallRISCV64(Syscall):
                 continue
             # common case
             if func == "sys_ni_syscall":
+                syscall_list.append([nr, name, None])
                 continue
             if func not in sc_def:
                 err("Not found: {:s}".format(func))
@@ -88032,6 +88055,7 @@ class SyscallS390X(Syscall):
                 continue
             # common case
             if func in ["sys_ni_syscall", "-"]:
+                syscall_list.append([nr, name, None])
                 continue
             if func not in sc_def:
                 err("Not found: {:s}".format(func))
@@ -88093,6 +88117,7 @@ class SyscallSH4(Syscall):
                 continue
             # common case
             if func == "sys_ni_syscall":
+                syscall_list.append([nr, name, None])
                 continue
             if func not in sc_def:
                 err("Not found: {:s}".format(func))
@@ -88155,6 +88180,7 @@ class SyscallM68K(Syscall):
                 continue
             # common case
             if func == "sys_ni_syscall":
+                syscall_list.append([nr, name, None])
                 continue
             if func not in sc_def:
                 err("Not found: {:s}".format(func))
@@ -88307,6 +88333,7 @@ class SyscallALPHA(Syscall):
                 continue
             # common case
             if func == "sys_ni_syscall":
+                syscall_list.append([nr, name, None])
                 continue
             if func not in sc_def:
                 err("Not found: {:s}".format(func))
@@ -88411,6 +88438,7 @@ class SyscallHPPA32(Syscall):
                 continue
             # common case
             if func == "sys_ni_syscall":
+                syscall_list.append([nr, name, None])
                 continue
             if func not in sc_def:
                 err("Not found: {:s}".format(func))
@@ -88455,6 +88483,7 @@ class SyscallOR1K(Syscall):
                 continue
             # common case
             if func == "sys_ni_syscall":
+                syscall_list.append([nr, name, None])
                 continue
             if func not in sc_def:
                 err("Not found: {:s}".format(func))
@@ -88499,6 +88528,7 @@ class SyscallNIOS2(Syscall):
                 continue
             # common case
             if func == "sys_ni_syscall":
+                syscall_list.append([nr, name, None])
                 continue
             if func in ["sys_clone3"]: # __ARCH_BROKEN_SYS_CLONE3
                 continue
@@ -88545,6 +88575,7 @@ class SyscallMICROBLAZE(Syscall):
                 continue
             # common case
             if func == "sys_ni_syscall":
+                syscall_list.append([nr, name, None])
                 continue
             if func not in sc_def:
                 err("Not found: {:s}".format(func))
@@ -88587,6 +88618,7 @@ class SyscallXTENSA(Syscall):
                 continue
             # common case
             if func == "sys_ni_syscall":
+                syscall_list.append([nr, name, None])
                 continue
             if func not in sc_def:
                 err("Not found: {:s}".format(func))
@@ -88637,6 +88669,7 @@ class SyscallCRIS(Syscall):
                 continue
             # common case
             if func == "sys_ni_syscall":
+                syscall_list.append([nr, name, None])
                 continue
             if func not in sc_def:
                 err("Not found: {:s}".format(func))
@@ -88678,6 +88711,7 @@ class SyscallLOONGARCH64(Syscall):
                 continue
             # common case
             if func == "sys_ni_syscall":
+                syscall_list.append([nr, name, None])
                 continue
             if func not in sc_def:
                 err("Not found: {:s}".format(func))
@@ -88742,6 +88776,7 @@ class SyscallARC(Syscall):
                 continue
             # common case
             if func == "sys_ni_syscall":
+                syscall_list.append([nr, name, None])
                 continue
             if func not in sc_def:
                 err("Not found: {:s}".format(func))
@@ -88795,6 +88830,7 @@ class SyscallCSKY(Syscall):
                 continue
             # common case
             if func == "sys_ni_syscall":
+                syscall_list.append([nr, name, None])
                 continue
             if func not in sc_def:
                 err("Not found: {:s}".format(func))
@@ -147390,6 +147426,8 @@ class KernelSyscall:
                     nr += 0x4000_0000
                 if nr in syscall_list.nr_table:
                     expected_name = syscall_list.nr_table[nr].name
+                elif nr in syscall_list.ni_table:
+                    expected_name = syscall_list.ni_table[nr]
                 else:
                     expected_name = "<UNDEFINED_IN_THIS_ARCH>"
                 # The unimplemented numbers share the stub, while some numbers share a real function (e.g., fcntl and
@@ -147452,9 +147490,10 @@ class KernelSyscall:
         ni_syscall_names = ni_syscall_names + ["sys_ni_posix_timers"]
         ni_syscalls = {}
         for name in ni_syscall_names:
-            address = Ksym.get_addr(name, descriptor=True)
-            if address is not None:
-                ni_syscalls[address] = name
+            # the table of PPC64 ELFv1 points to the entry `.foo` (~v6.0), or to the function descriptor `foo` (v6.1~)
+            for address in [Ksym.get_addr(name), Ksym.get_addr(name, descriptor=True)]:
+                if address is not None:
+                    ni_syscalls[address] = name
         return ni_syscalls
 
     @staticmethod
@@ -147610,7 +147649,8 @@ class KernelSyscall:
             else:
                 enosys = ["r3", "-38"]
                 ret_mnemonic = "blr"
-                frame_mnemonics = ["stwu", "stdu", "addi", "mflr", "mtlr", "nop"]
+                # -pg of ftrace (PPC32 ~v6.5, PPC64 ELFv1) saves lr by stw/std for `bl _mcount`, and PPC64 restores it by ld
+                frame_mnemonics = ["stwu", "stdu", "stw", "std", "ld", "addi", "mflr", "mtlr", "nop"]
             # the frame pointer saves and restores ra and s0 (9 instructions with -38), and ftrace adds nops
             try:
                 insns = list(Disasm.gdb_disassemble(function, nb_insn=16))
@@ -147624,6 +147664,15 @@ class KernelSyscall:
                 if insn.mnemonic == "li" and insn.operands == enosys:
                     found = True
                     continue
+                # ftrace of RISC-V v6.16~ puts `auipc t0` and a nop (`jalr t0` while traced) at the entry (before it with CFI)
+                if is_riscv() and insn.mnemonic in ("auipc", "jalr") and insn.operands[0] == "t0":
+                    continue
+                # ftrace of PPC makes the call in the prologue (`bl _mcount` of -pg) a nop, which is a branch to
+                # ftrace_caller or its stubs while traced
+                if is_ppc() and insn.mnemonic in ("b", "bl"):
+                    target = ContextCodeCommand.get_branch_addr(insn, use_regs=False)
+                    if re.match(r"<\.?(?:ftrace_|_mcount)", Symbol.format(target)):
+                        continue
                 # anything else (e.g., a branch or a load from the arguments) means a real syscall
                 if insn.mnemonic not in frame_mnemonics:
                     break
@@ -147699,7 +147748,10 @@ class KernelSyscall:
     def get_filtered_indices(syscall_list, nr_base, filters, x32_in_x64=False):
         all_indices = []
         filtered_indices = []
-        for nr, entry in syscall_list.nr_table.items():
+        # the unimplemented ones are also selected, since old kernels may implement them
+        names = [(nr, entry.name) for nr, entry in syscall_list.nr_table.items()]
+        names += list(syscall_list.ni_table.items())
+        for nr, name in names:
             i = nr - nr_base
             if x32_in_x64 and 0x4000_0000 + 512 <= nr:
                 i = nr - 0x4000_0000
@@ -147707,7 +147759,7 @@ class KernelSyscall:
             if not 0 <= i < 0x10000:
                 continue
             all_indices.append(i)
-            if GefUtil.matches_regex(entry.name, filters):
+            if GefUtil.matches_regex(name, filters):
                 filtered_indices.append(i)
         return tuple(sorted(all_indices)), tuple(sorted(filtered_indices))
 
@@ -149404,7 +149456,8 @@ class GdtInfoCommand(GenericCommand, BufferingOutput):
             self.out.append(titlify("GDT Entry: base:{:#x} / limit:{:#x}".format(base, limit)))
 
         # Reset GDTR values can also name a live table; keep this guard to avoid dumping up to 8192 unset entries.
-        if (base == 0x0 and limit == 0xffff) or limit == 0x0:
+        # Real mode does not use the GDT, while a protected-mode OS may put its GDT there.
+        if (base == 0x0 and limit == 0xffff and GefUtil.get_x86_descriptor_mode() == "real") or limit == 0x0:
             self.err_add_out("GDT is uninitialized")
             return
 
