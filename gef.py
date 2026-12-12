@@ -2129,6 +2129,11 @@ class AddressUtil:
             if uintptr_t:
                 return uintptr_t.sizeof
 
+            # gdb.lookup_type of old gdb (e.g., 9.2) uses the language when Python was entered (e.g., `set language modula-2`
+            # of the user), not the one set above, which gdb.parse_and_eval uses
+            with contextlib.suppress(gdb.error):
+                return gdb.parse_and_eval("(void *)0").type.sizeof
+
         raise EnvironmentError("GEF is running under an unsupported mode")
 
     @staticmethod
@@ -44427,9 +44432,10 @@ class GlibcHeapSnapshotCommand(GenericCommand):
             ))
             return None
 
-        # the raw data is dumped, but the chunks after it have no state (e.g., in-use and bins) in heap snapshot-compare
+        # the raw data is dumped, but the chunks after it have no state (e.g., in-use and bins) in heap snapshot-compare,
+        # which tells it also for a snapshot file
         if stopped is not None:
-            warn("The heap walk stopped at {:s}".format(stopped))
+            info["stopped"] = stopped
         return raw, info
 
     @staticmethod
@@ -44438,6 +44444,8 @@ class GlibcHeapSnapshotCommand(GenericCommand):
         if ret is None:
             return None
         raw, info = ret
+        if "stopped" in info:
+            warn("The heap walk stopped at {:s}".format(info["stopped"]))
 
         raw_fd, raw_filepath = GefUtil.mkstemp(
             prefix="heap-ss-{:s}".format(arena_name),
@@ -47030,6 +47038,9 @@ class GlibcHeapSnapshotCompareCommand(GenericCommand, BufferingOutput):
                     ))
                     continue
                 used_dict.add(ch["start_offset"], ch["start_offset"] + ch["size"], ch["used"])
+            # a snapshot before 2026-12-12 has no reason of the stop
+            if "stopped" in info:
+                self.warn_add_out("{:s}: heap walk stopped at {:s}".format(name, info["stopped"]))
 
         # legend
         fwidth = hex_width * 2 + 7 + double_ptrsize
@@ -47196,7 +47207,7 @@ class GlibcHeapSnapshotCompareCommand(GenericCommand, BufferingOutput):
                     ptrsize not in (4, 8) or endian not in ("little", "big")
                     or type(info["heap_base"]) is not int or type(info["top"]) is not int
                     or not 0 <= info["top"] - info["heap_base"] <= len(raw)
-                    or not isinstance(chunks, list)
+                    or not isinstance(chunks, list) or not isinstance(info.get("stopped", ""), str)
                 ):
                     raise ValueError
                 for chunk in chunks:
@@ -149816,7 +149827,7 @@ class MemoryCompareCommand(GenericCommand, BufferingOutput):
         "`*` stands for the omitted lines that are the same on both sides (shown with -f).",
         "Each line of -t is `ADDRESS|OFFSET|INDEX: VALUE` of both sides, compared in units of the pointer size.",
         "The differing bytes, or OFFSET|INDEX of the differing values with -t, are shown in bold.",
-        "With -f, the differing lines start with `!`.",
+        "With -f, the differing lines start with `!`. Without the colors, the differing bytes are marked by `^` under them.",
     ])
 
     def __init__(self):
@@ -197221,15 +197232,26 @@ class ConstGrepCommand(GenericCommand):
         "{0:s} -r /path/to/sysroot/usr/include '__NR_'",
     ]).format(_cmdline_)
 
+    _note_ = "\n".join([
+        r"The regex is of Python `re`, not of grep (e.g., `O_(RDONLY|WRONLY)$`, not `O_\(RDONLY\|WRONLY\)$`).",
+        r'Enclose GREP_PATTERN in double quotes, and put a backslash before each backslash and double quote (e.g., "AT_\\w+").',
+    ])
+
     def read_normalize(self, path):
         if not os.path.isfile(path):
             return None
         try:
-            content = open(path, "rb").read()
+            with open(path, "rb") as f:
+                # a binary file (e.g., vmlinux or a pack of .git in a source tree) is not a header, and may be too large
+                if b"\0" in f.read(0x1000):
+                    return None
+                f.seek(0)
+                content = f.read()
         except (FileNotFoundError, IsADirectoryError):
             return None
         except OSError as exception:
-            err("Could not read {:s}: {!s}".format(path, exception))
+            # the name may not be UTF-8 (e.g., a file of a sysroot extracted from a firmware)
+            err("Could not read {:s}: {!s}".format(String.repr_os_path(path)[1:-1], exception))
             return None
         # the backslash of a continued line may also be followed by CRLF
         content = content.replace(b"\r\n", b"\n")
@@ -197238,6 +197260,12 @@ class ConstGrepCommand(GenericCommand):
 
     @Decorator.parse_args
     def do_invoke(self, args):
+
+        def onerror(exception):
+            # os.walk skips a directory that cannot be listed (e.g., 0700 of root in a sysroot)
+            err("Could not read {:s}: {!s}".format(String.repr_os_path(exception.filename)[1:-1], exception))
+            return
+
         srcdir = os.path.abspath(os.path.expanduser(args.root))
         if not os.path.isdir(srcdir):
             err("Could not find directory: {:s}".format(srcdir))
@@ -197249,20 +197277,44 @@ class ConstGrepCommand(GenericCommand):
             err("Invalid pattern: {!s}".format(e))
             return
         info("Header search directory: {:s}".format(srcdir))
-        # the headers of the host do not have the values of another architecture
-        if args.root == "/usr/include" and Path.get_filepath() is not None:
-            elf = Elf.get_elf(Path.get_filepath())
-            if elf and elf.is_valid() and elf.e_machine != Elf.get_elf("/proc/self/exe").e_machine:
+        # the headers of the host do not have the values of another architecture.
+        # current_arch is used, since the target may have no local file (e.g., gdbserver and qemu-system)
+        if srcdir == "/usr/include" and current_arch is not None:
+            host_machine = Elf.get_elf("/proc/self/exe").e_machine
+            # 32-bit and 64-bit share the headers (e.g., asm/unistd_32.h of x86_64)
+            if is_x86():
+                machines = [Elf.EM_386, Elf.EM_X86_64]
+            elif is_ppc():
+                machines = [Elf.EM_PPC, Elf.EM_PPC64]
+            elif is_sparc():
+                machines = [Elf.EM_SPARC, Elf.EM_SPARC32PLUS, Elf.EM_SPARCV9]
+            # load_condition has the machine except for the following, which is shared by 32-bit and 64-bit
+            elif is_mips():
+                machines = [Elf.EM_MIPS]
+            elif is_riscv():
+                machines = [Elf.EM_RISCV]
+            elif is_hppa32():
+                machines = [Elf.EM_PARISC]
+            else:
+                machines = current_arch.load_condition
+            if host_machine not in machines:
                 warn("The target architecture differs from the host; use -r for the headers of the target")
         # the line of #define, which is continued to the following lines by a backslash (not continued from the previous)
         define = re.compile(r"^(?<!\\\n)[ \t\f\v]*#[ \t\f\v]*define[ \t\f\v]+(\w+).*(?:(?<=\\)\n.*)*", re.MULTILINE)
-        for path in GefUtil.walk(srcdir):
+        real_srcdir = os.path.realpath(srcdir)
+        for path in GefUtil.walk(srcdir, onerror=onerror, skip_symlink=False):
+            # a symlink is read only if it points outside, since the file inside is read by itself
+            # (e.g., asm/*.h of linux-libc-dev in Debian 13 or later point to /usr/lib/linux/uapi/)
+            if os.path.islink(path) and os.path.commonpath([real_srcdir, os.path.realpath(path)]) == real_srcdir:
+                continue
             content = self.read_normalize(path)
             if content is None:
                 continue
+            # the name may not be UTF-8 (e.g., a file of a sysroot extracted from a firmware)
+            display_path = String.repr_os_path(path)[1:-1]
             for m in define.finditer(content):
                 if pattern.search(m.group(1)):
-                    gef_print("{:s}: {:s}".format(Color.redify(path), m.group(0)))
+                    gef_print("{:s}: {:s}".format(Color.redify(display_path), m.group(0)))
         return
 
 
@@ -283801,7 +283853,10 @@ class BincompareCommand(GenericCommand, BufferingOutput):
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     _syntax_ = parser.format_help()
 
-    _note_ = "The differing bytes are shown in bold, and with -f, the differing lines start with `!`."
+    _note_ = "\n".join([
+        "The differing bytes are shown in bold, and with -f, the differing lines start with `!`.",
+        "Without the colors, the differing bytes are marked by `^` under them.",
+    ])
 
     def __init__(self):
         super().__init__(complete=gdb.COMPLETE_FILENAME)
@@ -287154,7 +287209,7 @@ class GefUtil:
     def hexdump_diff(data1, data2, label1, label2=None, full=False):
         """Return lines comparing two byte strings every 16 bytes, boldifying the differing bytes.
         label1 and label2 make the head of each side from the offset. Identical lines are omitted unless full,
-        where the differing lines start with "! ".
+        where the differing lines start with "! ". Without the colors, the differing bytes are marked by "^" under them.
         """
         hex_pad_len = {
             0: 39,
@@ -287196,19 +287251,25 @@ class GefUtil:
             f2_hex = []
             f1_ascii = []
             f2_ascii = []
+            f1_mark = []
+            f2_mark = []
             f1_text = GefUtil.bytes_to_ascii(f1_bin)
             f2_text = GefUtil.bytes_to_ascii(f2_bin)
             for i in range(max(len(f1_bin), len(f2_bin))):
                 if i < min(len(f1_bin), len(f2_bin)) and f1_bin[i] == f2_bin[i]:
                     color_func = lambda x: x
+                    byte_mark = " "
                 else:
                     color_func = Color.boldify
+                    byte_mark = "^"
                 if i < len(f1_bin):
                     f1_hex.append(color_func("{:02x}".format(f1_bin[i])))
                     f1_ascii.append(color_func(f1_text[i]))
+                    f1_mark.append(byte_mark)
                 if i < len(f2_bin):
                     f2_hex.append(color_func("{:02x}".format(f2_bin[i])))
                     f2_ascii.append(color_func(f2_text[i]))
+                    f2_mark.append(byte_mark)
 
             # formatting
             # ["00", "00", "00" "00", ...] -> ["0000", "0000", ...]
@@ -287240,6 +287301,16 @@ class GefUtil:
                 mark, head1, f1_hex_s, f1_ascii_s,
                 head2, f2_hex_s, f2_ascii_s,
             ))
+
+            # the bold is not seen without the colors, so the differing bytes are marked by "^" under them
+            if Color.disable_color() and f1_bin != f2_bin:
+                # ["^", " ", ...] -> "^^   ..." in the same columns as the hex and the ascii
+                f1_mark_hex = " ".join("".join(x * 2 for x in y) for y in slicer(f1_mark, 2)) + " " * hex_pad_len[len(f1_mark)]
+                f2_mark_hex = " ".join("".join(x * 2 for x in y) for y in slicer(f2_mark, 2)) + " " * hex_pad_len[len(f2_mark)]
+                lines.append("{:s}{:s}  {:s}  {:s}{:s}  {:s}".format(
+                    " " * len(mark + head1), f1_mark_hex, "".join(f1_mark).ljust(16),
+                    " " * len(head2), f2_mark_hex, "".join(f2_mark),
+                ).rstrip())
         return lines
 
     @staticmethod
@@ -288210,12 +288281,14 @@ class GefUtil:
         return String.bytes2str(res)
 
     @staticmethod
-    def walk(directory, onerror=None):
-        """Return all file path excluding directories and symbolic links."""
-        for root, _dirs, files in os.walk(directory, onerror=onerror):
+    def walk(directory, onerror=None, skip_symlink=True):
+        """Return all file path excluding directories, and symbolic links if skip_symlink."""
+        for root, dirs, files in os.walk(directory, onerror=onerror):
+            # os.walk lists the directories in the order of the filesystem
+            dirs.sort()
             for f in sorted(files):
                 path = os.path.join(root, f)
-                if os.path.islink(path):
+                if skip_symlink and os.path.islink(path):
                     continue
                 yield path
         return

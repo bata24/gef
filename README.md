@@ -1393,7 +1393,7 @@ For the supported architectures, see [docs/QEMU-USER-SUPPORTED-ARCH.md](docs/QEM
 <details>
 <summary><code>constgrep</code></summary>
 
-- `constgrep`: invokes `grep` under `/usr/include/`.
+- `constgrep`: searches the macro names of `#define` in header files by Python regex (default: host `/usr/include/`).
     - ![](images/constgrep.png)
 
 </details>

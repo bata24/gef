@@ -4817,6 +4817,7 @@ options:
 
 ```text
 The differing bytes are shown in bold, and with -f, the differing lines start with `!`.
+Without the colors, the differing bytes are marked by `^` under them.
 ```
 
 ## `memcmp`
@@ -4855,7 +4856,7 @@ memcmp -t $rdi $rsi 0x40  # compare pointer-sized values
 `*` stands for the omitted lines that are the same on both sides (shown with -f).
 Each line of -t is `ADDRESS|OFFSET|INDEX: VALUE` of both sides, compared in units of the pointer size.
 The differing bytes, or OFFSET|INDEX of the differing values with -t, are shown in bold.
-With -f, the differing lines start with `!`.
+With -f, the differing lines start with `!`. Without the colors, the differing bytes are marked by `^` under them.
 ```
 
 # 03-d. Memory - Patch
@@ -16477,6 +16478,13 @@ options:
 ```gdb
 constgrep '__NR_'
 constgrep -r /path/to/sysroot/usr/include '__NR_'
+```
+
+### Notes
+
+```text
+The regex is of Python `re`, not of grep (e.g., `O_(RDONLY|WRONLY)$`, not `O_\(RDONLY\|WRONLY\)$`).
+Enclose GREP_PATTERN in double quotes, and put a backslash before each backslash and double quote (e.g., "AT_\\w+").
 ```
 
 # 07-c. Misc - Generation
