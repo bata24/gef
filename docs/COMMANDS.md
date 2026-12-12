@@ -528,6 +528,12 @@ Break if something is loaded (wrapper of `set stop-on-solib-events 1`).
 usage: load-break
 ```
 
+### Notes
+
+```text
+It also stops at the unloading of a shared library (e.g., dlclose), as stop-on-solib-events does.
+```
+
 ## `main-break`
 
 Set a breakpoint at the beginning of main with or without symbols, then continue.
@@ -696,7 +702,8 @@ multi-line x/4xg $rax; ---t TAG; x/4xg $rbx  # `---t TAG`: bold white line (`=`)
 
 ```text
 `;` in `"..."`, in a C character literal (e.g., `';'`) or after `\` does not separate the commands.
-The quotes and `\` are passed to GDB as they are, except the quotes around the whole arguments and `\"` in them.
+The quotes and `\` are passed to GDB as they are, except the quotes around the whole arguments and the quotes
+of the same kind escaped in them (`\"` in `"..."`, and `\'` in `'...'`).
 The rest is skipped after a GDB error, but not after a GEF command that only prints an error.
 ```
 
@@ -826,8 +833,9 @@ timeout 0.5 exec-until call  # abort the command after 0.5 seconds
 
 ```text
 If the command finishes earlier, nothing happens.
-While the inferior is running, it is stopped by `interrupt`; otherwise, KeyboardInterrupt is raised.
-Only when qemu-user or pin, SIGTRAP is sent instead of `interrupt`, as with `continue-for-qemu-user`.
+While the command runs the inferior, it is stopped by `interrupt`; otherwise, KeyboardInterrupt is raised,
+and the child processes of GDB (e.g., `shell`) get SIGINT as by Ctrl+C.
+Only when qemu-user or pin, the signal of `continue-for-qemu-user` is sent instead of `interrupt`.
 A command that resumes the inferior again (e.g., user-defined `c; c`) is interrupted at each resume.
 ```
 
@@ -1273,7 +1281,7 @@ interrupt-after -q 3   # same as above, but do not show the countdown
 
 ```text
 If the inferior stops earlier (e.g., breakpoint, Ctrl+C), the interrupt is canceled.
-Only when qemu-user or pin, SIGTRAP is sent instead of `interrupt`, as with `continue-for-qemu-user`.
+Only when qemu-user or pin, the signal of `continue-for-qemu-user` is sent instead of `interrupt`.
 ```
 
 ## `strings-continue`
@@ -1299,7 +1307,8 @@ options:
 Context output is hidden while stepping.
 Only registers whose values change are inspected after the initial stop.
 Stops on a user breakpoint, a signal, inferior exit, or Ctrl+C.
-Duplicate strings are suppressed for each invocation.
+A string pointing into one shown before (itself or its tail) is suppressed for each invocation,
+but the same string at another address is shown.
 ```
 
 ## `xskip`
@@ -1520,7 +1529,7 @@ options:
   -m MODE             specify the mode. (default: current_arch.mode, or 64)
   -e                  use big-endian.
   -b, --base ADDRESS  the address of the first instruction. (default: 0x0)
-  -i, --infile FILE   read hex code from a file.
+  -i, --infile FILE   read hex code from a file, where `#` starts a comment.
 ```
 
 ### Examples
@@ -2777,7 +2786,7 @@ Default: Search `ceccomp` -> `seccomp-tools`, and use the one found.
 With `-c` or `-s`: Forces GEF to use the specified one.
 Without `--`, the filters of the local process are read by ptrace if GDB has CAP_SYS_ADMIN (e.g., root).
 Otherwise, the tool starts a new process with `show args`; use `-- ARGS` to replace them, or `--` for no arguments.
-The process also uses `show environment` and `show cwd`, as `run` does.
+The process also uses `show environment` and `show cwd`, as `run` does, but not `show exec-wrapper`.
 `ceccomp probe` emulates the syscalls with the first filter only.
 ```
 
@@ -2794,7 +2803,7 @@ usage: elf-info [-h] [-e] [-r] [-f FILE] [-a ADDRESS] [-n] [-v]
 
 options:
   -h, --help            show this help message and exit
-  -e, --use-readelf     use readelf.
+  -e, --use-readelf     use readelf (`readelf -a --wide`), which ignores -v.
   -r, --remote          parse remote binary if download feature is available.
   -f, --file FILE       the file path to parse.
   -a, --address ADDRESS
@@ -2925,7 +2934,9 @@ options:
 ### Notes
 
 ```text
-This command overwrites original "fs (=tui focus)" command.
+The alias "fs" replaces "fs" of GDB (an alias of "focus" of TUI), so use "focus" instead.
+Reads the base by running get_thread_area (x86) or arch_prctl (x64) in the inferior if the target does not
+show it (e.g., gdbserver of x86 and winedbg); seccomp may block or terminate it.
 ```
 
 ## `gsbase`
@@ -2941,6 +2952,13 @@ usage: gsbase [-h]
 
 options:
   -h, --help  show this help message and exit
+```
+
+### Notes
+
+```text
+Reads the base by running get_thread_area (x86) or arch_prctl (x64) in the inferior if the target does not
+show it (e.g., gdbserver of x86 and winedbg); seccomp may block or terminate it.
 ```
 
 ## `heapbase`
@@ -2993,7 +3011,7 @@ options:
 
 ## `tls`
 
-Display TLS base address. Requires glibc.
+Display TLS base address.
 
 ### Syntax
 
@@ -3002,10 +3020,10 @@ usage: tls [-h] [-a | -i THREAD_ID] [-s] [-v] [-V] [-n]
 
 options:
   -h, --help            show this help message and exit
-  -a, --all             show all TLS address.
+  -a, --all             show the TLS addresses of all threads.
   -i, --thread-id THREAD_ID
-                        show specific TLS address.
-  -s, --symbol-hint     show hints if symbol is available (x64/x86 only).
+                        show the TLS of the specified thread id (not TID).
+  -s, --symbol-hint     show the member names of tcbhead_t from the debug info of libc (x64/x86/s390x/sparc only).
   -v, --verbose         show more entries (+16).
   -V, --more-verbose    show more entries (+256).
   -n, --no-pager        do not use the pager.
@@ -3932,6 +3950,14 @@ options:
   -q, --quiet           quiet execution.
 ```
 
+### Notes
+
+```text
+The minimal symbols of GDB (e.g., of the ELF symbol tables) are listed, but the symbols only in DWARF
+(e.g., the local variables) are not.
+Before the process starts, the addresses in the files are shown without the memory maps.
+```
+
 # 02-h. Process Information - Type
 
 ## `dt`
@@ -4180,8 +4206,8 @@ Search ASCII strings recursively from a location or all userland regions.
 usage: strings [-h] [-f FILTER] [-e EXCLUDE] [-d DEPTH] [-r RANGE] [-s] [-m MINLEN] [--region-size-threshold REGION_SIZE_THRESHOLD] [-n] [-q] [LOCATION] [END_LOCATION]
 
 positional arguments:
-  LOCATION              the start location to search for. (default: all userland regions)
-  END_LOCATION          the end location to search for. (default: end of region or LOCATION+pagesize)
+  LOCATION              the start location of the search. (default: all userland regions)
+  END_LOCATION          the end location of the search. (default: end of region or LOCATION+pagesize)
 
 options:
   -h, --help            show this help message and exit
@@ -4295,7 +4321,7 @@ options:
   -s, --max-region-size MAX_REGION_SIZE
                         maximum search region size. (default: 0x10000000; 0: infinity)
   -e, --epsilon EPSILON
-                        compare float and double values within this tolerance, also by `next`. (default: exact match)
+                        compare float and double values within this tolerance, also VALUE and the amount of increased and decreased of `next`, but not changed and unchanged. (default: exact match)
   -u, --unknown         take all the values in writable memory as candidates, instead of VALUE.
 ```
 
@@ -4350,7 +4376,8 @@ value-scan next -- -0x10     # `--` is needed for a negative value other than de
 ### Notes
 
 ```text
-The candidates are discarded when the process exits or is restarted.
+The tolerance of `value-scan new -e` is used for VALUE and the amount of increased and decreased.
+changed and unchanged compare the bytes (e.g., 1.0 to 1.001 is changed, and -0.0 to 0.0 is also changed).
 ```
 
 ## `value-scan reset`
@@ -4540,7 +4567,7 @@ jmpbuf $rdi                 # the 1st argument of setjmp, longjmp, siglongjmp, e
 
 ## `json`
 
-The base command to pretty print for JSON.
+The base command to pretty print JSON.
 
 ### Syntax
 
@@ -4564,12 +4591,12 @@ Pretty print JSON from memory values.
 usage: json memory [-h] [-r MAX_READ] [-n] LOCATION
 
 positional arguments:
-  LOCATION              start address for json.
+  LOCATION              start address for JSON.
 
 options:
   -h, --help            show this help message and exit
   -r, --max-read MAX_READ
-                        maximum bytes to inspect, including the NUL terminator. (default: 1048576)
+                        maximum bytes to inspect, including the NUL terminator. (default: 0x100000)
   -n, --no-pager        do not use the pager.
 ```
 
@@ -4786,6 +4813,12 @@ options:
   -n, --no-pager        do not use the pager.
 ```
 
+### Notes
+
+```text
+The differing bytes are shown in bold, and with -f, the differing lines start with `!`.
+```
+
 ## `memcmp`
 
 Compare the memory contents of two locations.
@@ -4822,6 +4855,7 @@ memcmp -t $rdi $rsi 0x40  # compare pointer-sized values
 `*` stands for the omitted lines that are the same on both sides (shown with -f).
 Each line of -t is `ADDRESS|OFFSET|INDEX: VALUE` of both sides, compared in units of the pointer size.
 The differing bytes, or OFFSET|INDEX of the differing values with -t, are shown in bold.
+With -f, the differing lines start with `!`.
 ```
 
 # 03-d. Memory - Patch
@@ -5034,11 +5068,11 @@ usage: patch byte [-h] [-e] [--phys] LOCATION BYTE [BYTE ...]
 
 positional arguments:
   LOCATION    the memory address to patch.
-  BYTE        the value to patch.
+  BYTE        the values to patch, written in order (1 byte each).
 
 options:
   -h, --help  show this help message and exit
-  -e          reverse endian.
+  -e          reverse endian (no effect for BYTE).
   --phys      treat LOCATION as a physical address (qemu-system and vmware only).
 ```
 
@@ -5062,7 +5096,7 @@ usage: patch dword [-h] [-e] [--phys] LOCATION DWORD [DWORD ...]
 
 positional arguments:
   LOCATION    the memory address to patch.
-  DWORD       the value to patch.
+  DWORD       the values to patch, written in order (4 bytes each).
 
 options:
   -h, --help  show this help message and exit
@@ -5215,7 +5249,7 @@ usage: patch qword [-h] [-e] [--phys] LOCATION QWORD [QWORD ...]
 
 positional arguments:
   LOCATION    the memory address to patch.
-  QWORD       the value to patch.
+  QWORD       the values to patch, written in order (8 bytes each).
 
 options:
   -h, --help  show this help message and exit
@@ -5470,7 +5504,7 @@ usage: patch word [-h] [-e] [--phys] LOCATION WORD [WORD ...]
 
 positional arguments:
   LOCATION    the memory address to patch.
-  WORD        the value to patch.
+  WORD        the values to patch, written in order (2 bytes each).
 
 options:
   -h, --help  show this help message and exit
@@ -5532,6 +5566,7 @@ command:
 
 ```text
 For integer bases other than base1, each leading zero symbol represents one zero byte.
+base3, base4 and base8 use `123`, `1234` and `abcdefgh`, not the digits from 0.
 ```
 
 ## `base-n-decode file`
@@ -5564,6 +5599,7 @@ base-n-decode file /tmp/data.bin 0x10 0x20
 
 ```text
 For integer bases other than base1, each leading zero symbol represents one zero byte.
+base3, base4 and base8 use `123`, `1234` and `abcdefgh`, not the digits from 0.
 ```
 
 ## `base-n-decode memory`
@@ -5594,6 +5630,7 @@ base-n-decode memory $rsp 0x20
 
 ```text
 For integer bases other than base1, each leading zero symbol represents one zero byte.
+base3, base4 and base8 use `123`, `1234` and `abcdefgh`, not the digits from 0.
 ```
 
 ## `base-n-decode value`
@@ -5625,6 +5662,7 @@ base-n-decode value --hex "51 55 46 42"
 
 ```text
 For integer bases other than base1, each leading zero symbol represents one zero byte.
+base3, base4 and base8 use `123`, `1234` and `abcdefgh`, not the digits from 0.
 ```
 
 ## `base-n-encode`
@@ -5647,6 +5685,7 @@ command:
 
 ```text
 For integer bases other than base1, each leading zero symbol represents one zero byte.
+base3, base4 and base8 use `123`, `1234` and `abcdefgh`, not the digits from 0.
 ```
 
 ## `base-n-encode file`
@@ -5679,6 +5718,7 @@ base-n-encode file /tmp/data.bin 0x10 0x20
 
 ```text
 For integer bases other than base1, each leading zero symbol represents one zero byte.
+base3, base4 and base8 use `123`, `1234` and `abcdefgh`, not the digits from 0.
 ```
 
 ## `base-n-encode memory`
@@ -5709,6 +5749,7 @@ base-n-encode memory $rsp 0x20
 
 ```text
 For integer bases other than base1, each leading zero symbol represents one zero byte.
+base3, base4 and base8 use `123`, `1234` and `abcdefgh`, not the digits from 0.
 ```
 
 ## `base-n-encode value`
@@ -5740,6 +5781,7 @@ base-n-encode value --hex "41 42 43 44"
 
 ```text
 For integer bases other than base1, each leading zero symbol represents one zero byte.
+base3, base4 and base8 use `123`, `1234` and `abcdefgh`, not the digits from 0.
 ```
 
 ## `crc`
@@ -5772,7 +5814,7 @@ Calculate crc from file.
 ### Syntax
 
 ```text
-usage: crc file [-h] [-f REGEX] [-r] [-n] FILE [START_POS] [SIZE]
+usage: crc file [-h] [-f REGEX] [-r] [-n] [-q] FILE [START_POS] [SIZE]
 
 positional arguments:
   FILE                the filepath for crc calculation on the GDB host (or on the target by -r).
@@ -5781,15 +5823,16 @@ positional arguments:
 
 options:
   -h, --help          show this help message and exit
-  -f, --filter REGEX  filter by REGEX pattern. the case is ignored and the aliases also match.
+  -f, --filter REGEX  filter by REGEX pattern. the case and separators (-, /) are ignored, and the aliases also match.
   -r, --remote        read FILE on the target (e.g., gdbserver, qemu-user and the container attached).
   -n, --no-pager      do not use the pager.
+  -q, --quiet         enable quiet mode.
 ```
 
 ### Examples
 
 ```gdb
-crc file /bin/ls
+crc file /bin/ls -f ^crc32$
 crc file /bin/ls 0x1000 0x20 -f crc32
 crc file -r /etc/passwd
 ```
@@ -5808,7 +5851,7 @@ Calculate crc from memory values.
 ### Syntax
 
 ```text
-usage: crc memory [-h] [-f REGEX] [-n] LOCATION SIZE
+usage: crc memory [-h] [-f REGEX] [-n] [-q] LOCATION SIZE
 
 positional arguments:
   LOCATION            start address for crc calculation.
@@ -5816,8 +5859,9 @@ positional arguments:
 
 options:
   -h, --help          show this help message and exit
-  -f, --filter REGEX  filter by REGEX pattern. the case is ignored and the aliases also match.
+  -f, --filter REGEX  filter by REGEX pattern. the case and separators (-, /) are ignored, and the aliases also match.
   -n, --no-pager      do not use the pager.
+  -q, --quiet         enable quiet mode.
 ```
 
 ### Examples
@@ -5848,7 +5892,7 @@ positional arguments:
 options:
   -h, --help          show this help message and exit
   --hex               interpret VALUE as hex. invalid characters are ignored.
-  -f, --filter REGEX  filter by REGEX pattern. the case is ignored and the aliases also match.
+  -f, --filter REGEX  filter by REGEX pattern. the case and separators (-, /) are ignored, and the aliases also match.
   -n, --no-pager      do not use the pager.
 ```
 
@@ -6233,7 +6277,7 @@ Uses one space between letters and three spaces between words, and keeps line br
 
 ## `morse-encode memory`
 
-Encode morse code from memory values.
+Encode memory values to morse code.
 
 ### Syntax
 
@@ -6262,7 +6306,7 @@ Uses one space between letters and three spaces between words, and keeps line br
 
 ## `morse-encode value`
 
-Encode morse code from specified values.
+Encode specified values to morse code.
 
 ### Syntax
 
@@ -6537,7 +6581,8 @@ options:
 The file name is `PREFIX_START-END_PERM_NAME_SUFFIX.raw`, where NAME is the basename of the mapped file
 (e.g., `0000555555554000-0000555555555000_r--_a.out.raw`). -f and -e match it.
 Under qemu-system and VMware, the kernel mappings of the page tables are dumped instead, without NAME.
-Unreadable pages and the I/O regions of QEMU (e.g., UART) are filled with zeros without reading them.
+Unreadable pages and the I/O regions of QEMU (e.g., UART) in a mapping are filled with zeros without reading them,
+but a mapping that is wholly unreadable or I/O is skipped without the file.
 ```
 
 # 03-g. Memory - Investigation
@@ -6557,7 +6602,7 @@ options:
   -e, --exclude EXCLUDE
                         REGEXP exclude filter.
   -m, --maxsize MAXSIZE
-                        maximum size of a section to be scanned. (default: 256 MB; 0: infinity)
+                        maximum size of a section to be scanned. (default: 0x10000000 = 256 MiB; 0: infinity)
   -c, --commit          actually perform binwalk.
 ```
 
@@ -7650,6 +7695,12 @@ options:
   -s, --size SIZE       the chunk size of tcache entry.
 ```
 
+### Notes
+
+```text
+A range of chunk sizes `MIN-MAX` includes MIN but not MAX, which is the start of the next entry.
+```
+
 ## `heap timeline`
 
 Record and inspect glibc heap states and emulated allocator calls.
@@ -7822,11 +7873,13 @@ heap try-calloc -c "visual-heap" 0x10 1     # execute visual-heap
 ```text
 It may work even if NOT Glibc (untested).
 It may be detected as a failure even though it actually succeeded.
-  - Any system call was called
+  - A system call that is not emulated was called
   - Any interrupt was raised
   - An instruction that unicorn does not support was executed
   - The number of the emulated instructions reached the limit
 They are emulated to the best extent possible, but the emulation may be incomplete.
+  - Only mmap, munmap, mremap, brk, mprotect, madvise and the read of /proc/sys/vm/overcommit_memory are emulated
+    among system calls, and the first one is shown as `System call emulated` on success.
   - The address returned by mmap or mremap can differ from the actual one; this is an emulation limitation.
 The failure message may not be detected because it is searched for heuristically.
 ```
@@ -7869,11 +7922,13 @@ heap try-free -c "visual-heap" 0x555555579930     # execute visual-heap
 ```text
 It may work even if NOT Glibc (untested).
 It may be detected as a failure even though it actually succeeded.
-  - Any system call was called
+  - A system call that is not emulated was called
   - Any interrupt was raised
   - An instruction that unicorn does not support was executed
   - The number of the emulated instructions reached the limit
 They are emulated to the best extent possible, but the emulation may be incomplete.
+  - Only mmap, munmap, mremap, brk, mprotect, madvise and the read of /proc/sys/vm/overcommit_memory are emulated
+    among system calls, and the first one is shown as `System call emulated` on success.
   - The address returned by mmap or mremap can differ from the actual one; this is an emulation limitation.
 The failure message may not be detected because it is searched for heuristically.
 ```
@@ -7916,11 +7971,13 @@ heap try-malloc -c "visual-heap" 0x120     # execute visual-heap
 ```text
 It may work even if NOT Glibc (untested).
 It may be detected as a failure even though it actually succeeded.
-  - Any system call was called
+  - A system call that is not emulated was called
   - Any interrupt was raised
   - An instruction that unicorn does not support was executed
   - The number of the emulated instructions reached the limit
 They are emulated to the best extent possible, but the emulation may be incomplete.
+  - Only mmap, munmap, mremap, brk, mprotect, madvise and the read of /proc/sys/vm/overcommit_memory are emulated
+    among system calls, and the first one is shown as `System call emulated` on success.
   - The address returned by mmap or mremap can differ from the actual one; this is an emulation limitation.
 The failure message may not be detected because it is searched for heuristically.
 ```
@@ -7964,11 +8021,13 @@ heap try-realloc -c "visual-heap" 0x555555579930 0x120     # execute visual-heap
 ```text
 It may work even if NOT Glibc (untested).
 It may be detected as a failure even though it actually succeeded.
-  - Any system call was called
+  - A system call that is not emulated was called
   - Any interrupt was raised
   - An instruction that unicorn does not support was executed
   - The number of the emulated instructions reached the limit
 They are emulated to the best extent possible, but the emulation may be incomplete.
+  - Only mmap, munmap, mremap, brk, mprotect, madvise and the read of /proc/sys/vm/overcommit_memory are emulated
+    among system calls, and the first one is shown as `System call emulated` on success.
   - The address returned by mmap or mremap can differ from the actual one; this is an emulation limitation.
 The failure message may not be detected because it is searched for heuristically.
 ```
@@ -16604,7 +16663,7 @@ Perform CRC32 reverse calculation limited to ASCII character range.
 ### Syntax
 
 ```text
-usage: crc32rev [-h] [-p POLY] [--poly-reflected] [-i INIT_VALUE] [-o XOROUT] [--refin] [--no-refin] [--refout] [--no-refout] [--preset {,base,ieee,isohdlc,adccp,v42,xz,pkzip,ether,aixm,q,autosar,base91d,d,bzip2,aal5,dectb,b,cdromedc,cksum,posix,iscsi,base91c,castagnoli,interlaken,c,nvme,jamcrc,mef,mpeg2,xfer,koopman,k}] [-l] [--prefix PREFIX] [--suffix SUFFIX] [--prefix-hex PREFIX_HEX] [--suffix-hex SUFFIX_HEX] [--charset CHARSET] [-b BRIDGE_LENGTH] [-c] [-k IDX CHAR] [-K IDX HEX_CHAR] [WANTED_CRC]
+usage: crc32rev [-h] [-p POLY] [--poly-reflected] [-i INIT_VALUE] [--init-reflected] [-o XOROUT] [--refin | --no-refin] [--refout | --no-refout] [--preset {,base,ieee,isohdlc,adccp,v42,xz,pkzip,ether,aixm,q,autosar,base91d,d,bzip2,aal5,dectb,b,cdromedc,cksum,posix,iscsi,base91c,castagnoli,interlaken,c,nvme,jamcrc,mef,mpeg2,xfer,koopman,k}] [-l] [--prefix PREFIX] [--suffix SUFFIX] [--prefix-hex PREFIX_HEX] [--suffix-hex SUFFIX_HEX] [--charset CHARSET] [-b BRIDGE_LENGTH] [-c] [-k IDX CHAR] [-K IDX HEX_CHAR] [WANTED_CRC]
 
 positional arguments:
   WANTED_CRC            target CRC value (hex).
@@ -16615,6 +16674,7 @@ options:
   --poly-reflected      treat --poly as already reflected (LSB form, e.g., 0xedb88320).
   -i, --init-value INIT_VALUE
                         initial CRC register value in MSB form.
+  --init-reflected      treat --init-value as already reflected (LSB form of the right-shift register).
   -o, --xorout XOROUT   final XOR value applied after output reflection.
   --refin               enable input reflection (LSB-first).
   --no-refin            disable input reflection (MSB-first).
@@ -16631,11 +16691,11 @@ options:
                         suffix string (HEX).
   --charset CHARSET     the character set (ASCII) for bruteforce (default: 0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_).
   -b, --bridge-length BRIDGE_LENGTH
-                        specific bridge length.
+                        specific bridge length. (default: from 4 up to 10)
   -c                    search up to the length 10, not stopping at the length (>= 6) with bridges found.
   -k, --known IDX CHAR  specified known fixed value at IDX (0-origin) of the bridge.
   -K, --known-hex IDX HEX_CHAR
-                        specified known fixed value at IDX (0-origin) of the bridge.
+                        specified known fixed value (HEX) at IDX (0-origin) of the bridge.
 ```
 
 ### Examples
@@ -16699,7 +16759,7 @@ Clear saved outputs.
 usage: diffo clear [-h] [--all] [N ...]
 
 positional arguments:
-  N           index to be deleted.
+  N           indexes (negative from the latest) or paths to be deleted.
 
 options:
   -h, --help  show this help message and exit
@@ -16716,8 +16776,8 @@ Diff the two outputs by colordiff.
 usage: diffo colordiff [-h] [-n] N M
 
 positional arguments:
-  N               first diff target got from `diffo list`.
-  M               second diff target got from `diffo list`.
+  N               first diff target got from `diffo list` (negative from the latest, or path).
+  M               second diff target got from `diffo list` (negative from the latest, or path).
 
 options:
   -h, --help      show this help message and exit
@@ -16727,13 +16787,15 @@ options:
 ### Examples
 
 ```gdb
-diffo colordiff 0 1  # diff between 0 and 1
+diffo colordiff 0 1    # diff between 0 and 1
+diffo colordiff -2 -1  # diff between the last 2 outputs
 ```
 
 ### Notes
 
 ```text
 You can check the available indexes with `diffo list`.
+The options of colordiff are set by `gef config diffo.colordiff_option`.
 ```
 
 ## `diffo git-diff`
@@ -16746,8 +16808,8 @@ Diff the two outputs by git.
 usage: diffo git-diff [-h] [-n] N M
 
 positional arguments:
-  N               first diff target got from `diffo list`.
-  M               second diff target got from `diffo list`.
+  N               first diff target got from `diffo list` (negative from the latest, or path).
+  M               second diff target got from `diffo list` (negative from the latest, or path).
 
 options:
   -h, --help      show this help message and exit
@@ -16757,7 +16819,8 @@ options:
 ### Examples
 
 ```gdb
-diffo git-diff 0 1  # diff between 0 and 1
+diffo git-diff 0 1    # diff between 0 and 1
+diffo git-diff -2 -1  # diff between the last 2 outputs
 ```
 
 ### Notes
@@ -16800,6 +16863,8 @@ options:
 
 ```text
 Saving the output of external commands is unsupported (e.g., pipe, !ls).
+The stop messages of GDB (e.g., `Breakpoint 1, main ()`) and the output of the inferior are not saved.
+Nothing is saved if the command fails or is interrupted, since GDB discards the output then.
 ```
 
 # 07-g. Misc - Qemu-system
@@ -17132,6 +17197,12 @@ options:
   -q, --quiet  quiet execution.
 ```
 
+### Notes
+
+```text
+The file is `$GEF_RC` instead, if the environment variable is set when GDB starts.
+```
+
 ## `gef save`
 
 Save the current settings to '~/.gef.rc'.
@@ -17145,6 +17216,12 @@ options:
   -h, --help          show this help message and exit
   -c, --only-changes  save only the settings changed from the default.
   -q, --quiet         quiet execution.
+```
+
+### Notes
+
+```text
+The file is `$GEF_RC` instead, if the environment variable is set when GDB starts.
 ```
 
 ## `gef set-arch`

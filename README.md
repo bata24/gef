@@ -1020,7 +1020,7 @@ For the supported architectures, see [docs/QEMU-USER-SUPPORTED-ARCH.md](docs/QEM
 <details>
 <summary><code>tls</code>, <code>fsbase</code>, <code>gsbase</code>, <code>libc</code>, <code>ld</code>, <code>heapbase</code>, <code>codebase</code></summary>
 
-- `tls`: pretty prints TLS area. Requires glibc.
+- `tls`: pretty prints TLS area.
     - ![](images/tls.png)
 - `fsbase`/`gsbase`: pretty prints `$fs_base`, `$gs_base`.
     - ![](images/fsbase_gsbase.png)
@@ -1205,7 +1205,7 @@ For the supported architectures, see [docs/QEMU-USER-SUPPORTED-ARCH.md](docs/QEM
     - It also searches for UTF-16 string if target string is ASCII.
     - ![](images/search-pattern.png)
 - `scan-section`: searches a memory region for pointers into another region.
-- `strings`: searches for ASCII string from specific location.
+- `strings`: searches for ASCII strings recursively from a location or all userland regions.
     - ![](images/strings.png)
 - `search-cfi-gadgets`: searches for CFI-valid (for CET IBT) and controllable generally gadgets in the executable area.
     - ![](images/search-cfi-gadgets.png)
@@ -1228,7 +1228,7 @@ For the supported architectures, see [docs/QEMU-USER-SUPPORTED-ARCH.md](docs/QEM
     - ![](images/hexdump.png)
 - `hexdump-flexible`: displays the hexdump with user defined format.
     - ![](images/hexdump-flexible.png)
-- `json`: pretty prints json.
+- `json`: pretty prints JSON.
     - ![](images/json.png)
 - `xs`: dumps string like `x/s` command, but with hex-string style.
     - ![](images/xs.png)
@@ -1288,7 +1288,7 @@ For the supported architectures, see [docs/QEMU-USER-SUPPORTED-ARCH.md](docs/QEM
     - ![](images/morse-decode.png)
 - `strlen`: detects the length of the string.
     - ![](images/strlen.png)
-- `is-mem-zero`: checks the contents of address range are all 0x00 or 0xff.
+- `is-mem-zero`: checks if all the memory in the address range is 0x00 or 0xff.
     - ![](images/is-mem-zero.png)
 - `seq-length`: detects consecutive length of the same sequence.
     - ![](images/seq-length.png)
