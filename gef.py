@@ -197257,7 +197257,8 @@ class ConstGrepCommand(GenericCommand):
             return None
         except OSError as exception:
             # the name may not be UTF-8 (e.g., a file of a sysroot extracted from a firmware)
-            err("Could not read {:s}: {!s}".format(String.repr_os_path(path)[1:-1], exception))
+            # the message of exception also has the name, which is written differently (e.g., \udcfd for \xfd)
+            err("Could not read {:s}: {:s}".format(String.repr_os_path(path)[1:-1], exception.strerror))
             return None
         # the backslash of a continued line may also be followed by CRLF
         content = content.replace(b"\r\n", b"\n")
@@ -197269,7 +197270,7 @@ class ConstGrepCommand(GenericCommand):
 
         def onerror(exception):
             # os.walk skips a directory that cannot be listed (e.g., 0700 of root in a sysroot)
-            err("Could not read {:s}: {!s}".format(String.repr_os_path(exception.filename)[1:-1], exception))
+            err("Could not read {:s}: {:s}".format(String.repr_os_path(exception.filename)[1:-1], exception.strerror))
             return
 
         srcdir = os.path.abspath(os.path.expanduser(args.root))
@@ -197309,10 +197310,17 @@ class ConstGrepCommand(GenericCommand):
         define = re.compile(r"^(?<!\\\n)[ \t\f\v]*#[ \t\f\v]*define[ \t\f\v]+(\w+).*(?:(?<=\\)\n.*)*", re.MULTILINE)
         real_srcdir = os.path.realpath(srcdir)
         for path in GefUtil.walk(srcdir, onerror=onerror, skip_symlink=False):
-            # a symlink is read only if it points outside, since the file inside is read by itself
-            # (e.g., asm/*.h of linux-libc-dev in Debian 13 or later point to /usr/lib/linux/uapi/)
-            if os.path.islink(path) and os.path.commonpath([real_srcdir, os.path.realpath(path)]) == real_srcdir:
-                continue
+            if os.path.islink(path) and os.path.isfile(path):
+                # a symlink is read only if it points outside, since the file inside is read by itself
+                # (e.g., asm/*.h of linux-libc-dev in Debian 13 or later point to /usr/lib/linux/uapi/)
+                if os.path.commonpath([real_srcdir, os.path.realpath(path)]) == real_srcdir:
+                    continue
+                # an absolute link of a sysroot points into the host (e.g., x.h -> /usr/include/y.h or /etc/alternatives/)
+                link = path
+                while os.path.islink(link) and not os.path.isabs(os.readlink(link)):
+                    link = os.path.join(os.path.dirname(link), os.readlink(link))
+                if srcdir != "/usr/include" and os.path.islink(link):
+                    continue
             content = self.read_normalize(path)
             if content is None:
                 continue
