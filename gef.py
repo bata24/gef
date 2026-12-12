@@ -112151,9 +112151,9 @@ class KernelXArray:
             cls.kpath = kpath
             cls.offset_xa_head = None
         # The offset may still come from an earlier walk on this target, so reuse it
-        # only if the head there still links back to a node here.
+        # only if it is in the search range and the head there still links back to a node here.
         cached = cls.offset_xa_head
-        if cached is not None:
+        if cached is not None and cached < max_offset:
             entry = read_int_from_memory(self.address + cached, safe=True)
             if entry is not None and cls.cache_head_offset(self.address + cached, entry):
                 self.head_offset = cached
@@ -112300,7 +112300,8 @@ class KernelRadixTree:
             return self.rnode_offset
 
         default = type(self).default_rnode_offset()
-        candidates = [default] + [x for x in range(0, max_offset, current_arch.ptrsize) if x != default]
+        # the default one first, but only in the search range
+        candidates = sorted(range(0, max_offset, current_arch.ptrsize), key=lambda x: x != default)
         for offset in candidates:
             entry = read_int_from_memory(self.address + offset, safe=True)
             if entry is None:
@@ -112770,7 +112771,7 @@ class KernelMapleTree:
             return
 
         # maple_range_64 and maple_leaf_64 put maple_metadata {u8 end; u8 gap;} in the last slot if the node is not full.
-        # It is skipped as a small value only on 64-bit LE, but it is `end << 56` on BE and end can be 16~30 on 32-bit.
+        # It is not a small value on BE (`end << 56`), end can be 16~30 on 32-bit, and a leaf may hold a small value.
         # So the used slots are counted from the last pivot as ma_data_end() does: 0 means meta.end is valid,
         # the max of the node means the last slot is unused, and any other value means every slot is used.
         pivot_top = pointer + cls.ptrsize
@@ -112809,7 +112810,8 @@ class KernelMapleTree:
                 if slot_max is None:
                     self.broken[pointer] = "unreadable"
                     return
-            if (slot & ~(cls.MAPLE_NODE_TYPE_MASK)) == 0:
+            # a small value is not a node, but a leaf may hold it as a value entry (e.g., 3 of xa_mk_value(1))
+            if slot == 0 or (not is_leaf and (slot & ~(cls.MAPLE_NODE_TYPE_MASK)) == 0):
                 pass
             elif is_leaf:
                 if is_valid_addr(slot):
@@ -144113,8 +144115,10 @@ class KernelPciDevice:
         self.incomplete = []
         # True if initialize() failed because no PCI devices were found
         self.no_devices = False
-        # the output of `monitor info qtree`, read once per invocation by find_qemu_device()
+        # the output of `monitor info qtree`, read once per invocation by find_qemu_device(), and its lines of the qdevs
+        # given to the devices
         self.qtree = None
+        self.qtree_taken = set()
         # pci.ids, read once by lookup_description(). The instance lives through the session, so a failed download
         # is kept too (pci_ids_error), and an offline gdb waits for it only once.
         self.pci_ids = None
@@ -144248,6 +144252,7 @@ class KernelPciDevice:
         self.incomplete = []
         self.no_devices = False
         self.qtree = None
+        self.qtree_taken = set()
         self.pci_root_buses = KernelAddressHeuristicFinder.get_pci_root_buses()
         if not self.pci_root_buses:
             self.meta.append(("err", "Could not find pci_root_buses"))
@@ -144490,8 +144495,12 @@ class KernelPciDevice:
                 pci_ids_file_name = os.path.join(GEF_TEMP_DIR, "pci.ids")
                 content = ""
                 if os.path.exists(pci_ids_file_name) and os.path.getsize(pci_ids_file_name) > 0:
-                    with open(pci_ids_file_name, encoding="utf-8", errors="replace") as f:
-                        content = f.read()
+                    # the cache of another user may be unreadable (e.g., saved as 0o600 by an older version)
+                    try:
+                        with open(pci_ids_file_name, encoding="utf-8", errors="replace") as f:
+                            content = f.read()
+                    except OSError:
+                        pass
                 # pci.ids ends with the class 0xff (Unassigned class), so the cache without it is broken (e.g., an HTML
                 # page saved by an older version, or a file cut by no space), and it is downloaded again
                 if ("C", 0xff) not in self.parse_pci_ids(content):
@@ -144506,6 +144515,8 @@ class KernelPciDevice:
                             fd, tmp_path = GefUtil.mkstemp(prefix="pci.ids-")
                             with os.fdopen(fd, "w", encoding="utf-8") as f:
                                 f.write(content)
+                            # mkstemp() makes it 0o600, but GEF_TEMP_DIR is shared with other users
+                            os.chmod(tmp_path, 0o644)
                             os.replace(tmp_path, pci_ids_file_name)
                         except OSError as e:
                             warn("Failed to cache pci.ids: {!s}".format(e))
@@ -144542,23 +144553,31 @@ class KernelPciDevice:
         if self.qtree is None:
             self.qtree = gdb.execute("monitor info qtree", to_string=True)
         dev = ""
-        found = None
+        candidates = []
         # the same id may be of different qdevs (e.g., VGA and secondary-vga), so the qdev at the same address
-        # (`addr BB:DD.F`, without the domain) is taken. Its subsystem is not compared, since QEMU shows the word at
+        # (`addr BB:DD.F`, without the domain) is taken. Its subsystem may differ, since QEMU shows the word at
         # 0x2c of the config space, which a bridge does not have (Linux reads it from the SSVID capability).
         at_addr = "addr {:s}, pci id {:04x}:{:04x} ".format(name.split(":", 1)[1], vendor, device)
         # the bus number of QEMU may differ (e.g., each PCI function of s390x has its own domain and bus)
         with_ids = "pci id {:04x}:{:04x} (sub {:04x}:{:04x})".format(vendor, device, subv, subd)
-        for line in self.qtree.splitlines():
+        for i, line in enumerate(self.qtree.splitlines()):
             m = re.search('dev: (.+), id ".*"', line)
             if m:
                 dev = m.group(1)
                 continue
-            if at_addr in line:
+            if at_addr in line and with_ids in line:
+                candidates.append((0, i, dev))
+            elif at_addr in line:
+                candidates.append((1, i, dev))
+            elif with_ids in line:
+                candidates.append((2, i, dev))
+        # QEMU does not show the domain, so the devices of other domains may have the same address and id.
+        # The subsystem tells them apart unless they are bridges, and a qdev given to another device is skipped.
+        for _, i, dev in sorted(candidates):
+            if i not in self.qtree_taken:
+                self.qtree_taken.add(i)
                 return dev
-            if found is None and with_ids in line:
-                found = dev
-        return found
+        return None
 
     @staticmethod
     def search_labels(start, end, flags):
@@ -145065,127 +145084,130 @@ class KernelSearchCodePtrCommand(GenericCommand, BufferingOutput):
 
         self.quiet_info("Wait for memory scan")
 
-        # the addresses are virtual, even if the physical mode is selected (e.g., by `pagewalk --phys`)
-        with QemuMonitor.use_mmu_mode("virt") as available:
-            if not available:
-                err("Could not select the virtual memory mode")
-                return
-
-            self.klayout = Kernel.layout()
-            if not self.klayout.is_complete:
-                err("The kernel memory layout could not be determined correctly")
-                return
-            # The whole image may be mapped as RWX (e.g., the KSEG0 of MIPS, or ARM32 and x86 without STRICT_KERNEL_RWX),
-            # where .data is resolved apart from .rodata (e.g., by `Kernel data` of /proc/iomem or `_sdata` of kallsyms)
-            if self.klayout.rwx:
-                if not self.klayout.ro_end <= self.klayout.rw_base < self.klayout.rw_end:
-                    err("Unsupported environment which has RWX data area")
+        try:
+            # the addresses are virtual, even if the physical mode is selected (e.g., by `pagewalk --phys`)
+            with QemuMonitor.use_mmu_mode("virt") as available:
+                if not available:
+                    err("Could not select the virtual memory mode")
                     return
 
-            # gdb does not name an address shifted by KASLR or in a module, so kallsyms is parsed before the search
-            Ksym.get_kallsyms(quiet=args.quiet)
+                self.klayout = Kernel.layout()
+                if not self.klayout.is_complete:
+                    err("The kernel memory layout could not be determined correctly")
+                    return
+                # The whole image may be mapped as RWX (e.g., the KSEG0 of MIPS, or ARM32 and x86 without STRICT_KERNEL_RWX),
+                # where .data is resolved apart from .rodata (e.g., by `Kernel data` of /proc/iomem or `_sdata` of kallsyms)
+                if self.klayout.rwx:
+                    if not self.klayout.ro_end <= self.klayout.rw_base < self.klayout.rw_end:
+                        err("Unsupported environment which has RWX data area")
+                        return
 
-            # The layout keeps the maps of the stop that resolved it first (e.g., before mark_rodata_ro()
-            # or loading a module), so the maps are taken again.
-            self.maps = AddrMap.get_maps(scope="kernel")
-            maps = sorted(self.maps, key=lambda entry: entry.vstart)
-            # The maps may overlap (e.g., the IBATs for .text in the DBAT for the whole lowmem on PPC32), so merge them
-            self.map_starts = []
-            self.map_ends = []
-            for entry in maps:
-                vstart = entry.vstart
-                # The lowcore (8KB) of s390x is at 0, so a small integer would be followed as a pointer
-                if is_s390x():
-                    vstart = max(vstart, 0x2000)
-                if vstart >= entry.vend:
-                    continue
-                if self.map_ends and vstart <= self.map_ends[-1]:
-                    self.map_ends[-1] = max(self.map_ends[-1], entry.vend)
-                    continue
-                self.map_starts.append(vstart)
-                self.map_ends.append(entry.vend)
+                # gdb does not name an address shifted by KASLR or in a module, so kallsyms is parsed before the search
+                Ksym.get_kallsyms(quiet=args.quiet)
 
-            # PPC64 ELFv1 (the entry of a function is `.foo`) calls a function through its descriptor
-            self.toc = None
-            if is_ppc64() and Ksym.get_addr(".schedule") is not None:
-                descriptor = Ksym.get_addr("schedule", descriptor=True)
-                if descriptor is not None:
-                    self.toc = read_int_from_memory(descriptor + 8, safe=True)
+                # The layout keeps the maps of the stop that resolved it first (e.g., before mark_rodata_ro()
+                # or loading a module), so the maps are taken again.
+                self.maps = AddrMap.get_maps(scope="kernel")
+                maps = sorted(self.maps, key=lambda entry: entry.vstart)
+                # The maps may overlap (e.g., the IBATs for .text in the DBAT for the whole lowmem on PPC32), so merge them
+                self.map_starts = []
+                self.map_ends = []
+                for entry in maps:
+                    vstart = entry.vstart
+                    # The lowcore (8KB) of s390x is at 0, so a small integer would be followed as a pointer
+                    if is_s390x():
+                        vstart = max(vstart, 0x2000)
+                    if vstart >= entry.vend:
+                        continue
+                    if self.map_ends and vstart <= self.map_ends[-1]:
+                        self.map_ends[-1] = max(self.map_ends[-1], entry.vend)
+                        continue
+                    self.map_starts.append(vstart)
+                    self.map_ends.append(entry.vend)
 
+                # PPC64 ELFv1 (the entry of a function is `.foo`) calls a function through its descriptor
+                self.toc = None
+                if is_ppc64() and Ksym.get_addr(".schedule") is not None:
+                    descriptor = Ksym.get_addr("schedule", descriptor=True)
+                    if descriptor is not None:
+                        self.toc = read_int_from_memory(descriptor + 8, safe=True)
+
+                self.invalid_addrs = {}
+                self.unreadable_addrs = set()
+                self.out = []
+
+                # The data area may contain unmapped holes (e.g., freed __init between .data and .bss)
+                rw_chunks = []
+                unreadable = []
+                for map_start, map_end in zip(self.map_starts, self.map_ends):
+                    start = max(map_start, self.klayout.rw_base)
+                    end = min(map_end, self.klayout.rw_end)
+                    if start >= end:
+                        continue
+                    data = read_memory(start, end - start, safe=True)
+                    if data is None:
+                        chunks = []
+                        page_size = get_pagesize()
+                        for page_start in range(start - start % page_size, end, page_size):
+                            chunk_start = max(start, page_start)
+                            chunk_end = min(end, page_start + page_size)
+                            chunk = read_memory(chunk_start, chunk_end - chunk_start, safe=True)
+                            if chunk is None:
+                                unreadable.append((chunk_start, chunk_end))
+                            else:
+                                chunks.append((chunk_start, chunk))
+                    else:
+                        chunks = [(start, data)]
+                    for chunk_start, chunk in chunks:
+                        # the data range may end at an unaligned symbol (e.g., `_end`)
+                        chunk_end = chunk_start + len(chunk)
+                        aligned_start = align(chunk_start, current_arch.ptrsize)
+                        aligned_end = chunk_end - chunk_end % current_arch.ptrsize
+                        if aligned_start >= aligned_end:
+                            continue
+                        chunk = chunk[aligned_start - chunk_start:aligned_end - chunk_start]
+                        rw_chunks.append((aligned_start, chunk))
+                if unreadable:
+                    first_start, first_end = unreadable[0]
+                    msg = "{:d} unreadable range(s), first {:#x}-{:#x}".format(len(unreadable), first_start, first_end)
+                    if not rw_chunks:
+                        err("Memory read error: {:s}".format(msg))
+                        return
+                    self.warn_add_out("Incomplete: {:s}".format(msg))
+                elif not rw_chunks:
+                    # e.g., the data area is out of the maps
+                    err("No word to search in the data area")
+                    return
+
+                # unpack each word on the way, since a tuple of all words would take about 10 times the memory of the data
+                fmt = Endian.arrow_str() + {4: "I", 8: "Q"}[current_arch.ptrsize]
+                total = sum(len(chunk) // current_arch.ptrsize for _, chunk in rw_chunks)
+                rw_data = (
+                    (chunk_start + i * current_arch.ptrsize, rw_d)
+                    for chunk_start, chunk in rw_chunks for i, (rw_d,) in enumerate(struct.iter_unpack(fmt, chunk))
+                )
+                found = False
+                for rw_addr, rw_d in ProgressBar(rw_data, total=total, disable=args.quiet):
+                    # The descriptors of PPC64 ELFv1 (.opd) may be in the data area (e.g., v5.4),
+                    # and their first words are the entries, not function pointers.
+                    if self.toc is not None and self.klayout.text_base <= rw_d < self.klayout.text_end:
+                        if self.read_descriptor_entry(rw_addr) is not None:
+                            continue
+                    backtrack_info = [(rw_addr, 0)]
+                    found |= self.search(backtrack_info, rw_d, args.max_range, args.depth - 1)
+                if self.unreadable_addrs:
+                    self.warn_add_out("Incomplete: {:d} unreadable reference(s), first {:#x}".format(
+                        len(self.unreadable_addrs), min(self.unreadable_addrs)))
+                if not found:
+                    self.info_add_out("Not found")
+
+            self.print_output(check_terminal_size=True)
+        finally:
+            # the instance is kept over the commands, so the results and the sets of the search are released,
+            # also when it fails or is interrupted
+            self.out = []
             self.invalid_addrs = {}
             self.unreadable_addrs = set()
-            self.out = []
-
-            # The data area may contain unmapped holes (e.g., freed __init between .data and .bss)
-            rw_chunks = []
-            unreadable = []
-            for map_start, map_end in zip(self.map_starts, self.map_ends):
-                start = max(map_start, self.klayout.rw_base)
-                end = min(map_end, self.klayout.rw_end)
-                if start >= end:
-                    continue
-                data = read_memory(start, end - start, safe=True)
-                if data is None:
-                    chunks = []
-                    page_size = get_pagesize()
-                    for page_start in range(start - start % page_size, end, page_size):
-                        chunk_start = max(start, page_start)
-                        chunk_end = min(end, page_start + page_size)
-                        chunk = read_memory(chunk_start, chunk_end - chunk_start, safe=True)
-                        if chunk is None:
-                            unreadable.append((chunk_start, chunk_end))
-                        else:
-                            chunks.append((chunk_start, chunk))
-                else:
-                    chunks = [(start, data)]
-                for chunk_start, chunk in chunks:
-                    # the data range may end at an unaligned symbol (e.g., `_end`)
-                    chunk_end = chunk_start + len(chunk)
-                    aligned_start = align(chunk_start, current_arch.ptrsize)
-                    aligned_end = chunk_end - chunk_end % current_arch.ptrsize
-                    if aligned_start >= aligned_end:
-                        continue
-                    chunk = chunk[aligned_start - chunk_start:aligned_end - chunk_start]
-                    rw_chunks.append((aligned_start, chunk))
-            if unreadable:
-                first_start, first_end = unreadable[0]
-                msg = "{:d} unreadable range(s), first {:#x}-{:#x}".format(len(unreadable), first_start, first_end)
-                if not rw_chunks:
-                    err("Memory read error: {:s}".format(msg))
-                    return
-                self.warn_add_out("Incomplete: {:s}".format(msg))
-            elif not rw_chunks:
-                # e.g., the data area is out of the maps
-                err("No word to search in the data area")
-                return
-
-            # unpack each word on the way, since a tuple of all words would take about 10 times the memory of the data
-            fmt = Endian.arrow_str() + {4: "I", 8: "Q"}[current_arch.ptrsize]
-            total = sum(len(chunk) // current_arch.ptrsize for _, chunk in rw_chunks)
-            rw_data = (
-                (chunk_start + i * current_arch.ptrsize, rw_d)
-                for chunk_start, chunk in rw_chunks for i, (rw_d,) in enumerate(struct.iter_unpack(fmt, chunk))
-            )
-            found = False
-            for rw_addr, rw_d in ProgressBar(rw_data, total=total, disable=args.quiet):
-                # The descriptors of PPC64 ELFv1 (.opd) may be in the data area (e.g., v5.4),
-                # and their first words are the entries, not function pointers.
-                if self.toc is not None and self.klayout.text_base <= rw_d < self.klayout.text_end:
-                    if self.read_descriptor_entry(rw_addr) is not None:
-                        continue
-                backtrack_info = [(rw_addr, 0)]
-                found |= self.search(backtrack_info, rw_d, args.max_range, args.depth - 1)
-            if self.unreadable_addrs:
-                self.warn_add_out("Incomplete: {:d} unreadable reference(s), first {:#x}".format(
-                    len(self.unreadable_addrs), min(self.unreadable_addrs)))
-            if not found:
-                self.info_add_out("Not found")
-
-        self.print_output(check_terminal_size=True)
-        # the instance is kept over the commands, so the results and the sets of the search are released
-        self.out = []
-        self.invalid_addrs = {}
-        self.unreadable_addrs = set()
         return
 
 
@@ -145304,10 +145326,22 @@ class KernelDiffCommand(GenericCommand, BufferingOutput):
         return read_int_from_memory(jiffies, safe=True)
 
     @staticmethod
-    def is_same_boot(snapshot, kernel_id, jiffies):
+    def get_canary():
+        # the stack canary of init_task (CONFIG_STACKPROTECTOR) is random for each boot
+        ktask = Kernel.task()
+        if not ktask.initialize() or ktask.offset_kcanary is None:
+            return None
+        return read_int_from_memory(ktask.init_task + ktask.offset_kcanary, safe=True)
+
+    @staticmethod
+    def is_same_boot(snapshot, kernel_id, jiffies, canary):
         if snapshot["kernel"] != kernel_id:
             return False
-        # the restart of the same kernel without KASLR has the same id, but jiffies goes back
+        # the restart of the same kernel without KASLR has the same id, but the stack canary of init_task differs
+        saved_canary = snapshot.get("canary")
+        if canary is not None and saved_canary is not None and saved_canary != canary:
+            return False
+        # without the canary, jiffies goes back, unless the new boot has run longer than the saved one
         saved_jiffies = snapshot.get("jiffies")
         if jiffies is None or saved_jiffies is None:
             return True
@@ -145355,6 +145389,9 @@ class KernelDiffCommand(GenericCommand, BufferingOutput):
             jiffies = snapshot.get("jiffies")
             if jiffies is not None and not isinstance(jiffies, int):
                 raise ValueError("Invalid jiffies")
+            canary = snapshot.get("canary")
+            if canary is not None and not isinstance(canary, int):
+                raise ValueError("Invalid canary")
             for command, lines in commands.items():
                 if not (isinstance(command, str) and command.strip() and isinstance(lines, list)):
                     raise ValueError("Invalid snapshot commands")
@@ -145365,8 +145402,8 @@ class KernelDiffCommand(GenericCommand, BufferingOutput):
             err("Failed to load {!r}: {!s}".format(path, e))
             return None
 
-    def get_snapshot_by_index(self, index):
-        files = self.get_saved_files()
+    def get_snapshot_by_index(self, index, files):
+        # `files` is listed once for the indexes of a command, since another session may delete a snapshot meanwhile
         if not 0 <= index < len(files):
             err("Snapshot index out of range: {:d}".format(index))
             return None
@@ -145377,13 +145414,23 @@ class KernelDiffCommand(GenericCommand, BufferingOutput):
         return path, snapshot
 
     @staticmethod
-    def save_snapshot(kernel_id, jiffies, snapshot):
+    def save_snapshot(kernel_id, jiffies, canary, snapshot):
         directory = KernelDiffCommand.get_snapshot_directory()
         if directory is None:
             return None
-        fd, path = GefUtil.mkstemp(dir=directory, prefix="snapshot", suffix=".json")
-        with os.fdopen(fd, "w") as f:
-            json.dump({"kernel": kernel_id, "jiffies": jiffies, "commands": snapshot}, f)
+        # through a temporary file, so that the one cut by no space or Ctrl-C is not listed as a snapshot
+        fd, tmp_path = GefUtil.mkstemp(dir=directory, prefix="snapshot", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w") as f:
+                json.dump({"kernel": kernel_id, "jiffies": jiffies, "canary": canary, "commands": snapshot}, f)
+            path = tmp_path[:-len(".tmp")] + ".json"
+            os.replace(tmp_path, path)
+        except OSError as e:
+            err("Failed to save the snapshot: {!s}".format(e))
+            return None
+        finally:
+            if os.path.exists(tmp_path):
+                os.unlink(tmp_path)
         return path
 
     @staticmethod
@@ -145549,12 +145596,13 @@ class KernelDiffCommand(GenericCommand, BufferingOutput):
 
         kernel_id = self.get_kernel_id()
         jiffies = self.get_jiffies()
+        canary = self.get_canary()
         info("Taking a kernel snapshot of {:d} command(s)".format(len(commands)))
         snapshot = self.take_snapshot(commands)
         if snapshot is None:
             return
 
-        path = self.save_snapshot(kernel_id, jiffies, snapshot)
+        path = self.save_snapshot(kernel_id, jiffies, canary, snapshot)
         if path is None:
             return
         index = self.get_saved_files().index(path)
@@ -145571,19 +145619,20 @@ class KernelDiffCommand(GenericCommand, BufferingOutput):
     def compare_with_current(self, args, index):
         kernel_id = self.get_kernel_id()
         jiffies = self.get_jiffies()
+        canary = self.get_canary()
+        files = self.get_saved_files()
         if index is None:
             # the latest one may be of another kernel (e.g., another VM) or another boot
-            files = self.get_saved_files()
             for i in reversed(range(len(files))):
                 snapshot = self.load_snapshot(files[i])
-                if snapshot is not None and self.is_same_boot(snapshot, kernel_id, jiffies):
+                if snapshot is not None and self.is_same_boot(snapshot, kernel_id, jiffies, canary):
                     index = i
                     break
             else:
                 err("No snapshots of the current kernel; run `kdiff save` first")
                 return
 
-        ret = self.get_snapshot_by_index(index)
+        ret = self.get_snapshot_by_index(index, files)
         if ret is None:
             return
         _, saved = ret
@@ -145595,7 +145644,7 @@ class KernelDiffCommand(GenericCommand, BufferingOutput):
             err("No snapshot target specified")
             return
 
-        if not self.is_same_boot(saved, kernel_id, jiffies):
+        if not self.is_same_boot(saved, kernel_id, jiffies, canary):
             err("The snapshot belongs to a different kernel or boot")
             return
 
@@ -145616,8 +145665,9 @@ class KernelDiffCommand(GenericCommand, BufferingOutput):
         return
 
     def compare_saved_snapshots(self, index1, index2):
-        ret1 = self.get_snapshot_by_index(index1)
-        ret2 = self.get_snapshot_by_index(index2)
+        files = self.get_saved_files()
+        ret1 = self.get_snapshot_by_index(index1, files)
+        ret2 = self.get_snapshot_by_index(index2, files)
         if ret1 is None or ret2 is None:
             return
         _, snapshot1 = ret1
@@ -145626,7 +145676,7 @@ class KernelDiffCommand(GenericCommand, BufferingOutput):
         earlier, later = snapshot1, snapshot2
         if index1 > index2:
             earlier, later = snapshot2, snapshot1
-        if not self.is_same_boot(earlier, later["kernel"], later.get("jiffies")):
+        if not self.is_same_boot(earlier, later["kernel"], later.get("jiffies"), later.get("canary")):
             err("The snapshots belong to different kernels or boots")
             return
         self.compare_snapshots(
@@ -236898,8 +236948,13 @@ class OpteeBreakTaAddrCommand(GenericCommand):
             if not os.path.exists(args.ta_file):
                 err("Could not find TA")
                 return
-            with open(args.ta_file, "rb") as f:
-                contents = f.read()
+            # e.g., a directory or a file without the permission
+            try:
+                with open(args.ta_file, "rb") as f:
+                    contents = f.read()
+            except OSError as e:
+                err("Could not read TA: {!s}".format(e))
+                return
             if not contents.startswith((b"HSTO", b"\x7fELF")):
                 err("Invalid TA/ELF")
                 return
@@ -237782,23 +237837,6 @@ class OpteeShmListCommand(GenericCommand, BufferingOutput):
                 return None
             return GefUtil.get_unpack(size)(data[index:index + size])
 
-        def is_slist_head(head_next, offset):
-            current = head_next
-            seen = {current}
-            while True:
-                current_next = read_int_from_memory(current + offset)
-                if current_next is None:
-                    return False
-
-                if current_next == 0:
-                    return True
-
-                if current_next in seen:
-                    return False
-                seen.add(current_next)
-
-                current = current_next
-
         """
         struct list { // SLIST_ENTRY
             struct list  *next;
@@ -237839,104 +237877,111 @@ class OpteeShmListCommand(GenericCommand, BufferingOutput):
         offsetof_release_frees = offsetof_releasing + 1
         offsetof_pages = align(offsetof_release_frees + 1, phys_size)
 
+        def parse_node(current):
+            if current in parsed:
+                return parsed[current]
+            parsed[current] = None
+            if not is_valid_rw_addr(current):
+                return None
+            ops = read_int_from_memory(current + offsetof_ops)
+            size = read_int_from_memory(current + offsetof_size)
+            refc = read_int_from_memory(current + offsetof_refc, 4)
+            next_ = read_int_from_memory(current + offsetof_next)
+            cookie = read_int_from_memory(current + offsetof_cookie, 8)
+            mm = read_int_from_memory(current + offsetof_mm)
+            page_offset = read_int_from_memory(current + offsetof_page_offset, phys_size)
+            mapcount = read_int_from_memory(current + offsetof_mapcount, 4)
+            state = []
+            if read_int_from_memory(current + offsetof_guarded, 1):
+                state.append("guarded")
+            if read_int_from_memory(current + offsetof_releasing, 1):
+                state.append("releasing")
+            if read_int_from_memory(current + offsetof_release_frees, 1):
+                state.append("release_frees")
+            if None in (ops, size, refc, next_, cookie, mm, page_offset, mapcount):
+                return None
+
+            # check ops
+            if is_valid_rw_addr(ops): # r-x
+                return None
+            # check size
+            if is_valid_rw_addr(size):
+                return None
+            # check size + page_offset
+            if not size or page_offset >= 0x1000 or (size + page_offset) % 0x1000:
+                return None
+            # check refc
+            if is_valid_rw_addr(refc):
+                return None
+            if refc == 0 or refc >= 0x100:
+                return None
+            # check mm
+            if mm and not is_valid_rw_addr(mm): # mm == 0 is ok
+                return None
+            # check pages
+            pages = []
+            num_pages = (size + page_offset) // 0x1000
+            if current + offsetof_pages + phys_size * num_pages > virt_start + len(data):
+                return None
+            for j in range(num_pages):
+                p = read_int_from_memory(current + offsetof_pages + phys_size * j, phys_size)
+                if p is None or p & 0xfff:
+                    return None
+                pages.append(p)
+
+            parsed[current] = ([current, ops, size, refc, cookie, mm, page_offset, mapcount, state, pages], next_)
+            return parsed[current]
+
         candidate_head = []
         data_list = slice_unpack(data, current_arch.ptrsize)
+        # Every node of a list looks like the head of the rest of it, so each node is parsed once and whether
+        # the list from it is valid is kept. Rebuilding the rest for each of them takes O(N^2) of the list.
+        parsed = {} # node -> (entry, next) or None
+        valid_from = {} # node -> whether the list from it ends with NULL
         for i in range(len(data_list)):
             # check if head
             head_addr = virt_start + current_arch.ptrsize * i
-            next_value = data_list[i]
-            if not is_slist_head(next_value, offsetof_next):
-                continue
+            first = data_list[i]
 
-            current = next_value
+            # walk until the end, a loop, an invalid node, or a node whose result is known
+            current = first
+            walked = []
             seen = set()
-            entries = []
-            found = True
-            while current:
-                if not is_valid_rw_addr(current):
-                    found = False
+            while current and current not in valid_from and current not in seen:
+                node = parse_node(current)
+                if node is None:
                     break
-                if current in seen:
-                    found = False
-                    break
-                ops = read_int_from_memory(current + offsetof_ops)
-                size = read_int_from_memory(current + offsetof_size)
-                refc = read_int_from_memory(current + offsetof_refc, 4)
-                next_ = read_int_from_memory(current + offsetof_next)
-                cookie = read_int_from_memory(current + offsetof_cookie, 8)
-                mm = read_int_from_memory(current + offsetof_mm)
-                page_offset = read_int_from_memory(current + offsetof_page_offset, phys_size)
-                mapcount = read_int_from_memory(current + offsetof_mapcount, 4)
-                state = []
-                if read_int_from_memory(current + offsetof_guarded, 1):
-                    state.append("guarded")
-                if read_int_from_memory(current + offsetof_releasing, 1):
-                    state.append("releasing")
-                if read_int_from_memory(current + offsetof_release_frees, 1):
-                    state.append("release_frees")
+                walked.append(current)
                 seen.add(current)
-                if None in (ops, size, refc, next_, cookie, mm, page_offset, mapcount):
-                    found = False
-                    break
+                current = node[1]
+            valid = current == 0 or valid_from.get(current, False)
+            for node_addr in walked:
+                valid_from[node_addr] = valid
 
-                # check ops
-                if is_valid_rw_addr(ops): # r-x
-                    found = False
-                    break
-                # check size
-                if is_valid_rw_addr(size):
-                    found = False
-                    break
-                # check size + page_offset
-                if not size or page_offset >= 0x1000 or (size + page_offset) % 0x1000:
-                    found = False
-                    break
-                # check refc
-                if is_valid_rw_addr(refc):
-                    found = False
-                    break
-                if refc == 0 or refc >= 0x100:
-                    found = False
-                    break
-                # check mm
-                if mm and not is_valid_rw_addr(mm): # mm == 0 is ok
-                    found = False
-                    break
-                # check pages
-                pages = []
-                num_pages = (size + page_offset) // 0x1000
-                if current + offsetof_pages + phys_size * num_pages > virt_start + len(data):
-                    found = False
-                    break
-                for j in range(num_pages):
-                    p = read_int_from_memory(current + offsetof_pages + phys_size * j, phys_size)
-                    if p is None or p & 0xfff:
-                        found = False
-                        break
-                    pages.append(p)
-                if not found:
-                    break
-
-                # add entry
-                entries.append([current, ops, size, refc, cookie, mm, page_offset, mapcount, state, pages])
-                # goto next
-                current = next_
-
-            if found:
-                candidate_head.append([head_addr, entries])
+            if valid_from.get(first):
+                candidate_head.append([head_addr, first])
 
         # A word pointing into the list (e.g., a stale thread_ctx.rpc_mobj) looks like the head of the rest of it.
         # Such a candidate may come before the real head, so drop it after collecting all of them.
         # The candidates of the same list are merged into the lowest one.
         tails = set()
-        for _, entries in candidate_head:
-            tails.update(e[0] for e in entries[1:])
+        for _, first in candidate_head:
+            # the rest of a node already in tails is also in it
+            current = parsed[first][1]
+            while current and current not in tails:
+                tails.add(current)
+                current = parsed[current][1]
         list_heads = []
         firsts = set()
-        for head_addr, entries in candidate_head:
-            if entries[0][0] in tails or entries[0][0] in firsts:
+        for head_addr, first in candidate_head:
+            if first in tails or first in firsts:
                 continue
-            firsts.add(entries[0][0])
+            firsts.add(first)
+            entries = []
+            current = first
+            while current:
+                entry, current = parsed[current]
+                entries.append(entry)
             list_heads.append([head_addr, entries])
         return list_heads
 
@@ -264165,12 +264210,17 @@ class KernelWalkCommand(GenericCommand, BufferingOutput):
             for node, reason in broken.items():
                 self.err_add_out("Tree is broken at {:#x} ({:s}); results are incomplete".format(node, reason))
             self.info_add_out("Partial entries: {:d}".format(len(entries)))
-        elif not entries:
+        elif not entries and not num_values:
             self.info_add_out("No entry was found")
         else:
             self.quiet_info_add_out("Num of entries: {:d}".format(len(entries)))
         if num_values:
-            self.quiet_info_add_out("Num of value entries (not shown): {:d}".format(num_values))
+            msg = "Num of value entries (not shown): {:d}".format(num_values)
+            # with -q, a tree holding only the values would show nothing as if it were empty
+            if entries:
+                self.quiet_info_add_out(msg)
+            else:
+                self.info_add_out(msg)
         for label, entry in entries:
             self.add_entry_out(label, entry)
         return
@@ -264192,11 +264242,11 @@ class KernelWalkListCommand(KernelWalkCommand):
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("-o", dest="next_offset", type=AddressUtil.parse_address, default=0,
-                        help="offset of the next(or prev) pointer in the target structure.")
-    parser.add_argument("-A", dest="dump_bytes_after", type=AddressUtil.parse_address, default=0,
-                        help="dump bytes after linked list location.")
-    parser.add_argument("-B", dest="dump_bytes_before", type=AddressUtil.parse_address, default=0,
-                        help="dump bytes before linked list location.")
+                        help="offset of the next (or prev) pointer in the target structure.")
+    parser.add_argument("-A", dest="dump_bytes_after", type=lambda x: AddressUtil.parse_address(x, signed=True),
+                        default=0, help="dump bytes after linked list location.")
+    parser.add_argument("-B", dest="dump_bytes_before", type=lambda x: AddressUtil.parse_address(x, signed=True),
+                        default=0, help="dump bytes before linked list location.")
     parser.add_argument("address", metavar="ADDRESS", type=AddressUtil.parse_address,
                         help="start address to walk.")
     KernelWalkCommand.add_common_arguments(parser)
@@ -264215,7 +264265,8 @@ class KernelWalkListCommand(KernelWalkCommand):
         "ADDRESS is the starting node or head; the first displayed entry is the pointer",
         "read from ADDRESS+OFFSET, not ADDRESS itself. NULL and a returning sentinel head",
         "are therefore also shown as the final entry.",
-        "The end of hlist_nulls (an odd value) and LIST_POISON1/2 of list_del() also stop the walk.",
+        "In the kernel (qemu-system, KGDB and VMware), the end of hlist_nulls (an odd value) and LIST_POISON1/2",
+        "of list_del() also stop the walk.",
     ])
 
     def __init__(self):
@@ -264224,6 +264275,8 @@ class KernelWalkListCommand(KernelWalkCommand):
 
     def walk_link_list(self, head, offset):
         indent = " " * 12
+        # the ends of the kernel lists may be valid pointers of a list in userland (e.g., an odd one of a packed struct)
+        is_kernel_list = is_qemu_system() or is_kgdb() or is_vmware()
         current = head
         seen = {current}
         idx = 1
@@ -264253,10 +264306,11 @@ class KernelWalkListCommand(KernelWalkCommand):
                 end = ""
             elif flink == head:
                 end = " (head)"
-            elif flink & 1:
+            elif is_kernel_list and flink & 1:
                 end = " (the end of hlist_nulls: {:#x})".format(flink >> 1)
-            elif flink & ~0xfff in (0, 0xdead_0000_0000_0000, 0x5dea_dbee_f000_0000) and flink & 0xfff in (0x100, 0x122):
-                end = " (LIST_POISON: deleted by list_del())"
+            elif is_kernel_list and flink & 0xfff in (0x100, 0x122):
+                if flink & ~0xfff in (0, 0xdead_0000_0000_0000, 0x5dea_dbee_f000_0000):
+                    end = " (LIST_POISON: deleted by list_del())"
             self.add_entry_out(idx, flink, is_node=end is None)
             if end is not None:
                 self.out[-1] += end
@@ -264513,7 +264567,7 @@ class KernelWalkMapleTreeCommand(KernelWalkCommand):
     ]).format(_cmdline_)
 
     _note_ = "\n".join([
-        "A tree holding a single entry in ma_root cannot be auto-detected; pass `--root-offset` for it.",
+        "An empty tree or a tree holding a single entry in ma_root cannot be auto-detected; pass `--root-offset`.",
     ])
 
     def __init__(self):
@@ -264576,7 +264630,7 @@ class KernelPerCpuCommand(GenericCommand, BufferingOutput):
                         help="a per-cpu symbol name to resolve, or an address to reverse-resolve.")
     parser.add_argument("-c", "--cpu", action="append", type=lambda x: int(x, 0), default=[], help="filter by specific cpu.")
     parser.add_argument("--online", action="store_true", help="filter by online cpus.")
-    parser.add_argument("-o", "--offset", type=AddressUtil.parse_address, default=0,
+    parser.add_argument("-o", "--offset", type=lambda x: AddressUtil.parse_address(x, signed=True), default=0,
                         help="add this offset to the resolved symbol.")
     parser.add_argument("-l", "--list", action="store_true", help="list all the static per-cpu symbols.")
     parser.add_argument("-x", "--dump", metavar="SIZE", type=AddressUtil.parse_address, default=0,
@@ -264649,7 +264703,7 @@ class KernelPerCpuCommand(GenericCommand, BufferingOutput):
         if self.args.online:
             online = self.cpu_masks["online"]
             if online is None:
-                self.warn_add_out("The online cpu mask is unknown, so every cpu is shown")
+                self.warn_add_out("The online cpu mask is unknown, so `--online` is ignored")
             else:
                 cpus = [c for c in cpus if c in online]
         return cpus
@@ -264862,8 +264916,9 @@ class KernelRefsCommand(GenericCommand, BufferingOutput):
                 size = value - start
             else:
                 size = value
-            # argparse replaces the message of ValueError, but not of ArgumentTypeError
-            if size <= 0:
+            # argparse replaces the message of ValueError, but not of ArgumentTypeError.
+            # The first parse of Decorator.parse_args gives 0 for an expression (e.g., `$end`), so it is checked later.
+            if size <= 0 and not AddressUtil.parse_only:
                 raise argparse.ArgumentTypeError("empty range: {:s}".format(text))
             return start, size
         raise argparse.ArgumentTypeError("invalid range: {:s}".format(text))
@@ -265113,8 +265168,15 @@ class KernelRefsCommand(GenericCommand, BufferingOutput):
         starts = []
         ends = []
         unique_ranges = []
+        ptrsize = current_arch.ptrsize
         for start, size, label in ranges:
+            # Only the aligned words are scanned, so the intervals are of them. Otherwise the parts of an overlap
+            # would cut a word in a later range (e.g., `-r A+4 -r A+8` scans neither half of the word at A).
             end = start + size
+            end -= end % ptrsize
+            start = align(start, ptrsize)
+            if start >= end:
+                continue
             # the scanned intervals that overlap or touch [start, end)
             i = bisect.bisect_left(ends, start)
             j = bisect.bisect_right(starts, end)
@@ -265173,6 +265235,10 @@ class KernelRefsCommand(GenericCommand, BufferingOutput):
                         data = read_memory(sub, m, safe=True)
                         if data is not None:
                             yield from self.scan_block(sub, data, label)
+                        elif self.unreadable and self.unreadable[-1][1] == sub:
+                            self.unreadable[-1] = (self.unreadable[-1][0], sub + m)
+                        else:
+                            self.unreadable.append((sub, sub + m))
                     sub = next_page
                 bar.update(n)
                 pos += n
@@ -265269,18 +265335,30 @@ class KernelRefsCommand(GenericCommand, BufferingOutput):
 
         hits = []
         truncated = False
+        self.unreadable = []
         bar = ProgressBar(total=total, disable=args.quiet)
         try:
             for start, size, label in ranges:
                 for hit in self.scan_range(start, size, label, bar):
+                    hits.append(hit)
+                    # the rest is not read, since it may take long over a gdb stub
                     if args.limit and len(hits) >= args.limit:
                         truncated = True
                         break
-                    hits.append(hit)
                 if truncated:
                     break
         finally:
             bar.close()
+
+        # the parts that could not be read have no reference found, but it is not the same as none
+        if self.unreadable:
+            first_start, first_end = self.unreadable[0]
+            msg = "{:d} unreadable range(s), first {:#x}-{:#x}".format(len(self.unreadable), first_start, first_end)
+            if not hits and sum(end - start for start, end in self.unreadable) >= total:
+                self.err_add_out("Memory read error: {:s}".format(msg))
+                self.print_output(check_terminal_size=True)
+                return
+            self.warn_add_out("Incomplete: {:s}".format(msg))
 
         if not hits:
             self.info_add_out("No reference was found")
@@ -265288,7 +265366,7 @@ class KernelRefsCommand(GenericCommand, BufferingOutput):
             return
 
         if truncated:
-            truncation = " (truncated by --limit)"
+            truncation = " (stopped by --limit)"
         else:
             truncation = ""
         self.quiet_info_add_out("Number of references: {:d}{:s}".format(len(hits), truncation))
@@ -268107,7 +268185,8 @@ class KernelCfi:
 
     @staticmethod
     def prefix_size():
-        """Return the distance from a function to its `__cfi_` symbol, or None."""
+        """Return the distance from a function to its `__cfi_` symbol, 0 if there is no `__cfi_` symbol,
+        or None if kallsyms is unreadable."""
         ret = Ksym.get_kallsyms()
         if ret is None:
             return None
@@ -268123,7 +268202,7 @@ class KernelCfi:
             if 0 < off <= 64:
                 votes[off] = votes.get(off, 0) + 1
         if not votes:
-            return None
+            return 0
         return max(votes, key=votes.get)
 
     def read_preambles(self, addrs, size=12, gap=0x1000):
@@ -268301,8 +268380,11 @@ class KernelCfiHashCommand(GenericCommand, BufferingOutput):
         self.kcfi = Kernel.cfi()
         if is_x86_64():
             prefix = self.kcfi.prefix_size()
-            # `__cfi_` is a text symbol, so it is kept without CONFIG_KALLSYMS_ALL
             if prefix is None:
+                err("Could not read kallsyms")
+                return
+            # `__cfi_` is a text symbol, so it is kept without CONFIG_KALLSYMS_ALL
+            if prefix == 0:
                 err("No `__cfi_` symbols; the kernel lacks CONFIG_CFI (formerly CONFIG_CFI_CLANG)")
                 return
             # cfi=off (v6.2~) removes the checks of the callers, but leaves the preambles in the kCFI form
@@ -268919,9 +269001,10 @@ class KernelIoUring(KernelTaskFileScanner):
         return nr, nodes, result
 
     def get_registered_files(self, ctx):
-        """Return (the number of the registered files, the table, [(index, file, io_rsrc_node), ...]).
-        The number is None without the layout."""
+        """Return (the number of the registered files, the table, [(index, file, io_rsrc_node), ...],
+        [(first index, last index), ...] of the unreadable slots). The number is None without the layout."""
         files = []
+        unreadable = []
         total = None
         source = None
 
@@ -268932,9 +269015,18 @@ class KernelIoUring(KernelTaskFileScanner):
             for index, node in enumerate(nodes):
                 if node:
                     file = self.eval_unsigned("struct io_rsrc_node", node, "file_ptr")
+                    # the adjacent ones are merged, since the table has up to 1 << 16 slots
+                    if file is None and unreadable and unreadable[-1][1] == index - 1:
+                        unreadable[-1] = (unreadable[-1][0], index)
+                    elif file is None:
+                        unreadable.append((index, index))
                 else:
                     file = 0
                 files.append((index, (file or 0) & ~3, node))
+            # the table may end at an unreadable page
+            count = min(total, self.MAX_RESOURCES)
+            if len(nodes) < count:
+                unreadable.append((len(nodes), count - 1))
         else:
             total, _count_member = self.eval_first("struct io_ring_ctx", ctx, ["nr_user_files", "file_table.data.nr"])
             if total is not None:
@@ -268963,14 +269055,19 @@ class KernelIoUring(KernelTaskFileScanner):
                             words = []
                             if block:
                                 words = list(self.read_words(block, size * current_arch.ptrsize) or [])
+                            # a NULL block has no file, but an unreadable one may have
+                            if block is None or (block and len(words) < size):
+                                unreadable.append((len(slots) + len(words), len(slots) + size - 1))
                             slots += words + [0] * (size - len(words))
                     else:
                         slots = self.read_words(base, count * current_arch.ptrsize) or []
+                        if len(slots) < count:
+                            unreadable.append((len(slots), count - 1))
                     for index, file in enumerate(slots):
                         files.append((index, file & mask, None))
                     break
 
-        return total, source, files
+        return total, source, files, unreadable
 
     def get_mapped_buffer(self, buffer):
         """Return the user address, length and nr_bvecs of io_mapped_ubuf `buffer`, or None if it is invalid."""
@@ -269440,7 +269537,7 @@ class KernelIoUringCommand(GenericCommand, BufferingOutput):
         return "{:#x} {:s}[{:d}]".format(task, comm, pid)
 
     def dump_registered_files(self, ctx):
-        total, source, files = self.kio.get_registered_files(ctx)
+        total, source, files, unreadable = self.kio.get_registered_files(ctx)
         if total is None:
             self.out.append("  registered files : unavailable (layout information is required)")
             return
@@ -269454,6 +269551,12 @@ class KernelIoUringCommand(GenericCommand, BufferingOutput):
                 suffix = ""
             path = self.kio.path_for_file(file)
             self.out.append("    [{:<4d}] file={:#x}{:s} {:s}".format(index, file, suffix, path).rstrip())
+        # an unreadable slot is not shown as an empty one
+        for first, last in unreadable:
+            if first == last:
+                self.warn_add_out("Could not read the registered file [{:d}]".format(first))
+            else:
+                self.warn_add_out("Could not read the registered files [{:d}-{:d}]".format(first, last))
         if total > self.kio.MAX_RESOURCES:
             self.warn_add_out("Registered file table truncated at {:d} entries".format(self.kio.MAX_RESOURCES))
         return
@@ -269753,7 +269856,8 @@ class KernelIoUringCommand(GenericCommand, BufferingOutput):
             self.quiet_err("Failed to initialize")
             return
         if self.kio.kversion < "5.1":
-            self.quiet_warn("This kernel predates io_uring, which first appeared in mainline v5.1")
+            # this is the result, so it is shown even with -q
+            warn("This kernel predates io_uring, which first appeared in mainline v5.1")
             return
         if args.meta:
             if args.address is not None:
@@ -269972,17 +270076,22 @@ class KernelUserfaultfd(KernelTaskFileScanner):
         return offset
 
     def collect_waiters(self, ctx, offset_head):
-        """Return the pending (unread) and fault (read but unresolved) waiters of `ctx`."""
+        """Return the pending (unread) and fault (read but unresolved) waiters of `ctx`, and the KernelListHead of each
+        wait queue whose walk stopped halfway."""
         offset_fault = self.offsetof_head("fault_wqh")
         if offset_fault is None:
             # wait_queue_head_t is spinlock_t lock + struct list_head head, so head ends the struct
             offset_fault = offset_head * 2 + current_arch.ptrsize * 2
         waiters = []
+        broken = []
         for offset in (offset_head, offset_fault):
-            nodes = KernelListHead(ctx + offset).iter_entries()
+            lh = KernelListHead(ctx + offset)
+            nodes = list(lh.iter_entries())
             waiters.append([self.read_waiter(node) for node in nodes if self.waiter_ctx(node) == ctx])
+            if lh.broken:
+                broken.append(lh)
         pending, fault = waiters
-        return pending, fault
+        return pending, fault, broken
 
     def registered_ranges(self, ctx, mm):
         """Return the VMAs of `mm` whose vm_userfaultfd_ctx points to `ctx`."""
@@ -270132,11 +270241,13 @@ class KernelUserfaultfdCommand(GenericCommand, BufferingOutput):
         0x10000: "MOVE",
         0x80000000: "INITIALIZED",
     }
-    # vm_area_struct->vm_flags bits (stable across v4.x~v6.x); MINOR varies, so it is inferred.
+    # vm_area_struct->vm_flags bits (stable across v4.x~v7.x)
     VM_UFFD_FLAGS = {
         0x0200: "MISSING",
         0x1000: "WP",
     }
+    # the bit of VM_UFFD_MINOR by the version (bit 38 of v6.13~v6.14 is VM_SHADOW_STACK of ARM64 too)
+    VM_UFFD_MINOR_BITS = [("6.15", 41), ("6.6", 38), ("5.13", 37)]
 
     def task_name(self, task):
         info = self.kuffd.task_infos.get(task)
@@ -270210,7 +270321,11 @@ class KernelUserfaultfdCommand(GenericCommand, BufferingOutput):
         if offset_head is None:
             faults = None
         else:
-            pending, fault = self.kuffd.collect_waiters(ctx, offset_head)
+            pending, fault, broken = self.kuffd.collect_waiters(ctx, offset_head)
+            # the waiters after the broken link are unknown
+            for lh in broken:
+                fmt = "The wait queue at {:#x} is broken at {:#x} ({:s}), so the faults may be missing"
+                self.warn_add_out(fmt.format(lh.address, lh.broken_at, lh.broken_reason))
             for waiter in pending:
                 waiter["state"] = "unread"
             for waiter in fault:
@@ -270229,16 +270344,26 @@ class KernelUserfaultfdCommand(GenericCommand, BufferingOutput):
             self.quiet_warn(message)
         sections = []
         for entry in ranges or []:
-            start = entry["start"] or 0
-            end = entry["end"] or 0
+            start, end = entry["start"], entry["end"]
             if entry["flags"] is None:
                 mode = "?"
             else:
-                names, _ = GefUtil.flags_to_names(entry["flags"], self.VM_UFFD_FLAGS)
-                # VM_UFFD_MINOR varies by version (bit 37/38/41); a registered VMA with neither classic bit is MINOR
+                names, _ = GefUtil.flags_to_names(entry["flags"], self.vm_uffd_flags)
+                # a registered VMA has one of the modes at least
                 mode = "|".join(names) or "MINOR"
-            title = "registered range: {:#018x}-{:#018x} / {:s}".format(start, end, mode)
-            waiters = [waiter for waiter in faults or [] if start <= (waiter["address"] or 0) < end]
+            if start is None or end is None:
+                # the faults are not grouped by an unknown bound, so they are shown as of an unknown range
+                bounds = []
+                for value in (start, end):
+                    if value is None:
+                        bounds.append("?")
+                    else:
+                        bounds.append("{:#018x}".format(value))
+                title = "registered range: {:s} / {:s}".format("-".join(bounds), mode)
+                waiters = []
+            else:
+                title = "registered range: {:#018x}-{:#018x} / {:s}".format(start, end, mode)
+                waiters = [waiter for waiter in faults or [] if start <= (waiter["address"] or -1) < end]
             sections.append((title, waiters))
         # a fault outside every listed VMA (or any fault, when the VMAs cannot be read) is still shown
         listed = [id(waiter) for _, waiters in sections for waiter in waiters]
@@ -270355,8 +270480,15 @@ class KernelUserfaultfdCommand(GenericCommand, BufferingOutput):
             self.quiet_err("Failed to initialize")
             return
         if self.kuffd.kversion < "4.3":
-            self.quiet_warn("This kernel predates userfaultfd, which first appeared in mainline v4.3")
+            # this is the result, so it is shown even with -q
+            warn("This kernel predates userfaultfd, which first appeared in mainline v4.3")
             return
+        # MINOR (v5.13~) is of the 64-bit kernels only, and its bit moved
+        self.vm_uffd_flags = dict(self.VM_UFFD_FLAGS)
+        for version, bit in self.VM_UFFD_MINOR_BITS:
+            if is_64bit() and self.kuffd.kversion >= version:
+                self.vm_uffd_flags[1 << bit] = "MINOR"
+                break
 
         if args.meta:
             if args.address is not None:

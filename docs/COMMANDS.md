@@ -14430,7 +14430,7 @@ positional arguments:
 
 options:
   -h, --help            show this help message and exit
-  -o NEXT_OFFSET        offset of the next(or prev) pointer in the target structure.
+  -o NEXT_OFFSET        offset of the next (or prev) pointer in the target structure.
   -A DUMP_BYTES_AFTER   dump bytes after linked list location.
   -B DUMP_BYTES_BEFORE  dump bytes before linked list location.
   -C, --container-of CONTAINER_OF
@@ -14456,7 +14456,8 @@ singly linked list of the structs.
 ADDRESS is the starting node or head; the first displayed entry is the pointer
 read from ADDRESS+OFFSET, not ADDRESS itself. NULL and a returning sentinel head
 are therefore also shown as the final entry.
-The end of hlist_nulls (an odd value) and LIST_POISON1/2 of list_del() also stop the walk.
+In the kernel (qemu-system, KGDB and VMware), the end of hlist_nulls (an odd value) and LIST_POISON1/2
+of list_del() also stop the walk.
 ```
 
 ## `kwalk maple`
@@ -14495,7 +14496,7 @@ kwalk maple -o 0x48 0xffff972801b78a00  # skip searching offsetof(the struct, ma
 ### Notes
 
 ```text
-A tree holding a single entry in ma_root cannot be auto-detected; pass `--root-offset` for it.
+An empty tree or a tree holding a single entry in ma_root cannot be auto-detected; pass `--root-offset`.
 ```
 
 ## `kwalk radix`
