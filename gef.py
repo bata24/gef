@@ -21959,6 +21959,12 @@ class GenericCommand(gdb.Command):
     def _note_(self):
         pass
 
+    # the ASCII diagram with its legend, which _note_ embeds at its place and -hh omits
+    @property
+    @abc.abstractmethod
+    def _aa_(self):
+        pass
+
     @property
     @abc.abstractmethod
     def _repeat_(self):
@@ -22066,11 +22072,14 @@ class GenericCommand(gdb.Command):
             gef_print(Color.colorify("Example:", "bold yellow"))
             gef_print(tab(self._example_.strip()))
 
-        if self._note_:
-            if not simple:
-                gef_print("")
-                gef_print(Color.colorify("Note:", "bold yellow"))
-                gef_print(tab(self._note_.strip()))
+        note = self._note_
+        if note and simple and self._aa_:
+            # drop the diagram embedded in the note, and the blank lines left around it
+            note = re.sub(r"\n{3,}", "\n\n", note.replace(self._aa_, "")).strip()
+        if note:
+            gef_print("")
+            gef_print(Color.colorify("Note:", "bold yellow"))
+            gef_print(tab(note.strip()))
 
         if self._aliases_:
             gef_print("")
@@ -57478,7 +57487,7 @@ class DwarfExceptionHandlerInfoCommand(GenericCommand, BufferingOutput):
         "{0:s} -d               # parse .debug_frame",
     ]).format(_cmdline_)
 
-    _note_ = "\n".join([
+    _aa_ = "\n".join([
         "Simplified DWARF exception structure:",
         "",
         "[OLD IMPLEMENTATION]",
@@ -57538,6 +57547,8 @@ class DwarfExceptionHandlerInfoCommand(GenericCommand, BufferingOutput):
         "                                  +-----------------------+   |",
         "                                                              +----> personality_routine(=__gxx_personality_v0@libstdc++.so)",
     ])
+
+    _note_ = _aa_
 
     @Decorator.parse_args
     def do_invoke(self, args):
@@ -131822,9 +131833,7 @@ class KernelTaskCommand(GenericCommand, BufferingOutput):
         "{0:s} --all                  # it means -mritFsSN",
     ]).format(_cmdline_)
 
-    _note_ = "\n".join([
-        "This command requires CONFIG_RANDSTRUCT=n unless vmlinux with debug information is loaded.",
-        "",
+    _aa_ = "\n".join([
         "Simplified task_struct structure:",
         "",
         "    +-init_task-+",
@@ -131874,6 +131883,12 @@ class KernelTaskCommand(GenericCommand, BufferingOutput):
         "    | fdt          |--+   | fd        |--+   | ...         |      | f_inode (3.9~) |------+  | i_ino      |",
         "    | ...          |      | ...       |      | [max_fds-1] |      | ...            |         | ...        |",
         "    +--------------+      +-----------+      +-------------+      +----------------+         +------------+",
+    ])
+
+    _note_ = "\n".join([
+        "This command requires CONFIG_RANDSTRUCT=n unless vmlinux with debug information is loaded.",
+        "",
+        _aa_,
         "",
         "This command will only track tasks that can be tracked from `init_task` or the result of `kcurrent` command.",
         "Other tasks (such as `swapper/1` if thread 1 is running some task) will not be detected.",
@@ -132334,9 +132349,7 @@ class KernelBacktraceCommand(GenericCommand, BufferingOutput):
         "{0:s} -t -f ssh  # include threads and filter by comm",
     ]).format(_cmdline_)
 
-    _note_ = "\n".join([
-        "This command requires CONFIG_RANDSTRUCT=n unless vmlinux with debug information is loaded.",
-        "",
+    _aa_ = "\n".join([
         "+-task_struct------+      +-kernel stack----+",
         "| stack            |----->| (thread_info)   |",
         "| ...              |      | ...             |",
@@ -132345,6 +132358,12 @@ class KernelBacktraceCommand(GenericCommand, BufferingOutput):
         "                          | ...             |",
         "                          | saved pt_regs   |",
         "                          +-----------------+",
+    ])
+
+    _note_ = "\n".join([
+        "This command requires CONFIG_RANDSTRUCT=n unless vmlinux with debug information is loaded.",
+        "",
+        _aa_,
         "",
         "This is a stack scan, not a frame unwinder.",
         "So text addresses are candidates, including stale values and function pointers.",
@@ -132766,9 +132785,7 @@ class KernelCredCommand(GenericCommand, BufferingOutput):
         "{0:s} -f 'sh$'",
     ]).format(_cmdline_)
 
-    _note_ = "\n".join([
-        "This command requires CONFIG_RANDSTRUCT=n unless vmlinux with debug information is loaded.",
-        "",
+    _aa_ = "\n".join([
         "Simplified credential structure:",
         "",
         "+-task_struct---+    +--->+-cred---------------------+",
@@ -132793,6 +132810,12 @@ class KernelCredCommand(GenericCommand, BufferingOutput):
         "                          +--------------------------+    | ngroups    |",
         "                                                          | gid[]      |",
         "                                                          +------------+",
+    ])
+
+    _note_ = "\n".join([
+        "This command requires CONFIG_RANDSTRUCT=n unless vmlinux with debug information is loaded.",
+        "",
+        _aa_,
     ])
 
     @Cache.cache_this_session(cache_None=False, per_cpu=True, per_inferior=True, until_new_objfile=True)
@@ -133726,9 +133749,7 @@ class KernelKeyringCommand(GenericCommand, BufferingOutput):
         "{0:s} -a",
     ]).format(_cmdline_)
 
-    _note_ = "\n".join([
-        "This command requires CONFIG_RANDSTRUCT=n unless vmlinux with debug information is loaded.",
-        "",
+    _aa_ = "\n".join([
         "Simplified keyring structures:",
         "",
         "[v3.8~]",
@@ -133789,6 +133810,12 @@ class KernelKeyringCommand(GenericCommand, BufferingOutput):
         "                +-- shortcut -> +-assoc_array_shortcut-+",
         "                                | next_node            |---> assoc_array_ptr",
         "                                +----------------------+",
+    ])
+
+    _note_ = "\n".join([
+        "This command requires CONFIG_RANDSTRUCT=n unless vmlinux with debug information is loaded.",
+        "",
+        _aa_,
         "",
         "The request-key authorisation key held by an upcall helper is shown as the `request` root.",
     ])
@@ -135054,10 +135081,7 @@ class KernelModuleCommand(GenericCommand, BufferingOutput):
         "{0:s} -q",
     ]).format(_cmdline_)
 
-    _note_ = "\n".join([
-        "This command requires CONFIG_RANDSTRUCT=n.",
-        "-s and -a require CONFIG_KALLSYMS=y.",
-        "",
+    _aa_ = "\n".join([
         "Simplified module structure:",
         "",
         "                   +-module-------------------------+",
@@ -135087,6 +135111,13 @@ class KernelModuleCommand(GenericCommand, BufferingOutput):
         "                   | kallsyms                       |--+   | strtab         |",
         "                   | ...                            |      | typetab (v5.2~)|",
         "                   +--------------------------------+      +----------------+",
+    ])
+
+    _note_ = "\n".join([
+        "This command requires CONFIG_RANDSTRUCT=n.",
+        "-s and -a require CONFIG_KALLSYMS=y.",
+        "",
+        _aa_,
         "",
         "Notes for -a option:",
         "- You can check the added symbols with the `symbols` command.",
@@ -137891,9 +137922,7 @@ class KernelCharacterDevicesCommand(GenericCommand, BufferingOutput):
         "{0:s} -n --nodes",
     ]).format(_cmdline_)
 
-    _note_ = "\n".join([
-        "This command requires CONFIG_RANDSTRUCT=n unless vmlinux with debug information is loaded.",
-        "",
+    _aa_ = "\n".join([
         "Simplified cdev structure:",
         "",
         "+-chrdevs[255]-+    +-char_device_struct-+",
@@ -137913,7 +137942,13 @@ class KernelCharacterDevicesCommand(GenericCommand, BufferingOutput):
         "                +-------------+    +-------+",
         "",
         "The character devices are managed at chrdevs[] and cdev_map.",
-        "This command uses each of them to get the structure information.",
+    ])
+
+    _note_ = "\n".join([
+        "This command requires CONFIG_RANDSTRUCT=n unless vmlinux with debug information is loaded.",
+        "",
+        _aa_,
+        "",
         "With --nodes, `cdev->ops` of a misc device is followed by `->` and the fops of its struct miscdevice,",
         "which misc_open() switches the file to.",
     ])
@@ -139426,10 +139461,7 @@ class KernelSysctlCommand(GenericCommand, BufferingOutput):
         "{0:s} -s                            # skip symlink (improves performance with many net.* and user.* entries)",
     ]).format(_cmdline_)
 
-    _note_ = "\n".join([
-        "This command requires CONFIG_RANDSTRUCT=n unless vmlinux with debug information is loaded.",
-        "The unit of ParamValue is the one of the stored value (e.g., `jiffies`), not of /proc/sys.",
-        "",
+    _aa_ = "\n".join([
         "Simplified sysctl_table structure:",
         "",
         "   +-sysctl_table_root-+          +----->+-ctl_dir------+",
@@ -139459,6 +139491,13 @@ class KernelSysctlCommand(GenericCommand, BufferingOutput):
         "                                         +------------------+",
         "                                         | ...              |",
         "                                         +------------------+",
+    ])
+
+    _note_ = "\n".join([
+        "This command requires CONFIG_RANDSTRUCT=n unless vmlinux with debug information is loaded.",
+        "The unit of ParamValue is the one of the stored value (e.g., `jiffies`), not of /proc/sys.",
+        "",
+        _aa_,
     ])
 
     def should_be_print(self, procname):
@@ -139616,9 +139655,7 @@ class KernelFileSystemsCommand(GenericCommand, BufferingOutput):
     parser.add_argument("-q", "--quiet", action="store_true", help="enable quiet mode.")
     _syntax_ = parser.format_help()
 
-    _note_ = "\n".join([
-        "This command requires CONFIG_RANDSTRUCT=n unless vmlinux with debug information is loaded.",
-        "",
+    _aa_ = "\n".join([
         "Simplified file_systems structure:",
         "",
         "                  +-->+-file_system_type-+  +-->+-file_system_type-+  +-->...",
@@ -139640,6 +139677,12 @@ class KernelFileSystemsCommand(GenericCommand, BufferingOutput):
         "       | ...         |   | ...         |         +-->| mnt_instance (~v6.17) |",
         "       +-------------+   +-------------+             | ...                   |",
         "                                                     +-----------------------+",
+    ])
+
+    _note_ = "\n".join([
+        "This command requires CONFIG_RANDSTRUCT=n unless vmlinux with debug information is loaded.",
+        "",
+        _aa_,
     ])
 
     def initialize(self):
@@ -139759,20 +139802,7 @@ class KernelPathCommand(GenericCommand, BufferingOutput):
         "{0:s} /etc/passwd",
     ]).format(_cmdline_)
 
-    _note_ = "\n".join([
-        "This command requires CONFIG_RANDSTRUCT=n unless vmlinux with debug information is loaded.",
-        "",
-        "A pathname is looked up in the dentry cache, so access it in the guest first (e.g., `ls -l PATHNAME`).",
-        "",
-        "Status:",
-        "- normal: the path reaches the root.",
-        "- ambiguous: multiple mounts reach the bare dentry, and each line is the path through one of them.",
-        "- outside-root: the target lies outside `task->fs->root` of `--pid/--task`, so the path reaches the global root.",
-        "- disconnected: the walk stops at the root of a filesystem, which is not the root of the mount.",
-        "- no-mount: no reachable mount holds the bare dentry, which is normal for pseudo-filesystems or unmounted mounts.",
-        "- unreadable: the walk stops at an unreadable dentry or mount, and `???/` precedes the partial path.",
-        "- cyclic: the walk stops at a loop of dentries or mounts.",
-        "",
+    _aa_ = "\n".join([
         "Simplified path structure:",
         "",
         "+-file-----------+     +-path----+",
@@ -139795,6 +139825,23 @@ class KernelPathCommand(GenericCommand, BufferingOutput):
         "| mnt_mounts     |--+                  | ...        |",
         "| mnt_child      |  |                  | d_alias    |<--inode->i_dentry",
         "+----------------+  +-->child mounts   +------------+",
+    ])
+
+    _note_ = "\n".join([
+        "This command requires CONFIG_RANDSTRUCT=n unless vmlinux with debug information is loaded.",
+        "",
+        "A pathname is looked up in the dentry cache, so access it in the guest first (e.g., `ls -l PATHNAME`).",
+        "",
+        "Status:",
+        "- normal: the path reaches the root.",
+        "- ambiguous: multiple mounts reach the bare dentry, and each line is the path through one of them.",
+        "- outside-root: the target lies outside `task->fs->root` of `--pid/--task`, so the path reaches the global root.",
+        "- disconnected: the walk stops at the root of a filesystem, which is not the root of the mount.",
+        "- no-mount: no reachable mount holds the bare dentry, which is normal for pseudo-filesystems or unmounted mounts.",
+        "- unreadable: the walk stops at an unreadable dentry or mount, and `???/` precedes the partial path.",
+        "- cyclic: the walk stops at a loop of dentries or mounts.",
+        "",
+        _aa_,
     ])
 
     def initialize(self):
@@ -140018,12 +140065,7 @@ class KernelVfsCommand(GenericCommand, BufferingOutput):
         "{0:s} /etc/passwd",
     ]).format(_cmdline_)
 
-    _note_ = "\n".join([
-        "This command requires CONFIG_RANDSTRUCT=n unless vmlinux with debug information is loaded.",
-        "",
-        "A pathname is looked up in the dentry cache, so access it in the guest first (e.g., `ls -l PATHNAME`).",
-        "The path of a dentry is the one inside its filesystem (e.g., `/1/status` of procfs), which crosses no mount.",
-        "",
+    _aa_ = "\n".join([
         "Simplified VFS object graph:",
         "",
         "+-file-----+    +-mount---------+",
@@ -140041,6 +140083,15 @@ class KernelVfsCommand(GenericCommand, BufferingOutput):
         "                               +-------+    | s_dev       |",
         "                                            | s_mounts    |-->mount",
         "                                            +-------------+",
+    ])
+
+    _note_ = "\n".join([
+        "This command requires CONFIG_RANDSTRUCT=n unless vmlinux with debug information is loaded.",
+        "",
+        "A pathname is looked up in the dentry cache, so access it in the guest first (e.g., `ls -l PATHNAME`).",
+        "The path of a dentry is the one inside its filesystem (e.g., `/1/status` of procfs), which crosses no mount.",
+        "",
+        _aa_,
     ])
 
     def initialize(self):
@@ -141041,13 +141092,7 @@ class KernelMountCommand(GenericCommand, BufferingOutput):
         "{0:s} --all --tasks",
     ]).format(_cmdline_)
 
-    _note_ = "\n".join([
-        "This command requires CONFIG_RANDSTRUCT=n unless vmlinux with debug information is loaded.",
-        "",
-        "Mount namespaces are inferred from mounts reachable through tasks, so namespaces with no task are invisible.",
-        "Use `kfilesystems` to see filesystem types and all their `super_block`s, mounted or not.",
-        "`ro(sb)` in mnt_flags is a mount that is rw itself, but whose `super_block` is read-only.",
-        "",
+    _aa_ = "\n".join([
         "Simplified mount tree structure:",
         "",
         "+-task_struct--+     +-fs_struct-+     +-path----+",
@@ -141077,6 +141122,16 @@ class KernelMountCommand(GenericCommand, BufferingOutput):
         "            | s_type      |---->| ...              |",
         "            | ...         |     +------------------+",
         "            +-------------+",
+    ])
+
+    _note_ = "\n".join([
+        "This command requires CONFIG_RANDSTRUCT=n unless vmlinux with debug information is loaded.",
+        "",
+        "Mount namespaces are inferred from mounts reachable through tasks, so namespaces with no task are invisible.",
+        "Use `kfilesystems` to see filesystem types and all their `super_block`s, mounted or not.",
+        "`ro(sb)` in mnt_flags is a mount that is rw itself, but whose `super_block` is read-only.",
+        "",
+        _aa_,
     ])
 
     def initialize(self):
@@ -141553,7 +141608,7 @@ class KernelClockSourceCommand(GenericCommand, BufferingOutput):
     parser.add_argument("-q", "--quiet", action="store_true", help="enable quiet mode.")
     _syntax_ = parser.format_help()
 
-    _note_ = "\n".join([
+    _aa_ = "\n".join([
         "Simplified clocksource structure:",
         "",
         "                        +-clocksource-+",
@@ -141563,6 +141618,8 @@ class KernelClockSourceCommand(GenericCommand, BufferingOutput):
         "+------------------+    | ...         |",
         "                        +-------------+",
     ])
+
+    _note_ = _aa_
 
     # CLOCK_SOURCE_*
     FLAGS = [
@@ -142751,7 +142808,7 @@ class KernelTimerCommand(GenericCommand, BufferingOutput):
     parser.add_argument("-q", "--quiet", action="store_true", help="enable quiet mode.")
     _syntax_ = parser.format_help()
 
-    _note_ = "\n".join([
+    _aa_ = "\n".join([
         "Simplified timer structure (per-cpu):",
         "",
         "+-timer_bases[0]-----+    +-timer_list--+    +-timer_list--+",
@@ -142789,6 +142846,8 @@ class KernelTimerCommand(GenericCommand, BufferingOutput):
         "|   ...              |        +---------------+",
         "+--------------------+",
     ])
+
+    _note_ = _aa_
 
     clockid_dict = {
         0: "CLOCK_REALTIME",
@@ -143800,7 +143859,7 @@ class KernelWorkqueueCommand(GenericCommand, BufferingOutput):
         "{0:s} --object 0xffff888012340000 --size 0x400",
     ]).format(_cmdline_)
 
-    _note_ = "\n".join([
+    _aa_ = "\n".join([
         "Simplified workqueue structures (`==>` shows where each column comes from):",
         "",
         "                   +-workqueue_struct-+",
@@ -143832,6 +143891,10 @@ class KernelWorkqueueCommand(GenericCommand, BufferingOutput):
         "                    | timer        |<--- per-cpu timer wheel  ==> state `delayed`",
         "                    | wq           |",
         "                    +--------------+",
+    ])
+
+    _note_ = "\n".join([
+        _aa_,
         "",
         "For `delayed` work, `cpu` is the CPU whose timer wheel holds the timer.",
         "- `--object` scans `[object, object+size)` for initialized `work_struct`s, including unqueued `idle` work.",
@@ -146736,12 +146799,7 @@ class KernelDmesgCommand(GenericCommand, BufferingOutput):
         "{0:s} -q",
     ]).format(_cmdline_)
 
-    _note_ = "\n".join([
-        "The information such as [T1] or [C0] is the caller context ID.",
-        "Originally, this information is displayed when CONFIG_PRINTK_CALLER=y.",
-        "However it is displayed whenever the record has it, because it is useful.",
-        "With CONFIG_PRINTK_EXECUTION_CTX=y, the other ID and the task name follow it (e.g., [T1 C0 swapper/0]).",
-        "",
+    _aa_ = "\n".join([
         "Simplified dmesg structure (5.10~):",
         "",
         "+-----+",
@@ -146823,6 +146881,15 @@ class KernelDmesgCommand(GenericCommand, BufferingOutput):
         "                      +----------------+         v",
         "The buffer is one circular byte array; there are no per-record headers.",
         "log_end is a byte counter; its position in the buffer is log_end % log_buf_len.",
+    ])
+
+    _note_ = "\n".join([
+        "The information such as [T1] or [C0] is the caller context ID.",
+        "Originally, this information is displayed when CONFIG_PRINTK_CALLER=y.",
+        "However it is displayed whenever the record has it, because it is useful.",
+        "With CONFIG_PRINTK_EXECUTION_CTX=y, the other ID and the task name follow it (e.g., [T1 C0 swapper/0]).",
+        "",
+        _aa_,
     ])
 
     @Decorator.parse_args
@@ -200005,7 +200072,7 @@ class SlubDumpCommand(GenericCommand, BufferingOutput, SlabDumpCommandMixin):
         "{0:s} -vv --offset-node 0xc8  # user specified offsetof(kmem_cache, node)",
     ]).format(_cmdline_)
 
-    _note_ = "\n".join([
+    _aa_ = "\n".join([
         "Simplified SLUB structure:",
         "",
         "                         +-kmem_cache----------+         +-kmem_cache--+   +-kmem_cache--+",
@@ -200086,17 +200153,20 @@ class SlubDumpCommand(GenericCommand, BufferingOutput, SlabDumpCommandMixin):
         "",
         "* `struct page` has been split into `struct page` and `struct slab` since kernel 5.17.",
         "  The structure name used for SLUB has been changed to `struct slab`.",
-        "* If all chunks in certain page (or slab) are in use, they will not be displayed by this command.",
-        "  This is because they cannot be reached by parsing from `slab_caches`. So use `slab-contains` (if",
-        "  you know the address) or `kvmmap` (if you want to see all slabs even if it takes time).",
-        "* `slab_sheaf`/`barn` was introduced in 6.18. In 6.18 and 6.19, it is not used by default, but used",
-        "  by setting it when calling `kmem_cache_create`. `slab_sheaf.objects[]` is a stack that grows",
-        "  downwards and caches freed addresses. The top of the stack is represented by `slab_sheaf.size`.",
-        "* `kmem_cache_cpu` is removed from 7.0. active/partial slabs no longer exist.",
-        "  In kernel >= 7.0, `slab_sheaf`/`barn` is used by most caches,",
-        "  and this command dumps `cpu_sheaves` and node slabs by default.",
-        "* `--partial`, `--node`, `--only-partial`, and `--only-node` affect only kernel < 7.0.",
+        "* `slab_sheaf`/`barn` was introduced in 6.18. `slab_sheaf.objects[]` is a stack that grows downwards",
+        "  and caches freed addresses. The top of the stack is represented by `slab_sheaf.size`.",
+        "* `kmem_cache_cpu` is removed from 7.0, and active/partial slabs no longer exist.",
         "* To see the CONFIG_SLAB_VIRTUAL ASCII diagram, execute `slub-dump --help-for-slab-virtual`.",
+    ])
+
+    _note_ = "\n".join([
+        _aa_,
+        "",
+        "* A page (or slab) whose chunks are all in use is not displayed. Use `slab-contains` (if you know",
+        "  the address) or `kvmmap` (if you want to see all slabs even if it takes time).",
+        "* In 6.18 and 6.19, sheaves are used only by the caches that enable them in `kmem_cache_create`.",
+        "  In kernel >= 7.0, most caches use them, and this command dumps the per-cpu sheaves and node slabs by default.",
+        "* `--partial`, `--node`, `--only-partial`, and `--only-node` affect only kernel < 7.0.",
     ])
 
     _note2_ = [
@@ -201374,7 +201444,7 @@ class SlubTinyDumpCommand(GenericCommand, BufferingOutput, SlabDumpCommandMixin)
         "{0:s} --list       # list slub cache names",
     ]).format(_cmdline_)
 
-    _note_ = "\n".join([
+    _aa_ = "\n".join([
         "Simplified SLUB-TINY structure:",
         "",
         "                         +-kmem_cache----------+     +-kmem_cache--+   +-kmem_cache--+",
@@ -201409,6 +201479,11 @@ class SlubTinyDumpCommand(GenericCommand, BufferingOutput, SlabDumpCommandMixin)
         "                       |",
         "                       v",
         "                      ...",
+    ])
+
+    _note_ = "\n".join([
+        _aa_,
+        "",
         "* SLUB-TINY was introduced in kernel 6.2.",
     ])
 
@@ -202693,9 +202768,9 @@ class SlabDumpCommand(GenericCommand, BufferingOutput, SlabDumpCommandMixin):
         "{0:s} --list               # list slab cache names",
     ]).format(_cmdline_)
 
-    _note_ = "\n".join([
+    _aa_ = "\n".join([
         "Simplified SLAB structure:",
-        "\n"
+        "",
         "                         +-kmem_cache--+         +-kmem_cache--+   +-kmem_cache--+",
         "                         | cpu_cache   |---+     | cpu_cache   |   | cpu_cache   |",
         "                         | limit       |   |     | limit       |   | limit       |",
@@ -202733,6 +202808,11 @@ class SlabDumpCommand(GenericCommand, BufferingOutput, SlabDumpCommandMixin):
         "    +--------------------+",
         "* `struct page` has been split into `struct page` and `struct slab` since kernel 5.17.",
         "  The structure name used for SLAB has been changed to `struct slab`.",
+    ])
+
+    _note_ = "\n".join([
+        _aa_,
+        "",
         "* Chunks in array_cache are marked as in-use, even though they are actually reusable.",
         "* SLAB was removed in kernel 6.8.",
     ])
@@ -203536,7 +203616,7 @@ class SlobDumpCommand(GenericCommand, BufferingOutput, SlabDumpCommandMixin):
         "{0:s} --list          # list slob cache names",
     ]).format(_cmdline_)
 
-    _note_ = "\n".join([
+    _aa_ = "\n".join([
         "Simplified SLOB structure:",
         "",
         "                         +-kmem_cache--+   +-kmem_cache--+   +-kmem_cache--+",
@@ -203563,6 +203643,11 @@ class SlobDumpCommand(GenericCommand, BufferingOutput, SlabDumpCommandMixin):
         "",
         "* `struct page` has been split into `struct page` and `struct slab` since kernel 5.17.",
         "  The structure name used for SLOB has been changed to `struct slab`.",
+    ])
+
+    _note_ = "\n".join([
+        _aa_,
+        "",
         "* SLOB was removed in kernel 6.4.",
     ])
 
@@ -206478,7 +206563,7 @@ class BuddyDumpCommand(GenericCommand, BufferingOutput):
         "{0:s} --sort-verbose",
     ]).format(_cmdline_)
 
-    _note_ = "\n".join([
+    _aa_ = "\n".join([
         "Simplified buddy allocator structure:",
         "",
         "  +-node_data[MAX_NUMNODES]-+",
@@ -206517,6 +206602,10 @@ class BuddyDumpCommand(GenericCommand, BufferingOutput):
         "  |   +------------------------------------+ |",
         "  | ...                                      |",
         "  +------------------------------------------+",
+    ])
+
+    _note_ = "\n".join([
+        _aa_,
         "",
         "You can combine this result with information of in-use space. Try using `kvmmap` command.",
     ])
@@ -206963,9 +207052,7 @@ class KernelPipeCommand(GenericCommand, BufferingOutput):
         "{0:s} -q",
     ]).format(_cmdline_)
 
-    _note_ = "\n".join([
-        "This command requires CONFIG_RANDSTRUCT=n unless vmlinux with debug information is loaded.",
-        "",
+    _aa_ = "\n".join([
         "Simplified pipe structure:",
         "",
         "+-task_struct-+  +->+-files_struct-+  +->+-fdtable---+  +->+-files*[]----+  +->+-file------+",
@@ -206990,6 +207077,12 @@ class KernelPipeCommand(GenericCommand, BufferingOutput):
         "                                      +------------------------+     +-------------+",
         "                                                                     | ...         |",
         "                                                                     +-------------+",
+    ])
+
+    _note_ = "\n".join([
+        "This command requires CONFIG_RANDSTRUCT=n unless vmlinux with debug information is loaded.",
+        "",
+        _aa_,
     ])
 
     def get_flags_str(self, flags_value):
@@ -207166,11 +207259,7 @@ class KernelPageCacheCommand(GenericCommand, BufferingOutput):
         "{0:s} 0xffff888003b0a000 -o /tmp/cached-file.bin",
     ]).format(_cmdline_)
 
-    _note_ = "\n".join([
-        "This command requires CONFIG_RANDSTRUCT=n unless vmlinux with debug information is loaded.",
-        "Uncached or unreadable ranges are reported and left as holes (read as zero) in the output file.",
-        "A hole in the output does not prove that the original file contains zeros there.",
-        "",
+    _aa_ = "\n".join([
         "Simplified page cache structure:",
         "",
         "+-inode-----+     +-address_space----------+",
@@ -207191,6 +207280,14 @@ class KernelPageCacheCommand(GenericCommand, BufferingOutput):
         "                                       | index        |--->file offset / PAGE_SIZE",
         "                                       | ...          |",
         "                                       +--------------+",
+    ])
+
+    _note_ = "\n".join([
+        "This command requires CONFIG_RANDSTRUCT=n unless vmlinux with debug information is loaded.",
+        "Uncached or unreadable ranges are reported and left as holes (read as zero) in the output file.",
+        "A hole in the output does not prove that the original file contains zeros there.",
+        "",
+        _aa_,
     ])
 
     def initialize(self):
@@ -207610,9 +207707,7 @@ class KernelSocketCommand(GenericCommand, BufferingOutput):
         "{0:s} 0xffff888012345000",
     ]).format(_cmdline_)
 
-    _note_ = "\n".join([
-        "This command requires CONFIG_RANDSTRUCT=n unless vmlinux with debug information is loaded.",
-        "",
+    _aa_ = "\n".join([
         "Simplified socket structure:",
         "",
         "+-file---------+  +->+-socket----+  +->+-sock--------------------+",
@@ -207637,6 +207732,12 @@ class KernelSocketCommand(GenericCommand, BufferingOutput):
         "                                       | ...                     |",
         "                                       | sk_destruct             |",
         "                                       +-------------------------+",
+    ])
+
+    _note_ = "\n".join([
+        "This command requires CONFIG_RANDSTRUCT=n unless vmlinux with debug information is loaded.",
+        "",
+        _aa_,
         "",
         "Use `kskb ADDR` to inspect a single sk_buff in detail.",
     ])
@@ -207850,7 +207951,7 @@ class KernelSkbCommand(GenericCommand, BufferingOutput):
         "{0:s} -d 0xffff888012345000",
     ]).format(_cmdline_)
 
-    _note_ = "\n".join([
+    _aa_ = "\n".join([
         "Simplified sk_buff structure:",
         "",
         "+-sk_buff----+",
@@ -207879,6 +207980,8 @@ class KernelSkbCommand(GenericCommand, BufferingOutput):
         "",
         "skb_shared_info (at head + end) holds nr_frags, frag_list, frags[] ...",
     ])
+
+    _note_ = _aa_
 
     def dump_frags(self, shinfo, nr_frags):
         for item in self.kskb.get_frags(shinfo, nr_frags):
@@ -208057,9 +208160,7 @@ class KernelBpfCommand(GenericCommand, BufferingOutput):
         "{0:s} -l -q",
     ]).format(_cmdline_)
 
-    _note_ = "\n".join([
-        "This command requires CONFIG_RANDSTRUCT=n.",
-        "",
+    _aa_ = "\n".join([
         "Simplified bpf structure:",
         "",
         "+-prog_idr----+   +--->+-xa_node----------+   +--------->+-bpf_prog-------------+",
@@ -208105,6 +208206,12 @@ class KernelBpfCommand(GenericCommand, BufferingOutput):
         "                       | slots[15 or 63]  |    bpf_link  | ...                  |",
         "                       | ...              |              +----------------------+",
         "                       +------------------+",
+    ])
+
+    _note_ = "\n".join([
+        "This command requires CONFIG_RANDSTRUCT=n.",
+        "",
+        _aa_,
     ])
 
     def get_attach_type_str(self, prog_type, attach_type):
@@ -208364,9 +208471,7 @@ class KernelIpcsCommand(GenericCommand, BufferingOutput):
     parser.add_argument("-q", "--quiet", action="store_true", help="show result only.")
     _syntax_ = parser.format_help()
 
-    _note_ = "\n".join([
-        "This command requires CONFIG_RANDSTRUCT=n.",
-        "",
+    _aa_ = "\n".join([
         "Simplified ipc structure:",
         "",
         "+-task_struct-+  +-->+-nsproxy--+  +-->+-ipc_namespace-+",
@@ -208388,6 +208493,12 @@ class KernelIpcsCommand(GenericCommand, BufferingOutput):
         "                                       |     ...       |            | ...          |",
         "                                       | ...           |            +--------------+",
         "                                       +---------------+",
+    ])
+
+    _note_ = "\n".join([
+        "This command requires CONFIG_RANDSTRUCT=n.",
+        "",
+        _aa_,
     ])
 
     @staticmethod
@@ -208598,7 +208709,7 @@ class KernelDeviceIOCommand(GenericCommand, BufferingOutput):
         "{0:s} --resource 0xffff888003c1e800",
     ]).format(_cmdline_)
 
-    _note_ = "\n".join([
+    _aa_ = "\n".join([
         "Simplified ioport structure:",
         "",
         "         +---------------------------------------+---------------------------+",
@@ -208629,6 +208740,8 @@ class KernelDeviceIOCommand(GenericCommand, BufferingOutput):
         "| child           |-----+   | child           |--> ...  | child           |--> ...",
         "+-----------------+         +-----------------+         +-----------------+",
     ])
+
+    _note_ = _aa_
 
     def get_resources(self, addr, expected_name=None, expected_flag=None):
         self.layout = KernelResourceLayout.get_layout(addr, expected_name, expected_flag)
@@ -208757,7 +208870,7 @@ class KernelDmaBufCommand(GenericCommand, BufferingOutput):
     parser.add_argument("-q", "--quiet", action="store_true", help="show result only.")
     _syntax_ = parser.format_help()
 
-    _note_ = "\n".join([
+    _aa_ = "\n".join([
         "Simplified DMA-BUF structure:",
         "",
         "                     +-dma_buf-----+      +-dma_buf-----+",
@@ -208788,6 +208901,8 @@ class KernelDmaBufCommand(GenericCommand, BufferingOutput):
         "                                      | ...          |",
         "                                      +--------------+",
     ])
+
+    _note_ = _aa_
 
     def dump_sgl(self, sg, nents):
         for item in self.kdmabuf.get_sgl(sg, nents):
@@ -209447,7 +209562,7 @@ class KernelIrqCommand(GenericCommand, BufferingOutput):
     parser.add_argument("-q", "--quiet", action="store_true", help="show result only.")
     _syntax_ = parser.format_help()
 
-    _note_ = "\n".join([
+    _aa_ = "\n".join([
         "Simplified irq structure:",
         "",
         "+-irq_desc_tree(~6.5)-+   +--->+-radix/xa node---+   +--->+-irq_desc------+",
@@ -209473,6 +209588,8 @@ class KernelIrqCommand(GenericCommand, BufferingOutput):
         "| irq_desc[0], irq_desc[1], ...           |----------+",
         "+-----------------------------------------+",
     ])
+
+    _note_ = _aa_
 
     def dump_irq(self, layout):
         entries, complete = self.kirq.read_entries(layout)
@@ -209970,7 +210087,7 @@ class KernelNetDeviceCommand(GenericCommand, BufferingOutput):
     parser.add_argument("-q", "--quiet", action="store_true", help="show result only.")
     _syntax_ = parser.format_help()
 
-    _note_ = "\n".join([
+    _aa_ = "\n".join([
         "Simplified net_device structure:",
         "",
         "                     +-net_device--------+    +-net_device--------+",
@@ -209981,6 +210098,8 @@ class KernelNetDeviceCommand(GenericCommand, BufferingOutput):
         "| ...           |    | ...               |    | ...               |",
         "+---------------+    +-------------------+    +-------------------+",
     ])
+
+    _note_ = _aa_
 
     def dump_net(self, devices, verbose=False):
         if self.knetdev.offset_name is not None:
@@ -210481,7 +210600,7 @@ class VmallocDumpCommand(GenericCommand, BufferingOutput):
         "{0:s} -q",
     ]).format(_cmdline_)
 
-    _note_ = "\n".join([
+    _aa_ = "\n".join([
         "Simplified vmalloc structure:",
         "",
         "                                       +-vmap_area--+",
@@ -210502,6 +210621,10 @@ class VmallocDumpCommand(GenericCommand, BufferingOutput):
         "| free_vmap_area_list |--->| list       |--->...",
         "+---------------------+    | ...        |",
         "                           +------------+",
+    ])
+
+    _note_ = "\n".join([
+        _aa_,
         "",
         "`unpurged` is an area freed lazily but not purged yet, and `pooled` is a purged area kept for reuse.",
         "`free` is an unallocated range of the vmalloc space, not a history of vfree().",
@@ -213377,14 +213500,7 @@ class TcmallocHeapDumpCommand(GenericCommand, BufferingOutput):
         "{0:s} --central  # print freelist of central cache",
     ]).format(_cmdline_)
 
-    _note_ = "\n".join([
-        "Debug types are optional; without them, known gperftools layouts are validated against target memory.",
-        "Without symbols, SizeMap and cache addresses are detected from writable memory and TLS.",
-        "Google's separate google/tcmalloc allocator is not supported.",
-        "--central shows transfer-cache chains and the free objects of the spans in nonempty_.",
-        "Versions up to 0.5 have no transfer cache.",
-        "Versions up to 0.99.2 name these TCMalloc_ThreadCache, central_cache, thread_heaps and class_to_size.",
-        "",
+    _aa_ = "\n".join([
         "Simplified tcmalloc/gperftools heap structure:",
         "",
         "Static Area (Central Cache)",
@@ -213413,6 +213529,18 @@ class TcmallocHeapDumpCommand(GenericCommand, BufferingOutput):
         "                                    +---------------------+  |    +---------------------+  |",
         "                                                             v                             v",
         "                                                         free obj -> free obj -> NULL     ...",
+        "",
+        "Versions up to 0.5 have no transfer cache.",
+        "Versions up to 0.99.2 name ThreadCache, central_cache_, thread_heaps_ and class_to_size_ as",
+        "TCMalloc_ThreadCache, central_cache, thread_heaps and class_to_size.",
+    ])
+
+    _note_ = "\n".join([
+        "Debug types and symbols are not needed.",
+        "Google's separate google/tcmalloc allocator is not supported.",
+        "`--central` shows the transfer caches and the free objects of the nonempty spans.",
+        "",
+        _aa_,
     ])
 
     @Cache.cache_this_session(cache_None=False, per_inferior=True, until_new_objfile=True)
@@ -214241,7 +214369,7 @@ class GoHeapDumpCommand(GenericCommand, BufferingOutput):
     parser.add_argument("-v", "--verbose", action="store_true", help="display also spans not in use (dead, stack, etc.).")
     _syntax_ = parser.format_help()
 
-    _note_ = "\n".join([
+    _aa_ = "\n".join([
         "Simplified Go heap structure:",
         "",
         "+-runtime.mheap_-+",
@@ -214280,15 +214408,16 @@ class GoHeapDumpCommand(GenericCommand, BufferingOutput):
         "                | chunk  | | chunk  |   | chunk  | | chunk  |",
         "                +--------+ +--------+   +--------+ +--------+",
         "",
-        "* `allspans` is used as the entry point for this command.",
-        "* `elemsize` is used as the chunk size.",
         "* `freeindex` and `allocBits` distinguish allocated/free objects in an in-use span.",
-        "* Non-heap spans are shown only with `--verbose`, without object data.",
-        "* Go 1.7 or later is supported. Go 1.6 or earlier uses free-lists instead of `allocBits`.",
-        "* Without debug types, the layout is chosen by the Go version in `runtime.buildVersion` or `.go.buildinfo`.",
-        "  Fully stripped binaries of Go 1.12 or earlier have neither, so they are assumed to be the latest layout.",
-        "* If the runtime.mheap_ symbol is stripped, it is searched in `.bss`, or specify its address with `--mheap`.",
-        "* `arenas`, `central`, and walking from `mspan.next` are currently unsupported.",
+    ])
+
+    _note_ = "\n".join([
+        _aa_,
+        "",
+        "* Go 1.7 or later is supported.",
+        "* Fully stripped binaries of Go 1.12 or earlier are read with the latest layout, since the version is unknown.",
+        "* If runtime.mheap_ is stripped and not found, specify its address with `--mheap`.",
+        "* `arenas` and `central` are not displayed.",
     ])
 
     def initialize(self):
@@ -214817,7 +214946,7 @@ class ZigHeapDumpCommand(GenericCommand, BufferingOutput):
                         help="display object states, empty size classes, and retained entries.")
     _syntax_ = parser.format_help()
 
-    _note_ = "\n".join([
+    _aa_ = "\n".join([
         "Simplified Zig heap structure:",
         "",
         "+-allocator-----------+      +-BucketHeader--+",
@@ -214832,10 +214961,15 @@ class ZigHeapDumpCommand(GenericCommand, BufferingOutput):
         "                   | bytes.len    |",
         "                   +--------------+",
         "",
-        "* Allocators are found from debug types, or by validating vtables, buckets, bitmaps, and allocation tables.",
-        "* --allocator overrides detection with a concrete allocator object, pointer, or address (not mem.Allocator).",
         "* 0.11 uses circular lists, 0.12-0.13 use treaps, and 0.14 or later uses linked buckets.",
-        "* Freed slots are recorded in the bitmap, not in a free list. Slots never allocated are omitted.",
+        "* Freed slots are recorded in the bitmap, not in a free list.",
+    ])
+
+    _note_ = "\n".join([
+        _aa_,
+        "",
+        "* `--allocator` takes a concrete allocator, not a `mem.Allocator`.",
+        "* Slots never allocated are omitted.",
         "* Retained freed large entries are shown with --verbose; their data is not read because it may be unmapped.",
         "* Fully freed buckets kept by retain_metadata are shown with --verbose in 0.11-0.13, but not in 0.14 or later.",
         "* --verbose also shows the requested sizes and the symbolized stack traces of the objects if they are kept.",
@@ -215785,7 +215919,7 @@ class TlsfHeapDumpCommand(GenericCommand, BufferingOutput):
     parser.add_argument("-v", "--verbose", action="store_true", help="display also empty slots.")
     _syntax_ = parser.format_help()
 
-    _note_ = "\n".join([
+    _aa_ = "\n".join([
         "Simplified TLSF structure:",
         "",
         "+-TLSF_struct------+",
@@ -215807,14 +215941,16 @@ class TlsfHeapDumpCommand(GenericCommand, BufferingOutput):
         "                            | next        |--->| next        |->...",
         "                            +-------------+    +-------------+",
         "",
-        "* `mp` is used as the default pool pointer.",
-        "* The other pools (and all pools without `mp`, e.g., stripped) are searched by `tlsf_signature` in writable memory.",
-        "* `--pool` can be used to specify a TLSF pool (tlsf_t) manually.",
         "* `fl_bitmap` and `sl_bitmap[]` show which free-list classes are non-empty.",
-        "* `matrix[fl][sl]` points to a doubly linked free-list of `bhdr_t` chunks.",
-        "* Allocated chunks are not linked from `matrix[][]`, so this command dumps free chunks only.",
+        "* `matrix[fl][sl]` points to a doubly linked free-list of `bhdr_t` chunks. Allocated chunks are not linked.",
         "* `lock` (v2.3~) and `used_size`/`max_size` (v2.4.2~) are build options. v2.3.x always has `used_size` only.",
         "* `area_head` exists since v2.4. v2.2.x is 32-bit only and aligns chunks to 4 bytes.",
+    ])
+
+    _note_ = "\n".join([
+        _aa_,
+        "",
+        "* Only free chunks are dumped.",
     ])
 
     REAL_FLI = 24
@@ -216110,7 +216246,7 @@ class HoardHeapDumpCommand(GenericCommand, BufferingOutput):
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     _syntax_ = parser.format_help()
 
-    _note_ = "\n".join([
+    _aa_ = "\n".join([
         "Simplified Hoard structure:",
         "",
         "                       +-SmallHeap-+",
@@ -216150,14 +216286,14 @@ class HoardHeapDumpCommand(GenericCommand, BufferingOutput):
         "                        | _localHeap[i]               |-->| next    |-->| next    |-->NULL",
         "                        +-----------------------------+   +---------+   +---------+",
         "",
-        "* This command scans anonymous writable mappings and detects superblocks by vtable and magic.",
-        "* `--superblock` can be used to specify superblocks manually.",
-        "* A freed object goes to `_localHeap[]` of the TLAB of the thread first, which is found from TLS.",
+        "* A freed object goes to `_localHeap[]` of the TLAB of the thread first.",
         "* The TLAB passes the frees over its limit, and all of them at the thread exit, to `_freeList`.",
         "* `_delayedFreeList` (v3.2 only) holds the frees that do not go to the TLAB, from any thread.",
         "* Before allocating from the freelist, Hoard consumes unused objects from `position`.",
-        "* `reapableObjects` is displayed as the number of unused objects left.",
+        "* `reapableObjects` is the number of unused objects left.",
     ])
+
+    _note_ = _aa_
 
     def initialize(self):
         """
@@ -216441,7 +216577,7 @@ class MimallocHeapDumpCommand(GenericCommand, BufferingOutput):
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     _syntax_ = parser.format_help()
 
-    _note_ = "\n".join([
+    _aa_ = "\n".join([
         "Simplified mimalloc structure:",
         "",
         "+-mi_heap_t(_mi_heap_main / heap_main)-+",
@@ -216481,18 +216617,14 @@ class MimallocHeapDumpCommand(GenericCommand, BufferingOutput):
         "| prev                  |",
         "+-----------------------+",
         "",
-        "* In mimalloc, the member offsets of important structures vary depending on the version.",
-        "* You should be able to check the version with a command like `strings libmimalloc.so | grep git`.",
-        "",
         "* `page_start` exists since v1.8.4 and v2.1.4.",
-        "* GEF starts from `_mi_heap_default` of the selected thread (v1.x/v2.x/v3.0/v3.1, whose heaps belong to a thread),",
-        "  or from the main heap (`_mi_heap_main`, `heap_main`, `mi_process_heap_main` or `_mi_process`) when available.",
-        "* All heaps of the list are dumped from its head, since mi_heap_new() pushes a heap to the head.",
-        "* If symbols are not available, GEF scans the TLS area for automatic detection.",
-        "* Use -m with stripped binaries when automatic TLS detection is unavailable.",
-        "* All size-class queues, including huge and full pages, are visited once per page owner.",
-        "* --meta reports whether the layout comes from debug information or memory heuristics.",
-        "* Pages abandoned by exited threads are not linked from any heap, so they are not shown.",
+    ])
+
+    _note_ = "\n".join([
+        _aa_,
+        "",
+        "* In a stripped binary, use `-m` if the heap is not found.",
+        "* Pages abandoned by exited threads are not displayed.",
     ])
 
     def read_page_field(self, addr, size):
@@ -217812,7 +217944,7 @@ class SnmallocHeapDumpCommand(GenericCommand, BufferingOutput):
     parser.add_argument("-v", "--verbose", action="store_true", help="display also empty freelists.")
     _syntax_ = parser.format_help()
 
-    _note_ = "\n".join([
+    _aa_ = "\n".join([
         "Simplified snmalloc structure:",
         "",
         "+-Alloc (ThreadAlloc::alloc)-+",
@@ -217832,6 +217964,10 @@ class SnmallocHeapDumpCommand(GenericCommand, BufferingOutput):
         "|     front                  |--->| next          |-->| next          |-->...",
         "| ...                        |    +---------------+   +---------------+",
         "+----------------------------+",
+    ])
+
+    _note_ = "\n".join([
+        _aa_,
         "",
         "This command dumps the following four categories:",
         "- small_fast_free_lists: Free list per small size class (fast path).",
@@ -219372,7 +219508,7 @@ class V8ListMapsCommand(GenericCommand, BufferingOutput):
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     _syntax_ = parser.format_help()
 
-    _note_ = "\n".join([
+    _aa_ = "\n".join([
         "Simplified built-in maps structure:",
         "",
         "                             +-cage-------------+",
@@ -219397,6 +219533,10 @@ class V8ListMapsCommand(GenericCommand, BufferingOutput):
         "                             | +--------------+ |",
         "                             | ...              |",
         "                             +------------------+",
+    ])
+
+    _note_ = "\n".join([
+        _aa_,
         "",
         "For Chromium: this command needs `--no-sandbox` to bypass `seccomp`.",
         "Also, since it uses V8 commands internally, `_v8_internal_Print_Object` must be resolvable.",
@@ -222031,7 +222171,7 @@ class ScallocHeapDumpCommand(GenericCommand, BufferingOutput):
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     _syntax_ = parser.format_help()
 
-    _note_ = "\n".join([
+    _aa_ = "\n".join([
         "Simplified scalloc structure:",
         "",
         "+-Arena(object_space)-+",
@@ -222065,16 +222205,18 @@ class ScallocHeapDumpCommand(GenericCommand, BufferingOutput):
         "   +---->| next   |-->| next   |-->...    +---->| next   |-->| next   |-->...",
         "         +--------+   +--------+                +--------+   +--------+",
         "",
-        "* `object_space` is used as the default arena pointer.",
-        "* Spans are walked from `Arena.start_` to `Arena.current_` by `kVirtualSpanSize`, not by `span_link_`.",
-        "* Spans in `span_pool` are shown without their stale free-lists.",
-        "* `size_class_` is converted to object size and capacity by fixed tables.",
         "* `local_free_list_.list_` points to the local free-list.",
         "* `local_free_list_.bump_pointer_` points to the next unused object area (top).",
         "* `remote_free_list_.top_` is a 48-bit pointer (bit 47 sign-extended) tagged with the length in the upper 16 bits.",
         "* `owner_` is a 48-bit pointer to the owner's core tagged with the scalloc thread id in the upper 16 bits.",
         "* `epoch_` has the hot, full and reuse bits; a span without them is floating.",
-        "* Layouts use debug types when available, otherwise the upstream x86-64 layout.",
+    ])
+
+    _note_ = "\n".join([
+        _aa_,
+        "",
+        "* Spans in `span_pool` are shown without their stale free-lists.",
+        "* Without debug types, the upstream x86-64 layout is assumed.",
     ])
 
     def initialize(self):
@@ -222416,7 +222558,7 @@ class SsmallocHeapDumpCommand(GenericCommand, BufferingOutput):
     parser.add_argument("-v", "--verbose", action="store_true", help="display also empty freelists.")
     _syntax_ = parser.format_help()
 
-    _note_ = "\n".join([
+    _aa_ = "\n".join([
         "Simplified SSMalloc structure:",
         "",
         "+-lheap_t(local heap)------------------+",
@@ -222451,6 +222593,8 @@ class SsmallocHeapDumpCommand(GenericCommand, BufferingOutput):
         "* `dchunk_t.free_head` is locally freed objects.",
         "* Allocation from a `dchunk_t` pops `free_head` first; if it is empty, allocation advances `free_mem`.",
     ])
+
+    _note_ = _aa_
 
     # SSMalloc/include-x86_64/cpu.h
     PAGE_SIZE = 0x1000
@@ -223252,7 +223396,7 @@ class SfmallocHeapDumpCommand(GenericCommand, BufferingOutput):
     parser.add_argument("-v", "--verbose", action="store_true", help="display also empty lists.")
     _syntax_ = parser.format_help()
 
-    _note_ = "\n".join([
+    _aa_ = "\n".join([
         "Simplified SFMalloc structure:",
         "",
         "+-tlh_t(l_tlh)-------------+         +-block-+   +-block-+",
@@ -223285,20 +223429,24 @@ class SfmallocHeapDumpCommand(GenericCommand, BufferingOutput):
         "                        |",
         "                        +--->page block --> page block --> NULL",
         "",
-        "* `l_tlh` is resolved from symbols; without them, the static TLS below the thread pointer is scanned.",
-        "* `--tlh` can be used when the scan rejects a corrupted `l_tlh`.",
-        "* Superpages of exited threads are not reachable from any `l_tlh` and are not displayed.",
+        "* `free_pb_list[i]` holds free page blocks of i+1 pages.",
         "* Allocation pops `free_blk_list` first, then advances `ptr_to_unused`, then refills from `pbh_list`.",
         "* For classes up to 0x20 bytes, advancing `ptr_to_unused` splits a whole cache line,",
         "  so `free_blk_list` also has blocks that were never allocated.",
         "* `remote_list` holds blocks freed by other threads if the page block is `AGAINST_FALSE_SHARING`",
         "  (the size is not a multiple of 0x40); its head is a block index in the page block.",
         "  Otherwise, blocks freed by other threads go to `free_blk_list` of the freeing thread.",
-        "* `free_pb_list[i]` holds free page blocks of i+1 pages.",
         "* `pb_cache` keeps up to two freed page blocks for each page count (larger than 0x8000 bytes).",
         "* A freed page block goes to `pb_cache` of the freeing thread first. If the owner of the superpage is",
         "  another thread, it is linked to `remote_pb_list` when it is evicted or its way is full.",
-        "* Offsets follow the upstream x86_64 build with the default sf_malloc_ctrl.h.",
+    ])
+
+    _note_ = "\n".join([
+        _aa_,
+        "",
+        "* Use `--tlh` if `l_tlh` of the thread is not found, e.g., when it is corrupted.",
+        "* Superpages of exited threads are not displayed.",
+        "* Only the upstream x86_64 build with the default sf_malloc_ctrl.h is supported.",
     ])
 
     # sf_malloc_def.h
@@ -223692,7 +223840,7 @@ class RpmallocHeapDumpCommand(GenericCommand, BufferingOutput):
     parser.add_argument("-v", "--verbose", action="store_true", help="display also empty lists.")
     _syntax_ = parser.format_help()
 
-    _note_ = "\n".join([
+    _aa_ = "\n".join([
         "Simplified rpmalloc v1.4.x structure:",
         "",
         "+-heap_t(_memory_thread_heap)-+         +-block-+   +-block-+",
@@ -223748,14 +223896,17 @@ class RpmallocHeapDumpCommand(GenericCommand, BufferingOutput):
         "+-------------------------+    | blocks            |",
         "                               +-------------------+",
         "",
-        "* The heap is resolved from `global_thread_heap` (v2) or `_memory_thread_heap` (v1) if symbols are available.",
-        "* Without symbols, the TLS near the thread pointer is scanned for a heap_t owned by the thread.",
-        "* `--heap` can be used when the scan rejects a corrupted heap_t.",
-        "* Heaps of exited threads are not reachable from any thread and are not displayed.",
         "* v1: allocation pops `size_class[cl].free_list`, then takes the free list of the first partial span.",
         "* v1: `free_list_deferred` holds blocks freed by other threads, and `list_size` is its length.",
         "* v2: allocation pops `local_free[cl]`, then takes `local_free` of the first available page.",
         "* v2: blocks freed by other threads go to `thread_free` of the page, or of the heap if the page is full.",
+    ])
+
+    _note_ = "\n".join([
+        _aa_,
+        "",
+        "* Use `--heap` if `heap_t` of the thread is not found, e.g., when it is corrupted.",
+        "* Heaps of exited threads are not displayed.",
         "* The global caches (`_memory_span_cache` and `_memory_global_reserve` of v1, `global_huge_cache` of v2)",
         "  are displayed only with symbols.",
         "* Supported versions are v1.4.1-v1.4.5 and v2.0.0-v2.0.1 with the default build configuration.",
@@ -224463,7 +224614,7 @@ class TbbmallocHeapDumpCommand(GenericCommand, BufferingOutput):
     parser.add_argument("-v", "--verbose", action="store_true", help="display also empty lists.")
     _syntax_ = parser.format_help()
 
-    _note_ = "\n".join([
+    _aa_ = "\n".join([
         "Simplified tbbmalloc structure:",
         "",
         "+-TLSData------------+       +-Block (16KiB aligned)-+         +-object-+   +-object-+",
@@ -224493,11 +224644,16 @@ class TbbmallocHeapDumpCommand(GenericCommand, BufferingOutput):
         "| bootStrapBlocks.bootStrapObjectList       |-->TLSData --> TLSData --> ... (freed TLSData)",
         "+-------------------------------------------+",
         "",
-        "* TLSData is found by scanning the TLS, symbols are not used. Use `--tls` if the scan rejects a corrupted one.",
         "* Allocation pops `freeList` of the active block, moves `bumpPtr` down, then tries the previous blocks.",
         "* Next, a block in `mailbox` takes its `publicFreeList`, then an orphaned block or a free slab block is used.",
         "* `publicFreeList` holds objects freed by other threads. 0x1 terminates the list of an orphaned block.",
         "* Freed large objects are cached in `lloc` first, then in `loc` (except the first one of each size).",
+    ])
+
+    _note_ = "\n".join([
+        _aa_,
+        "",
+        "* Symbols are not needed. Use `--tls` if TLSData of the thread is not found, e.g., when it is corrupted.",
         "* Empty bins of `loc` and the backend are not displayed even with `-v`.",
         "* The pools linked after the default pool are also displayed. Use `--tls` for their TLSData in `allLocalCaches`.",
         "* Supported versions are TBB 4.4.6 (4.4.1 on 32-bit) - oneTBB 2023.2.0 and the master (2026/12).",
@@ -226713,7 +226869,7 @@ class MeshHeapDumpCommand(GenericCommand, BufferingOutput):
                         help="display also empty lists and free objects of empty miniheaps.")
     _syntax_ = parser.format_help()
 
-    _note_ = "\n".join([
+    _aa_ = "\n".join([
         "Simplified Mesh structure:",
         "",
         "+-ThreadLocalHeap--------------+",
@@ -226741,14 +226897,18 @@ class MeshHeapDumpCommand(GenericCommand, BufferingOutput):
         "| _fullList[cl]                      |---> MiniHeap <-> MiniHeap <-> ... (no object is free, -2024/07)",
         "+------------------------------------+",
         "",
-        "* The ThreadLocalHeap is resolved from `_threadLocalHeap`, or found by scanning the TLS without symbols.",
         "* Allocation pops `_list[_off]` and the object is `_start[i] + bit * _objectSize`.",
         "* When `_list` is exhausted, the free bits of the attached miniheaps are moved to `_list`.",
+        "* Since 6e3a6ec (2026/11/23), `_clean` and `_dirty` are indexed by [zone][span_class] (zone for THP mode).",
+    ])
+
+    _note_ = "\n".join([
+        _aa_,
+        "",
         "* Supported versions are Mesh 07b83f6 (2020/03/11) - d2bed33 (2024/07/06) with 4KB pages,",
         "  and cb40600 (2025/12/01) - 3957e05 (2026/11/23) with 4KB or 16KB pages. Mesh does not support 32-bit.",
         "* `_fullList` (-2024/07) is displayed only with `-v`.",
         "* Since 158afda (after cb40600), a detached miniheap 80% or more used is on no list, so it is not displayed.",
-        "* Since 6e3a6ec (2026/11/23), `_clean` and `_dirty` are indexed by [zone][span_class] (zone for THP mode).",
     ])
 
     # src/runtime.cc
@@ -227311,7 +227471,7 @@ class StreamflowHeapDumpCommand(GenericCommand, BufferingOutput):
     parser.add_argument("-v", "--verbose", action="store_true", help="display also empty lists.")
     _syntax_ = parser.format_help()
 
-    _note_ = "\n".join([
+    _aa_ = "\n".join([
         "Simplified StreamFlow structure:",
         "",
         "+-local_heap[cl] (TLS)-----------+",
@@ -227350,13 +227510,18 @@ class StreamflowHeapDumpCommand(GenericCommand, BufferingOutput):
         "| largest_free_order        |",
         "+---------------------------+",
         "",
-        "* `local_heap` and `local_inactive_pageblocks` are resolved from symbols, else from the static TLS (or `--heap`).",
-        "* Without symbols, `global_partial_pageblocks` is found only when it holds a pageblock.",
         "* Allocation pops `freed` of the first pageblock, then advances `unallocated`.",
-        "* `garbage_head` is moved to `freed` when no free object is left. Full pageblocks of exited threads are not listed.",
+        "* `garbage_head` is moved to `freed` when no free object is left.",
         "* Objects larger than 0x40c0 bytes come from the buddy system of superpages, or mmap if larger than a superpage.",
-        "* The HEADERS build prepends a sizeof(void*) header to each object, and malloc() returns the address after it.",
         "* `queue.both.top` keeps only 46 bits, so StreamFlow itself truncates pageblocks above 0x400000000000.",
+    ])
+
+    _note_ = "\n".join([
+        _aa_,
+        "",
+        "* Use `--heap` if `local_heap` of the thread is not found.",
+        "* Full pageblocks of exited threads are not displayed.",
+        "* The HEADERS build prepends a sizeof(void*) header to each object, and malloc() returns the address after it.",
         "* Supported architectures are x86, x86_64 and PPC64, as upstream.",
     ])
 
@@ -227980,7 +228145,7 @@ class SupermallocHeapDumpCommand(GenericCommand, BufferingOutput):
                         help="display also empty lists, stale lists of global_cache, and full and uncommitted folios.")
     _syntax_ = parser.format_help()
 
-    _note_ = "\n".join([
+    _aa_ = "\n".join([
         "Simplified SuperMalloc structure:",
         "",
         "+-cache_for_thread (TLS)-+  +-cache_for_cpu[cpu]-+  +-global_cache.gb[bin]-+",
@@ -228012,10 +228177,13 @@ class SupermallocHeapDumpCommand(GenericCommand, BufferingOutput):
         "* Frees fill the caches in the same order, and only the overflow returns to folios or free_large_objects.",
         "* The last list of dsbi holds empty folios released by madvise().",
         "* Objects larger than 0xff000 bytes use whole chunks. Free ones are linked to free_chunks[log2(chunks)].",
+    ])
+
+    _note_ = "\n".join([
+        _aa_,
+        "",
         "* malloc() of large and huge objects returns the object (or the chunk) + a random multiple of 0x40 within a page.",
-        "* The official build uses LTO, so static variables are found from the DWARF definitions or .symtab,",
-        "  else from `lea` and GOT loads.",
-        "* Without symbols, they are found by scanning, and empty ones cannot be found. `--cache` overrides the scan.",
+        "* Without symbols, empty caches are not displayed. Use `--cache` if cache_for_thread is not found.",
         "* Supported version is the latest commit (2017/10/25) on x86_64 only, as upstream.",
     ])
 
@@ -228713,7 +228881,7 @@ class DlmallocHeapDumpCommand(GenericCommand, BufferingOutput):
                         help="display also empty bins, trim_check and release_checks.")
     _syntax_ = parser.format_help()
 
-    _note_ = "\n".join([
+    _aa_ = "\n".join([
         "Simplified dlmalloc structure:",
         "",
         "+-malloc_state (_gm_ or mspace)-+         +-chunk-----+   +-chunk-----+",
@@ -228734,13 +228902,17 @@ class DlmallocHeapDumpCommand(GenericCommand, BufferingOutput):
         "                                          +------------+",
         "",
         "* Free chunks smaller than 0x100 bytes are in smallbins by exact size, and the others are in treebins.",
-        "* An emptied smallbin keeps stale fd and bk, so smallbins are listed by smallmap.",
+        "* An emptied smallbin keeps stale fd and bk; smallmap tells the non-empty ones.",
         "* dv is the remainder of the last chunk split for a small request, and is used before top.",
+    ])
+
+    _note_ = "\n".join([
+        _aa_,
+        "",
         "* Chunks larger than the mmap threshold (0x40000 by default) are mmapped directly and are not listed.",
         "* Addresses are of chunks. malloc() returns the chunk + sizeof(size_t) * 2.",
-        "* Without symbols, `_gm_` is found by smallbins[0] and [1], which are never used and point to themselves.",
-        "* Use `--mstate` for mspaces, or when the scan rejects a corrupted malloc_state.",
-        "* Supported versions are 2.8.0 to 2.8.6 (the latest). 2.7.x and older use a different structure.",
+        "* Use `--mstate` if the malloc_state is not found, e.g., when it is corrupted.",
+        "* Supported versions are 2.8.0 to 2.8.6 (the latest).",
     ])
 
     NSMALLBINS = 32
@@ -229099,7 +229271,7 @@ class ScudoHeapDumpCommand(GenericCommand, BufferingOutput):
     parser.add_argument("-v", "--verbose", action="store_true", help="display also empty lists.")
     _syntax_ = parser.format_help()
 
-    _note_ = "\n".join([
+    _aa_ = "\n".join([
         "Simplified Scudo structure (64-bit):",
         "",
         "+-TSD (thread_local or shared)-+",
@@ -229131,11 +229303,14 @@ class ScudoHeapDumpCommand(GenericCommand, BufferingOutput):
         "  Before LLVM 16, the free list is a list of TransferBatch.",
         "* On 64-bit, a block in Chunks and Blocks is (block - RegionBeg) >> CompactPtrScale since LLVM 17,",
         "  or since LLVM 13 with u32 CompactPtrT (e.g., AndroidConfig).",
+    ])
+
+    _note_ = "\n".join([
+        _aa_,
+        "",
         "* malloc() returns the block + 0x10 (64-bit) or + 0x8 (32-bit), just after the chunk header.",
         "* The quarantine (disabled by default) is not displayed.",
-        "* Symbols are not used. The exclusive TSD is found by scanning the TLS for the pointer to Primary,",
-        "  and the shared TSD (e.g., Android) by the TLS slot pointing to TSDs[] of the registry.",
-        "  -a also dumps TSDs[] that no thread uses now.",
+        "* Symbols are not needed. -a also dumps TSDs[] that no thread uses now.",
         "* Supported versions are LLVM 11 to 23 and main (2026/12). Officially, Scudo supports x86 and x86_64,",
         "  ARM32, ARM64, MIPS32, MIPS64 and PPC64 (LLVM 13~), LoongArch64 (LLVM 16~), RISC-V64 (LLVM 17~)",
         "  and S390X (LLVM 22~).",
@@ -229992,7 +230167,7 @@ class JemallocHeapDumpCommand(GenericCommand, BufferingOutput):
         "{0:s} -x 0x7ffff701d008  # show which region the address belongs to",
     ]).format(_cmdline_)
 
-    _note_ = "\n".join([
+    _aa_ = "\n".join([
         "Simplified jemalloc (v5.x) structure:",
         "",
         "+-je_arenas[]-+    +-arena_t-----------------+",
@@ -230043,12 +230218,15 @@ class JemallocHeapDumpCommand(GenericCommand, BufferingOutput):
         "|  v4.1~    : avail -> objs[-ncached..-1]                    |",
         "+------------------------------------------------------------+",
         "",
+        "* Full slabs/runs are not linked from the bin.",
+    ])
+
+    _note_ = "\n".join([
+        _aa_,
+        "",
         "* Objects cached in tcache are marked as used in the slab/run bitmap.",
-        "* Full slabs/runs are not linked from the bin. GEF finds them by scanning memory (v5.x shows them as `unlinked`).",
-        "* Offsets come from debug types, else built-in values for the version and arch, corrected from memory if needed.",
-        "* Without symbols, v5.x finds je_arenas by scanning memory; v3.x/v4.x read the arena of the chunks they find.",
-        "* jemalloc's page size (--with-lg-page, 64KB on ARM64 since v5.3.1) may differ from the system's; GEF detects it.",
-        "* Large allocations are read from the chunk page map (v3.x/v4.x) or the rtree (v5.x).",
+        "* Full slabs/runs are also displayed (as `unlinked` on v5.x).",
+        "* Debug types and symbols are not needed.",
         "* v4.x shows the run range of a large allocation, as cache-oblivious addresses are randomized in its first page.",
         "* v3.x/v4.x huge allocations (outside arena chunks) and jemalloc v2.x or older are not supported.",
     ])
@@ -230334,7 +230512,7 @@ class MozjemallocHeapDumpCommand(GenericCommand, BufferingOutput):
         "{0:s} -x 0x7ffff7615480  # show which region the address belongs to",
     ]).format(_cmdline_)
 
-    _note_ = "\n".join([
+    _aa_ = "\n".join([
         "Simplified mozjemalloc structure:",
         "",
         "+-arena_t---------------------+       +-chunk (1MiB aligned)---------------------------+",
@@ -230362,13 +230540,17 @@ class MozjemallocHeapDumpCommand(GenericCommand, BufferingOutput):
         "",
         "* Firefox 58~133: mNonFullRuns is a tree of mPageMap[] entries in address order, and mCurrentRun is used first.",
         "  Firefox 134~: mNonFullRuns is a list of arena_run_t, and its head is used first.",
-        "* Full runs are not linked from the bin. GEF finds them in the page map and displays them as `full run`.",
+        "* Full runs are not linked from the bin.",
         "* The region in a run is picked randomly since Firefox 78, so the next region is not predictable.",
-        "* GEF finds the chunks by scanning memory, so debug symbols are not needed.",
-        "  Arenas without chunks or huge allocations are not displayed.",
-        "* The page map, the page size and the layouts of arena_run_t and arena_bin_t are derived from memory.",
+    ])
+
+    _note_ = "\n".join([
+        _aa_,
+        "",
+        "* Full runs are also displayed as `full run`.",
+        "* Debug symbols are not needed. Arenas without chunks or huge allocations are not displayed.",
         "* PHC may take its pages as a huge allocation; allocations of PHC in them are not displayed.",
-        "* Firefox 57 and older use other structures, and are not supported.",
+        "* Firefox 57 and older are not supported.",
     ])
 
     CHUNK_SIZE = 0x100000
@@ -231021,15 +231203,7 @@ class MuslHeapDumpCommand(GenericCommand, BufferingOutput):
                         help="also dump slots in groups with a single freed slot, or empty bins (the legacy malloc).")
     _syntax_ = parser.format_help()
 
-    _note_ = "\n".join([
-        "Supports mallocng (1.2.1~) and the legacy malloc (0.5.0~1.2.0, or 1.2.1~ built with --with-malloc=oldmalloc).",
-        "Without the __malloc_context symbol, specify --malloc-context; x86 also has heuristic detection.",
-        "By default, unused lists only groups on active[48]; individually mapped large allocations are not enumerated.",
-        "Use find ADDRESS to inspect the innermost slot containing its start, user address, or another address inside it.",
-        "Find scans meta areas, so it can locate full groups and individually mapped large allocations.",
-        "Without the mal symbol, GEF finds mal by a non-empty bin in the writable segments, or specify --mal.",
-        "Only free chunks on bins[64] of the legacy malloc are listed.",
-        "",
+    _aa_ = "\n".join([
         "Simplified musl mallocng structure:",
         "",
         "+-malloc_context------+",
@@ -231083,6 +231257,18 @@ class MuslHeapDumpCommand(GenericCommand, BufferingOutput):
         "",
         "* A chunk pointer is &psize, or &csize until 0.7.10. The fake chunk of a bin overlaps the bin so that",
         "  fake->next is head and fake->prev is tail, and a chunk in a bin links to it at both ends of the list.",
+    ])
+
+    _note_ = "\n".join([
+        "Supports mallocng (1.2.1~) and the legacy malloc (0.5.0~1.2.0, or 1.2.1~ built with --with-malloc=oldmalloc).",
+        "Without the __malloc_context symbol, specify --malloc-context; x86 also has heuristic detection.",
+        "By default, unused lists only groups on active[48]; individually mapped large allocations are not enumerated.",
+        "Use find ADDRESS to inspect the innermost slot containing its start, user address, or another address inside it.",
+        "Find can also locate full groups and individually mapped large allocations.",
+        "Without the mal symbol, specify --mal if mal is not found.",
+        "Only free chunks on bins[64] of the legacy malloc are listed.",
+        "",
+        _aa_,
     ])
 
     def __init__(self):
@@ -232202,7 +232388,7 @@ class BmallocHeapDumpCommand(GenericCommand, BufferingOutput):
         "{0:s} -v      # also dump empty lists and the per-size-class free line cache",
     ]).format(_cmdline_)
 
-    _note_ = "\n".join([
+    _aa_ = "\n".join([
         "Simplified bmalloc structure:",
         "",
         "+-Cache (per thread, per HeapKind)-+       +-Heap (per HeapKind)------------------+",
@@ -232221,10 +232407,14 @@ class BmallocHeapDumpCommand(GenericCommand, BufferingOutput):
         "",
         "* Small objects (<=32KiB) are carved from the lines of chunks, and large ones and chunks from the large heap.",
         "* Allocation takes m_remaining objects from m_ptr, then refills from m_bumpRangeCaches and the Heap.",
-        "* GEF finds the Cache by scanning the TLS, so debug symbols are not needed. Use -c when the scan fails.",
-        "* The offset of the Heap free lists depends on the C++ runtime, so it is derived from memory.",
+    ])
+
+    _note_ = "\n".join([
+        _aa_,
+        "",
+        "* Debug symbols are not needed. Use -c if the Cache of the thread is not found.",
         "* Supported versions are 0954a8e7ad (2019/02, WebKitGTK 2.24) - 0a23246677 (2026/01), the last one before bmalloc",
-        "  was replaced by mimalloc (305908@main). Older ones have m_debugHeap in the Cache, and are not supported.",
+        "  was replaced by mimalloc (305908@main).",
         "* WebKitGTK 2.38~ on x86_64 and ARM64 uses libpas instead, which is dumped by libpas-heap-dump.",
         "* IsoHeap (IsoTLS and IsoPage), which allocates many WebCore objects with USE_ISO_MALLOC, is not covered.",
         "* No architecture is excluded, as upstream.",
@@ -232715,7 +232905,7 @@ class LibpasHeapDumpCommand(GenericCommand, BufferingOutput):
         "{0:s} -v     # also dump empty size classes and fully allocated pages",
     ]).format(_cmdline_)
 
-    _note_ = "\n".join([
+    _aa_ = "\n".join([
         "Simplified libpas structure:",
         "",
         "+-thread_local_cache (per thread)--+     +-pas_heap (per heap)-----------------+",
@@ -232737,12 +232927,16 @@ class LibpasHeapDumpCommand(GenericCommand, BufferingOutput):
         "* Large objects live in the large heap; its free ranges are kept in a cartesian tree.",
         "* The local allocator bump region (payload_end-remaining .. payload_end) is memory not yet handed out.",
         "* In the free bits mode, the free objects of the page of a local allocator are in current_word and bits[].",
-        "* GEF finds the cache by scanning the TLS, so debug symbols are not needed. Use -c when the scan fails.",
-        "* The exported symbols of libpas (in .dynsym even if stripped) are used if found, to walk all the caches",
-        "  and heaps, and the headers of medium pages. Otherwise, the compact-pointer base and scale are derived.",
+    ])
+
+    _note_ = "\n".join([
+        _aa_,
+        "",
+        "* Debug symbols are not needed. Use -c if the cache of the thread is not found.",
+        "* Walking all the caches and heaps, and the medium pages, needs the exported symbols of libpas,",
+        "  which remain in .dynsym even if stripped.",
         "* Small and medium segregated pages are enumerated, but bitfit pages are not.",
-        "* Supported versions are WebKitGTK 2.50 - 2.54 and main. 2.38 - 2.48 have another layout of",
-        "  thread_local_cache (PAS_DEALLOCATION_LOG_SIZE is 1000), and are not supported.",
+        "* Supported versions are WebKitGTK 2.50 - 2.54 and main (not 2.38 - 2.48).",
         "* Supported on x86_64 and ARM64 only, as upstream (64-bit Linux uses libpas only on these).",
     ])
 
@@ -233280,7 +233474,7 @@ class ZendHeapDumpCommand(GenericCommand, BufferingOutput):
         "{0:s} --heap 0x7ffff5600040  # dump only the specified heap",
     ]).format(_cmdline_)
 
-    _note_ = "\n".join([
+    _aa_ = "\n".join([
         "Simplified Zend MM structure:",
         "",
         "+-zend_mm_chunk (2MiB aligned)------------+",
@@ -233304,12 +233498,15 @@ class ZendHeapDumpCommand(GenericCommand, BufferingOutput):
         "* Small sizes (up to 3072 bytes) are slots of 30 bins, and each run of a bin has 1 to 7 pages.",
         "* Large sizes (up to 2MiB - 4KiB) are runs of pages, and huge sizes are mmapped and linked to huge_list.",
         "* Free slots are linked only from free_slot[bin]; a run does not track its free slots.",
-        "* PHP 8.4~ keeps an encoded copy of next_free_slot at the end of each free slot, and GEF checks it.",
-        "  GEF also checks prev of the chunks, and next_shadow of the cached chunks and prev of the huge blocks (8.6~).",
-        "* GEF finds the main chunks by scanning memory (chunk->heap points into itself), so debug symbols are not needed.",
-        "* The offsets of free_slot, main_chunk and free_map are derived from memory, so PHP 7.0 to 8.6 all work.",
+        "* PHP 8.4~ keeps an encoded copy of next_free_slot (the shadow) at the end of each free slot.",
+    ])
+
+    _note_ = "\n".join([
+        _aa_,
+        "",
+        "* Each list stops at a corrupted entry with the reason, also when it does not match its shadow (PHP 8.4~).",
+        "* Debug symbols are not needed. PHP 7.0 to 8.6 are supported.",
         "* With USE_ZEND_ALLOC=0, PHP uses the system malloc and there is nothing to dump.",
-        "* PHP 5.x and older use another structure, and are not supported.",
     ])
 
     CHUNK_SIZE = 0x200000
@@ -233828,7 +234025,7 @@ class ObmallocHeapDumpCommand(GenericCommand, BufferingOutput):
         "{0:s} --usedpools 0x5555559e64e0  # dump only the specified usedpools",
     ]).format(_cmdline_)
 
-    _note_ = "\n".join([
+    _aa_ = "\n".join([
         "Simplified obmalloc structure:",
         "",
         "+-usedpools[2*classes]-+     +-pool_header (POOL_SIZE aligned)-+",
@@ -233856,8 +234053,12 @@ class ObmallocHeapDumpCommand(GenericCommand, BufferingOutput):
         "* usedpools[2*i] links the pools of class i with free blocks, circularly through the fake pool 2 words before it.",
         "  A full pool is unlinked from it, and an empty pool is linked to freepools of its arena.",
         "* The blocks from nextoffset to maxnextoffset have never been used, and are not linked to freeblock.",
-        "* GEF finds usedpools in .data and .bss, arenas from the arenaindex of the used pools, and the sizes from them,",
-        "  so debug symbols are not needed. pool_header and arena_object have not changed since 2.5.",
+    ])
+
+    _note_ = "\n".join([
+        _aa_,
+        "",
+        "* Debug symbols are not needed.",
         "* Isolated subinterpreters (3.12~) have their own obmalloc on the heap. Use --usedpools for them.",
         "* The free-threaded build (3.13~), PYTHONMALLOC=malloc, PYTHONMALLOC=mimalloc (3.13~) and --without-pymalloc",
         "  do not use obmalloc.",
@@ -234346,7 +234547,7 @@ class NewlibHeapDumpCommand(GenericCommand, BufferingOutput):
     parser.add_argument("-v", "--verbose", action="store_true", help="display also empty bins.")
     _syntax_ = parser.format_help()
 
-    _note_ = "\n".join([
+    _aa_ = "\n".join([
         "Simplified newlib malloc structure:",
         "",
         "+-__malloc_av_------------------+         +-chunk-----+   +-chunk-----+",
@@ -234364,15 +234565,19 @@ class NewlibHeapDumpCommand(GenericCommand, BufferingOutput):
         "+--------------------+     | next  |-->| next  |--> NULL",
         "                           +-------+   +-------+",
         "",
-        "* newlib uses a malloc based on dlmalloc 2.6.4, or the nano malloc if built with --enable-newlib-nano-malloc.",
         "* bins[i] is the fake chunk at &__malloc_av_[2*i], and an empty bin points to itself.",
         "  bins[1] is last_remainder, which holds the remainder of the last split. top is the last chunk of the heap.",
         "* Free chunks smaller than 0x200 bytes are in bins by exact size, and the larger ones are sorted by size.",
         "* The free list of the nano malloc is sorted by address, and adjacent free chunks are merged.",
+    ])
+
+    _note_ = "\n".join([
+        _aa_,
+        "",
+        "* newlib uses a malloc based on dlmalloc 2.6.4, or the nano malloc if built with --enable-newlib-nano-malloc.",
         "* Addresses are of chunks. malloc() returns the chunk + 2 words, or the chunk + 1 word (8-byte aligned) on nano.",
-        "* Without symbols, GEF finds __malloc_av_ by the empty bins in the writable segments of the ELF (also bare-metal),",
-        "  and __malloc_free_list by walking the chunks from __malloc_sbrk_start next to it, unless the list is empty.",
-        "* Without the ELF, GEF searches the writable mappings (the RAM on qemu-system), or use --av or --free-list.",
+        "* Symbols and the ELF are not needed (also bare-metal). If `__malloc_av_` or `__malloc_free_list` is not found,",
+        "  use `--av` or `--free-list`.",
     ])
 
     NAV = 128
@@ -238041,20 +238246,7 @@ class OpteeTaDumpMemoryCommand(OpteeTaDumpCommand):
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     _syntax_ = parser.format_help()
 
-    _note_ = "\n".join([
-        "Walk the global TEE context list (`tee_ctxes`) and print `struct tee_ta_ctx` currently linked to it.",
-        "- A context is added to this list when its TA starts to be loaded, before `ldelf` runs,",
-        "  and it is removed if the load fails. A TA still being loaded by `ldelf` has no flags (`none`) yet.",
-        "- A TA that has never been opened will therefore not appear here.",
-        "- The entry is removed when the last session is closed and the context is freed,",
-        "  so terminated TAs usually vanish from the list. Early TAs follow the same rule.",
-        "- Only a TA with both `TA_FLAG_SINGLE_INSTANCE` and `TA_FLAG_INSTANCE_KEEP_ALIVE` (e.g., most pseudo-TAs)",
-        "  stays linked. Even then, a panicked TA is removed unless it has `TA_FLAG_INSTANCE_KEEP_CRASHED`.",
-        "- ref_count shows the number of sessions currently open for that TA (the live open-session reference counter),",
-        "  not a cumulative load count.",
-        "- state shows `busy` (a session is running in the TA), `initializing` (the TA is being loaded by `ldelf`)",
-        "  and `panicked(CODE)` (the TA has panicked with CODE), or `-` for none of them.",
-        "",
+    _aa_ = "\n".join([
         "Simplified structure (v3.12.0~):",
         "",
         "+-tee_ctxes-+  +->+-tee_ta_ctx---------------------+  +->+-tee_ta_ctx----+",
@@ -238087,6 +238279,23 @@ class OpteeTaDumpMemoryCommand(OpteeTaDumpCommand):
         "                  | bool initializing (v3.6.0~) |",
         "                  | condvar busy_cv             |",
         "                  +-----------------------------+",
+    ])
+
+    _note_ = "\n".join([
+        "Walk the global TEE context list (`tee_ctxes`) and print `struct tee_ta_ctx` currently linked to it.",
+        "- A context is added to this list when its TA starts to be loaded, before `ldelf` runs,",
+        "  and it is removed if the load fails. A TA still being loaded by `ldelf` has no flags (`none`) yet.",
+        "- A TA that has never been opened will therefore not appear here.",
+        "- The entry is removed when the last session is closed and the context is freed,",
+        "  so terminated TAs usually vanish from the list. Early TAs follow the same rule.",
+        "- Only a TA with both `TA_FLAG_SINGLE_INSTANCE` and `TA_FLAG_INSTANCE_KEEP_ALIVE` (e.g., most pseudo-TAs)",
+        "  stays linked. Even then, a panicked TA is removed unless it has `TA_FLAG_INSTANCE_KEEP_CRASHED`.",
+        "- ref_count shows the number of sessions currently open for that TA (the live open-session reference counter),",
+        "  not a cumulative load count.",
+        "- state shows `busy` (a session is running in the TA), `initializing` (the TA is being loaded by `ldelf`)",
+        "  and `panicked(CODE)` (the TA has panicked with CODE), or `-` for none of them.",
+        "",
+        _aa_,
     ])
 
     def __init__(self):
@@ -238830,13 +239039,7 @@ class OpteeBgetDumpCommand(GenericCommand, BufferingOutput):
         "{0:s} -a 0x656e8148   # e.g., malloc_ctx of OPTEE-OS",
     ]).format(_cmdline_)
 
-    _note_ = "\n".join([
-        "This command requires OP-TEE 3.5.0 or later.",
-        "Stop in the TA (e.g., with optee-break-ta). For the heap of OPTEE-OS, stop in OPTEE-OS and use -a.",
-        "TA ABI is independent of the TEE core ABI. Use --ta-bits 32 for an AArch32 TA on an AArch64 core.",
-        "Without --ta-bits, the ABI is taken from the current user execution state; AArch64 core stops without -a require it.",
-        "Use --ta-base to select a mapping when ldelf is absent or more than two executable mappings are present.",
-        "",
+    _aa_ = "\n".join([
         "Simplified heap structure:",
         "",
         "+-malloc_ctx----------------------+         +-freed chunk------------+",
@@ -238854,6 +239057,16 @@ class OpteeBgetDumpCommand(GenericCommand, BufferingOutput):
         "+---------------------------------+         |                        |",
         "                                            |                        |",
         "                                            +------------------------+",
+    ])
+
+    _note_ = "\n".join([
+        "This command requires OP-TEE 3.5.0 or later.",
+        "Stop in the TA (e.g., with optee-break-ta). For the heap of OPTEE-OS, stop in OPTEE-OS and use -a.",
+        "TA ABI is independent of the TEE core ABI. Use --ta-bits 32 for an AArch32 TA on an AArch64 core.",
+        "Without --ta-bits, the ABI is taken from the current user execution state; AArch64 core stops without -a require it.",
+        "Use --ta-base to select a mapping when ldelf is absent or more than two executable mappings are present.",
+        "",
+        _aa_,
     ])
 
     def read_word(self, addr):
@@ -253946,7 +254159,7 @@ class PageCommand(GenericCommand):
     subparsers.add_parser("from_phys")
     _syntax_ = parser.format_help()
 
-    _note_ = "\n".join([
+    _aa_ = "\n".join([
         "Simplified page structure:",
         "",
         "[x86_64 / CONFIG_SPARSEMEM_VMEMMAP]",
@@ -254018,14 +254231,14 @@ class PageCommand(GenericCommand):
         "                                    | pfn#section_start_pfn+N page | --> ...",
         "                                    |  flags                       |",
         "                                    +------------------------------+",
+    ])
+
+    _note_ = "\n".join([
+        _aa_,
         "",
         "* CONFIG_SPARSEMEM_EXTREME is supported on x86_64, arm64 and loongarch64.",
-        "",
-        "[riscv / mips / ppc / s390x / loongarch64 / sparc32]",
-        "* The page array is assumed to be linear by PFN (CONFIG_FLATMEM or CONFIG_SPARSEMEM_VMEMMAP).",
-        "* Its base and sizeof(struct page) are estimated from the struct pages of kmalloc slabs and their PFNs.",
-        "* CONFIG_SPARSEMEM without VMEMMAP is unsupported except loongarch64 (see above), and it is warned",
-        "  if some slab pages are off the array.",
+        "* On riscv, mips, ppc, s390x and sparc32, only a page array linear by PFN (CONFIG_FLATMEM or",
+        "  CONFIG_SPARSEMEM_VMEMMAP) is supported.",
     ])
 
     def __init__(self, *args, **kwargs):
@@ -265002,18 +265215,7 @@ class KernelWalkCommand(GenericCommand, BufferingOutput):
     subparsers.add_parser("maple")
     _syntax_ = parser.format_help()
 
-    _note_ = "\n".join([
-        "Which sub-command holds the index-to-pointer mapping depends on the kernel version:",
-        "",
-        "  ~v4.19: radix_tree -> `kwalk radix`",
-        "  v4.20~: xarray     -> `kwalk xarray` (radix-tree API remains as a compatibility interface)",
-        "  v6.1~ : maple_tree -> `kwalk maple`  (only where it replaced the rbtree or the xarray)",
-        "",
-        "`kwalk list` and `kwalk rbtree` work on any version, and also outside the kernel.",
-        "",
-        "`[N]` of `kwalk list` and `kwalk rbtree` is the sequence number. `[0xN]` of `kwalk radix` and `kwalk xarray`",
-        "is the index in the tree, and `[0xN-0xM]` of `kwalk maple` is the range of the indices.",
-        "",
+    _aa_ = "\n".join([
         "Simplified structures:",
         "",
         "+-list_head---+              +-rb_root-------------+",
@@ -265051,6 +265253,21 @@ class KernelWalkCommand(GenericCommand, BufferingOutput):
         "| ma_root           |--+   |   ...           |",
         "+-------------------+      |   slot[]        |--> entry or sub-node",
         "                           +-----------------+",
+    ])
+
+    _note_ = "\n".join([
+        "Which sub-command holds the index-to-pointer mapping depends on the kernel version:",
+        "",
+        "  ~v4.19: radix_tree -> `kwalk radix`",
+        "  v4.20~: xarray     -> `kwalk xarray` (radix-tree API remains as a compatibility interface)",
+        "  v6.1~ : maple_tree -> `kwalk maple`  (only where it replaced the rbtree or the xarray)",
+        "",
+        "`kwalk list` and `kwalk rbtree` work on any version, and also outside the kernel.",
+        "",
+        "`[N]` of `kwalk list` and `kwalk rbtree` is the sequence number. `[0xN]` of `kwalk radix` and `kwalk xarray`",
+        "is the index in the tree, and `[0xN-0xM]` of `kwalk maple` is the range of the indices.",
+        "",
+        _aa_,
     ])
 
     def __init__(self, *args, **kwargs):
@@ -268509,9 +268726,7 @@ class KernelLsmCommand(GenericCommand, BufferingOutput):
         "{0:s} --task -p 1337    # decode the blobs of the task, its cred and its open files and inodes",
     ]).format(_cmdline_)
 
-    _note_ = "\n".join([
-        "This command requires CONFIG_RANDSTRUCT=n unless vmlinux with debug information is loaded.",
-        "",
+    _aa_ = "\n".join([
         "Simplified LSM structure:",
         "",
         "+-security_ops(~v4.1)-+",
@@ -268543,6 +268758,12 @@ class KernelLsmCommand(GenericCommand, BufferingOutput):
         "   | part of LSM A     | <-- offset from <lsmA>_blob_sizes.lbs_*",
         "   | part of LSM B     | <-- offset from <lsmB>_blob_sizes.lbs_*",
         "   +-------------------+",
+    ])
+
+    _note_ = "\n".join([
+        "This command requires CONFIG_RANDSTRUCT=n unless vmlinux with debug information is loaded.",
+        "",
+        _aa_,
     ])
 
     @staticmethod
@@ -269212,9 +269433,7 @@ class KernelCfiHashCommand(GenericCommand, BufferingOutput):
         "{0:s} -H 0xe039e52a         # list every function carrying this hash",
     ]).format(_cmdline_)
 
-    _note_ = "\n".join([
-        "This command requires CONFIG_CFI=y (formerly CONFIG_CFI_CLANG=y).",
-        "",
+    _aa_ = "\n".join([
         "Simplified preamble structure:",
         "",
         "  kCFI (x86-64)               FineIBT (x86-64)            kCFI (ARM64, ARM32, RISC-V)",
@@ -269225,6 +269444,12 @@ class KernelCfiHashCommand(GenericCommand, BufferingOutput):
         "  | func: ...        |        +------------------+        | func: ...        |",
         "  +------------------+        | func: ...        |        +------------------+",
         "                              +------------------+",
+    ])
+
+    _note_ = "\n".join([
+        "This command requires CONFIG_CFI=y (formerly CONFIG_CFI_CLANG=y).",
+        "",
+        _aa_,
     ])
 
     @Decorator.parse_args
@@ -270337,10 +270562,7 @@ class KernelIoUringCommand(GenericCommand, BufferingOutput):
         "{0:s} --type request 0xffff888056780000 -v",
     ]).format(_cmdline_)
 
-    _note_ = "\n".join([
-        "Without the debug information (vmlinux or ktypes-load), only the rings are shown and `--type request` fails.",
-        "`refs` is `-` for a request without REQ_F_REFCOUNT, whose refs is not counted (a stale value).",
-        "",
+    _aa_ = "\n".join([
         "Simplified io_uring structure:",
         "",
         "+-task_struct-+  +->+-files_struct-+  +->+-fdtable---+  +->+-files*[]----+  +->+-file---------+",
@@ -270372,6 +270594,13 @@ class KernelIoUringCommand(GenericCommand, BufferingOutput):
         "   | submitter_task                 |--->task_struct",
         "   | sq_data                        |--->io_sq_data--->thread (SQPOLL)",
         "   +--------------------------------+",
+    ])
+
+    _note_ = "\n".join([
+        "Without the debug information (vmlinux or ktypes-load), only the rings are shown and `--type request` fails.",
+        "`refs` is `-` for a request without REQ_F_REFCOUNT, whose refs is not counted (a stale value).",
+        "",
+        _aa_,
     ])
 
     # IORING_SETUP_* of io_ring_ctx->flags
@@ -271052,9 +271281,7 @@ class KernelUserfaultfdCommand(GenericCommand, BufferingOutput):
         "{0:s} --type ctx 0xffff888012340000",
     ]).format(_cmdline_)
 
-    _note_ = "\n".join([
-        "Only page faults are listed. The waiters of the other events (fork, remap, remove, unmap) on event_wqh are not.",
-        "",
+    _aa_ = "\n".join([
         "Simplified userfaultfd structure:",
         "",
         "+-task_struct-+  +->+-files_struct-+  +->+-fdtable---+  +->+-files*[]----+  +->+-file---------+",
@@ -271089,6 +271316,12 @@ class KernelUserfaultfdCommand(GenericCommand, BufferingOutput):
         "      | ...             |        | ...                |",
         "      +-----------------+        | vm_userfaultfd_ctx |--->userfaultfd_ctx (registered range)",
         "                                 +--------------------+",
+    ])
+
+    _note_ = "\n".join([
+        "Only page faults are listed. The waiters of the other events (fork, remap, remove, unmap) on event_wqh are not.",
+        "",
+        _aa_,
     ])
 
     PAGEFAULT_FLAGS = {
@@ -272072,11 +272305,7 @@ class KernelEpitemCommand(GenericCommand, BufferingOutput):
         "{0:s} --type epitem 0xffff888012340000",
     ]).format(_cmdline_)
 
-    _note_ = "\n".join([
-        "`ready` means that the epitem is on the ready list (rdllist), which epoll_wait() reports from.",
-        "`ovf` means that it got ready while rdllist is scanned (`ovflist` is not `-`), so it waits on ovflist instead.",
-        "`expires` is the absolute time on the clock of clockid, and it is kept after the timer stops.",
-        "",
+    _aa_ = "\n".join([
         "Simplified epoll structure:",
         "",
         "+-task_struct-+  +->+-files_struct-+  +->+-fdtable---+  +->+-files*[]----+  +->+-file---------+",
@@ -272132,6 +272361,14 @@ class KernelEpitemCommand(GenericCommand, BufferingOutput):
         "                                                 | clockid           |",
         "                                                 | ...               |",
         "                                                 +-------------------+",
+    ])
+
+    _note_ = "\n".join([
+        "`ready` means that the epitem is on the ready list (rdllist), which epoll_wait() reports from.",
+        "`ovf` means that it got ready while rdllist is scanned (`ovflist` is not `-`), so it waits on ovflist instead.",
+        "`expires` is the absolute time on the clock of clockid, and it is kept after the timer stops.",
+        "",
+        _aa_,
     ])
 
     EPOLL_EVENTS = {
@@ -272874,11 +273111,7 @@ class KernelKvmCommand(GenericCommand, BufferingOutput):
         "{0:s} --walk",
     ]).format(_cmdline_)
 
-    _note_ = "\n".join([
-        "`shadow` means the shadow paging (ept=0 or npt=0), whose root depends on the page table of the guest.",
-        "The fd `-` means a vcpu whose fd is closed, which is still in the VM (kvm->vcpus[], or vcpu_array of v5.17~).",
-        "A CPU running a vcpu shows the registers of the guest (L2) to gdb, so select another CPU (`thread N`) first.",
-        "",
+    _aa_ = "\n".join([
         "Simplified KVM structure:",
         "",
         "+-task_struct-+  +->+-files_struct-+  +->+-fdtable---+  +->+-files*[]----+  +->+-file---------+",
@@ -272903,6 +273136,14 @@ class KernelKvmCommand(GenericCommand, BufferingOutput):
         "                         | loaded_vmcs                     |--+ (vmcs02 for the nested guest)",
         "                         | ...                             |",
         "                         +---------------------------------+",
+    ])
+
+    _note_ = "\n".join([
+        "`shadow` means the shadow paging (ept=0 or npt=0), whose root depends on the page table of the guest.",
+        "The fd `-` means a vcpu whose fd is closed, which is still in the VM (kvm->vcpus[], or vcpu_array of v5.17~).",
+        "A CPU running a vcpu shows the registers of the guest (L2) to gdb, so select another CPU (`thread N`) first.",
+        "",
+        _aa_,
     ])
 
     def dump_vm(self, kvm, owners, vcpus):
@@ -273366,11 +273607,7 @@ class KernelProcfsCommand(GenericCommand, BufferingOutput):
         "{0:s} -q",
     ]).format(_cmdline_)
 
-    _note_ = "\n".join([
-        "This command requires CONFIG_RANDSTRUCT=n unless vmlinux with debug information is loaded.",
-        "The tree is read from proc_root instead of readdir, so an entry hidden by hooking readdir or lookup is listed.",
-        "/proc/net is another tree for each network namespace (net->proc_net). The one of init_net is shown.",
-        "",
+    _aa_ = "\n".join([
         "Simplified proc_dir_entry structure:",
         "",
         "[v3.19~]",
@@ -273393,6 +273630,14 @@ class KernelProcfsCommand(GenericCommand, BufferingOutput):
         "| ...      |       | subdir         |--->the tree of /proc/net",
         "+----------+       | name           |--->\"net\"",
         "                   +----------------+",
+    ])
+
+    _note_ = "\n".join([
+        "This command requires CONFIG_RANDSTRUCT=n unless vmlinux with debug information is loaded.",
+        "The tree is read from proc_root instead of readdir, so an entry hidden by hooking readdir or lookup is listed.",
+        "/proc/net is another tree for each network namespace (net->proc_net). The one of init_net is shown.",
+        "",
+        _aa_,
     ])
 
     def append_entry(self, pde, path, label, prefix):
@@ -274739,10 +274984,7 @@ class KernelCgroupCommand(GenericCommand, BufferingOutput):
         "{0:s} -q",
     ]).format(_cmdline_)
 
-    _note_ = "\n".join([
-        "This command requires CONFIG_RANDSTRUCT=n unless vmlinux with debug information is loaded.",
-        "Hierarchy 0 is the default hierarchy (cgroup v2) since v3.15, and the dummy hierarchy before it.",
-        "",
+    _aa_ = "\n".join([
         "Simplified cgroup structure:",
         "",
         "+-task_struct-+     +-css_set----+     +-cgrp_cset_link-+     +-cgroup---------+",
@@ -274762,6 +275004,13 @@ class KernelCgroupCommand(GenericCommand, BufferingOutput):
         "                                       |   ss                                |--->cgroup_subsys (name)",
         "                                       | (the settings of the controller)    |",
         "                                       +-------------------------------------+",
+    ])
+
+    _note_ = "\n".join([
+        "This command requires CONFIG_RANDSTRUCT=n unless vmlinux with debug information is loaded.",
+        "Hierarchy 0 is the default hierarchy (cgroup v2) since v3.15, and the dummy hierarchy before it.",
+        "",
+        _aa_,
     ])
 
     def dump_hierarchy(self, hierarchy):
@@ -275931,10 +276180,7 @@ class KernelBinderCommand(GenericCommand, BufferingOutput):
         "{0:s} --pid 1337",
     ]).format(_cmdline_)
 
-    _note_ = "\n".join([
-        "This command requires CONFIG_RANDSTRUCT=n unless vmlinux with debug information is loaded.",
-        "The binder written in Rust (CONFIG_ANDROID_BINDER_IPC_RUST=y) is not supported.",
-        "",
+    _aa_ = "\n".join([
         "Simplified binder structure:",
         "",
         "+-file---------+     +-binder_proc-----+       +-binder_thread-----+     +-binder_transaction-+",
@@ -275965,6 +276211,13 @@ class KernelBinderCommand(GenericCommand, BufferingOutput):
         "         | node             |--->binder_node   +-------------------+",
         "         | death            |",
         "         +------------------+",
+    ])
+
+    _note_ = "\n".join([
+        "This command requires CONFIG_RANDSTRUCT=n unless vmlinux with debug information is loaded.",
+        "The binder written in Rust (CONFIG_ANDROID_BINDER_IPC_RUST=y) is not supported.",
+        "",
+        _aa_,
     ])
 
     LOOPER_FLAGS = {
@@ -276999,14 +277252,7 @@ class KernelLocksCommand(GenericCommand, BufferingOutput):
         "{0:s} --file-locks                 # list the file locks",
     ]).format(_cmdline_)
 
-    _note_ = "\n".join([
-        "This command requires CONFIG_LOCKDEP=y, except for --file-locks.",
-        "--file-locks requires CONFIG_RANDSTRUCT=n unless vmlinux with debug information is loaded.",
-        "State: held=holding the lock, waiting=waiting to acquire it, ?=unknown.",
-        "The file locks are shown like /proc/locks, where `->` marks a request blocked by the lock above.",
-        "The locks on the files that no fd reaches (e.g., in flight by SCM_RIGHTS) are marked `(no fd)`, which needs",
-        "file_lock_list (found from its symbol or locks_start()).",
-        "",
+    _aa_ = "\n".join([
         "Simplified lock structures:",
         "",
         "                               +--->+-task_struct-----------------+",
@@ -277030,6 +277276,16 @@ class KernelLocksCommand(GenericCommand, BufferingOutput):
         "                                          | fl_file              |",
         "                                          | fl_start, fl_end     |",
         "                                          +----------------------+",
+    ])
+
+    _note_ = "\n".join([
+        "This command requires CONFIG_LOCKDEP=y, except for --file-locks.",
+        "--file-locks requires CONFIG_RANDSTRUCT=n unless vmlinux with debug information is loaded.",
+        "State: held=holding the lock, waiting=waiting to acquire it, ?=unknown.",
+        "The file locks are shown like /proc/locks, where `->` marks a request blocked by the lock above.",
+        "The locks on the files that no fd reaches (e.g., in flight by SCM_RIGHTS) are marked `(no fd)`.",
+        "",
+        _aa_,
     ])
 
     def add_wrapped(self, text):
@@ -277945,11 +278201,7 @@ class KernelPacketCommand(GenericCommand, BufferingOutput):
         "{0:s} --pid 1337",
     ]).format(_cmdline_)
 
-    _note_ = "\n".join([
-        "This command requires CONFIG_RANDSTRUCT=n unless vmlinux with debug information is loaded.",
-        "The fanout of packet_sock is shown only with the debug information.",
-        "The head of the rx_ring of TPACKET_V3 is the current block (`blk N`), since V3 does not use `head`.",
-        "",
+    _aa_ = "\n".join([
         "Simplified AF_PACKET structure:",
         "",
         "+-packet_sock---------+",
@@ -277999,6 +278251,14 @@ class KernelPacketCommand(GenericCommand, BufferingOutput):
         "| wait            |",
         "| ...             |",
         "+-----------------+",
+    ])
+
+    _note_ = "\n".join([
+        "This command requires CONFIG_RANDSTRUCT=n unless vmlinux with debug information is loaded.",
+        "The fanout of packet_sock is shown only with the debug information.",
+        "The head of the rx_ring of TPACKET_V3 is the current block (`blk N`), since V3 does not use `head`.",
+        "",
+        _aa_,
         "",
         "Only AF_PACKET and AF_NETLINK sockets are shown. Use `ksock` for the others such as TCP and UDP.",
     ])
@@ -278186,7 +278446,7 @@ class KernelNftablesCommand(GenericCommand, BufferingOutput):
         "{0:s} 0xffff888012345600       # find which nftables object owns this address",
     ]).format(_cmdline_)
 
-    _note_ = "\n".join([
+    _aa_ = "\n".join([
         "Simplified nftables structure:",
         "",
         "+-nftables_pernet-+   +-nft_table---+   +-nft_chain--+   +-nft_rule_blob-+",
@@ -278202,6 +278462,8 @@ class KernelNftablesCommand(GenericCommand, BufferingOutput):
         "                                                          +-------------+    | ops      |--> type->name",
         "                                                                             +----------+",
     ])
+
+    _note_ = _aa_
 
     FAMILY_NAMES = {"inet": 1, "ip": 2, "ipv4": 2, "arp": 3, "netdev": 5, "bridge": 7, "ip6": 10, "ipv6": 10}
 
@@ -280179,22 +280441,7 @@ class KernelRcuCommand(GenericCommand, BufferingOutput):
         "{0:s} --cpu 1             # display the queues of cpu1",
     ]).format(_cmdline_)
 
-    _note_ = "\n".join([
-        "state (GP: grace period):",
-        "  done                : the GP has ended, and the callback is invoked soon.",
-        "  wait                : waiting for the current GP.",
-        "  next-ready          : waiting for the next GP.",
-        "  next                : no GP is assigned yet.",
-        "  bypass              : queued for an offloaded cpu (rcu_nocbs=).",
-        "  queue, check0/1     : the batches of SRCU before Tree SRCU, which are processed in this order.",
-        "  batch               : kvfree_rcu() has not requested a GP yet.",
-        "object: the slab object that contains rcu_head, or the pointer that kfree_rcu() and kvfree_rcu() free.",
-        "gp_seq: the GP that wait and next-ready wait for, which ends when gp_seq of rcu_state reaches it",
-        "        (srcu_gp_seq of srcu_struct for SRCU).",
-        "",
-        "Tiny SRCU and SRCU before v4.12 are searched in .data/.bss of vmlinux, so their srcu_struct of the modules",
-        "and the dynamic ones (e.g. kvm->srcu) are not displayed. Neither is the dynamic srcu_data with CONFIG_SMP=n.",
-        "",
+    _aa_ = "\n".join([
         "Simplified callback list (rcu_data, srcu_data and rcu_tasks_percpu are per-cpu):",
         "",
         "+-rcu_data----+      +-rcu_head-+    +-rcu_head-+    +-rcu_head-+",
@@ -280229,6 +280476,25 @@ class KernelRcuCommand(GenericCommand, BufferingOutput):
         "+-------------+     | rcu_free            |---->| size       |",
         "                    +---------------------+     | objects[]  |--->objects  ==> state `batch`",
         "                                                +------------+",
+    ])
+
+    _note_ = "\n".join([
+        "state (GP: grace period):",
+        "  done                : the GP has ended, and the callback is invoked soon.",
+        "  wait                : waiting for the current GP.",
+        "  next-ready          : waiting for the next GP.",
+        "  next                : no GP is assigned yet.",
+        "  bypass              : queued for an offloaded cpu (rcu_nocbs=).",
+        "  queue, check0/1     : the batches of SRCU before Tree SRCU, which are processed in this order.",
+        "  batch               : kvfree_rcu() has not requested a GP yet.",
+        "object: the slab object that contains rcu_head, or the pointer that kfree_rcu() and kvfree_rcu() free.",
+        "gp_seq: the GP that wait and next-ready wait for, which ends when gp_seq of rcu_state reaches it",
+        "        (srcu_gp_seq of srcu_struct for SRCU).",
+        "",
+        "With Tiny SRCU and SRCU before v4.12, the srcu_struct of the modules and the dynamic ones (e.g. kvm->srcu)",
+        "are not displayed. Neither is the dynamic srcu_data with CONFIG_SMP=n.",
+        "",
+        _aa_,
     ])
 
     # the order of the queues to display
