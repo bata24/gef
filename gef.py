@@ -9092,7 +9092,7 @@ class Disasm:
             instruction_length = 8
 
         # capstone computes the PC-relative values (e.g., the branch targets and adr) from the address it takes, so the
-        # LSB of Thumb is removed, and given back to the results (e.g., KernelSyscall.get_insn_pair follows it)
+        # LSB of Thumb is removed, and given back to the results (e.g., to follow the next one in Thumb)
         isa_bit = 0
         if arch == capstone.CS_ARCH_ARM and mode & capstone.CS_MODE_THUMB and location & 1:
             isa_bit = 1
@@ -101497,6 +101497,8 @@ class KernelAddressHeuristicFinder:
         if init_task:
             is_in_kernel_image = KernelAddressHeuristicFinderUtil.is_in_kernel_image
             members = dict(KernelTask.get_nsproxy_members())
+            # it is pid_ns until v3.10
+            members.setdefault("pid_ns_for_children", members.get("pid_ns"))
             data = KernelNamespace.read_object(init_task, 0x4000)
             for x in KernelAddressHeuristicFinderUtil.filter_in_kernel_image(slice_unpack(data, current_arch.ptrsize)):
                 uts_ns, ipc_ns, pid_ns = [
@@ -101539,7 +101541,10 @@ class KernelAddressHeuristicFinder:
         # plan 2 (from init_nsproxy.pid_ns_for_children)
         init_nsproxy = KernelAddressHeuristicFinder.get_init_nsproxy()
         if init_nsproxy:
-            return read_int_from_memory(init_nsproxy + dict(KernelTask.get_nsproxy_members())["pid_ns_for_children"])
+            members = dict(KernelTask.get_nsproxy_members())
+            # it is pid_ns until v3.10
+            offset_pid_ns = members.get("pid_ns_for_children", members.get("pid_ns"))
+            return read_int_from_memory(init_nsproxy + offset_pid_ns)
         return None
 
     @staticmethod
@@ -119393,17 +119398,14 @@ class KernelSocket:
 
     def get_queue(self, sk, off, list_skb):
         head = sk + off
-        # is_sk_buff_head() walks the list to check qlen, so the skbs are listed again only if they are needed
-        qlen = self.is_sk_buff_head(head)
-        skbs = []
-        truncated = False
-        if qlen and list_skb:
-            for skb in KernelListHead(head, 0).iter_entries():
-                skbs.append(skb)
-                if len(skbs) >= 0x1000:
-                    truncated = read_int_from_memory(skb, safe=True) != head
-                    break
-        return {"address": head, "qlen": qlen or 0, "skbs": skbs, "truncated": truncated}
+        # is_sk_buff_head() walked the list to check qlen when the layout was found, and keeps the skbs
+        queue = self.is_sk_buff_head(head)
+        if queue is None:
+            return {"address": head, "qlen": 0, "skbs": [], "truncated": False}
+        qlen, skbs = queue
+        if not list_skb:
+            return {"address": head, "qlen": qlen, "skbs": [], "truncated": False}
+        return {"address": head, "qlen": qlen, "skbs": skbs[:0x1000], "truncated": len(skbs) > 0x1000}
 
     def collect_socket_files(self, fd=None, comm_filter=None, task_filter=None):
         """Return the socket file descriptors of the user processes with their owning task."""
@@ -119545,8 +119547,9 @@ class KernelSocket:
             layout[key] = GefUtil.offsetof(type_name, member)
         return layout
 
+    @Cache.cache_until_next
     def is_sk_buff_head(self, addr):
-        """Return the qlen if `addr` is an embedded `struct sk_buff_head`, or None."""
+        """Return (qlen, [skb, ...]) if `addr` is an embedded `struct sk_buff_head`, or None."""
         try:
             nxt = read_int_from_memory(addr)
             prv = read_int_from_memory(addr + current_arch.ptrsize)
@@ -119558,25 +119561,25 @@ class KernelSocket:
         # empty queue: head points to itself
         if nxt == addr and prv == addr:
             if qlen == 0:
-                return 0
+                return 0, []
             return None
         # non-empty queue: walk the circular list and confirm the count matches qlen
         if not is_valid_addr(nxt) or not is_valid_addr(prv):
             return None
-        count = 0
+        skbs = []
         cur = nxt
         seen = set()
         while cur != addr:
-            if cur in seen or not is_valid_addr(cur) or count > 0x10000:
+            if cur in seen or not is_valid_addr(cur) or len(skbs) > 0x10000:
                 return None
             seen.add(cur)
-            count += 1
+            skbs.append(cur)
             cur = read_int_from_memory(cur, safe=True)
             if cur is None:
                 return None
-        if count != qlen:
+        if len(skbs) != qlen:
             return None
-        return qlen
+        return qlen, skbs
 
     def find_socket_from_file(self, file):
         """file->private_data points to `struct socket`. Confirm it with the socket->file back pointer."""
@@ -120164,7 +120167,6 @@ class KernelSkbuff:
         dwarf = KernelSkbuff.get_shared_info_dwarf_layout()
         if dwarf is not None:
             nr_offset, nr_size, frag_list_offset, max_frags = dwarf
-            max_frags = max_frags or 0xff
             try:
                 if nr_size == 2:
                     nr_frags = read_int16_from_memory(shinfo + nr_offset)
@@ -120173,7 +120175,8 @@ class KernelSkbuff:
                 frag_list = read_int_from_memory(shinfo + frag_list_offset)
             except gdb.MemoryError:
                 return None
-            if nr_frags <= max_frags and (frag_list == 0 or is_valid_addr(frag_list)):
+            # without the bounds of frags[], 0xff is the storage-type limit, which is not returned as MAX_SKB_FRAGS
+            if nr_frags <= (max_frags or 0xff) and (frag_list == 0 or is_valid_addr(frag_list)):
                 return nr_frags, frag_list, nr_offset, max_frags, "DWARF"
             if trust_dwarf:
                 return nr_frags, frag_list, nr_offset, max_frags, "DWARF"
@@ -121580,6 +121583,9 @@ class KernelDmabuf:
                     name = read_cstring_from_memory(name_p, safe=True, allow_non_ascii=True)
                     if name is None:
                         name = "<unreadable>"
+                    # e.g., a newline or a tab, which breaks the row
+                    elif not name.isprintable():
+                        name = name.encode("unicode_escape").decode()
 
             # dump sgl
             if priv is not None:
@@ -121644,6 +121650,9 @@ class KernelDmabuf:
 
             # check if end
             if page_link & 2: # SG_END
+                # e.g., an inconsistent dump, which should not look like a shorter list
+                if nents:
+                    yield sg, None, "SG_END with {:d} entries left".format(nents)
                 return
             if stride is None:
                 yield sg, None, "sizeof(scatterlist) is unknown"
@@ -129745,7 +129754,7 @@ class KernelTask:
         "namespaces": "print_namespace", "threads": "print_thread", "seccomp": "print_seccomp",
     }
     NSPROXY_NS_TYPES = {
-        "uts_ns": "uts", "ipc_ns": "ipc", "mnt_ns": "mnt", "pid_ns_for_children": "pid",
+        "uts_ns": "uts", "ipc_ns": "ipc", "mnt_ns": "mnt", "pid_ns_for_children": "pid", "pid_ns": "pid",
         "net_ns": "net", "time_ns": "time", "time_ns_for_children": "time", "cgroup_ns": "cgroup",
     }
 
@@ -130550,7 +130559,8 @@ class KernelTask:
                 for field in field_names:
                     offset = GefUtil.offsetof("nsproxy", field)
                     if offset is not None:
-                        members.append((name, offset))
+                        # the real name, which is usable in gdb as is (e.g., `nsproxy->pid_ns` of ktask -N)
+                        members.append((field, offset))
                         break
             if members and members[0][0] == "count":
                 return members
@@ -139658,9 +139668,9 @@ class KernelFileSystemsCommand(GenericCommand, BufferingOutput):
 
         for kind, value in results:
             if kind == "warn":
-                # just after the row where the walk stops, not before the table
-                if not self.args.quiet:
-                    self.warn_add_out(value)
+                # just after the row where the walk stops, not before the table.
+                # It is not quiet, since the rows look complete without it.
+                self.warn_add_out(value)
                 continue
             # the name in a module may be unreadable (e.g., PPC32)
             name = value.name or "???"
@@ -142814,10 +142824,10 @@ class KernelTimerCommand(GenericCommand, BufferingOutput):
         return "{:s} {:s}".format(AddressUtil.format_address(function), symbol)
 
     def dump_timer(self):
+        # only time_to_expire needs jiffies
         jiffies = self.ktimer.read_jiffies()
         if jiffies is None:
             self.err_add_out("jiffies is unreadable")
-            return
 
         timers = {}
         for timer in self.ktimer.collect_classic_timers():
@@ -142856,13 +142866,19 @@ class KernelTimerCommand(GenericCommand, BufferingOutput):
                 self.out.append(GefUtil.make_legend(fmt.format(*legend, w=width, tw=tte_width)))
 
             entries = timers.get((cpu, n), [])
-            for timer in sorted(entries, key=lambda x: self.ktimer.time_to_expire(x["expires"], jiffies)):
-                tte = self.ktimer.time_to_expire(timer["expires"], jiffies)
-                # zero-pad the absolute value, then add the sign of an expired timer
-                if tte < 0:
-                    tte_str = "-{:#0{w}x} tick".format(-tte, w=width)
+            # without jiffies, the order of the list is kept, since expires wraps (e.g., 5 minutes after the boot of 32-bit)
+            if jiffies is not None:
+                entries = sorted(entries, key=lambda x: self.ktimer.time_to_expire(x["expires"], jiffies))
+            for timer in entries:
+                if jiffies is None:
+                    tte_str = "?"
                 else:
-                    tte_str = "{:#0{w}x} tick".format(tte, w=width)
+                    tte = self.ktimer.time_to_expire(timer["expires"], jiffies)
+                    # zero-pad the absolute value, then add the sign of an expired timer
+                    if tte < 0:
+                        tte_str = "-{:#0{w}x} tick".format(-tte, w=width)
+                    else:
+                        tte_str = "{:#0{w}x} tick".format(tte, w=width)
                 self.out.append("{:#0{w}x}  {:#0{w}x}  {:{tw}s}  {:s}".format(
                     timer["timer"], timer["expires"], tte_str, self.format_function(timer["function"]),
                     w=width, tw=tte_width,
@@ -144050,7 +144066,10 @@ class KernelResourceLayout:
         end = KernelResourceLayout.read_size(addr + layout["end"], layout["width"])
         name_ptr = read_int_from_memory(addr + layout["name"], safe=True)
         flags = read_int_from_memory(addr + layout["flags"], safe=True)
-        if start is None or end is None or start > end or not name_ptr or flags is None:
+        if start is None or end is None or start > end or name_ptr is None or flags is None:
+            return False
+        # the name is NULL at a resource that the walk shows as <unnamed>, which may be given by `kdevio --resource`
+        if name_ptr == 0 and expected_name is not None:
             return False
         if expected_flag is not None and flags & expected_flag == 0:
             return False
@@ -144059,7 +144078,7 @@ class KernelResourceLayout:
                 pass
             elif not is_valid_addr(name_ptr) or read_cstring_from_memory(name_ptr, safe=True) != expected_name:
                 return False
-        elif not is_valid_addr(name_ptr):
+        elif name_ptr and not is_valid_addr(name_ptr):
             return False
         child = read_int_from_memory(addr + layout["child"], safe=True)
         if child:
@@ -145980,8 +145999,9 @@ class KernelDmesgOldestRing(KernelDmesgRing):
         size = min(self.log_end, self.buf_len)
         if self.log_start is not None:
             size = max(size, min((self.log_end - self.log_start) & 0xffff_ffff, self.buf_len))
+        # logged_chars is reset by `dmesg -c`, but the text remains in the buffer, as the records of v3.5~ do after clear_seq
         if self.logged_chars is not None:
-            size = self.logged_chars
+            size = max(size, self.logged_chars)
         start = self.log_end - size
         index = start % self.buf_len
         first_size = min(size, self.buf_len - index)
@@ -146188,9 +146208,17 @@ class KernelDmesgLegacyRing(KernelDmesgRing):
         caller_offset = layout["offsets"].get("caller_id", 16)
         if layout["size"] < caller_offset + 4:
             caller_offset = None
+        # msg_print_text() of v3.5~v4.9.194 joins the fragments of a continuation line by the flags of the previous record,
+        # while v4.10~ (also v4.9.195~) prints each record as a line. `u8 facility` and `u8 flags:5, level:3` follow dict_len
+        kversion = Kernel.version()
+        if kversion is not None and kversion < "4.9.195":
+            flags_offset = layout["offsets"]["dict_len"] + 3
+        else:
+            flags_offset = None
         pos = log_first_idx
         visited = set()
         partial = False
+        prev_flags = 0
         while pos != log_end_idx and pos not in visited and len(visited) <= buf_len // max(layout["size"], 1) + 1:
             visited.add(pos)
             try:
@@ -146225,12 +146253,32 @@ class KernelDmesgLegacyRing(KernelDmesgRing):
                     else:
                         caller = "T{:d}".format(caller_id)
                     header = "[{:5d}.{:s}] [{:>6s}]".format(sec, nsec, caller)
+                if flags_offset is None:
+                    flags = 0
+                else:
+                    flags = GefUtil.extract_bitfield(read_int8_from_memory(base + flags_offset), 8, 0, 5)
+                # no newline follows a record of LOG_CONT (8) without LOG_NEWLINE (2), and then a fragment (LOG_CONT) has
+                # no header. A record after LOG_CONT has no header either unless it has LOG_PREFIX (4)
+                joined = (prev_flags & 0xa) == 8
+                has_header = True
+                if prev_flags & 8 and (flags & 4) == 0:
+                    has_header = False
+                elif joined and flags & 8:
+                    has_header = False
                 # each line of the text has the header as msg_print_text() does, and an empty text has one.
                 # A control character in the text (e.g., ESC) must not control the terminal
-                for line in text.decode("utf-8", errors="backslashreplace").split("\n"):
-                    self.out.append("{:s} {:s}".format(header, ProcDumpCommand.escape_unprintable(line)))
+                for i, line in enumerate(text.decode("utf-8", errors="backslashreplace").split("\n")):
+                    line = ProcDumpCommand.escape_unprintable(line)
+                    if i or has_header:
+                        line = "{:s} {:s}".format(header, line)
+                    if i == 0 and joined:
+                        self.out[-1] += line
+                    else:
+                        self.out.append(line)
+                prev_flags = flags
             except gdb.error:
                 partial = True
+                prev_flags = 0
             pos += rec_len
             if pos >= buf_len:
                 pos = 0
@@ -146276,7 +146324,7 @@ class KernelDmesgModernRing(KernelDmesgRing):
             "struct prb_data_blk_lpos", ("begin", "next"),
         )
         info_offsets, info_size, info_source = self.get_type_layout(
-            "struct printk_info", ("seq", "ts_nsec", "text_len", "caller_id", "caller_id2"),
+            "struct printk_info", ("seq", "ts_nsec", "text_len", "caller_id", "caller_id2", "comm"),
         )
         atomic_offset, atomic_source = self.get_atomic_long_offset()
 
@@ -146368,6 +146416,11 @@ class KernelDmesgModernRing(KernelDmesgRing):
                         continue
             except gdb.error:
                 continue
+            # caller_id2 and comm[TASK_COMM_LEN] follow caller_id with CONFIG_PRINTK_EXECUTION_CTX=y (7.0~), and make
+            # the info 20 bytes longer than caller_id and dev_info (64 bytes). VMCOREINFO lacks their offsets
+            if "caller_id2" not in info_offsets and resolved_info_size >= info_offsets["caller_id"] + 4 + 20 + 64:
+                info_offsets["caller_id2"] = info_offsets["caller_id"] + 4
+                info_offsets["comm"] = info_offsets["caller_id"] + 8
             return {
                 "address": ring_address,
                 "source": source,
@@ -146537,6 +146590,17 @@ class KernelDmesgModernRing(KernelDmesgRing):
                             caller = "C{:d}".format(caller_id & 0x7fffffff)
                         else:
                             caller = "T{:d}".format(caller_id)
+                        # caller_id2 is the other one of the thread ID and the processor ID, followed by the task name
+                        if "caller_id2" in ring["info_offsets"]:
+                            caller_id2 = read_int32_from_memory(info_addr + ring["info_offsets"]["caller_id2"])
+                            if caller_id2 & 0x80000000:
+                                caller2 = "C{:d}".format(caller_id2 & 0x7fffffff)
+                            else:
+                                caller2 = "T{:d}".format(caller_id2)
+                            # TASK_COMM_LEN is 16
+                            comm = read_memory(info_addr + ring["info_offsets"]["comm"], 16).split(b"\0")[0]
+                            comm = ProcDumpCommand.escape_unprintable(comm.decode("utf-8", errors="backslashreplace"))
+                            caller = "{:>6s} {:s} {:s}".format(caller, caller2, comm)
                         sec = ts_nsec // 1_000_000_000
                         nsec = "{:09d}".format(ts_nsec % 1_000_000_000)[:6]
                         header = "[{:5d}.{:s}] [{:>6s}]".format(sec, nsec, caller)
@@ -146676,6 +146740,7 @@ class KernelDmesgCommand(GenericCommand, BufferingOutput):
         "The information such as [T1] or [C0] is the caller context ID.",
         "Originally, this information is displayed when CONFIG_PRINTK_CALLER=y.",
         "However it is displayed whenever the record has it, because it is useful.",
+        "With CONFIG_PRINTK_EXECUTION_CTX=y, the other ID and the task name follow it (e.g., [T1 C0 swapper/0]).",
         "",
         "Simplified dmesg structure (5.10~):",
         "",
@@ -146685,37 +146750,36 @@ class KernelDmesgCommand(GenericCommand, BufferingOutput):
         "         |",
         "+--------+",
         "|",
-        "+->+-printk_ringbuffer-+  +-------------------------->+-prb_desc[]----+",
-        "   | desc_ring         |  |                       +---| state_var     |---+",
-        "   |   count_bits      |  | +->+-printk_info[]-+  |   | ...           |   |",
-        "   |   descs           |--+ |  | seq           |  |   +---------------+   |",
-        "   |   infos           |----+  | ts_nsec       |  |   | state_var     |   |",
-        "   |   head_id         |       | text_len      |  |   | ...           |   |",
-        "   |   tail_id         |       | facility      |  |   +---------------+   |",
-        "   |   ...             |       | flags, level  |  |   | ...           |   |",
-        "   | text_data_ring    |       | caller_id     |  |   +---------------+<--+",
-        "   |   size_bits       |       | dev_info      |  |   | state_var     |",
-        "   |   data            |--+    +---------------+  |   | text_blk_lpos |",
-        "   |   head_lpos       |  |    | seq           |  |   |   begin       |(=text block start offset)",
-        "   |   tail_lpos       |  |    | ts_nsec       |  |   |   next        |(=text block end offset)",
-        "   | fail              |  |    | text_len      |  |   +---------------+",
-        "   +-------------------+  |    | facility      |  |   | state_var     |",
-        "                          |    | flags, level  |  |   | text_blk_lpos |",
-        "+-------------------------+    | caller_id     |  |   |   begin       |",
-        "|                              | dev_info      |  |   |   next        |",
-        "+->+-printk_record-+           +---------------+  |   +---------------+",
-        "   | info          |           | ...           |  |",
-        "   | text_buf      |-->text    +---------------+<-+",
-        "   | text_buf_size |           | seq           |",
-        "   +---------------+           | ...           |",
-        "                               +---------------+",
-        "* prb_desc and printk_info are accessed in two ways. One is seq number based access which is simply incremented",
-        "  and the other is id number based access by the lower bits of state_var (the top 2 bits are the state).",
-        "  The index of both arrays is the number modulo the count of prb_desc, so the next lap has another id there.",
-        "  1-A. (Seq-based prb_desc): Preserving entry state and id.",
-        "  1-B. (Id-based prb_desc): Preserving begin and next.",
-        "  2-A. (Seq-based printk_info): Preserving text data length, time, thread ID, etc. for each entry.",
-        "  2-B. (Id-based printk_info): Preserving seq for ring buffer reuse.",
+        "+->+-printk_ringbuffer-+  +---------------------->+-prb_desc[]------+",
+        "   | desc_ring         |  |                       | state_var       |",
+        "   |   count_bits      |  | +->+-printk_info[]-+  | ...             |",
+        "   |   descs           |--+ |  | seq           |  +-----------------+",
+        "   |   infos           |----+  | ...           |  | state_var       |",
+        "   |   head_id         |       +---------------+  | text_blk_lpos   |",
+        "   |   tail_id         |       | seq           |  |   begin         |--+",
+        "   |   ...             |       | ts_nsec       |  |   next          |--|--+",
+        "   | text_data_ring    |       | text_len      |  +-----------------+  |  |",
+        "   |   size_bits       |       | facility      |  | ...             |  |  |",
+        "   |   data            |--+    | flags, level  |  +-----------------+  |  |",
+        "   |   head_lpos       |  |    | caller_id     |                       |  |",
+        "   |   tail_lpos       |  |    | dev_info      |                       |  |",
+        "   | fail              |  |    +---------------+                       |  |",
+        "   +-------------------+  |    | ...           |                       |  |",
+        "                          |    +---------------+                       |  |",
+        "                          |                                            |  |",
+        "                          +->+-data[]-------+                          |  |",
+        "                             | id           |                          |  |",
+        "                             | text         |                          |  |",
+        "                             +--------------+<-------------------------+  |",
+        "                             | id           |                             |",
+        "                             | text         |                             |",
+        "                             +--------------+<----------------------------+",
+        "                             | ...          |",
+        "                             +--------------+",
+        "* The lower bits of state_var are the id of the record, and the top 2 bits are its state. The record of id N is",
+        "  prb_desc[N % count] and printk_info[N % count] (count = 1 << count_bits), where seq % count is the same index.",
+        "* begin and next of the record are positions in data[] (modulo its size = 1 << size_bits), and the block between",
+        "  them begins with the id of the record, followed by the text.",
         "",
         "Simplified dmesg structure (3.5~5.9):",
         "",
@@ -147080,7 +147144,6 @@ class KernelSyscall:
         With `filters`, the tables without any matching entry are omitted."""
         defs = []
         stride = current_arch.ptrsize
-        shared_indices = []
         # ~v5.3 has the x32 only entries at 512~ of sys_call_table (x64), whose numbers drop __X32_SYSCALL_BIT
         kversion = Kernel.version()
         x32_in_x64 = is_x86_64() and kversion is not None and kversion < "5.4"
@@ -147182,13 +147245,6 @@ class KernelSyscall:
                  lambda: KernelAddressHeuristicFinder.get_sys_call_table_other("sparc32"),
                  Syscall.get_syscall_table("SPARC", "32"), 0),
             ]
-            # some numbers share a function (e.g., lstat and oldlstat are sys_newlstat), which is not a duplication
-            funcs = {}
-            for entry in Syscall.parse_syscall_table_defs(sparc_syscall_tbl):
-                nr, abi, _, func = entry[:4]
-                if abi in ("common", "32") and func not in ("sys_ni_syscall", "sys_nis_syscall"):
-                    funcs.setdefault(func, []).append(nr)
-            shared_indices = [tuple(nrs) for nrs in funcs.values() if len(nrs) > 1]
 
         tables = []
         for title, abi, address_getter, syscall_list, nr_base in defs:
@@ -147216,19 +147272,32 @@ class KernelSyscall:
 
             # the next table ends the table even with filters. sys_call_table_emu of s390x follows sys_call_table, and
             # compat_sys_call_table of PPC64 is after (e.g., v5.4) or before (e.g., v7.2) it (~v4.x interleaves them)
+            followings = []
             if abi in ("s390x", "ppc64", "ppc64_32") and stride <= current_arch.ptrsize:
                 other_abi = {"s390x": "s390x_emu", "ppc64": "ppc64_32", "ppc64_32": "ppc64"}[abi]
-                following = KernelAddressHeuristicFinder.get_sys_call_table_other(other_abi)
-                if following and sys_call_table_addr < following:
-                    count = (following - sys_call_table_addr) // stride
-                    if selection is None:
-                        all_indices = tuple(range(count))
-                        filtered_indices = all_indices
-                    else:
-                        all_indices, filtered_indices = selection
-                        all_indices = tuple(i for i in all_indices if i < count)
-                        filtered_indices = tuple(i for i in filtered_indices if i < count)
-                    selection = (all_indices, filtered_indices)
+                followings.append(KernelAddressHeuristicFinder.get_sys_call_table_other(other_abi))
+            elif is_x86_64():
+                # x32_sys_call_table may be followed by sys_call_table (v5.4), and ia32_sys_call_table by the x32 one (v5.8)
+                for _, other_abi, other_address_getter, _, _ in defs:
+                    if other_abi != abi:
+                        followings.append(other_address_getter())
+            # The arches without the name condition of analyze_syscall_function take a function after the table (e.g.,
+            # aarch32_opcode_cond_checks of ARM64 v6.1), so the table in kallsyms (CONFIG_KALLSYMS_ALL=y, or in .text of
+            # ARM32 and MIPS) ends at the next symbol.
+            if is_x86() or is_arm32() or is_arm64() or is_mips():
+                if Ksym.get_name(sys_call_table_addr):
+                    followings.append(Ksym.get_next_addr(sys_call_table_addr))
+            following = min([x for x in followings if x and sys_call_table_addr < x], default=None)
+            if following:
+                count = (following - sys_call_table_addr) // stride
+                if selection is None:
+                    all_indices = tuple(range(count))
+                    filtered_indices = all_indices
+                else:
+                    all_indices, filtered_indices = selection
+                    all_indices = tuple(i for i in all_indices if i < count)
+                    filtered_indices = tuple(i for i in filtered_indices if i < count)
+                selection = (all_indices, filtered_indices)
 
             # parse with filtering
             if selection is not None:
@@ -147263,8 +147332,16 @@ class KernelSyscall:
                     expected_name = syscall_list.nr_table[nr].name
                 else:
                     expected_name = "<UNDEFINED_IN_THIS_ARCH>"
+                # The unimplemented numbers share the stub, while some numbers share a real function (e.g., fcntl and
+                # fcntl64 of ia32 are compat_sys_fcntl64, 76 and 191 of s390x ~v4.14 are sys_getrlimit, and lstat and
+                # oldlstat of SPARC32 are sys_newlstat). A shared function without the symbol is taken as the stub.
                 indices = seen_indices[syscall_function_addr]
-                unique = len(indices) == 1 or tuple(indices) in shared_indices
+                if symbol_addr in ni_syscalls:
+                    unique = False
+                elif symbol == "<NO_SYMBOL>":
+                    unique = len(indices) == 1
+                else:
+                    unique = True
                 table["entries"].append({
                     "index": i, "address": addr, "function": syscall_function_addr, "symbol": symbol,
                     "name": expected_name, "valid": unique and is_valid,
@@ -147308,7 +147385,11 @@ class KernelSyscall:
             "ppc64_32": ["__powerpc_sys_ni_syscall", "sys_ni_syscall"],
             "s390x": ["__s390x_sys_ni_syscall", "sys_ni_syscall"],
             "s390x_emu": ["__s390_sys_ni_syscall", "sys_ni_syscall"],
+            # the numbers without an implementation point to sys_nis_syscall
+            "sparc32": ["sys_nis_syscall", "sys_ni_syscall"],
         }.get(abi, ["sys_ni_syscall"])
+        # CONFIG_POSIX_TIMERS=n aliases the timer syscalls (e.g., __arm64_sys_timer_create of v5.4) to it
+        ni_syscall_names = ni_syscall_names + ["sys_ni_posix_timers"]
         ni_syscalls = {}
         for name in ni_syscall_names:
             address = Ksym.get_addr(name, descriptor=True)
@@ -147318,16 +147399,10 @@ class KernelSyscall:
 
     @staticmethod
     def get_insn_pair(addr):
+        # the instructions are matched in the syntax of gdb regardless of context_code.use_capstone,
+        # and gdb takes bit 0 of the address as Thumb
         try:
-            if is_arm32() and Config.get("context_code.use_capstone"):
-                read_memory(addr & ~1, 1)
-                if addr & 1:
-                    mode = "THUMB"
-                else:
-                    mode = "ARM"
-                insns = list(Disasm.capstone_disassemble(addr, 2, mode=mode))
-            else:
-                insns = list(Disasm.gef_disassemble(addr, 2))
+            insns = list(Disasm.gdb_disassemble(addr, nb_insn=2))
         except (gdb.error, gdb.MemoryError):
             return None, None
         if len(insns) < 2:
@@ -147374,13 +147449,24 @@ class KernelSyscall:
             pattern = r"<(?:__powerpc_|__se_)?(?:compat_)?(?:sys|SyS|ppc|ppc32|ppc64)_"
         elif is_s390x():
             # the 32-bit entries (~v4.x) are followed by small integers (e.g., 0x3ff), which are valid addresses (lowcore)
-            pattern = r"<(?:__s390x_|__s390_)?(?:compat_)?(?:sys|SyS)_"
+            # The compat table of ~v3.13 has sys32_foo_wrapper and old32_foo_wrapper. v5.x~v6.1 aliases __s390x_sys_foo
+            # to __se_sys_foo, which gdb takes from the symbols of vmlinux or ks-apply.
+            pattern = r"<(?:__s390x_|__s390_|__se_)?(?:compat_)?(?:sys|SyS|sys32|old32)_"
         elif is_loongarch64():
             pattern = r"<sys_"
         elif is_sparc32():
             # the label flush_patch_four of entry.S shares the address of sys_vfork
-            pattern = r"<(?:sys_|SyS_|__sys_clone3|sunos_execv|flush_patch_four)"
+            # ~v4.16 has sparc_remap_file_pages (and ~v3.9 has sparc_sigaction)
+            pattern = r"<(?:sys_|SyS_|sparc_|__sys_clone3|sunos_execv|flush_patch_four)"
         else:
+            # A pointer after the table may be to the data (e.g., the name string of vvar_vclock_mapping after the table
+            # of i386 v7.2), which has no symbol without CONFIG_KALLSYMS_ALL. A hook of a module is not in vmlinux.
+            klayout = Kernel.layout()
+            in_text = klayout.text_base and klayout.text_end and klayout.text_base <= function < klayout.text_end
+            in_ro = klayout.ro_base and klayout.ro_end and klayout.ro_base <= function < klayout.ro_end
+            in_rw = klayout.rw_base and klayout.rw_end and klayout.rw_base <= function < klayout.rw_end
+            if not in_text and (in_ro or in_rw):
+                return None
             pattern = None
         if pattern and not re.match(pattern, symbol):
             return None
@@ -147391,21 +147477,28 @@ class KernelSyscall:
 
         if is_x86():
             prefix_mnemonics = ["endbr64", "endbr32"]
-            call_mnemonics = ["call"]
+            skip_mnemonics = ["call", "nop"]
+            # ftrace puts the 5-byte nop of the CPU: K8_NOP5_ATOMIC of ~v5.12 (e.g., on the default CPU of QEMU), and
+            # GENERIC_NOP5_ATOMIC (`lea esi,ds:[esi+eiz*1+0x0]`, also BYTES_NOP5 of v5.13~) and K7_NOP5_ATOMIC of i386
+            skip_opcodes = [b"\x66\x66\x66\x66\x90", b"\x3e\x8d\x74\x26\x00", b"\x3e\x8d\x44\x20\x00"]
         elif is_arm64():
             prefix_mnemonics = ["bti"]
-            call_mnemonics = ["bl"]
+            skip_mnemonics = ["bl", "nop"]
+            # ftrace puts `mov x9, x30` and nop (CONFIG_DYNAMIC_FTRACE_WITH_REGS or WITH_ARGS)
+            skip_opcodes = [b"\xe9\x03\x1e\xaa"]
         elif is_arm32():
             prefix_mnemonics = []
-            call_mnemonics = ["bl", "blx"]
+            skip_mnemonics = ["bl", "blx"]
+            skip_opcodes = []
         else:
             prefix_mnemonics = []
-            call_mnemonics = []
+            skip_mnemonics = []
+            skip_opcodes = []
 
         # Skip control-flow instrumentation before the actual syscall body.
         if insn.mnemonic in prefix_mnemonics:
             insn, insn2 = self.get_insn_pair(insn.address + len(insn.opcodes))
-        while insn and insn2 and (insn.mnemonic in call_mnemonics or (is_x86() and insn.mnemonic == "nop")):
+        while insn and insn2 and (insn.mnemonic in skip_mnemonics or insn.opcodes in skip_opcodes):
             insn, insn2 = self.get_insn_pair(insn.address + len(insn.opcodes))
         # CONFIG_FRAME_POINTER can put mov rbp, rsp before or after the -ENOSYS return value.
         if insn and is_x86() and insn.mnemonic == "push" and insn.operands[-1] in ("rbp", "ebp"):
@@ -147427,18 +147520,21 @@ class KernelSyscall:
                 while insn2 and (
                     insn2.mnemonic in ("pop", "leave") or (insn2.mnemonic == "mov" and insn2.operands[-1] in ("rsp", "esp"))
                 ):
-                    insn2 = self.get_insn_pair(insn2.address + len(insn2.opcodes))[0]
+                    insn2, _ = self.get_insn_pair(insn2.address + len(insn2.opcodes))
                 if insn2 is None:
                     pass
                 elif insn2.mnemonic == "ret":
                     is_valid = False
                 elif insn2.mnemonic == "jmp":
-                    try:
-                        insn3 = get_insn(AddressUtil.parse_address(insn2.operands[-1]))
-                        if insn3 and insn3.mnemonic == "ret":
-                            is_valid = False
-                    except (gdb.error, gdb.MemoryError, ValueError):
-                        pass
+                    # the return thunk (e.g., `jmp 0xffffffff82003dc0 <__x86_return_thunk>` with the symbols of gdb)
+                    # starts with ret, but those of SRSO (srso_return_thunk and srso_alias_return_thunk) start with call,
+                    # and that of the call depth tracking (call_depth_return_thunk, or __x86_return_skl ~v6.6) with shl
+                    target = ContextCodeCommand.get_branch_addr(insn2, use_regs=False)
+                    insn3, _ = self.get_insn_pair(target)
+                    if insn3 and insn3.mnemonic == "ret":
+                        is_valid = False
+                    elif re.fullmatch(r"<(?:\w+_return_thunk|__x86_return_skl)>", Symbol.format(target)):
+                        is_valid = False
         elif is_arm64():
             if len(insn.operands) == 2 and insn.operands[-1].split()[0] == "#0xffffffffffffffda":
                 is_valid = False
@@ -147457,7 +147553,7 @@ class KernelSyscall:
                 frame_mnemonics = ["stwu", "stdu", "addi", "mflr", "mtlr", "nop"]
             # the frame pointer saves and restores ra and s0 (9 instructions with -38), and ftrace adds nops
             try:
-                insns = list(Disasm.gef_disassemble(function, 16))
+                insns = list(Disasm.gdb_disassemble(function, nb_insn=16))
             except (gdb.error, gdb.MemoryError):
                 insns = []
             found = False
@@ -147610,13 +147706,14 @@ class KernelSyscallsCommand(GenericCommand, BufferingOutput):
             if removed_table and Ksym.get_addr(removed_table[1]):
                 self.quiet_add_out("{:s} is replaced by `{:s}()`.".format(*removed_table))
                 self.quiet_add_out("Each entry is embedded in `{:s}()` as a call instruction.".format(removed_table[1]))
-            elif table["abi"] == "x86_x32" and kversion and kversion < "5.4":
-                self.quiet_add_out("The x32 entries are at 512~ of sys_call_table (x64).")
             elif removed_table and kversion and "6.6.26" <= kversion:
                 self.quiet_add_out("`{:s}()` is unavailable; the corresponding ABI may be disabled.".format(removed_table[1]))
             elif abi_symbols and Ksym.get_kallsyms() and not any(Ksym.get_addr(x) for x in abi_symbols):
                 msg = "Neither the table nor the functions of the ABI are in kallsyms; the ABI may be disabled."
                 self.quiet_add_out(Color.grayify(msg))
+            # CONFIG_X86_X32=n (and ~v3.3 without x32) has no sys32_x32_rt_sigreturn, which is checked above
+            elif table["abi"] == "x86_x32" and kversion and kversion < "5.4":
+                self.quiet_add_out("The x32 entries are at 512~ of sys_call_table (x64).")
             else:
                 self.quiet_add_out("{} {}".format(Color.colorify("[!]", "bold red"), "Could not find the symbol"))
             return
@@ -147624,25 +147721,27 @@ class KernelSyscallsCommand(GenericCommand, BufferingOutput):
         self.quiet_add_out(titlify(table["title"]))
 
         # print legend
-        # the ABI column fits the longest name (e.g., loongarch64)
+        # the ABI column fits the longest name (e.g., loongarch64), and the index column fits the largest index
+        # (e.g., 1337 of a custom syscall)
         abi_width = max(8, len(table["abi"]))
+        index_digits = max([3] + [len(str(entry["index"])) for entry in table["entries"]])
         if not self.args.quiet:
-            fmt = "{:{w}s} {:5s} {:7s} {:30s} {:18s} {:18s} {:s}"
+            fmt = "{:{w}s} {:{iw}s} {:7s} {:30s} {:18s} {:18s} {:s}"
             legend = ["ABI", "Index", "IsValid", "Syscall Name", "Table Address", "Function Address", "Symbol"]
-            self.out.append(GefUtil.make_legend(fmt.format(*legend, w=abi_width)))
+            self.out.append(GefUtil.make_legend(fmt.format(*legend, w=abi_width, iw=index_digits + 2)))
 
         # print
         for entry in table["entries"]:
-            fmt = "{:{w}s} [{:03d}] {:7s} {:30s} {:#018x} {:#018x} {:s}"
+            fmt = "{:{w}s} [{:0{d}d}] {:7s} {:30s} {:#018x} {:#018x} {:s}"
             if entry["valid"]: # valid entry
                 msg = fmt.format(
                     table["abi"], entry["index"], "valid", entry["name"], entry["address"], entry["function"],
-                    entry["symbol"], w=abi_width,
+                    entry["symbol"], w=abi_width, d=index_digits,
                 )
             else: # invalid entry
                 msg = fmt.format(
                     table["abi"], entry["index"], "invalid", entry["name"], entry["address"], entry["function"],
-                    entry["symbol"], w=abi_width,
+                    entry["symbol"], w=abi_width, d=index_digits,
                 )
                 msg = Color.grayify(msg)
             self.out.append(msg)
@@ -148754,7 +148853,8 @@ class GdtInfoCommand(GenericCommand, BufferingOutput):
     parser = argparse.ArgumentParser(prog=_cmdline_)
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--only-gdt", action="store_true", help="show only GDT entries (qemu-system/VMware/KGDB only).")
-    group.add_argument("--only-ldt", action="store_true", help="show only LDT entries (qemu-system/VMware/KGDB only).")
+    group.add_argument("--only-ldt", action="store_true",
+                       help="show only LDT entries (qemu-system/VMware/KGDB, or a process by modify_ldt).")
     parser.add_argument("--ldt-base", type=AddressUtil.parse_address, metavar="ADDRESS",
                         help="supply a known full cached LDT base instead of inferring it from the GDT.")
     parser.add_argument("--no-current", action="store_true",
@@ -148775,6 +148875,8 @@ class GdtInfoCommand(GenericCommand, BufferingOutput):
         "In long-mode compatibility code, QEMU may print only the low 32 bits of the cached LDT base.",
         "The full LDT base is inferred from a matching GDT descriptor; it may differ from the CPU's cached value.",
         "Use --ldt-base with a known full address to override this inference.",
+        "With --only-ldt, the LDT of a process is read by running modify_ldt in the inferior;",
+        "seccomp may block or terminate it.",
     ])
 
     # arch/x86/include/asm/segment.h
@@ -148839,7 +148941,12 @@ class GdtInfoCommand(GenericCommand, BufferingOutput):
         if is_qemu_system():
             return QemuMonitor.get_x86_segments().get("protected", True)
         if is_vmware():
-            return GefUtil.get_x86_descriptor_mode() != "real"
+            if GefUtil.get_x86_descriptor_mode() == "real":
+                return False
+            # EFLAGS.VM, as QemuMonitor.get_x86_segments() sees
+            eflags = get_register("eflags")
+            if eflags is not None and eflags & (1 << 17):
+                return False
         return True
 
     def print_seg_info(self):
@@ -148847,16 +148954,21 @@ class GdtInfoCommand(GenericCommand, BufferingOutput):
             return
         selector_loaded = self.is_selector_loaded()
         self.out.append(titlify("Current register values"))
+        # e.g., the selected thread is running in non-stop mode
+        if get_register("cs") is None:
+            self.err_add_out("The segment registers are unreadable")
+            return
         for k in ["cs", "ds", "es", "fs", "gs", "ss"]:
             v = get_register(k)
             red_k = Color.colorify("{:4s}".format(k), "bold red")
+            # a selector is 16 bits
             if not selector_loaded:
-                self.out.append("{:s}: {:#4x}".format(red_k, v))
+                self.out.append("{:s}: {:#6x}".format(red_k, v))
                 continue
             rpl = v & 0b11
             ti = (v >> 2) & 0b1
             index = (v >> 3)
-            self.out.append("{:s}: {:#4x} (=rpl:{:d}, ti:{:d}, index:{:d})".format(red_k, v, rpl, ti, index))
+            self.out.append("{:s}: {:#6x} (=rpl:{:d}, ti:{:d}, index:{:d})".format(red_k, v, rpl, ti, index))
         if not selector_loaded:
             self.out.append(" * In real mode or VM86 mode, these values are not selectors")
         self.out.append(" * rpl: Requested Privilege Level (0:Ring0, 3:Ring3)")
@@ -148898,7 +149010,7 @@ class GdtInfoCommand(GenericCommand, BufferingOutput):
                 0b0110: ["16bit interrupt gate", "Reserved"],
                 0b0111: ["16bit trap gate", "Reserved"],
                 0b1000: ["Reserved", "Reserved"],
-                0b1001: ["Available 32bit TSS", "64bit TSS"],
+                0b1001: ["Available 32bit TSS", "Available 64bit TSS"],
                 0b1010: ["Reserved", "Reserved"],
                 0b1011: ["Busy 32bit TSS", "Busy 64bit TSS"],
                 0b1100: ["32bit call gate", "64bit call gate"],
@@ -148949,7 +149061,7 @@ class GdtInfoCommand(GenericCommand, BufferingOutput):
                 entry["l"] = (val >> 53) & 0x01
                 dbl = (entry["db"] << 1) | entry["l"]
                 entry["dbl"] = "{:d}".format(dbl)
-                entry["dbl_s"] = ["16bit", "64bit", "32bit", "(N/A)"][dbl]
+                entry["dbl_s"] = ["16bit", "64bit", "32bit", "N/A"][dbl]
 
                 entry["avl"] = (val >> 52) & 0x01
 
@@ -149025,6 +149137,9 @@ class GdtInfoCommand(GenericCommand, BufferingOutput):
         if is_alive() and self.is_selector_loaded():
             for k in ["cs", "ds", "es", "fs", "gs", "ss"]:
                 v = get_register(k)
+                # e.g., the selected thread is running in non-stop mode
+                if v is None:
+                    continue
                 ti = (v >> 2) & 0b1
                 index = int(v >> 3)
                 if v & ~0b11 != 0 and ti == ldt:
@@ -149039,17 +149154,19 @@ class GdtInfoCommand(GenericCommand, BufferingOutput):
         return regs
 
     def print_entries(self, entries, segm_desc=None, skip_null=False, ldt=False):
-        no_current = self.args.no_current and not ldt
+        no_current = self.args.no_current
         if no_current:
             regs = {}
         else:
             regs = self.get_segreg_list(ldt=ldt)
         long_mode = GefUtil.get_x86_descriptor_mode() == "long"
+        # GDT and LDT have 8192 entries at most
+        index_width = max(2, len(str(len(entries) - 1)))
 
         # print legend
-        fmt = "{:2s} {:20s} {:18s} {:18s} {:10s} {:1s} {:8s} {:3s} {:1s} {:3s} {:12s} {:s}"
+        fmt = "{:{iw}s} {:20s} {:18s} {:18s} {:10s} {:1s} {:8s} {:3s} {:1s} {:3s} {:12s} {:s}"
         legend = ["#", "SegmentName", "Value", "BASE", "LIMIT", "G", "D/B,L", "AVL", "P", "DPL", "S", "TYPE"]
-        self.out.append(GefUtil.make_legend(fmt.format(*legend)))
+        self.out.append(GefUtil.make_legend(fmt.format(*legend, iw=index_width)))
 
         # print entry
         i = 0
@@ -149106,7 +149223,7 @@ class GdtInfoCommand(GenericCommand, BufferingOutput):
                 regstr = ""
 
             # print
-            self.out.append("{:<2d} {:20s} {:s} {:s}".format(i, segname, estr, regstr).rstrip())
+            self.out.append("{:<{iw}d} {:20s} {:s} {:s}".format(i, segname, estr, regstr, iw=index_width).rstrip())
 
             i += 1
         return
@@ -149287,7 +149404,7 @@ class GdtInfoCommand(GenericCommand, BufferingOutput):
             if ldt is None or int(ldt) == 0:
                 base, limit = 0, 0
             elif ldt.type.strip_typedefs().target().strip_typedefs().code == gdb.TYPE_CODE_STRUCT:
-                # struct ldt_struct (v4.1.y~) has entries and size (nr_entries since v4.14).
+                # struct ldt_struct (v4.1.y~) has entries and size (nr_entries since v4.13).
                 # With PTI, the CPU reads the alias of entries at ldt_slot_va(slot).
                 base = GefUtil.field_int(ldt, "entries")
                 nr_entries = GefUtil.field_int(ldt, "nr_entries")
@@ -149344,10 +149461,40 @@ class GdtInfoCommand(GenericCommand, BufferingOutput):
         self.print_entries(entries, skip_null=True, ldt=True)
         return
 
+    def print_ldt_by_syscall(self):
+        # a step of the syscall in a guest of qemu-system or VMware may enter the kernel
+        if not is_alive() or is_core_file() or is_in_kernel() or is_rr() or is_pin() or is_qiling():
+            self.err_add_out("Could not run modify_ldt in this target")
+            return
+        sp = current_arch.sp
+        section = ProcessMap.process_lookup_address(sp)
+        if section is None:
+            self.err_add_out("Could not find the stack")
+            return
+        # the LDT (8192 entries at most) is copied above $sp
+        size = min(section.page_end - sp, 0x10000) & ~7
+        with ContextManager.temporary_memory(sp, length=size):
+            ret = Checksec.call_syscall("modify_ldt", [0, sp, size]) # read_ldt
+            if ret is None or ret < 0:
+                self.err_add_out("Failed to run modify_ldt")
+                return
+            ldt_data = read_memory(sp, ret)
+
+        self.out.append(titlify("LDT Entry (by modify_ldt)"))
+        # read_ldt() returns 0 without the LDT, or fills the rest of the buffer with zeros
+        if ret == 0:
+            self.info_add_out("LDT is not active")
+            return
+        entries = slice_unpack(ldt_data, 8)
+        if size < 0x10000 and entries[-1] != 0:
+            self.warn_add_out("The LDT may continue after the stack ({:#x} bytes)".format(size))
+        self.print_entries(entries, skip_null=True, ldt=True)
+        return
+
     def print_gdt_entry_legend(self):
         self.out.append(titlify("legend (GDT/LDT entry for S=1)"))
         self.out.append("              <Flag bytes->        <----- Access bytes----->")
-        self.out.append("                                          <---Type bytes--->")
+        self.out.append("                                               <Type bytes->")
         self.out.append(" 31            23 22 21 20 19       15 14  12   11 10 9  8  7            0bit")
         self.out.append("-------------------------------------------------------------------------- 8byte")
         self.out.append("|             |  |D |  |A |        |  |   |    |  |D |R |A |             |")
@@ -149372,16 +149519,16 @@ class GdtInfoCommand(GenericCommand, BufferingOutput):
         self.out.append("   * S                  : Descriptor type flag (0:SystemSegment, 1:Code/DataSegment)")
         self.out.append("   * Type bytes (if S=1)")
         self.out.append("     * E                : Executable bit (0:Unexecutable/DataSegment, 1:Executable/CodeSegment)")
-        self.out.append("     * DC (if code seg) : Conforming bit (0:NoConforming, 1:Conforming)")
+        self.out.append("     * DC (if code seg) : Conforming bit (0:NonConforming, 1:Conforming)")
         self.out.append("     * DC (if data seg) : Direction bit (0:ExpandUp, 1:ExpandDown)")
         self.out.append("     * RW (if code seg) : Read/Exec bit (0:ExecOnly, 1:Read/Exec)")
         self.out.append("     * RW (if data seg) : Read/Write bit (0:ReadOnly, 1:Read/Write)")
-        self.out.append("     * AC               : Access bit (0:NotAccessed, 1:Accessed)")
+        self.out.append("     * AC               : Accessed bit (0:NotAccessed, 1:Accessed)")
         self.out.append(titlify("legend (GDT/LDT entry for S=0, TSS/LDT)"))
-        self.out.append("                                          <---Type bytes--->")
+        self.out.append("                                               <Type bytes->")
         self.out.append(" 31            23 22 21 20 19       15 14  12   11          7            0bit")
         self.out.append("-------------------------------------------------------------------------- 16byte")
-        self.out.append("|                             ZERO1 (x64 only)                           |")
+        self.out.append("|                              ZERO (x64 only)                           |")
         self.out.append("-------------------------------------------------------------------------- 12byte")
         self.out.append("|                          BASE3 63:32 (x64 only)                        |")
         self.out.append("-------------------------------------------------------------------------- 8byte")
@@ -149404,7 +149551,7 @@ class GdtInfoCommand(GenericCommand, BufferingOutput):
         self.out.append("     * 0110             : 16bit interrupt gate / Reserved")
         self.out.append("     * 0111             : 16bit trap gate      / Reserved")
         self.out.append("     * 1000             : Reserved             / Reserved")
-        self.out.append("     * 1001             : Available 32bit TSS  / 64bit TSS")
+        self.out.append("     * 1001             : Available 32bit TSS  / Available 64bit TSS")
         self.out.append("     * 1010             : Reserved             / Reserved")
         self.out.append("     * 1011             : Busy 32bit TSS       / Busy 64bit TSS")
         self.out.append("     * 1100             : 32bit call gate      / 64bit call gate")
@@ -149412,8 +149559,8 @@ class GdtInfoCommand(GenericCommand, BufferingOutput):
         self.out.append("     * 1110             : 32bit interrupt gate / 64bit interrupt gate")
         self.out.append("     * 1111             : 32bit trap gate      / 64bit trap gate")
         self.out.append(titlify("legend (GDT/LDT entry for S=0, 32/64bit call gate)"))
-        self.out.append("                                          <---Type bytes--->")
-        self.out.append(" 31                        19       15 14  12   11          7      4     0bit")
+        self.out.append("                                               <Type bytes->")
+        self.out.append(" 31                                 15 14  12   11          7      4     0bit")
         self.out.append("-------------------------------------------------------------------------- 16byte")
         self.out.append("|                              ZERO (x64 only)                           |")
         self.out.append("-------------------------------------------------------------------------- 12byte")
@@ -149439,11 +149586,15 @@ class GdtInfoCommand(GenericCommand, BufferingOutput):
         if not args.quiet and not args.no_current:
             self.print_seg_info()
 
-        if is_qemu_system() or is_vmware() or is_kgdb():
+        # gef.kgdb_force makes is_kgdb() true also before the connection
+        if is_alive() and (is_qemu_system() or is_vmware() or is_kgdb()):
             if not args.only_ldt:
                 self.print_gdt_real()
             if not args.only_gdt:
                 self.print_ldt_real(args.ldt_base)
+        # a process has no readable GDT, and its LDT is read only on request, since a syscall runs in the inferior
+        elif args.only_ldt:
+            self.print_ldt_by_syscall()
         else:
             self.print_gdt_example()
 
@@ -149477,6 +149628,7 @@ class IdtInfoCommand(GenericCommand, BufferingOutput):
     ])
 
     # arch/x86/include/asm/trapnr.h; X86_TRAP_IRET (32) is not an IDT vector.
+    # 28 and 30 are of AMD64 (Linux does not name them).
     INTERRUPT_DESCRIPTION = {
         0: "#DE: Divide-by-zero",
         1: "#DB: Debug",
@@ -149500,7 +149652,9 @@ class IdtInfoCommand(GenericCommand, BufferingOutput):
         19: "#XF: SIMD Floating-Point Exception",
         20: "#VE: Virtualization Exception",
         21: "#CP: Control Protection Exception",
+        28: "#HV: Hypervisor Injection Exception",
         29: "#VC: VMM Communication Exception",
+        30: "#SX: Security Exception",
     }
 
     # the real-mode interrupt vector table of IBM PC BIOS
@@ -149578,7 +149732,9 @@ class IdtInfoCommand(GenericCommand, BufferingOutput):
         out = ""
         out += "{:#0{:d}x} ".format(idt.value, val_width)
         out += "{:#03x} ".format(idt.gate_type)
-        out += "{:#03x} ".format(idt.ist) # codespell:ignore
+        # 32-bit gates have no IST
+        if entry_size == 16:
+            out += "{:#03x} ".format(idt.ist) # codespell:ignore
         out += "{:#03x} ".format(idt.dpl)
         out += "{:#03x} ".format(idt.present)
         out += "{:#06x}:{:#0{:d}x}".format(idt.segment, idt.offset, ofs_width)
@@ -149592,9 +149748,14 @@ class IdtInfoCommand(GenericCommand, BufferingOutput):
             return "{:3s} {:36s} {:10s} {:6s}:{:6s} {:s}".format("#", "name", "value", "segm", "offset", "linear")
         val_width = entry_size * 2 + 2
         ofs_width = entry_size + 2
-        return "{:3s} {:36s} {:{:d}s} {:3s} {:3s} {:3s} {:3s} {:6s}:{:{:d}s}".format(
-            "#", "name", "value", val_width, "typ",
-            "ist", "dpl", "p", "segm", "offset", ofs_width, # codespell:ignore
+        # 32-bit gates have no IST
+        if entry_size == 16:
+            return "{:3s} {:36s} {:{:d}s} {:3s} {:3s} {:3s} {:3s} {:6s}:{:{:d}s}".format(
+                "#", "name", "value", val_width, "typ",
+                "ist", "dpl", "p", "segm", "offset", ofs_width, # codespell:ignore
+            )
+        return "{:3s} {:36s} {:{:d}s} {:3s} {:3s} {:3s} {:6s}:{:{:d}s}".format(
+            "#", "name", "value", val_width, "typ", "dpl", "p", "segm", "offset", ofs_width,
         )
 
     def print_idt_example(self):
@@ -149693,21 +149854,31 @@ class IdtInfoCommand(GenericCommand, BufferingOutput):
         self.out.append(titlify("IDT Entry: base:{:#x} / limit:{:#x}".format(base, limit)))
 
         # print legend
-        self.out.append(GefUtil.make_legend(self.idtval2str_legend(entry_size)))
+        legend = self.idtval2str_legend(entry_size)
+        # the symbol of the handler follows, as the linear address of real mode does
+        if entry_size != 4:
+            legend += " symbol"
+        self.out.append(GefUtil.make_legend(legend))
 
         # FRED [6.9~] invalidates the IDT after setting CR4.FRED, and delivers the events without it
-        cr4 = get_register("cr4", use_monitor=True)
+        cr4 = get_register("cr4", use_mbed_exec=True, use_monitor=True)
         if cr4 is not None and cr4 & (1 << 32):
             self.info_add_out("FRED is enabled; IDT is not used")
             return
 
         # Reset IDTR values can also name a live table; keep this guard to avoid dumping up to 256 unset vectors.
-        if (base == 0x0 and limit == 0xffff) or limit == 0x0:
+        # The real-mode interrupt vector table is usually at the reset value, and has 256 vectors at most.
+        if entry_size != 4 and base == 0x0 and limit == 0xffff:
+            self.err_add_out("IDT is uninitialized")
+            return
+        if limit == 0x0:
             self.err_add_out("IDT is uninitialized")
             return
 
+        size = min(limit + 1, entry_size * 256)
+        if size % entry_size:
+            self.warn_add_out("Ignoring {:d} trailing IDT byte(s)".format(size % entry_size))
         try:
-            size = min(limit + 1, entry_size * 256)
             idt_data = GefUtil.read_x86_descriptor_table(base, size - size % entry_size)
         except gdb.MemoryError:
             self.err_add_out("Memory read error")
@@ -149739,7 +149910,8 @@ class IdtInfoCommand(GenericCommand, BufferingOutput):
                 # a real-mode handler rarely has a symbol
                 sym = " {:#08x}".format((idt.segment << 4) + idt.offset)
             elif idt.present and idt.gate_type != 5:
-                sym = " " + Symbol.format(idt.offset, missing="NO_SYMBOL")
+                # the handlers are named also before kallsyms is parsed by another command, as vbar does
+                sym = " " + Symbol.format(idt.offset, missing="NO_SYMBOL", ksym="prefer")
             else:
                 sym = ""
             self.out.append("{:<3d} {:36s} {:s}{:s}".format(i, int_name, valstr, sym))
@@ -149773,13 +149945,16 @@ class IdtInfoCommand(GenericCommand, BufferingOutput):
         self.out.append(" * offset           : Offset to handler procedure entry point")
         if entry_size == 16:
             self.out.append(" * ist              : Interrupt stack table") # codespell:ignore
-        self.out.append(" * type             : One of following")
+        self.out.append(" * type             : One of the following")
         if entry_size == 8:
             self.out.append("                        0x5: Task gate (segment selects a TSS; no handler offset)")
             self.out.append("                        0x6: 16-bit interrupt gate")
             self.out.append("                        0x7: 16-bit trap gate")
-        self.out.append("                        0xE: 32/64-bit interrupt gate")
-        self.out.append("                        0xF: 32/64-bit trap gate")
+            self.out.append("                        0xE: 32-bit interrupt gate")
+            self.out.append("                        0xF: 32-bit trap gate")
+        else:
+            self.out.append("                        0xE: 64-bit interrupt gate")
+            self.out.append("                        0xF: 64-bit trap gate")
         self.out.append(" * dpl              : Descriptor privilege level")
         self.out.append(" * p                : Segment present flag")
         return
@@ -149790,7 +149965,8 @@ class IdtInfoCommand(GenericCommand, BufferingOutput):
     def do_invoke(self, args):
         self.out = []
 
-        if is_qemu_system() or is_vmware() or is_kgdb():
+        # gef.kgdb_force makes is_kgdb() true also before the connection
+        if is_alive() and (is_qemu_system() or is_vmware() or is_kgdb()):
             self.print_idt_real()
         else:
             self.print_idt_example()
@@ -202288,6 +202464,7 @@ class KernelSlab(KernelSlabAllocator):
 
     def walk_caches(
         self, target_names, cpus, *, names_only=False, reverse_walk=False, simple=False, quiet=True, skip_page2virt=False,
+        skip_partial=False, skip_full=False, skip_free=False,
     ):
         kversion = Kernel.version()
         current_kmem_cache = self.get_next_kmem_cache(self.slab_caches, point_to_base=False, reverse_walk=reverse_walk)
@@ -202380,21 +202557,21 @@ class KernelSlab(KernelSlabAllocator):
                 slabs_list = {}
 
                 node_page_head = current_kmem_cache_node + self.kmem_cache_node_offset_slabs_partial
-                if is_valid_addr(node_page_head):
+                if not skip_partial and is_valid_addr(node_page_head):
                     current_node_page = read_int_from_memory(node_page_head)
                     slabs_list["slabs_partial"] = self.walk_node_list(
                         node_page_head, current_node_page, kmem_cache, simple=simple, skip_page2virt=skip_page2virt,
                     )
 
                 node_page_head = current_kmem_cache_node + self.kmem_cache_node_offset_slabs_full
-                if is_valid_addr(node_page_head):
+                if not skip_full and is_valid_addr(node_page_head):
                     current_node_page = read_int_from_memory(node_page_head)
                     slabs_list["slabs_full"] = self.walk_node_list(
                         node_page_head, current_node_page, kmem_cache, simple=simple, skip_page2virt=skip_page2virt,
                     )
 
                 node_page_head = current_kmem_cache_node + self.kmem_cache_node_offset_slabs_free
-                if is_valid_addr(node_page_head):
+                if not skip_free and is_valid_addr(node_page_head):
                     current_node_page = read_int_from_memory(node_page_head)
                     slabs_list["slabs_free"] = self.walk_node_list(
                         node_page_head, current_node_page, kmem_cache, simple=simple, skip_page2virt=skip_page2virt,
@@ -202784,6 +202961,10 @@ class SlabDumpCommand(GenericCommand, BufferingOutput, SlabDumpCommandMixin):
             reverse_walk=self.args.reverse_walk,
             simple=self.args.simple,
             quiet=self.args.quiet,
+            # the lists not to display are not walked
+            skip_partial=self.args.skip_partial,
+            skip_full=self.args.skip_full,
+            skip_free=self.args.skip_free,
         )
         if self.args.list or self.args.list_no_sort:
             self.dump_names(parsed_caches)
@@ -203281,13 +203462,16 @@ class KernelSlob(KernelSlabAllocator):
 
     def walk_caches(
         self, target_names, *, names_only=False, reverse_walk=False, simple=False,
-        large=True, medium=True, small=True
+        large=True, medium=True, small=True, skip_caches=False,
     ):
         current_kmem_cache = self.get_next_kmem_cache(self.slab_caches, point_to_base=False, reverse_walk=reverse_walk)
         parsed_caches = [{"name": "slab_caches", "next": current_kmem_cache}]
 
         seen = set()
         while current_kmem_cache + self.kmem_cache_offset_list != self.slab_caches:
+            # the free lists need no caches
+            if skip_caches:
+                break
             if current_kmem_cache in seen:
                 warn("Corrupted slab_caches (Loop detected at {:#x})".format(current_kmem_cache))
                 break
@@ -203470,6 +203654,8 @@ class SlobDumpCommand(GenericCommand, BufferingOutput, SlabDumpCommandMixin):
             large=self.args.large,
             medium=self.args.medium,
             small=self.args.small,
+            # the caches are used only by -v, the names and the list
+            skip_caches=not (self.args.verbose or target_names or self.args.list or self.args.list_no_sort),
         )
         if self.args.list or self.args.list_no_sort:
             self.dump_names(parsed_caches)
@@ -206963,7 +207149,9 @@ class KernelPageCacheCommand(GenericCommand, BufferingOutput):
     group = parser.add_mutually_exclusive_group()
     group.add_argument("-d", "--dump", action="store_true", help="also show the cached bytes as an xxd dump.")
     group.add_argument("-t", "--text", action="store_true", help="show the cached bytes as UTF-8 text.")
-    parser.add_argument("-s", "--size", type=AddressUtil.parse_address, help="override inode->i_size.")
+    # a size is not truncated to the width of an address (e.g., 0x100000000 on i386)
+    parser.add_argument("-s", "--size", type=lambda x: AddressUtil.parse_address(x, signed=True),
+                        help="override inode->i_size.")
     parser.add_argument("--head-offset", type=AddressUtil.parse_address,
                         help="offsetof(address_space, i_pages.xa_head, i_pages.rnode or page_tree.rnode).")
     parser.add_argument("--meta", action="store_true", help="display offset information.")
@@ -207321,17 +207509,35 @@ class KernelPageCacheCommand(GenericCommand, BufferingOutput):
         self.row_format = "{:18s} {:18s} {:18s} {:12s} {:s}"
         if not self.args.text:
             self.quiet_add_out(GefUtil.make_legend(self.row_format.format("offset", "page", "phys", "size", "status")))
+        tmp_path = None
         try:
             with contextlib.ExitStack() as stack:
                 output = None
                 if self.args.output:
-                    output = stack.enter_context(open(os.path.expanduser(self.args.output), "wb"))
+                    # A failure while writing (e.g., the disk is full) must not leave a truncated file instead of the
+                    # previous one, so a temporary file in the same directory replaces it, like dump-commands
+                    target = os.path.realpath(os.path.expanduser(self.args.output)) # replace the target of the symlink
+                    tmp_fd, tmp_path = tempfile.mkstemp(dir=os.path.dirname(target), prefix=".kpagecache-")
+                    output = stack.enter_context(os.fdopen(tmp_fd, "wb"))
                 copied = self.dump_pages(sorted(entries), output)
                 if output is not None:
                     output.truncate(self.size)
+            if tmp_path is not None:
+                if os.path.exists(target):
+                    os.chmod(tmp_path, os.stat(target).st_mode & 0o7777)
+                else:
+                    # mkstemp makes it 0600, unlike open()
+                    umask = os.umask(0)
+                    os.umask(umask)
+                    os.chmod(tmp_path, 0o666 & ~umask)
+                os.replace(tmp_path, target)
         except (gdb.MemoryError, OSError, ValueError, OverflowError) as exception:
             err("Could not dump the page cache: {}".format(exception))
             return
+        finally:
+            # e.g., the failure above or Ctrl-C
+            if tmp_path is not None and os.path.exists(tmp_path):
+                os.unlink(tmp_path)
 
         for node, reason in self.tree.broken.items():
             self.warn_add_out("Broken page tree at {:#x}: {:s}".format(node, reason))
@@ -207681,7 +207887,11 @@ class KernelSkbCommand(GenericCommand, BufferingOutput):
                 self.out.append("    frags[{:d}]: ??? (unreadable)".format(i))
                 continue
             page, offset, size, virt = item["page"], item["offset"], item["size"], item["virt"]
-            out = "    frags[{:d}]: page: {:#x}, ".format(i, page)
+            # the lowest bit of netmem_ref marks a net_iov, whose address is the one without the bit
+            if page & 1:
+                out = "    frags[{:d}]: net_iov: {:#x}, ".format(i, page & ~1)
+            else:
+                out = "    frags[{:d}]: page: {:#x}, ".format(i, page)
             if virt:
                 out += "(virt: {:#x}), ".format(virt)
             out += "offset: {:#x}, size: {:#x}".format(offset, size)
@@ -207704,7 +207914,8 @@ class KernelSkbCommand(GenericCommand, BufferingOutput):
         self.out.append("    nr_frags: {:d}  (offset +{:#x}, {:s}{:s})".format(
             nr_frags, nr_offset, source, limit,
         ))
-        if source == "DWARF" and nr_frags > max_frags:
+        # without the bounds of frags[], 0xff is the storage-type limit
+        if source == "DWARF" and nr_frags > (max_frags or 0xff):
             self.out.append("    [!] nr_frags exceeds the size of frags[] (broken or freed?)")
         elif source == "DWARF":
             self.dump_frags(shinfo, nr_frags)
@@ -208072,6 +208283,7 @@ class KernelBpfCommand(GenericCommand, BufferingOutput):
         # init
         ret = self.kbpf.initialize()
         progs = maps = links = None
+        links_unreadable = False
         if ret:
             try:
                 # the progs are also needed to show the progs of the links
@@ -208083,10 +208295,14 @@ class KernelBpfCommand(GenericCommand, BufferingOutput):
                     maps = self.kbpf.get_maps()
                 else:
                     maps = []
-                if args.meta or not (args.only_progs or args.only_maps):
-                    links = self.kbpf.get_links()
             except gdb.MemoryError:
                 pass
+            # the progs and the maps are shown without the links
+            if maps is not None and (args.meta or not (args.only_progs or args.only_maps)):
+                try:
+                    links = self.kbpf.get_links()
+                except gdb.MemoryError:
+                    links_unreadable = True
         if args.meta or not ret:
             meta = self.kbpf.meta[:]
             if maps is not None:
@@ -208094,6 +208310,8 @@ class KernelBpfCommand(GenericCommand, BufferingOutput):
                 meta.append(("info", "Num of maps: {:d}".format(len(maps))))
             if links is not None:
                 meta.append(("info", "Num of links: {:d}".format(len(links))))
+            elif links_unreadable:
+                meta.append(("err", "Failed to read the links of link_idr"))
             for func, line in Kernel.export_meta(self, meta):
                 func(line)
         if not ret:
@@ -208106,6 +208324,8 @@ class KernelBpfCommand(GenericCommand, BufferingOutput):
             # link_idr is introduced from 5.8
             if kversion < "5.8":
                 self.quiet_err("Unsupported before v5.8")
+            elif links_unreadable:
+                self.quiet_err("Failed to read the links of link_idr")
             else:
                 self.quiet_err("Could not find link_idr")
             return
@@ -208121,6 +208341,9 @@ class KernelBpfCommand(GenericCommand, BufferingOutput):
             self.dump_bpf_maps(maps)
         if links is not None and not (args.only_progs or args.only_maps):
             self.dump_bpf_links(links, progs)
+        elif links_unreadable and not (args.only_progs or args.only_maps):
+            self.out.append(titlify("link_idr"))
+            self.err_add_out("Failed to read the links of link_idr")
 
         self.print_output(check_terminal_size=True)
         return
@@ -208466,8 +208689,8 @@ class KernelDeviceIOCommand(GenericCommand, BufferingOutput):
             if self.layout is None:
                 err("Could not recognize struct resource at {:#x}".format(root))
                 continue
-            # the root alone means that no range is soft reserved
-            if title == "Soft Reserved" and len(resources) == 1 and not args.meta:
+            # the root alone means that no range is soft reserved, unless the walk stopped
+            if title == "Soft Reserved" and len(resources) == 1 and not self.incomplete and not args.meta:
                 continue
             if args.meta:
                 self.out.append("{:s}: {:#x}".format(title, root))
@@ -209437,8 +209660,8 @@ class KernelNetDevice:
             if not nodes:
                 continue
             for candidate_distance in dict.fromkeys(name_distances):
-                # dev_valid_name() rejects only "/", ":" and the spaces, so a name may have non-ASCII bytes,
-                # each of which is checked as a char here
+                # dev_valid_name() rejects only "/", ":" and the spaces, so a name may have non-ASCII bytes.
+                # isspace() of the kernel is true for 0xa0 but not for 0x85 (e.g., the second byte of "Å" in UTF-8).
                 try:
                     names = [read_cstring_from_memory(node - candidate_distance, 0x10, raw=True) for node in nodes]
                 except gdb.MemoryError:
@@ -209447,11 +209670,12 @@ class KernelNetDevice:
                     not name
                     or len(name) >= 0x10
                     or name in (b".", b"..")
-                    or any(c.isspace() or c in "/:" for c in String.bytes2str(name))
+                    or any(c in b"\t\n\v\f\r \xa0/:" for c in name)
                     for name in names
                 ):
                     continue
-                if b"lo" not in names:
+                # lo is the anchor of the heuristic, but the loopback may be renamed (e.g., loop0)
+                if (candidate_offset, candidate_distance) != (offset_head, distance) and b"lo" not in names:
                     continue
 
                 self.offset_dev_base_head = candidate_offset
@@ -209488,10 +209712,10 @@ class KernelNetDevice:
         return True
 
     def get_devices(self, napi=False):
-        """Return [{"net", "label", "inum", "devices"}, ...] of each network namespace, starting with init_net.
+        """Return [{"net", "label", "inum", "devices", "broken"}, ...] of each network namespace, starting with init_net.
         "label" is "init_net" or None, and "inum" is None if it is unknown. "devices" is the list of the net_devices
         as dicts. A field is None if its layout is not verified. "net_device" is &net_device.name if
-        offsetof(net_device, name) is unknown. "napi" is read only if `napi`.
+        offsetof(net_device, name) is unknown. "napi" is read only if `napi`. "broken" tells where the list stopped.
         """
         offsets = {}
         if self.offset_name is None:
@@ -209509,7 +209733,8 @@ class KernelNetDevice:
                 inum = read_int32_from_memory(net + self.offset_inum, safe=True)
             head = net + self.offset_dev_base_head
             devices = []
-            for name_addr in KernelListHead(head, self.distance_dev_list_name).iter_entries():
+            lh = KernelListHead(head, self.distance_dev_list_name)
+            for name_addr in lh.iter_entries():
                 name = read_cstring_from_memory(name_addr, 0x10, safe=True, allow_non_ascii=True)
                 if self.offset_name is not None:
                     netdev = name_addr - self.offset_name
@@ -209544,7 +209769,11 @@ class KernelNetDevice:
                     napi_head = name_addr + self.distance_dev_list_name + current_arch.ptrsize * 2
                     fields["napi"] = KernelListHead(napi_head).parse()
                 devices.append(fields)
-            nets.append({"net": net, "label": label, "inum": inum, "devices": devices})
+            # e.g., the list of another namespace is unreadable halfway
+            broken = None
+            if lh.broken:
+                broken = "{:s} at {:#x}".format(lh.broken_reason, lh.broken_at)
+            nets.append({"net": net, "label": label, "inum": inum, "devices": devices, "broken": broken})
         return nets
 
     def infer_offsets(self, entries):
@@ -209854,6 +210083,9 @@ class KernelNetDeviceCommand(GenericCommand, BufferingOutput):
                 title += " (inum: {:d})".format(net["inum"])
             self.out.append(titlify(title))
             self.dump_net(net["devices"], args.verbose)
+            # it is not quiet, since the rows look complete without it
+            if net["broken"]:
+                self.warn_add_out("The device list is incomplete: {:s}".format(net["broken"]))
         self.print_output(check_terminal_size=True)
         return
 
@@ -210444,10 +210676,15 @@ class KtypesCommand(GenericCommand, BufferingOutput):
             return False
         return True
 
-    def get_base_name(self, content):
-        abi = "{}-{}-{}-{}".format(current_arch.arch, current_arch.mode, current_arch.ptrsize, Endian.arrow_str())
-        h = hashlib.sha256(abi.encode() + content).hexdigest()
-        return os.path.join(GEF_TEMP_DIR, "ktypes-" + h)
+    def get_base_name(self, module_btf=None):
+        # the hash of the BTF of vmlinux is shared by the modules, which follow it
+        if self.btf_hash is None:
+            abi = "{}-{}-{}-{}".format(current_arch.arch, current_arch.mode, current_arch.ptrsize, Endian.arrow_str())
+            self.btf_hash = hashlib.sha256(abi.encode() + self.btf_content)
+        h = self.btf_hash.copy()
+        if module_btf is not None:
+            h.update(module_btf)
+        return os.path.join(GEF_TEMP_DIR, "ktypes-" + h.hexdigest())
 
     def get_module_btfs(self):
         """Return [BTF of the module, ...] of the modules given by -m, or None."""
@@ -210492,21 +210729,21 @@ class KtypesCommand(GenericCommand, BufferingOutput):
         return [module_btfs[name] for name in self.args.module]
 
     def build_header_file(self, module_btf=None):
-        addr_size = Kernel.get_btf_addr()
-        if addr_size is None:
-            # v5.2~v5.3 have .BTF only in the vmlinux file (SHF_ALLOC and __start_BTF are since v5.4)
-            warn("Could not find a valid BTF range; this kernel may be CONFIG_DEBUG_INFO_BTF=n")
-            return None
+        # the BTF of vmlinux is read once in a command, since the modules share it (e.g., many -m)
+        if self.btf_content is None:
+            addr_size = Kernel.get_btf_addr()
+            if addr_size is None:
+                # v5.2~v5.3 have .BTF only in the vmlinux file (SHF_ALLOC and __start_BTF are since v5.4)
+                warn("Could not find a valid BTF range; this kernel may be CONFIG_DEBUG_INFO_BTF=n")
+                return None
 
-        content = read_memory(*addr_size, safe=True)
-        if content is None:
-            err("Memory read error")
-            return None
+            self.btf_content = read_memory(*addr_size, safe=True)
+            if self.btf_content is None:
+                err("Memory read error")
+                return None
+        content = self.btf_content
 
-        if module_btf is None:
-            base_path = self.get_base_name(content)
-        else:
-            base_path = self.get_base_name(content + module_btf)
+        base_path = self.get_base_name(module_btf)
         header_path = base_path + ".h"
 
         # use cache
@@ -210550,6 +210787,7 @@ class KtypesCommand(GenericCommand, BufferingOutput):
         if not self.check_command():
             return
 
+        self.btf_content = self.btf_hash = None
         module_btfs = self.get_module_btfs()
         if module_btfs is None:
             return
@@ -210601,8 +210839,9 @@ class KtypesLoadCommand(KtypesCommand):
         host_gcc = os.uname().machine in ("x86_64", "i686", "i386")
         if is_x86_64():
             candidates = [("x86_64-linux-gnu-gcc", []), ("x86_64-linux-gcc", [])]
+            # gcc of an i686 host builds 32-bit objects by default
             if host_gcc:
-                candidates.append(("gcc", []))
+                candidates.append(("gcc", ["-m64"]))
         elif is_x86_32():
             candidates = [("i686-linux-gnu-gcc", []), ("x86_64-linux-gnu-gcc", ["-m32"]), ("i686-linux-gcc", [])]
             if host_gcc:
@@ -210701,6 +210940,7 @@ class KtypesLoadCommand(KtypesCommand):
         if not self.check_command():
             return
 
+        self.btf_content = self.btf_hash = None
         module_btfs = self.get_module_btfs()
         if module_btfs is None:
             return
@@ -210728,16 +210968,22 @@ class KtypesLoadCommand(KtypesCommand):
 
         info(obj_path)
         main_path = gdb.current_progspace().filename
+        # The objects made above, not the ones of the user (e.g., ktypes-driver.o in another directory).
+        # gdb holds the realpath (e.g., TMPDIR via a symlink), which remove-symbol-file also needs.
+        temp_dir = os.path.realpath(GEF_TEMP_DIR)
+        is_ktypes_obj = lambda path: os.path.dirname(path) == temp_dir and re.fullmatch(
+            r"ktypes-[0-9a-f]{64}-[0-9a-f]{64}\.o", os.path.basename(path),
+        )
         # gdb looks up the objfiles in order, so the types of the previous one win.
         # `file` does not remove the ones added by add-symbol-file (e.g., the types of the modules).
         for objfile in gdb.objfiles():
             if objfile.filename == main_path:
                 continue
-            if not os.path.basename(objfile.filename or "").startswith("ktypes-"):
+            if not is_ktypes_obj(objfile.filename or ""):
                 continue
             gdb.execute("remove-symbol-file {:s}".format(GefUtil.quote_gdb_argument(objfile.filename)), to_string=True)
         # `file` replaces the main symbol file (e.g., vmlinux whose debug info is stripped), so the types are added to it
-        if main_path is None or os.path.basename(main_path).startswith("ktypes-"):
+        if main_path is None or is_ktypes_obj(main_path):
             gdb.execute("file {:s}".format(GefUtil.quote_gdb_argument(obj_path)), to_string=True)
         else:
             gdb.execute("add-symbol-file {:s}".format(GefUtil.quote_gdb_argument(obj_path)), to_string=True)
@@ -210867,7 +211113,9 @@ class Ksym:
             cfg_file_name = Ksym.Config.name()
             config = configparser.ConfigParser()
             if os.path.exists(cfg_file_name):
-                config.read(cfg_file_name)
+                # a broken one (e.g., edited by hand) is rewritten
+                with contextlib.suppress(configparser.Error):
+                    config.read(cfg_file_name)
             if "parameters" not in config:
                 config["parameters"] = {}
 
@@ -210887,15 +211135,22 @@ class Ksym:
             if not os.path.exists(cfg_file_name):
                 return False
 
+            # a broken file or value (e.g., edited by hand) is scanned again as a missing one
             config = configparser.ConfigParser()
-            config.read(cfg_file_name)
+            try:
+                config.read(cfg_file_name)
+            except configparser.Error:
+                return False
             if "parameters" not in config:
                 return False
             values = {}
             for param_name in param_names:
                 if param_name not in config["parameters"]:
                     return False
-                values[param_name] = int(config["parameters"][param_name])
+                try:
+                    values[param_name] = int(config["parameters"][param_name])
+                except ValueError:
+                    return False
 
             # `Memory.parse()` grows a truncated image step by step, so an offset that does not
             # fit it yet says nothing about this kernel and must not be restored.
@@ -212911,8 +213166,7 @@ class VmlinuxToElfApplyCommand(GenericCommand):
         if not rescan and owned and os.path.getsize(symboled_vmlinux_file) > 0:
             info("A previously used file found, will be reused")
             return symboled_vmlinux_file
-        if os.path.exists(symboled_vmlinux_file):
-            os.unlink(symboled_vmlinux_file)
+        # the previous one is kept until the new one replaces it, since the dump or vmlinux-to-elf may fail
 
         info("Start memory dump")
         # rodata size detection may be inaccurate on kernels with RWX attribute regions.
@@ -237975,7 +238229,8 @@ class OpteeTaDumpMemoryCommand(OpteeTaDumpCommand):
                 # addr
                 d["addr"] = current
                 # uuid
-                d["raw_uuid"] = data[current + offsets["uuid"] - virt_start:][:16]
+                offset_uuid = current + offsets["uuid"] - virt_start
+                d["raw_uuid"] = data[offset_uuid:offset_uuid + 16]
                 d["uuid_str"] = str(uuid.UUID(bytes_le=d["raw_uuid"]))
                 d["hint"] = self.uuid_hint.get(d["uuid_str"], "???")
                 # flags
@@ -241472,7 +241727,7 @@ class QemuRegistersCommand(GenericCommand, BufferingOutput):
             [5, "PAE", "Physical Address Extension",
              "If 1, changes page table layout to translate 32bit virtaddr into 36bit physaddr"],
             [4, "PSE", "Page Size Extension",
-             "If 1, page size is 4MB, else 4KB, this bit is ignored when PAE or x86-64 long mode"],
+             "If 1, a PDE with PS=1 maps a 4MB page, else all pages are 4KB, this bit is ignored when PAE or x86-64 long mode"],
             [3, "DE", "Debugging Extensions",
              "If 1, enable debug register based breaks on I/O space access"],
             [2, "TSD", "Time Stamp Disable",
@@ -243287,7 +243542,11 @@ class PageTable(BufferingOutput):
         selected = 0
         if m:
             selected = int(m.group(1))
-        gdb.execute("monitor cpu {:d}".format(gdb.selected_thread().num - 1), to_string=True)
+        # the gdb thread number is per inferior, which is a CPU cluster of QEMU
+        cpu = KernelPerCpu.get_cpu_index(gdb.selected_thread())
+        if cpu is None:
+            cpu = gdb.selected_thread().num - 1
+        gdb.execute("monitor cpu {:d}".format(cpu), to_string=True)
         try:
             return gdb.execute("monitor {:s}".format(command), to_string=True)
         finally:
@@ -258610,12 +258869,13 @@ class CallUsermodehelperSetupBreakpoint(gdb.Breakpoint):
         ptr1, addr1 = Kernel.get_ith_parameter(0)
         ptr2, addr2 = Kernel.get_ith_parameter(1)
         argv_addr = addr2
-        # the arguments may have non-ASCII (e.g., `crypto-NAME` of modprobe, the path of `%E` in core_pattern)
-        path = read_cstring_from_memory(addr1, max_length=0x1000, allow_non_ascii=True)
+        # The arguments may have non-ASCII (e.g., `crypto-NAME` of modprobe, the path of `%E` in core_pattern),
+        # a newline or a quote, which are escaped as Python shows a str (a raw byte that is not UTF-8 is \xNN).
+        path = read_cstring_from_memory(addr1, max_length=0x1000, raw=True)
         if path is None:
             path_s = "<unreadable>"
         else:
-            path_s = "'{:s}'".format(path)
+            path_s = String.repr_os_path(path.decode("utf-8", "surrogateescape"))
         if self.static_path == "":
             path_s += " (blocked by CONFIG_STATIC_USERMODEHELPER)"
         elif self.static_path is not None:
@@ -258625,11 +258885,11 @@ class CallUsermodehelperSetupBreakpoint(gdb.Breakpoint):
             string_addr = read_int_from_memory(addr2)
             if string_addr == 0:
                 break
-            string = read_cstring_from_memory(string_addr, max_length=0x1000, allow_non_ascii=True)
+            string = read_cstring_from_memory(string_addr, max_length=0x1000, raw=True)
             if string is None:
                 argv.append("<unreadable>")
             else:
-                argv.append("'{:s}'".format(string))
+                argv.append(String.repr_os_path(string.decode("utf-8", "surrogateescape")))
             addr2 += current_arch.ptrsize
         gef_print("{:s}: {:#x} -> {:s}".format(ptr1, addr1, path_s))
         gef_print("{:s}: {:#x} -> [{:s}]".format(ptr2, argv_addr, ",".join(argv)))
@@ -259587,8 +259847,9 @@ class KmallocBreakpoint(gdb.Breakpoint):
             kmem_cache = Kernel.get_ith_parameter(0)[1]
             slab_cache_name_ptr = read_int_from_memory(kmem_cache + self.extra.kmem_cache_offset_name)
             slab_cache_name = read_cstring_from_memory(slab_cache_name_ptr)
-            # `size-N` and `size-N(DMA)` are the kmalloc caches of SLAB before 3.10
-            if not slab_cache_name.startswith(("kmalloc-", "dma-kmalloc-", "size-")):
+            # `size-N` and `size-N(DMA)` are the kmalloc caches of SLAB before 3.10.
+            # None is the name that is unreadable or not ASCII, which is not of a kmalloc cache.
+            if slab_cache_name is None or not slab_cache_name.startswith(("kmalloc-", "dma-kmalloc-", "size-")):
                 return False
             if self.option.filter and slab_cache_name not in self.option.filter:
                 return False
@@ -259749,7 +260010,8 @@ class KfreeBulkBreakpoint(KfreeBreakpoint):
         if kmem_cache:
             slab_cache_name_ptr = read_int_from_memory(kmem_cache + self.extra.kmem_cache_offset_name)
             slab_cache_name = read_cstring_from_memory(slab_cache_name_ptr)
-            if not slab_cache_name.startswith(("kmalloc-", "dma-kmalloc-", "size-")):
+            # None is the name that is unreadable or not ASCII, which is not of a kmalloc cache
+            if slab_cache_name is None or not slab_cache_name.startswith(("kmalloc-", "dma-kmalloc-", "size-")):
                 return False
         size = Kernel.get_ith_parameter(1)[1]
         array = Kernel.get_ith_parameter(self.index_of_addr_arg)[1]
@@ -260285,6 +260547,7 @@ class KmallocAllocatedByCommand(GenericCommand):
         "Disable `-smp N` option for qemu-system (write memory error may occur).",
         "Append `tsc=unstable` option for kernel cmdline.",
         "This command requires CONFIG_RANDSTRUCT=n.",
+        "The selected `sleep` runs the syscalls and exits at the end, so start a disposable one (e.g., `sleep 1000 &`).",
     ])
 
     def setup_syscall(self, syscall_name, args):
@@ -262190,6 +262453,9 @@ class KmallocAllocatedByCommand(GenericCommand):
                 hwbp = KmallocAllocatedBy_UserlandHardwareBreakpoint(rip_of_sleep, target_task, rsp_of_sleep)
                 self.hwbp = hwbp
                 breakpoints = KernelAllocTracerOutput.set_bp_to_kmalloc_kfree(option_info, self.extra_info)
+                if not breakpoints:
+                    warn("No allocator hooks resolved; nothing will be observed")
+                    return
                 info("Setup is complete. continuing...")
                 gdb.execute("continue")
 
@@ -263459,7 +263725,8 @@ class KernelTraceCommand(GenericCommand):
     parser.add_argument("function", metavar="FUNCTION", nargs="+", help="exact kernel function names.")
     parser.add_argument("--asmlinkage", action="store_true", help="use the i386 stack ABI for selected functions.")
     parser.add_argument("-T", "--task-name", action="append", default=[], help="filter specified task name (e.g., sh)")
-    parser.add_argument("-m", "--max-count", type=AddressUtil.parse_address, default=0,
+    # signed, since `0-1` would be a huge unsigned address, which is never reached
+    parser.add_argument("-m", "--max-count", type=lambda x: AddressUtil.parse_address(x, signed=True), default=0,
                         help="stop at the entry of the N-th traced call (0: unlimited).")
     _syntax_ = parser.format_help()
 
@@ -263485,6 +263752,10 @@ class KernelTraceCommand(GenericCommand):
     @Decorator.only_if_in_kernel
     @Decorator.only_if_kvm_disabled
     def do_invoke(self, args):
+        if args.max_count < 0:
+            err("--max-count must be 0 or more")
+            return
+
         ret = Ksym.get_kallsyms()
         if ret is None:
             err("Could not resolve kernel symbols")
@@ -263559,8 +263830,11 @@ class UefiOvmfInfoCommand(GenericCommand, BufferingOutput):
     _category_ = "06-l. Qemu-system/KGDB Cooperation - Other"
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
-    parser.add_argument("--start", type=AddressUtil.parse_address, help="physical search range start (inclusive).")
-    parser.add_argument("--end", type=AddressUtil.parse_address, help="physical search range end (exclusive).")
+    # a physical address is not truncated to the width of a virtual address (e.g., the end 0x100000000 of IA32)
+    parser.add_argument("--start", type=lambda x: AddressUtil.parse_address(x, phys=True),
+                        help="physical search range start (inclusive).")
+    parser.add_argument("--end", type=lambda x: AddressUtil.parse_address(x, phys=True),
+                        help="physical search range end (exclusive).")
     parser.add_argument("--pei-bits", type=int, choices=(32, 64), help="override PEI table pointer width.")
     parser.add_argument("--dxe-bits", type=int, choices=(32, 64), help="override DXE table pointer width.")
     parser.add_argument("--images", action="store_true", help="also print the loaded images.")
@@ -264301,6 +264575,9 @@ class UefiOvmfInfoCommand(GenericCommand, BufferingOutput):
             self.err_add_out(str(error))
             return
         self.info_add_out("mDebugInfoTableHeader: {:#x}".format(addr))
+        # EFI_DEBUG_IMAGE_INFO_UPDATE_IN_PROGRESS, e.g., the unload moves the last entry to the freed slot before the count
+        if header["UpdateStatus"] & 0x1:
+            self.warn_add_out("The table is being updated; an image may be listed twice or missed")
 
         normal_structure = [
             [4, "ImageInfoType"],
@@ -264333,16 +264610,32 @@ class UefiOvmfInfoCommand(GenericCommand, BufferingOutput):
                 image = self.read_structure(normal["LoadedImageProtocolInstance"], loaded_image_structure, ptrsize)
                 file_path = "-"
                 if image["FilePath"]:
-                    node = self.read_structure(image["FilePath"], [[1, "Type"], [1, "SubType"], [2, "Length"]])
-                    data = read_physmem(image["FilePath"], node["Length"])
-                    if data is None or len(data) != node["Length"]:
-                        raise gdb.MemoryError("Cannot read the device path at {:#x}".format(image["FilePath"]))
-                    if node["Type"] == 4 and node["SubType"] == 6 and node["Length"] == 0x14:
-                        file_path = "FvFile({!s})".format(uuid.UUID(bytes_le=data[4:]))
-                    elif node["Type"] == 4 and node["SubType"] == 4:
-                        file_path = data[4:].decode("utf-16-le", "replace").rstrip("\0")
-                    else:
-                        file_path = "Path({:d},{:d})".format(node["Type"], node["SubType"])
+                    texts = []
+                    node_addr = image["FilePath"]
+                    prev_is_file = False
+                    # a path may be split into nodes (e.g., the directory and the file name) up to the end node
+                    for _ in range(0x100):
+                        node = self.read_structure(node_addr, [[1, "Type"], [1, "SubType"], [2, "Length"]])
+                        if node["Type"] == 0x7f or node["Length"] < 4:
+                            break
+                        data = read_physmem(node_addr, node["Length"])
+                        if data is None or len(data) != node["Length"]:
+                            raise gdb.MemoryError("Cannot read the device path at {:#x}".format(node_addr))
+                        is_file = node["Type"] == 4 and node["SubType"] == 4
+                        if node["Type"] == 4 and node["SubType"] == 6 and node["Length"] == 0x14:
+                            text = "FvFile({!s})".format(uuid.UUID(bytes_le=data[4:]))
+                        elif is_file:
+                            text = data[4:].decode("utf-16-le", "replace").rstrip("\0")
+                        else:
+                            text = "Path({:d},{:d})".format(node["Type"], node["SubType"])
+                        # the names of File Path nodes are concatenated with a backslash between them
+                        if is_file and prev_is_file:
+                            texts[-1] = texts[-1].rstrip("\\") + "\\" + text.lstrip("\\")
+                        else:
+                            texts.append(text)
+                        prev_is_file = is_file
+                        node_addr += node["Length"]
+                    file_path = "/".join(texts) or "-"
             except (gdb.MemoryError, ValueError, OverflowError) as error:
                 self.err_add_out("Cannot read EFI_DEBUG_IMAGE_INFO at {:#x}: {}".format(slot, error))
                 break
@@ -264419,9 +264712,10 @@ class UefiOvmfInfoCommand(GenericCommand, BufferingOutput):
         rows = []
         hob_type, length = phit["HobType"], phit["HobLength"]
         for _ in range(0x10000):
-            # read the HOB with the header of the next one
-            hob = read_physmem(addr, length + 8)
-            if hob is None or len(hob) != length + 8:
+            # read the HOB with the header of the next one, which the end does not have
+            read_size = length if hob_type == 0xffff else length + 8
+            hob = read_physmem(addr, read_size)
+            if hob is None or len(hob) != read_size:
                 self.err_add_out("Cannot read HOB at {:#x}".format(addr))
                 break
             detail = ""
@@ -264654,17 +264948,24 @@ class KsymaddrRemoteApplyCommand(GenericCommand):
         sym_elf_path = os.path.join(GEF_TEMP_DIR, "ks-apply-{:s}-target1.elf".format(h))
         # GEF_TEMP_DIR has no sticky bit, so a file put by another user (e.g., root) is not reused
         owned = os.path.isfile(sym_elf_path) and os.stat(sym_elf_path).st_uid == os.geteuid()
-        if (not args.rescan) and owned and os.path.getsize(sym_elf_path) > 0:
+        # the one cut halfway (e.g., by no space) has no section headers, which are at the end
+        if (not args.rescan) and owned and os.path.getsize(sym_elf_path) > 0 and Elf(sym_elf_path).get_shdr(".text"):
             self.quiet_info("A previously used file found, will be reused")
         else:
-            if os.path.exists(sym_elf_path):
-                os.unlink(sym_elf_path)
+            # the previous one is kept until the new one replaces it
             ret = self.create_symboled_elf(sym_elf_path)
             if not ret:
                 return
 
         # add symbol to gdb
         text_base = Ksym.get_text_base() & get_pagesize_mask_high()
+        # The ELF made at another KASLR offset is reused, but `add-symbol-file FILE ADDR` relocates only .text,
+        # so pass the slide of all the sections instead. It is read before the symbols are removed below.
+        text_shdr = Elf(sym_elf_path).get_shdr(".text")
+        if text_shdr is None:
+            err("Could not find .text of {:s}".format(sym_elf_path))
+            return
+        slide = text_base - text_shdr.sh_addr
         # gdb looks up the objfiles in order, so the ELF of another kernel (e.g., rebuilt and rebooted) would win.
         # gdb holds the realpath (e.g., TMPDIR via a symlink), which remove-symbol-file also needs.
         temp_dir = os.path.realpath(GEF_TEMP_DIR)
@@ -264674,9 +264975,6 @@ class KsymaddrRemoteApplyCommand(GenericCommand):
             if not re.fullmatch(r"ks-apply-[\w-]+\.elf", os.path.basename(objfile.filename)):
                 continue
             gdb.execute("remove-symbol-file {:s}".format(GefUtil.quote_gdb_argument(objfile.filename)), to_string=True)
-        # The ELF made at another KASLR offset is reused, but `add-symbol-file FILE ADDR` relocates only .text,
-        # so pass the slide of all the sections instead.
-        slide = text_base - Elf(sym_elf_path).get_shdr(".text").sh_addr
         cmd = "add-symbol-file {:s} -o {:#x}".format(GefUtil.quote_gdb_argument(sym_elf_path), slide)
         self.quiet_warn("Execute `{:s}`".format(cmd))
         # -q also hides the message of gdb ("add symbol table from file ...")

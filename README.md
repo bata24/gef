@@ -170,7 +170,7 @@ For the usage and options of each command, see [docs/COMMANDS.md](docs/COMMANDS.
 - `cet`: displays Intel CET settings.
 - `vbar`: displays ARM/ARM64 vector table.
     - ![](images/vbar.png)
-- `gdtinfo`: pretty prints GDT entries. If userland, show sample entries.
+- `gdtinfo`: pretty prints GDT entries. If userland, show sample entries, or the LDT by `modify_ldt` with `--only-ldt`.
     - ![](images/gdtinfo.png)
 - `idtinfo`: pretty prints IDT entries. If userland, show sample entries.
     - ![](images/idtinfo.png)

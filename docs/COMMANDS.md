@@ -10643,7 +10643,7 @@ usage: gdtinfo [-h] [--only-gdt | --only-ldt] [--ldt-base ADDRESS] [--no-current
 options:
   -h, --help          show this help message and exit
   --only-gdt          show only GDT entries (qemu-system/VMware/KGDB only).
-  --only-ldt          show only LDT entries (qemu-system/VMware/KGDB only).
+  --only-ldt          show only LDT entries (qemu-system/VMware/KGDB, or a process by modify_ldt).
   --ldt-base ADDRESS  supply a known full cached LDT base instead of inferring it from the GDT.
   --no-current        ignore the GDTR base, segment registers and GDT entries that differ by CPU or task (for kdiff).
   -q, --quiet         enable quiet mode.
@@ -10664,6 +10664,8 @@ The segment names follow Linux, and they are omitted if the TSS is not at the in
 In long-mode compatibility code, QEMU may print only the low 32 bits of the cached LDT base.
 The full LDT base is inferred from a matching GDT descriptor; it may differ from the CPU's cached value.
 Use --ldt-base with a known full address to override this inference.
+With --only-ldt, the LDT of a process is read by running modify_ldt in the inferior;
+seccomp may block or terminate it.
 ```
 
 ## `idtinfo`
@@ -12474,6 +12476,7 @@ kdmesg -q
 The information such as [T1] or [C0] is the caller context ID.
 Originally, this information is displayed when CONFIG_PRINTK_CALLER=y.
 However it is displayed whenever the record has it, because it is useful.
+With CONFIG_PRINTK_EXECUTION_CTX=y, the other ID and the task name follow it (e.g., [T1 C0 swapper/0]).
 
 Simplified dmesg structure (5.10~):
 
@@ -12483,37 +12486,36 @@ Simplified dmesg structure (5.10~):
          |
 +--------+
 |
-+->+-printk_ringbuffer-+  +-------------------------->+-prb_desc[]----+
-   | desc_ring         |  |                       +---| state_var     |---+
-   |   count_bits      |  | +->+-printk_info[]-+  |   | ...           |   |
-   |   descs           |--+ |  | seq           |  |   +---------------+   |
-   |   infos           |----+  | ts_nsec       |  |   | state_var     |   |
-   |   head_id         |       | text_len      |  |   | ...           |   |
-   |   tail_id         |       | facility      |  |   +---------------+   |
-   |   ...             |       | flags, level  |  |   | ...           |   |
-   | text_data_ring    |       | caller_id     |  |   +---------------+<--+
-   |   size_bits       |       | dev_info      |  |   | state_var     |
-   |   data            |--+    +---------------+  |   | text_blk_lpos |
-   |   head_lpos       |  |    | seq           |  |   |   begin       |(=text block start offset)
-   |   tail_lpos       |  |    | ts_nsec       |  |   |   next        |(=text block end offset)
-   | fail              |  |    | text_len      |  |   +---------------+
-   +-------------------+  |    | facility      |  |   | state_var     |
-                          |    | flags, level  |  |   | text_blk_lpos |
-+-------------------------+    | caller_id     |  |   |   begin       |
-|                              | dev_info      |  |   |   next        |
-+->+-printk_record-+           +---------------+  |   +---------------+
-   | info          |           | ...           |  |
-   | text_buf      |-->text    +---------------+<-+
-   | text_buf_size |           | seq           |
-   +---------------+           | ...           |
-                               +---------------+
-* prb_desc and printk_info are accessed in two ways. One is seq number based access which is simply incremented
-  and the other is id number based access by the lower bits of state_var (the top 2 bits are the state).
-  The index of both arrays is the number modulo the count of prb_desc, so the next lap has another id there.
-  1-A. (Seq-based prb_desc): Preserving entry state and id.
-  1-B. (Id-based prb_desc): Preserving begin and next.
-  2-A. (Seq-based printk_info): Preserving text data length, time, thread ID, etc. for each entry.
-  2-B. (Id-based printk_info): Preserving seq for ring buffer reuse.
++->+-printk_ringbuffer-+  +---------------------->+-prb_desc[]------+
+   | desc_ring         |  |                       | state_var       |
+   |   count_bits      |  | +->+-printk_info[]-+  | ...             |
+   |   descs           |--+ |  | seq           |  +-----------------+
+   |   infos           |----+  | ...           |  | state_var       |
+   |   head_id         |       +---------------+  | text_blk_lpos   |
+   |   tail_id         |       | seq           |  |   begin         |--+
+   |   ...             |       | ts_nsec       |  |   next          |--|--+
+   | text_data_ring    |       | text_len      |  +-----------------+  |  |
+   |   size_bits       |       | facility      |  | ...             |  |  |
+   |   data            |--+    | flags, level  |  +-----------------+  |  |
+   |   head_lpos       |  |    | caller_id     |                       |  |
+   |   tail_lpos       |  |    | dev_info      |                       |  |
+   | fail              |  |    +---------------+                       |  |
+   +-------------------+  |    | ...           |                       |  |
+                          |    +---------------+                       |  |
+                          |                                            |  |
+                          +->+-data[]-------+                          |  |
+                             | id           |                          |  |
+                             | text         |                          |  |
+                             +--------------+<-------------------------+  |
+                             | id           |                             |
+                             | text         |                             |
+                             +--------------+<----------------------------+
+                             | ...          |
+                             +--------------+
+* The lower bits of state_var are the id of the record, and the top 2 bits are its state. The record of id N is
+  prb_desc[N % count] and printk_info[N % count] (count = 1 << count_bits), where seq % count is the same index.
+* begin and next of the record are positions in data[] (modulo its size = 1 << size_bits), and the block between
+  them begins with the id of the record, followed by the text.
 
 Simplified dmesg structure (3.5~5.9):
 
@@ -15475,6 +15477,7 @@ Disable `-enable-kvm` option for qemu-system (#PF may occur).
 Disable `-smp N` option for qemu-system (write memory error may occur).
 Append `tsc=unstable` option for kernel cmdline.
 This command requires CONFIG_RANDSTRUCT=n.
+The selected `sleep` runs the syscalls and exits at the end, so start a disposable one (e.g., `sleep 1000 &`).
 ```
 
 ## `kmalloc-tracer`
