@@ -137771,16 +137771,15 @@ class KernelCharDevice:
         return
 
     def resolve_ops_and_parents(self, merged, off_ops):
-        """Add "ops", "parent" and "parent_name" of the cdev to each entry of `merged`.
-        "ops" is None if `off_ops` is None."""
+        """Add "ops" and "parent_name" of the cdev to each entry of `merged`.
+        "ops" is None if `off_ops` is None, and "parent_name" is None if the cdev has no named parent."""
         off_parent = GefUtil.offsetof("cdev", "kobj.parent")
         if off_parent is None:
             off_parent = current_arch.ptrsize * 3
         for m in merged.values():
+            m["parent_name"] = None
             if not m["cdev"]:
                 m["ops"] = 0x0
-                m["parent"] = 0x0
-                m["parent_name"] = "<None>"
                 continue
 
             if off_ops is None:
@@ -137788,20 +137787,12 @@ class KernelCharDevice:
             else:
                 m["ops"] = read_int_from_memory(m["cdev"] + off_ops)
 
-            # add parent info
+            # add parent info: cdev_device_add() makes the struct device the parent, so this is the name of the device
             parent = read_int_from_memory(m["cdev"] + off_parent)
-            m["parent"] = parent
-            if parent:
-                if not is_valid_addr(parent):
-                    m["parent_name"] = "???"
-                else:
-                    name = read_int_from_memory(parent)
-                    if name:
-                        m["parent_name"] = read_cstring_from_memory(name, max_length=0x40) or "<None>"
-                    else:
-                        m["parent_name"] = "<None>"
-            else:
-                m["parent_name"] = "<None>"
+            if parent and is_valid_addr(parent):
+                name = read_int_from_memory(parent)
+                if name:
+                    m["parent_name"] = read_cstring_from_memory(name, max_length=0x40) or None
         return
 
     def get_device_nodes(self, regions, cdev_addrs, off_ops):
@@ -137961,12 +137952,14 @@ class KernelCharacterDevicesCommand(GenericCommand, BufferingOutput):
 
     def print_nodes(self, nodes):
         self.out = []
-        name_width = max([20] + [len(node[1]) for node in nodes])
-        class_width = max([12] + [len(node[2]) for node in nodes])
+        name_width = max([len("name (sysfs)")] + [len(node[1]) for node in nodes])
+        class_width = max([len("class")] + [len(node[2]) for node in nodes])
+        # a chrdev name is up to 63 characters
+        region_width = max([len("chrdev name")] + [len(node[5]) for node in nodes if node[5]])
         if not self.args.quiet:
-            fmt = "{:<18s} {:<{nw}s} {:<{cw}s} {:<6s} {:<6s} {:<18s} {:<18s} {:<s}"
+            fmt = "{:<18s} {:<{nw}s} {:<{cw}s} {:<6s} {:<6s} {:<{rw}s} {:<18s} {:<s}"
             legend = ["device", "name (sysfs)", "class", "major", "minor", "chrdev name", "cdev", "cdev->ops"]
-            self.out.append(GefUtil.make_legend(fmt.format(*legend, nw=name_width, cw=class_width)))
+            self.out.append(GefUtil.make_legend(fmt.format(*legend, nw=name_width, cw=class_width, rw=region_width)))
 
         for device, name, class_name, major, minor, region_name, cdev, ops, misc_fops in nodes:
             if cdev is None:
@@ -137979,9 +137972,9 @@ class KernelCharacterDevicesCommand(GenericCommand, BufferingOutput):
                 ops_str = Symbol.format(ops, show_address=True, nocolor=True)
             if misc_fops is not None:
                 ops_str += " -> " + Symbol.format(misc_fops, show_address=True, nocolor=True)
-            self.out.append("{:#018x} {:<{nw}s} {:<{cw}s} {:<6d} {:<6d} {:<18s} {:<18s} {:s}".format(
+            self.out.append("{:#018x} {:<{nw}s} {:<{cw}s} {:<6d} {:<6d} {:<{rw}s} {:<18s} {:s}".format(
                 device, name, class_name, major, minor, region_name or "-", cdev_str, ops_str,
-                nw=name_width, cw=class_width,
+                nw=name_width, cw=class_width, rw=region_width,
             ))
         self.print_output(check_terminal_size=True)
         return
@@ -138068,11 +138061,14 @@ class KernelCharacterDevicesCommand(GenericCommand, BufferingOutput):
             count = m["count"]
             if count == 0:
                 # alloc_chrdev_region() also accepts no minor
-                minors = "{:d}".format(minor)
+                minors = "-"
                 guessed_name = "-"
             elif count == 1:
                 minors = "{:d}".format(minor)
                 guessed_name = device_names.get(major << 20 | minor) or KernelCharDevice.guess_cdev_path(major, minor)
+                # without the device nodes, the parent device of the cdev names the node, but its directory is unknown
+                if guessed_name == "???" and m["parent_name"]:
+                    guessed_name = "/dev/" + m["parent_name"].replace("!", "/")
             else:
                 last = (major << 20 | minor) + count - 1
                 last_major, last_minor = KernelDevice.split_devt(last)
@@ -138085,26 +138081,23 @@ class KernelCharacterDevicesCommand(GenericCommand, BufferingOutput):
                 ops_str = "-"
             else:
                 ops_str = Symbol.format(m["ops"], show_address=True, nocolor=True)
-            rows.append((m, guessed_name, major, minors, count, ops_str))
+            rows.append((m, guessed_name, major, minors, ops_str))
 
         # print
         self.out = []
         # the names of the devices may be longer than the guessed ones (e.g., dma_heap/default_cma_region),
         # and a chrdev name is up to 63 characters
-        nw = max([18] + [len(row[0]["name"]) for row in rows])
-        gw = max([24] + [len(row[1]) for row in rows])
+        nw = max([len("name")] + [len(row[0]["name"]) for row in rows])
+        gw = max([len("name (guessed)")] + [len(row[1]) for row in rows])
+        mw = max([len("minor")] + [len(row[3]) for row in rows])
         if not args.quiet:
-            fmt = "{:<18s} {:<{nw}s} {:<{gw}s} {:<6s} {:<15s} {:<7s} {:<18s} {:<18s} {:18s} {:<s}"
-            legend = [
-                "chrdev", "name", "name (guessed)", "major", "minor", "count",
-                "cdev", "cdev->kobj.parent", "parent_name", "cdev->ops",
-            ]
-            self.out.append(GefUtil.make_legend(fmt.format(*legend, nw=nw, gw=gw)))
+            fmt = "{:<18s} {:<{nw}s} {:<{gw}s} {:<6s} {:<{mw}s} {:<18s} {:<s}"
+            legend = ["chrdev", "name", "name (guessed)", "major", "minor", "cdev", "cdev->ops"]
+            self.out.append(GefUtil.make_legend(fmt.format(*legend, nw=nw, gw=gw, mw=mw)))
 
-        for m, guessed_name, major, minors, count, ops_str in rows:
-            self.out.append("{:#018x} {:<{nw}s} {:<{gw}s} {:<6d} {:<15s} {:<7d} {:#018x} {:#018x} {:<18s} {:s}".format(
-                m["chrdev"], m["name"], guessed_name, major, minors, count,
-                m["cdev"], m["parent"], m["parent_name"], ops_str, nw=nw, gw=gw,
+        for m, guessed_name, major, minors, ops_str in rows:
+            self.out.append("{:#018x} {:<{nw}s} {:<{gw}s} {:<6d} {:<{mw}s} {:#018x} {:s}".format(
+                m["chrdev"], m["name"], guessed_name, major, minors, m["cdev"], ops_str, nw=nw, gw=gw, mw=mw,
             ))
 
         self.print_output(check_terminal_size=True)
