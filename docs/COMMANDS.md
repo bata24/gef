@@ -11705,7 +11705,8 @@ kmem-task -t 1337 /16 0x7ffd12345000    # like `telescope`
 ```text
 This command requires CONFIG_RANDSTRUCT=n unless vmlinux with debug information is loaded.
 On a 64-bit kernel, a task within 4GB is a 32-bit task (e.g., i386 or AArch32), whose pointer is 4 bytes for
-`-t` and the default unit, and `/i` disassembles it as i386, AArch32 (an odd ADDRESS is Thumb) or RV32.
+`-t` and the default unit, and `/i` disassembles it as i386 (x86-64 for x32), AArch32 (an odd ADDRESS is Thumb)
+or RV32.
 ```
 
 ## `knamespaces`
