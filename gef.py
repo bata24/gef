@@ -98264,6 +98264,12 @@ class KernelConstsX64(KernelConstsBase):
         if "3.0" <= self.kversion:
             vmemmap_start = self.VMEMMAP_START
             if vmemmap_start is not None:
+                if self.CONFIG_X86_5LEVEL:
+                    vmemmap_end = vmemmap_start + self.SZ_1T * 512
+                    # but the randomized one (the last region of KASLR) may be close to cpu_entry_area
+                    if self.CPU_ENTRY_AREA_BASE is not None:
+                        vmemmap_end = min(vmemmap_end, self.CPU_ENTRY_AREA_BASE)
+                    return vmemmap_end
                 return vmemmap_start + self.SZ_1T
         return None
 
@@ -242707,7 +242713,8 @@ class Phys2VirtCommand(GenericCommand):
             for i in range(loop_max):
                 vaddr, entry = mappings[i]
                 permission = entry.permission
-                if entry.flags.startswith("KGDB "):
+                # also `KERN/???` of PPC64 (Hash MMU), whose permission is not known
+                if entry.flags.startswith("KGDB ") or "/???" in entry.flags:
                     permission = "???"
                 gef_print("Phys: {:#x} -> Virt: {:#x} [{!s}]".format(args.address, vaddr, permission))
             if loop_max < len(mappings):
@@ -243005,6 +243012,10 @@ class PageTable(BufferingOutput):
             args.use_cache = False
         else:
             self.vrange = args.vrange
+        # the cache keeps only the maps, not the lines of each level
+        if args.print_each_level and args.use_cache:
+            self.warn_add_out("`-c` is ignored with `-L`, since the cache has no lines of each level")
+            args.use_cache = False
         return
 
     def __enter__(self):
@@ -244344,6 +244355,7 @@ class PageTableMips(PageTable):
         self.pgd = self.swapper_pgd = self.vmalloc_path = None
         self.kseg0_cca = None
         # $sr is restored to the innermost frame, so do not read it from an outer frame selected by `up`
+        orig_frame = gdb.selected_frame()
         gdb.newest_frame().select()
         pc = current_arch.pc
         sr = get_register("$sr")
@@ -244364,6 +244376,9 @@ class PageTableMips(PageTable):
         finally:
             gdb.newest_frame().select()
             gdb.execute("set $sr = {:#x}".format(sr), to_string=True)
+            # the frame selected by the user is selected again, unless the stack is gone
+            if orig_frame.is_valid():
+                orig_frame.select()
 
     def parse_refill_handler_in_kernel_mode(self):
         config0 = self.read_cp0(0x401a_8000) # mfc0 k0, $16, 0
@@ -245783,7 +245798,8 @@ class PageTableS390x(PageTable):
             mappings = []
             for asce, names in spaces.items():
                 self.quiet_add_out(titlify("{:s}: {:#x}".format(", ".join(names), asce)))
-                self.is_user = asce != cr13
+                # --asce is walked as the user space, even if it is the home space
+                self.is_user = asce != cr13 or names == ["Specified"]
                 # It is not visible from the primary space. Old Linux keeps a page for vdso at VA 0 here.
                 self.is_secondary = names == ["Secondary"]
                 self.pagewalk_space(asce)
@@ -250275,8 +250291,9 @@ class PageTableArm64(PageTable):
             ds_shift = 59
             hd_shift = 40
         else:
+            # TCR_EL2 without E2H has HA at bit 21 and HD at bit 22 like TCR_EL3 (bit 24 is HPD)
             ds_shift = 32
-            hd_shift = 24
+            hd_shift = 22
         self.TCR_ELx_DS = ((TCR_EL2 >> ds_shift) & 1) == 1
         self.TCR_ELx_HD = ((TCR_EL2 >> hd_shift) & 1) == 1
         if self.EL2_E2H:
@@ -250358,8 +250375,9 @@ class PageTableArm64(PageTable):
             ds_shift = 59
             hd_shift = 40
         else:
+            # TCR_EL2 without E2H has HA at bit 21 and HD at bit 22 like TCR_EL3 (bit 24 is HPD)
             ds_shift = 32
-            hd_shift = 24
+            hd_shift = 22
         self.TCR_ELx_DS = ((TCR_EL2 >> ds_shift) & 1) == 1
         self.TCR_ELx_HD = ((TCR_EL2 >> hd_shift) & 1) == 1
         IPS = (TCR_EL2 >> 32) & 0b111
@@ -250422,7 +250440,7 @@ class PageTableArm64(PageTable):
             return
 
         self.TCR_ELx_DS = ((TCR_EL3 >> 32) & 1) == 1
-        self.TCR_ELx_HD = ((TCR_EL3 >> 24) & 1) == 1
+        self.TCR_ELx_HD = ((TCR_EL3 >> 22) & 1) == 1
         PS = (TCR_EL3 >> 16) & 0b111
         TG0 = (TCR_EL3 >> 14) & 0b11
         T0SZ = TCR_EL3 & 0b111111
@@ -250572,15 +250590,16 @@ class PageTableArm64(PageTable):
         if self.args.target_el is None:
             cpsr = get_register("$cpsr")
             self.args.target_el = (cpsr >> 2) & 0b11
-            if self.args.target_el == 0:
-                # EL0 cannot inspect its translation tables directly. Use EL1, which owns TTBR0_EL1 and TTBR1_EL1,
-                # or EL2 of a VHE host, which owns TTBR0_EL2 and TTBR1_EL2.
-                if self.is_vhe_host():
-                    self.args.target_el = 2
-                else:
-                    self.args.target_el = 1
-            elif self.args.target_el == 2 and is_kgdb():
+            if self.args.target_el == 2 and is_kgdb():
                 # A VHE kernel runs at EL2, where `mrs` of the registers of EL1 accesses those of EL2 (HCR_EL2.E2H=1).
+                self.args.target_el = 1
+        # also the specified EL0
+        if self.args.target_el == 0:
+            # EL0 cannot inspect its translation tables directly. Use EL1, which owns TTBR0_EL1 and TTBR1_EL1,
+            # or EL2 of a VHE host, which owns TTBR0_EL2 and TTBR1_EL2.
+            if self.is_vhe_host():
+                self.args.target_el = 2
+            else:
                 self.args.target_el = 1
 
         if is_kgdb() and self.args.target_el != 1:
@@ -250829,13 +250848,15 @@ class PagewalkRiscvCommand(PagewalkCommand):
     parser.add_argument("-P", "--sort-by-phys", action="store_true",
                         help="sort by physical address.")
     parser.add_argument("-Q", "--simple", action="store_true",
-                        help="merge with ignoring physical address consecutiveness.")
+                        help="merge the maps adjacent in virtual address even if their physical addresses are not consecutive.")
     parser.add_argument("-f", "--filter", metavar="REGEX", action="append", type=re.compile, default=[],
                         help="filter by REGEX pattern.")
     parser.add_argument("-v", "--vrange", metavar="VADDR", action="append", type=AddressUtil.parse_address, default=[],
-                        help="filter by map included specified virtual address.")
-    parser.add_argument("-p", "--prange", metavar="PADDR", action="append", type=AddressUtil.parse_address, default=[],
-                        help="filter by map included specified physical address.")
+                        help="filter by the maps that include the specified virtual address.")
+    # a physical address may be above the width of a virtual address (e.g., PAE)
+    parser.add_argument("-p", "--prange", metavar="PADDR", action="append", default=[],
+                        type=lambda x: AddressUtil.parse_address(x, phys=True),
+                        help="filter by the maps that include the specified physical address.")
     parser.add_argument("-t", "--trace", metavar="VADDR", action="append", type=AddressUtil.parse_address, default=[],
                         help="show all level pagetables only associated specified address.")
     parser.add_argument("--satp", dest="user_specified_satp", metavar="SATP", type=AddressUtil.parse_address,
@@ -250879,13 +250900,15 @@ class PagewalkMipsCommand(PagewalkCommand):
     parser.add_argument("-P", "--sort-by-phys", action="store_true",
                         help="sort by physical address.")
     parser.add_argument("-Q", "--simple", action="store_true",
-                        help="merge with ignoring physical address consecutiveness.")
+                        help="merge the maps adjacent in virtual address even if their physical addresses are not consecutive.")
     parser.add_argument("-f", "--filter", metavar="REGEX", action="append", type=re.compile, default=[],
                         help="filter by REGEX pattern.")
     parser.add_argument("-v", "--vrange", metavar="VADDR", action="append", type=AddressUtil.parse_address, default=[],
-                        help="filter by map included specified virtual address.")
-    parser.add_argument("-p", "--prange", metavar="PADDR", action="append", type=AddressUtil.parse_address, default=[],
-                        help="filter by map included specified physical address.")
+                        help="filter by the maps that include the specified virtual address.")
+    # a physical address may be above the width of a virtual address (e.g., PAE)
+    parser.add_argument("-p", "--prange", metavar="PADDR", action="append", default=[],
+                        type=lambda x: AddressUtil.parse_address(x, phys=True),
+                        help="filter by the maps that include the specified physical address.")
     parser.add_argument("-t", "--trace", metavar="VADDR", action="append", type=AddressUtil.parse_address, default=[],
                         help="show all level pagetables only associated specified address.")
     parser.add_argument("--pgd", dest="user_specified_pgd", metavar="PGD", type=AddressUtil.parse_address,
@@ -250926,13 +250949,15 @@ class PagewalkPpcCommand(PagewalkCommand):
     parser.add_argument("-P", "--sort-by-phys", action="store_true",
                         help="sort by physical address.")
     parser.add_argument("-Q", "--simple", action="store_true",
-                        help="merge with ignoring physical address consecutiveness.")
+                        help="merge the maps adjacent in virtual address even if their physical addresses are not consecutive.")
     parser.add_argument("-f", "--filter", metavar="REGEX", action="append", type=re.compile, default=[],
                         help="filter by REGEX pattern.")
     parser.add_argument("-v", "--vrange", metavar="VADDR", action="append", type=AddressUtil.parse_address, default=[],
-                        help="filter by map included specified virtual address.")
-    parser.add_argument("-p", "--prange", metavar="PADDR", action="append", type=AddressUtil.parse_address, default=[],
-                        help="filter by map included specified physical address.")
+                        help="filter by the maps that include the specified virtual address.")
+    # a physical address may be above the width of a virtual address (e.g., PAE)
+    parser.add_argument("-p", "--prange", metavar="PADDR", action="append", default=[],
+                        type=lambda x: AddressUtil.parse_address(x, phys=True),
+                        help="filter by the maps that include the specified physical address.")
     parser.add_argument("-t", "--trace", metavar="VADDR", action="append", type=AddressUtil.parse_address, default=[],
                         help="show all level pagetables only associated specified address.")
     parser.add_argument("--pgd", dest="user_specified_pgd", metavar="PGD", type=AddressUtil.parse_address,
@@ -250973,13 +250998,15 @@ class PagewalkS390xCommand(PagewalkCommand):
     parser.add_argument("-P", "--sort-by-phys", action="store_true",
                         help="sort by physical address.")
     parser.add_argument("-Q", "--simple", action="store_true",
-                        help="merge with ignoring physical address consecutiveness.")
+                        help="merge the maps adjacent in virtual address even if their physical addresses are not consecutive.")
     parser.add_argument("-f", "--filter", metavar="REGEX", action="append", type=re.compile, default=[],
                         help="filter by REGEX pattern.")
     parser.add_argument("-v", "--vrange", metavar="VADDR", action="append", type=AddressUtil.parse_address, default=[],
-                        help="filter by map included specified virtual address.")
-    parser.add_argument("-p", "--prange", metavar="PADDR", action="append", type=AddressUtil.parse_address, default=[],
-                        help="filter by map included specified physical address.")
+                        help="filter by the maps that include the specified virtual address.")
+    # a physical address may be above the width of a virtual address (e.g., PAE)
+    parser.add_argument("-p", "--prange", metavar="PADDR", action="append", default=[],
+                        type=lambda x: AddressUtil.parse_address(x, phys=True),
+                        help="filter by the maps that include the specified physical address.")
     parser.add_argument("-t", "--trace", metavar="VADDR", action="append", type=AddressUtil.parse_address, default=[],
                         help="show all level pagetables only associated specified address.")
     parser.add_argument("--asce", dest="user_specified_asce", metavar="ASCE", type=AddressUtil.parse_address,
@@ -251019,13 +251046,15 @@ class PagewalkLoongarchCommand(PagewalkCommand):
     parser.add_argument("-P", "--sort-by-phys", action="store_true",
                         help="sort by physical address.")
     parser.add_argument("-Q", "--simple", action="store_true",
-                        help="merge with ignoring physical address consecutiveness.")
+                        help="merge the maps adjacent in virtual address even if their physical addresses are not consecutive.")
     parser.add_argument("-f", "--filter", metavar="REGEX", action="append", type=re.compile, default=[],
                         help="filter by REGEX pattern.")
     parser.add_argument("-v", "--vrange", metavar="VADDR", action="append", type=AddressUtil.parse_address, default=[],
-                        help="filter by map included specified virtual address.")
-    parser.add_argument("-p", "--prange", metavar="PADDR", action="append", type=AddressUtil.parse_address, default=[],
-                        help="filter by map included specified physical address.")
+                        help="filter by the maps that include the specified virtual address.")
+    # a physical address may be above the width of a virtual address (e.g., PAE)
+    parser.add_argument("-p", "--prange", metavar="PADDR", action="append", default=[],
+                        type=lambda x: AddressUtil.parse_address(x, phys=True),
+                        help="filter by the maps that include the specified physical address.")
     parser.add_argument("-t", "--trace", metavar="VADDR", action="append", type=AddressUtil.parse_address, default=[],
                         help="show all level pagetables only associated specified address.")
     parser.add_argument("--pgdl", dest="user_specified_pgdl", metavar="PGDL", type=AddressUtil.parse_address,
@@ -251067,13 +251096,15 @@ class PagewalkSparc32Command(PagewalkCommand):
     parser.add_argument("-P", "--sort-by-phys", action="store_true",
                         help="sort by physical address.")
     parser.add_argument("-Q", "--simple", action="store_true",
-                        help="merge with ignoring physical address consecutiveness.")
+                        help="merge the maps adjacent in virtual address even if their physical addresses are not consecutive.")
     parser.add_argument("-f", "--filter", metavar="REGEX", action="append", type=re.compile, default=[],
                         help="filter by REGEX pattern.")
     parser.add_argument("-v", "--vrange", metavar="VADDR", action="append", type=AddressUtil.parse_address, default=[],
-                        help="filter by map included specified virtual address.")
-    parser.add_argument("-p", "--prange", metavar="PADDR", action="append", type=AddressUtil.parse_address, default=[],
-                        help="filter by map included specified physical address.")
+                        help="filter by the maps that include the specified virtual address.")
+    # a physical address may be above the width of a virtual address (e.g., PAE)
+    parser.add_argument("-p", "--prange", metavar="PADDR", action="append", default=[],
+                        type=lambda x: AddressUtil.parse_address(x, phys=True),
+                        help="filter by the maps that include the specified physical address.")
     parser.add_argument("-t", "--trace", metavar="VADDR", action="append", type=AddressUtil.parse_address, default=[],
                         help="show all level pagetables only associated specified address.")
     parser.add_argument("--pgd", dest="user_specified_pgd", metavar="PGD", type=AddressUtil.parse_address,
@@ -251114,13 +251145,15 @@ class PagewalkX64Command(PagewalkCommand):
     parser.add_argument("-P", "--sort-by-phys", action="store_true",
                         help="sort by physical address.")
     parser.add_argument("-Q", "--simple", action="store_true",
-                        help="merge with ignoring physical address consecutiveness.")
+                        help="merge the maps adjacent in virtual address even if their physical addresses are not consecutive.")
     parser.add_argument("-f", "--filter", metavar="REGEX", action="append", type=re.compile, default=[],
                         help="filter by REGEX pattern.")
     parser.add_argument("-v", "--vrange", metavar="VADDR", action="append", type=AddressUtil.parse_address, default=[],
-                        help="filter by map included specified virtual address.")
-    parser.add_argument("-p", "--prange", metavar="PADDR", action="append", type=AddressUtil.parse_address, default=[],
-                        help="filter by map included specified physical address.")
+                        help="filter by the maps that include the specified virtual address.")
+    # a physical address may be above the width of a virtual address (e.g., PAE)
+    parser.add_argument("-p", "--prange", metavar="PADDR", action="append", default=[],
+                        type=lambda x: AddressUtil.parse_address(x, phys=True),
+                        help="filter by the maps that include the specified physical address.")
     parser.add_argument("-t", "--trace", metavar="VADDR", action="append", type=AddressUtil.parse_address, default=[],
                         help="show all level pagetables only associated specified address.")
     parser.add_argument("-i", "--include-aliased-pages", action="store_true",
@@ -251190,13 +251223,16 @@ class PagewalkArmCommand(PagewalkCommand):
     parser.add_argument("-L", "--print-each-level", action="store_true", help="show all level pagetables.")
     parser.add_argument("-N", "--no-merge", action="store_true", help="do not merge similar/consecutive address.")
     parser.add_argument("-P", "--sort-by-phys", action="store_true", help="sort by physical address.")
-    parser.add_argument("-Q", "--simple", action="store_true", help="merge with ignoring physical address consecutiveness.")
+    parser.add_argument("-Q", "--simple", action="store_true",
+                        help="merge the maps adjacent in virtual address even if their physical addresses are not consecutive.")
     parser.add_argument("-f", "--filter", metavar="REGEX", action="append", type=re.compile, default=[],
                         help="filter by REGEX pattern.")
     parser.add_argument("-v", "--vrange", metavar="VADDR", action="append", type=AddressUtil.parse_address, default=[],
-                        help="filter by map included specified virtual address.")
-    parser.add_argument("-p", "--prange", metavar="PADDR", action="append", type=AddressUtil.parse_address, default=[],
-                        help="filter by map included specified physical address.")
+                        help="filter by the maps that include the specified virtual address.")
+    # a physical address may be above the width of a virtual address (e.g., PAE)
+    parser.add_argument("-p", "--prange", metavar="PADDR", action="append", default=[],
+                        type=lambda x: AddressUtil.parse_address(x, phys=True),
+                        help="filter by the maps that include the specified physical address.")
     parser.add_argument("-t", "--trace", metavar="VADDR", action="append", type=AddressUtil.parse_address, default=[],
                         help="show all level pagetables only associated specified address.")
     parser.add_argument("--optee", action="store_true", help="show the secure world memory maps of OP-TEE.")
@@ -251223,6 +251259,15 @@ class PagewalkArmCommand(PagewalkCommand):
             if args.target_pl == 2:
                 err("Unsupported --optee option for PL2")
                 return
+            # the walk of OP-TEE is fixed (`pagewalk arm 1 -S`), so the other options are not applied
+            options = [
+                args.force_prefix_s is not None, args.print_each_level, args.sort_by_phys, args.simple, args.filter,
+                args.vrange, args.prange, args.trace, args.user_specified_ttbr0 is not None,
+                args.user_specified_ttbcr is not None, args.use_cache, args.no_merge,
+            ]
+            if any(options):
+                err("--optee can be used only with -n, -q and -D")
+                return
             self.page_table.arm32_optee_exact_pagewalk(args)
             return
 
@@ -251247,13 +251292,16 @@ class PagewalkArm64Command(PagewalkCommand):
     parser.add_argument("-L", "--print-each-level", action="store_true", help="show all level pagetables.")
     parser.add_argument("-N", "--no-merge", action="store_true", help="do not merge similar/consecutive address.")
     parser.add_argument("-P", "--sort-by-phys", action="store_true", help="sort by physical address.")
-    parser.add_argument("-Q", "--simple", action="store_true", help="merge with ignoring physical address consecutiveness.")
+    parser.add_argument("-Q", "--simple", action="store_true",
+                        help="merge the maps adjacent in virtual address even if their physical addresses are not consecutive.")
     parser.add_argument("-f", "--filter", metavar="REGEX", action="append", type=re.compile, default=[],
                         help="filter by REGEX pattern.")
     parser.add_argument("-v", "--vrange", metavar="VADDR", action="append", type=AddressUtil.parse_address, default=[],
-                        help="filter by map included specified virtual address.")
-    parser.add_argument("-p", "--prange", metavar="PADDR", action="append", type=AddressUtil.parse_address, default=[],
-                        help="filter by map included specified physical address.")
+                        help="filter by the maps that include the specified virtual address.")
+    # a physical address may be above the width of a virtual address (e.g., PAE)
+    parser.add_argument("-p", "--prange", metavar="PADDR", action="append", default=[],
+                        type=lambda x: AddressUtil.parse_address(x, phys=True),
+                        help="filter by the maps that include the specified physical address.")
     parser.add_argument("-t", "--trace", metavar="VADDR", action="append", type=AddressUtil.parse_address, default=[],
                         help="show all level pagetables only associated specified address.")
     parser.add_argument("--optee", action="store_true", help="show the secure world memory maps of OP-TEE.")
@@ -251550,12 +251598,14 @@ class KernelVMMapCommand(GenericCommand, BufferingOutput):
 
             # then insert (old one is overwritten)
             # the 1st and 3rd are the rest of the original one, so they keep its merge flag
+            pieces = []
             if size_1st > 0:
                 addr_start_1st = r.addr_start
                 addr_end_1st = addr_start_1st + size_1st
                 self.regions[addr_start_1st] = self.Region(
                     addr_start_1st, addr_end_1st, r.perm, r.description, r.merge, addr_start_str=r.addr_start_str,
                 )
+                pieces.append(self.regions[addr_start_1st])
                 updated = True
             if size_2nd > 0:
                 addr_start_2nd = max(target_address_start, r.addr_start)
@@ -251570,6 +251620,7 @@ class KernelVMMapCommand(GenericCommand, BufferingOutput):
                 if addr_start_2nd not in self.regions:
                     bisect.insort(self.sorted_starts, addr_start_2nd)
                 self.regions[addr_start_2nd] = self.Region(addr_start_2nd, addr_end_2nd, r.perm, new_description, merge)
+                pieces.append(self.regions[addr_start_2nd])
                 updated = True
             if size_3rd > 0:
                 addr_start_3rd = target_address_end
@@ -251579,7 +251630,11 @@ class KernelVMMapCommand(GenericCommand, BufferingOutput):
                 self.regions[addr_start_3rd] = self.Region(
                     addr_start_3rd, addr_end_3rd, r.perm, r.description, r.merge, addr_end_str=r.addr_end_str,
                 )
+                pieces.append(self.regions[addr_start_3rd])
                 updated = True
+            # the pieces of an aliased region are at the same offsets in the other aliases (for filter_region)
+            for piece in pieces:
+                piece.alias_starts = [start + piece.addr_start - r.addr_start for start in r.alias_starts]
 
             if r.addr_end < target_address_end:
                 target_address_start = r.addr_end
@@ -251666,6 +251721,11 @@ class KernelVMMapCommand(GenericCommand, BufferingOutput):
             if self.args.exclude_user and entry.is_userland():
                 continue
 
+            perm = str(entry.permission)
+            # PPC64 (Hash MMU) does not know the permission of the linear map and vmemmap (`KERN/???`)
+            if "/???" in entry.flags:
+                perm = "???"
+
             # add region
             # the aliases in the user half (e.g., a region that is only read maps the zero page) are split by the VMAs,
             # so they are added one by one as userland
@@ -251673,7 +251733,7 @@ class KernelVMMapCommand(GenericCommand, BufferingOutput):
                 vstart = int(entry.vstart_text.replace("*", "0"), 16)
                 if vstart not in regions:
                     regions[vstart] = self.Region(
-                        vstart, vstart + entry.vsize, str(entry.permission), merge=False,
+                        vstart, vstart + entry.vsize, perm, merge=False,
                         description="aliased pages (={:#x}*N)".format(entry.vsize),
                         addr_start_str=entry.vstart_text, addr_end_str=entry.vend_text,
                         size_str="{:#018x}".format(entry.vsize),
@@ -251681,20 +251741,22 @@ class KernelVMMapCommand(GenericCommand, BufferingOutput):
                 # parse_pagewalk_output gives an entry for each alias
                 regions[vstart].alias_starts.append(entry.vstart)
             elif entry.is_userland() and is_s390x():
+                # the flags are `USER/R-X KERN/---`, since the kernel does not access the user space by its addresses
+                perm = re.search(r"USER/([R-][W-][X-])", entry.flags).group(1).lower()
                 user_regions[entry.vstart] = self.Region(
-                    entry.vstart, entry.vend, str(entry.permission), description="userland",
+                    entry.vstart, entry.vend, perm, description="userland",
                 )
             elif prev_end is not None and entry.vstart < prev_end:
                 # Book3S 32 maps a range by both IBAT and DBAT (e.g., the kernel .text by IBAT in the RAM of DBAT)
                 overlaps.append(entry)
             elif entry.is_userland():
                 regions[entry.vstart] = self.Region(
-                    entry.vstart, entry.vend, str(entry.permission), description="userland",
+                    entry.vstart, entry.vend, perm, description="userland",
                 )
                 prev_end = entry.vend
             else:
                 regions[entry.vstart] = self.Region(
-                    entry.vstart, entry.vend, str(entry.permission),
+                    entry.vstart, entry.vend, perm,
                 )
                 prev_end = entry.vend
 
@@ -252084,8 +252146,9 @@ class KernelVMMapCommand(GenericCommand, BufferingOutput):
         for _region_addr, region in ProgressBar(old_regions):
             if "slab cache" in region.description:
                 continue
-            # x86_32 without PAE and ARMv5 have no XN, so the writable region may be executable
-            if "w" not in region.perm:
+            # x86_32 without PAE and ARMv5 have no XN, so the writable region may be executable.
+            # The unknown permission (`???` of PPC64) may be writable.
+            if "w" not in region.perm and region.perm != "???":
                 continue
             if region.size >= 0x20_0000: # heuristic threshold
                 continue
@@ -252583,6 +252646,8 @@ class KernelPage:
             if self.VMEMMAP_START is None:
                 self.meta.append(("err", "Could not find VMEMMAP_START"))
                 return None
+            # 1TiB, or 512TiB of 5-level paging
+            self.VMEMMAP_END = KernelAddressHeuristicFinder.get_VMEMMAP_END()
 
             self.sizeof_struct_page = self.get_sizeof_struct_page()
             if self.sizeof_struct_page is None:
@@ -252784,8 +252849,10 @@ class KernelPage:
 
         if is_x86_64():
             delta = page - self.VMEMMAP_START
-            # the vmemmap region is 1TiB, above which the kernel text, modules and fixmap are
-            if delta < 0 or delta >= 1 << 40:
+            # the vmemmap region is 1TiB (512TiB of 5-level paging), above which the kernel text, modules and fixmap are
+            if delta < 0:
+                return None
+            if self.VMEMMAP_END is not None and page >= self.VMEMMAP_END:
                 return None
             if delta % self.sizeof_struct_page != 0:
                 return None
@@ -252870,10 +252937,10 @@ class KernelPage:
             page = AddressUtil.normalize_address(biased_map + pfn * self.sizeof_struct_page)
 
         elif is_x86_64():
-            # the vmemmap region is 1TiB
-            if pfn * self.sizeof_struct_page >= 1 << 40:
-                return None
             page = self.VMEMMAP_START + (pfn * self.sizeof_struct_page)
+            # the vmemmap region is 1TiB (512TiB of 5-level paging)
+            if self.VMEMMAP_END is not None and page >= self.VMEMMAP_END:
+                return None
 
         elif is_x86_32():
             if self.mode == "FLATMEM":
@@ -253635,7 +253702,7 @@ class PageCommand(GenericCommand):
         "VMEMMAP_START--------->+-------------------------+",
         "                       | pfn#memstart_pfn   page | --> physmem memstart_addr",
         "                       +-------------------------+",
-        "                       | pfn#memstart_pfn+1 page | --> physmem memstart_addr+0x1000",
+        "                       | pfn#memstart_pfn+1 page | --> physmem memstart_addr+PAGE_SIZE",
         "                       +-------------------------+",
         "                       | ...                     |",
         "                       +-------------------------+",
@@ -254170,7 +254237,13 @@ class KernelSlabVirtual:
 
         if not self.is_slab_virtual_meta(slab):
             return None, [("err", "Address is not in valid range")]
-        return read_int_from_memory(slab + self.slab_offset_backing_folio), []
+
+        # the entry that contains `slab` is read like slab_to_virt, not the bytes in the middle of the entries
+        is_not_aligned = (slab - self.SLAB_BASE_ADDR) % self.slab_meta_entry_size
+        messages = []
+        if is_not_aligned:
+            messages.append(("warn", "Address is not aligned for the size of slab ({:#x})".format(self.slab_meta_entry_size)))
+        return read_int_from_memory(slab - is_not_aligned + self.slab_offset_backing_folio), messages
 
     def get_vmemmap_base(self, progress=None):
         """Return (vmemmap_base, [(level, message), ...]), where vmemmap_base is None if it is not found.
@@ -254914,7 +254987,8 @@ class QemuDeviceInfoCommand(GenericCommand, BufferingOutput):
     ]).format(_cmdline_)
 
     _note_ = "\n".join([
-        "qemu-system must be running on the local host.",
+        "The selection from the -device arguments (without -d) and the symbols of nm need qemu-system on the local host.",
+        "Through the gdbstub of a remote host, -l and -d work by the monitor (`info qtree`, `info mtree` and `info qdm`).",
         "Use `qemu-system-memory-region-dump` for more detailed physical memory-region information,",
         "from another GDB attached to the qemu-system process (not through the gdbstub).",
     ])
@@ -254935,9 +255009,17 @@ class QemuDeviceInfoCommand(GenericCommand, BufferingOutput):
         """
         # QEMU 6.2 and later also accept JSON, e.g. -device '{"driver":"NAME","id":"ID"}'
         if argument.startswith("{"):
+            # QEMU also accepts single-quoted strings and `\'` (e.g., {'driver':'NAME'}), which are requoted for JSON
+            requoted = re.sub(
+                r'"((?:\\.|[^"\\])*)"|\'((?:\\.|[^\'\\])*)\'',
+                lambda m: '"{:s}"'.format(re.sub(
+                    r'\\.|"', lambda e: {"\\'": "'", '"': '\\"'}.get(e.group(0), e.group(0)), m.group(1) or m.group(2) or "",
+                )),
+                argument,
+            )
             try:
-                properties = json.loads(argument)
-            except ValueError: # QEMU also accepts single-quoted strings
+                properties = json.loads(requoted)
+            except ValueError:
                 properties = {}
             return {
                 "driver": properties.get("driver"),
@@ -255495,7 +255577,6 @@ class QemuDeviceInfoCommand(GenericCommand, BufferingOutput):
     def do_invoke(self, args):
         self.out = []
         qemu_pid = Pid.get_pid()
-        qemu_path = self.get_qemu_binary_path(qemu_pid, args.qemu_binary)
 
         if args.list:
             inventory, error = self.get_device_instances()
@@ -255514,6 +255595,11 @@ class QemuDeviceInfoCommand(GenericCommand, BufferingOutput):
                 self.dump_device_candidates(inventory, entry_counts, count_error)
             self.print_output(check_terminal_size=True)
             return
+
+        # the binary is used only by nm, which neither -l nor -N uses
+        qemu_path = None
+        if not args.no_nm:
+            qemu_path = self.get_qemu_binary_path(qemu_pid, args.qemu_binary)
 
         device = self.get_device(qemu_pid)
         if device is None:
@@ -271087,34 +271173,34 @@ class KernelEpoll(KernelTaskFileScanner):
         result = []
         others = []
         truncated = []
-        scanned = set()
+        # files_struct -> [(task, pid, comm, the pid of its process), ...] of the tasks sharing it
+        scanned = {}
         for info in command.get_tasks(threads=command.enabled["threads"], user_only=True):
-            # threads share the files of their process, which the leader that exited alone (pthread_exit) has dropped,
-            # so the first task that has them is scanned
             files_struct = read_int_from_memory(info["task"] + command.offset_files, safe=True)
-            if not files_struct or files_struct in scanned:
+            if not files_struct:
                 continue
-            scanned.add(files_struct)
             # a thread is selected by the pid of its process
             process_pid = info["pid"]
             if info["is_thread"]:
                 leader = read_int_from_memory(info["task"] + command.offset_group_leader, safe=True)
                 if leader:
                     process_pid = read_int32_from_memory(leader + command.offset_pid, safe=True)
+            # threads share the files of their process, which the leader that exited alone (pthread_exit) has dropped,
+            # so the first task that has them is scanned. The others are kept for the filters (e.g., the tid of a worker).
+            if files_struct in scanned:
+                scanned[files_struct].append((info["task"], info["pid"], info["comm"], process_pid))
+                continue
+            scanned[files_struct] = [(info["task"], info["pid"], info["comm"], process_pid)]
             files, warnings = command.get_file_details(info["task"])
             # the fd scan of the process is truncated, which is warned if it is selected
             for warning in warnings:
-                truncated.append({
-                    "task": info["task"], "pid": info["pid"], "comm": info["comm"], "process_pid": process_pid,
-                    "warning": warning,
-                })
+                truncated.append({"files_struct": files_struct, "warning": warning})
             for entry in files:
                 if not self.is_anon_inode_path(entry["path"], "eventpoll"):
                     others.append(entry["file"])
                     continue
                 result.append({
-                    "task": info["task"], "pid": info["pid"], "comm": info["comm"], "fd": entry["fd"],
-                    "file": entry["file"], "ep": None, "ep_source": None, "process_pid": process_pid,
+                    "files_struct": files_struct, "fd": entry["fd"], "file": entry["file"], "ep": None, "ep_source": None,
                 })
 
         # every epoll file is used to resolve private_data, even if it is not selected
@@ -271125,14 +271211,21 @@ class KernelEpoll(KernelTaskFileScanner):
 
         entries = []
         for entry in result + truncated:
-            # a thread is selected by its own pid too
-            entry_pid = entry["process_pid"]
-            if entry["pid"] == pid:
-                entry_pid = pid
-            entries.append((entry["task"], entry_pid, entry["comm"], entry))
+            for task, task_pid, comm, process_pid in scanned[entry["files_struct"]]:
+                # a thread is selected by its own pid too
+                entry_pid = process_pid
+                if task_pid == pid:
+                    entry_pid = pid
+                entries.append((task, entry_pid, comm, (task_pid, entry)))
         entries = KernelTask.filter_task_entries(entries, pid=pid, task_filter=task_filter, comm_filter=comm_filter)
         selected = []
-        for _, _, _, entry in entries:
+        shown = set()
+        for task, _, comm, (task_pid, entry) in entries:
+            # the first task that matches is shown as the owner of the files
+            if id(entry) in shown:
+                continue
+            shown.add(id(entry))
+            entry.update(task=task, pid=task_pid, comm=comm)
             if "warning" in entry:
                 self.warnings.append("{:s}[{:d}]: {:s}".format(entry["comm"], entry["pid"], entry["warning"]))
                 continue
@@ -272073,6 +272166,8 @@ class KernelKvm(KernelTaskFileScanner):
     MAX_VCPU_SIZE = 0x8000
     # the root table of the MMU is a physical address below MAXPHYADDR (52 bits)
     MAX_PHYS_BITS = 52
+    # the threads keep the files of their process after the leader exits alone (pthread_exit)
+    TASK_OPTIONS = {"files": True, "threads": True}
 
     @classmethod
     @Cache.cache_this_session(per_inferior=True, until_new_objfile=True)
@@ -272107,7 +272202,7 @@ class KernelKvm(KernelTaskFileScanner):
         command = self.get_task_command()
         if self.get_kpath() is None:
             return None, None
-        tasks = command.get_tasks(user_only=True)
+        tasks = command.get_tasks(threads=command.enabled["threads"], user_only=True)
         # struct kvm is validated with kvm->mm, which is the mm of the process that created it
         self.task_mms = set()
         for info in tasks:
@@ -272116,10 +272211,21 @@ class KernelKvm(KernelTaskFileScanner):
                 self.task_mms.add(info["mm"])
         vm_files = []
         vcpu_files = []
-        # threads share the files of their process, so only the processes are scanned
+        scanned = set()
         for info in tasks:
             if pid is not None and info["pid"] != pid:
+                # a thread is selected by the pid of its process too
+                if not info["is_thread"]:
+                    continue
+                leader = read_int_from_memory(info["task"] + command.offset_group_leader, safe=True)
+                if not leader or read_int32_from_memory(leader + command.offset_pid, safe=True) != pid:
+                    continue
+            # threads share the files of their process, which the leader that exited alone (pthread_exit) has dropped,
+            # so the first task that has them is scanned
+            files_struct = read_int_from_memory(info["task"] + command.offset_files, safe=True)
+            if not files_struct or files_struct in scanned:
                 continue
+            scanned.add(files_struct)
             files, warnings = command.get_file_details(info["task"])
             for warning in warnings:
                 self.warnings.append("{:s}[{:d}]: {:s}".format(info["comm"], info["pid"], warning))
@@ -272192,6 +272298,34 @@ class KernelKvm(KernelTaskFileScanner):
         if not self.context_score(kvm):
             return None
         return kvm
+
+    def find_vm_vcpus(self, kvm):
+        """Return the vcpus of `kvm`, which keeps them after their fds are closed: kvm->vcpus[] (~v5.16) or the xarray
+        kvm->vcpu_array (v5.17~), whose xa_head holds the only vcpu itself."""
+        offset = None
+        for member in ["vcpu_array", "vcpus"]:
+            offset = GefUtil.offsetof("kvm", member)
+            if offset is not None:
+                break
+        ptr = current_arch.ptrsize
+        # vcpus follows the locks, mm and the memslots, which are in struct kvm (4 hash tables on x86) since v5.17
+        words = self.read_words(kvm, 0x2000) or []
+        for index, word in enumerate(words):
+            if offset is not None and index * ptr != offset:
+                continue
+            if KernelXArray.is_node(word):
+                vcpus = KernelXArray(kvm + index * ptr, 0).parse()
+                if vcpus and all(self.vcpu_kvm(vcpu, [kvm]) == kvm for vcpu in vcpus):
+                    return vcpus
+                continue
+            vcpus = []
+            for vcpu in words[index:]:
+                if self.vcpu_kvm(vcpu, [kvm]) != kvm:
+                    break
+                vcpus.append(vcpu)
+            if vcpus:
+                return vcpus
+        return []
 
     def is_direct_mapped_page(self, address):
         if not address or address & 0xfff:
@@ -272436,6 +272570,7 @@ class KernelKvmCommand(GenericCommand, BufferingOutput):
 
     _note_ = "\n".join([
         "`shadow` means the shadow paging (ept=0 or npt=0), whose root depends on the page table of the guest.",
+        "The fd `-` means a vcpu whose fd is closed, which is still in the VM (kvm->vcpus[], or vcpu_array of v5.17~).",
         "A CPU running a vcpu shows the registers of the guest (L2) to gdb, so select another CPU (`thread N`) first.",
         "",
         "Simplified KVM structure:",
@@ -272545,8 +272680,12 @@ class KernelKvmCommand(GenericCommand, BufferingOutput):
                 mode_text = "EPT ({:d}-level)".format(info["levels"])
             else:
                 mode_text = info["mode"]
+            if info["fd"] is None:
+                fd_text = "-"
+            else:
+                fd_text = str(info["fd"])
             vcpu_text = "{:#018x}".format(info["vcpu"])
-            row = [vcpu_id_text, str(info["fd"]), vcpu_text, control_text, phys_text, root_text, mode_text]
+            row = [vcpu_id_text, fd_text, vcpu_text, control_text, phys_text, root_text, mode_text]
             self.out.append(fmt.format(*row))
         for command in commands:
             if not self.args.walk:
@@ -272642,6 +272781,12 @@ class KernelKvmCommand(GenericCommand, BufferingOutput):
                 info["fd"] = owner["fd"]
                 vcpus[owner["vcpu"]] = info
         for kvm, (owners, vcpus) in vms.items():
+            # a vcpu stays in the VM after its fd is closed
+            for vcpu in self.kkvm.find_vm_vcpus(kvm):
+                if vcpu not in vcpus:
+                    info = self.kkvm.get_vcpu_info(vcpu)
+                    info["fd"] = None
+                    vcpus[vcpu] = info
             self.dump_vm(kvm, owners, list(vcpus.values()))
         for warning in self.kkvm.warnings:
             self.warn_add_out(warning)
@@ -275404,17 +275549,20 @@ class KernelBinder(KernelLayoutReader):
         }
 
     def read_ref(self, ref):
-        """Return the members of binder_ref `ref`. node_pid is None if the node is dead (it has no proc)."""
+        """Return the members of binder_ref `ref`. node_proc is 0 if the node is dead (it has no proc), and node_proc,
+        node_id and node_pid are None if they are unreadable."""
         layout = self.layout
-        node = read_int_from_memory(ref + layout["ref_node"], safe=True) or 0
-        node_proc = read_int_from_memory(node + layout["node_proc"], safe=True)
-        node_pid = None
+        node = read_int_from_memory(ref + layout["ref_node"], safe=True)
+        node_proc, node_id, node_pid = None, None, None
+        if node:
+            node_proc = read_int_from_memory(node + layout["node_proc"], safe=True)
+            node_id = read_int32_from_memory(node + layout["node_id"], safe=True)
         if node_proc:
-            node_pid = self.proc_pid(node_proc)
+            node_pid = read_int32_from_memory(node_proc + layout["proc_pid"], safe=True)
         return {
             "ref": ref, "id": read_int32_from_memory(ref + layout["ref_id"], safe=True),
             "desc": read_int32_from_memory(ref + layout["ref_desc"], safe=True) or 0,
-            "node_id": read_int32_from_memory(node + layout["node_id"], safe=True), "node_pid": node_pid,
+            "node_id": node_id, "node_proc": node_proc, "node_pid": node_pid,
             "strong": read_int32_from_memory(ref + layout["ref_strong"], safe=True),
             "weak": read_int32_from_memory(ref + layout["ref_weak"], safe=True),
             "death": read_int_from_memory(ref + layout["ref_death"], safe=True) or 0,
@@ -275586,12 +275734,19 @@ class KernelBinderCommand(GenericCommand, BufferingOutput):
             legend = ["binder_ref", "id", "desc", "node", "node pid", "s", "w", "death"]
             self.out.append(GefUtil.make_legend(fmt.format(*legend)))
         for entry in sorted(refs, key=lambda entry: (entry["desc"], entry["ref"])):
-            if entry["node_pid"] is None:
+            # a failed read is not a dead node
+            if entry["node_proc"] == 0:
                 node_pid = "dead"
+            elif entry["node_pid"] is None:
+                node_pid = "?"
             else:
                 node_pid = str(entry["node_pid"])
+            if entry["node_id"] is None:
+                node_id = "?"
+            else:
+                node_id = str(entry["node_id"])
             self.out.append(fmt.format(
-                "{:#018x}".format(entry["ref"]), str(entry["id"]), str(entry["desc"]), str(entry["node_id"]), node_pid,
+                "{:#018x}".format(entry["ref"]), str(entry["id"]), str(entry["desc"]), node_id, node_pid,
                 str(entry["strong"]), str(entry["weak"]), "{:#018x}".format(entry["death"])))
         if not refs:
             self.out.append("none")
@@ -277408,6 +277563,9 @@ class KernelPacket(KernelLayoutReader):
             ring = None
             if layout[name] is not None:
                 ring = self.read_ring(sk + layout[name])
+                # an unreadable ring is unknown, not unset (pg_vec is NULL)
+                if ring is None:
+                    ring = {"pg_vec": None}
             if ring is not None:
                 ring["blocks"] = None
                 ring["active_block"] = None
@@ -277569,6 +277727,9 @@ class KernelPacketCommand(GenericCommand, BufferingOutput):
             legend = ["ring", "pg_vec", "blocks", "block size", "order", "frame size", "frames", "per block", "head"]
             self.out.append(GefUtil.make_legend(fmt.format(*legend)))
         for name, ring in info["rings"]:
+            if ring is not None and ring["pg_vec"] is None:
+                self.out.append("{:7s} ??? (packet_ring_buffer is not readable)".format(name))
+                continue
             if ring is None or not ring["pg_vec"]:
                 self.out.append("{:7s} none".format(name))
                 continue
@@ -277687,7 +277848,8 @@ class KernelNftablesCommand(GenericCommand, BufferingOutput):
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("address", metavar="ADDRESS", nargs="?", type=AddressUtil.parse_address,
-                        help="reverse-lookup: report an exact/containing known nftables object, or the nearest known object.")
+                        help="reverse-lookup: report an exact/containing known nftables object, "
+                             "or the nearest known object below it.")
     parser.add_argument("-hh", "--help-simple", action="store_true", help="show help without ASCII diagram.")
     parser.add_argument("-R", "--no-rules", action="store_true", help="do not decode or render rules and expressions.")
     parser.add_argument("-E", "--no-elements", action="store_true", help="do not decode or render set elements.")
@@ -277910,8 +278072,10 @@ class KernelNftablesCommand(GenericCommand, BufferingOutput):
                 text = value[:-1]
             else:
                 text = value
-            if name == "comment" and text and all(0x20 <= char < 0x7f for char in text):
-                items.append('comment="{:s}"'.format(text.decode()))
+            # a comment is UTF-8, which is not a u32 even if it is 4 bytes (e.g., a Japanese letter and NUL)
+            if name == "comment" and text:
+                comment = ProcDumpCommand.escape_unprintable(text.decode("utf-8", "backslashreplace"))
+                items.append('comment="{:s}"'.format(comment))
             elif name is not None and length == 4:
                 items.append("{:s}={:d}".format(name, u32(value)))
             else:
@@ -279696,7 +279860,7 @@ class KernelRcuCommand(GenericCommand, BufferingOutput):
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("-hh", "--help-simple", action="store_true", help="show help without ASCII diagram.")
     parser.add_argument("address", metavar="ADDRESS", nargs="?", type=AddressUtil.parse_address,
-                        help="show only the entries of the object that contains ADDRESS.")
+                        help="show only the entries of the object (a slab object or a vmalloc area) that contains ADDRESS.")
     parser.add_argument("--cpu", type=int, help="filter by specific cpu.")
     parser.add_argument("--meta", action="store_true", help="display offset information.")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
@@ -279765,13 +279929,19 @@ class KernelRcuCommand(GenericCommand, BufferingOutput):
     KIND_ORDER = {"rcu": 0, "tiny": 1, "srcu": 2, "tasks": 3, "krc": 4, "sheaf": 5}
 
     def resolve_object(self, address):
-        """Return (the slab object that contains `address`, the name of its cache), or (None, None)."""
+        """Return (the slab object that contains `address`, the name of its cache), (the vmalloc area that contains it,
+        "vmalloc"), or (None, None)."""
         obj = Kernel.get_slab_object(address)
-        if obj is None:
-            return None, None
-        if obj["object_base"] is None:
-            return None, None
-        return obj["object_base"], obj["name"]
+        if obj is not None and obj["object_base"] is not None:
+            return obj["object_base"], obj["name"]
+        # kvfree_rcu() queues the start of a vmalloc area (e.g., of kvmalloc()). The areas are read once for the entries
+        if self.vmalloc_areas is None:
+            result = Kernel.vmalloc().get_areas(only_used=True) or {}
+            self.vmalloc_areas = [(start, end) for state, start, end, _, _, _ in result.get("areas", []) if state == "in-use"]
+        for va_start, va_end in self.vmalloc_areas:
+            if va_start <= address < va_end:
+                return va_start, "vmalloc"
+        return None, None
 
     def dump_queue(self, queue):
         """Display the entries of `queue`, which are only of the object of ADDRESS if it is given, and return the number
@@ -279782,7 +279952,7 @@ class KernelRcuCommand(GenericCommand, BufferingOutput):
                 return True
             if self.args.address in addresses:
                 return True
-            # ADDRESS in the middle of a slab object
+            # ADDRESS in the middle of a slab object or a vmalloc area
             if self.target is None:
                 return False
             return self.target in addresses
@@ -279908,6 +280078,7 @@ class KernelRcuCommand(GenericCommand, BufferingOutput):
             return self.KIND_ORDER[queue["kind"]], queue["name"], cpu
 
         # the object that contains ADDRESS
+        self.vmalloc_areas = None
         self.target = None
         if args.address is not None:
             self.target, _ = self.resolve_object(args.address)

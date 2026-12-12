@@ -10351,10 +10351,10 @@ options:
                         show all level pagetables.
   -N, --no-merge        do not merge similar/consecutive address.
   -P, --sort-by-phys    sort by physical address.
-  -Q, --simple          merge with ignoring physical address consecutiveness.
+  -Q, --simple          merge the maps adjacent in virtual address even if their physical addresses are not consecutive.
   -f, --filter REGEX    filter by REGEX pattern.
-  -v, --vrange VADDR    filter by map included specified virtual address.
-  -p, --prange PADDR    filter by map included specified physical address.
+  -v, --vrange VADDR    filter by the maps that include the specified virtual address.
+  -p, --prange PADDR    filter by the maps that include the specified physical address.
   -t, --trace VADDR     show all level pagetables only associated specified address.
   --optee               show the secure world memory maps of OP-TEE.
   --ttbr0 TTBR0         use specified value as TTBR0.
@@ -10385,10 +10385,10 @@ options:
                         show all level pagetables.
   -N, --no-merge        do not merge similar/consecutive address.
   -P, --sort-by-phys    sort by physical address.
-  -Q, --simple          merge with ignoring physical address consecutiveness.
+  -Q, --simple          merge the maps adjacent in virtual address even if their physical addresses are not consecutive.
   -f, --filter REGEX    filter by REGEX pattern.
-  -v, --vrange VADDR    filter by map included specified virtual address.
-  -p, --prange PADDR    filter by map included specified physical address.
+  -v, --vrange VADDR    filter by the maps that include the specified virtual address.
+  -p, --prange PADDR    filter by the maps that include the specified physical address.
   -t, --trace VADDR     show all level pagetables only associated specified address.
   --optee               show the secure world memory maps of OP-TEE.
   -0, --only-TTBR0_EL1  display only TTBR0_EL1 (if target==EL1)
@@ -10420,10 +10420,10 @@ options:
                         show all level pagetables.
   -N, --no-merge        do not merge similar/consecutive address.
   -P, --sort-by-phys    sort by physical address.
-  -Q, --simple          merge with ignoring physical address consecutiveness.
+  -Q, --simple          merge the maps adjacent in virtual address even if their physical addresses are not consecutive.
   -f, --filter REGEX    filter by REGEX pattern.
-  -v, --vrange VADDR    filter by map included specified virtual address.
-  -p, --prange PADDR    filter by map included specified physical address.
+  -v, --vrange VADDR    filter by the maps that include the specified virtual address.
+  -p, --prange PADDR    filter by the maps that include the specified physical address.
   -t, --trace VADDR     show all level pagetables only associated specified address.
   --pgdl PGDL           use specified value as PGDL.
   -i, --include-aliased-pages
@@ -10451,10 +10451,10 @@ options:
                         show all level pagetables.
   -N, --no-merge        do not merge similar/consecutive address.
   -P, --sort-by-phys    sort by physical address.
-  -Q, --simple          merge with ignoring physical address consecutiveness.
+  -Q, --simple          merge the maps adjacent in virtual address even if their physical addresses are not consecutive.
   -f, --filter REGEX    filter by REGEX pattern.
-  -v, --vrange VADDR    filter by map included specified virtual address.
-  -p, --prange PADDR    filter by map included specified physical address.
+  -v, --vrange VADDR    filter by the maps that include the specified virtual address.
+  -p, --prange PADDR    filter by the maps that include the specified physical address.
   -t, --trace VADDR     show all level pagetables only associated specified address.
   --pgd PGD             use specified physical address as PGD.
   -D, --disable-color   disable RWX colored output.
@@ -10480,10 +10480,10 @@ options:
                         show all level pagetables.
   -N, --no-merge        do not merge similar/consecutive address.
   -P, --sort-by-phys    sort by physical address.
-  -Q, --simple          merge with ignoring physical address consecutiveness.
+  -Q, --simple          merge the maps adjacent in virtual address even if their physical addresses are not consecutive.
   -f, --filter REGEX    filter by REGEX pattern.
-  -v, --vrange VADDR    filter by map included specified virtual address.
-  -p, --prange PADDR    filter by map included specified physical address.
+  -v, --vrange VADDR    filter by the maps that include the specified virtual address.
+  -p, --prange PADDR    filter by the maps that include the specified physical address.
   -t, --trace VADDR     show all level pagetables only associated specified address.
   --pgd PGD             use specified physical address as PGD of Linux (mm->pgd - PAGE_OFFSET of the user).
   -D, --disable-color   disable RWX colored output.
@@ -10509,10 +10509,10 @@ options:
                         show all level pagetables.
   -N, --no-merge        do not merge similar/consecutive address.
   -P, --sort-by-phys    sort by physical address.
-  -Q, --simple          merge with ignoring physical address consecutiveness.
+  -Q, --simple          merge the maps adjacent in virtual address even if their physical addresses are not consecutive.
   -f, --filter REGEX    filter by REGEX pattern.
-  -v, --vrange VADDR    filter by map included specified virtual address.
-  -p, --prange PADDR    filter by map included specified physical address.
+  -v, --vrange VADDR    filter by the maps that include the specified virtual address.
+  -p, --prange PADDR    filter by the maps that include the specified physical address.
   -t, --trace VADDR     show all level pagetables only associated specified address.
   --satp SATP           use specified value as satp.
   --hgatp HGATP         use specified value as hgatp to walk satp as VS-stage (default: $hgatp if V=1, 0 for none).
@@ -10540,10 +10540,10 @@ options:
                         show all level pagetables.
   -N, --no-merge        do not merge similar/consecutive address.
   -P, --sort-by-phys    sort by physical address.
-  -Q, --simple          merge with ignoring physical address consecutiveness.
+  -Q, --simple          merge the maps adjacent in virtual address even if their physical addresses are not consecutive.
   -f, --filter REGEX    filter by REGEX pattern.
-  -v, --vrange VADDR    filter by map included specified virtual address.
-  -p, --prange PADDR    filter by map included specified physical address.
+  -v, --vrange VADDR    filter by the maps that include the specified virtual address.
+  -p, --prange PADDR    filter by the maps that include the specified physical address.
   -t, --trace VADDR     show all level pagetables only associated specified address.
   --asce ASCE           walk only the specified ASCE as the user space.
   -D, --disable-color   disable RWX colored output.
@@ -10569,10 +10569,10 @@ options:
                         show all level pagetables.
   -N, --no-merge        do not merge similar/consecutive address.
   -P, --sort-by-phys    sort by physical address.
-  -Q, --simple          merge with ignoring physical address consecutiveness.
+  -Q, --simple          merge the maps adjacent in virtual address even if their physical addresses are not consecutive.
   -f, --filter REGEX    filter by REGEX pattern.
-  -v, --vrange VADDR    filter by map included specified virtual address.
-  -p, --prange PADDR    filter by map included specified physical address.
+  -v, --vrange VADDR    filter by the maps that include the specified virtual address.
+  -p, --prange PADDR    filter by the maps that include the specified physical address.
   -t, --trace VADDR     show all level pagetables only associated specified address.
   --pgd PGD             use specified physical address as PGD (the level 3 table) instead of the current context.
   -D, --disable-color   disable RWX colored output.
@@ -10598,10 +10598,10 @@ options:
                         show all level pagetables.
   -N, --no-merge        do not merge similar/consecutive address.
   -P, --sort-by-phys    sort by physical address.
-  -Q, --simple          merge with ignoring physical address consecutiveness.
+  -Q, --simple          merge the maps adjacent in virtual address even if their physical addresses are not consecutive.
   -f, --filter REGEX    filter by REGEX pattern.
-  -v, --vrange VADDR    filter by map included specified virtual address.
-  -p, --prange PADDR    filter by map included specified physical address.
+  -v, --vrange VADDR    filter by the maps that include the specified virtual address.
+  -p, --prange PADDR    filter by the maps that include the specified physical address.
   -t, --trace VADDR     show all level pagetables only associated specified address.
   -i, --include-aliased-pages
                         include aliased pages such as espfix stacks and KASAN shadow (heavy memory use; x64 only).
@@ -11101,7 +11101,7 @@ vmemmap--------------->+-struct page[]-----------+
 VMEMMAP_START--------->+-------------------------+
                        | pfn#memstart_pfn   page | --> physmem memstart_addr
                        +-------------------------+
-                       | pfn#memstart_pfn+1 page | --> physmem memstart_addr+0x1000
+                       | pfn#memstart_pfn+1 page | --> physmem memstart_addr+PAGE_SIZE
                        +-------------------------+
                        | ...                     |
                        +-------------------------+
@@ -13011,6 +13011,7 @@ kkvm --walk
 
 ```text
 `shadow` means the shadow paging (ept=0 or npt=0), whose root depends on the page table of the guest.
+The fd `-` means a vcpu whose fd is closed, which is still in the VM (kvm->vcpus[], or vcpu_array of v5.17~).
 A CPU running a vcpu shows the registers of the guest (L2) to gdb, so select another CPU (`thread N`) first.
 
 Simplified KVM structure:
@@ -13362,7 +13363,7 @@ Dump the nftables (netfilter) object graph.
 usage: knft [-h] [-hh] [-R] [-E] [-F FAMILY] [-T NAME] [-k {chain,set,object,flowtable}] [-N NAME] [-H HANDLE] [--net NET] [-v] [--meta] [-n] [-q] [ADDRESS]
 
 positional arguments:
-  ADDRESS               reverse-lookup: report an exact/containing known nftables object, or the nearest known object.
+  ADDRESS               reverse-lookup: report an exact/containing known nftables object, or the nearest known object below it.
 
 options:
   -h, --help            show this help message and exit
@@ -13863,7 +13864,7 @@ Display the RCU callbacks waiting for a grace period. Useful for tracing delayed
 usage: krcu [-h] [-hh] [--cpu CPU] [--meta] [-n] [-q] [ADDRESS]
 
 positional arguments:
-  ADDRESS             show only the entries of the object that contains ADDRESS.
+  ADDRESS             show only the entries of the object (a slab object or a vmalloc area) that contains ADDRESS.
 
 options:
   -h, --help          show this help message and exit
@@ -16191,7 +16192,8 @@ qemu-device-info -d net0 -A                   # Show all nm symbols
 ### Notes
 
 ```text
-qemu-system must be running on the local host.
+The selection from the -device arguments (without -d) and the symbols of nm need qemu-system on the local host.
+Through the gdbstub of a remote host, -l and -d work by the monitor (`info qtree`, `info mtree` and `info qdm`).
 Use `qemu-system-memory-region-dump` for more detailed physical memory-region information,
 from another GDB attached to the qemu-system process (not through the gdbstub).
 ```
