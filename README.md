@@ -1290,7 +1290,7 @@ For the supported architectures, see [docs/QEMU-USER-SUPPORTED-ARCH.md](docs/QEM
     - ![](images/strlen.png)
 - `is-mem-zero`: checks if all the memory in the address range is 0x00 or 0xff.
     - ![](images/is-mem-zero.png)
-- `seq-length`: detects consecutive length of the same sequence.
+- `seq-length`: detects the length of the same values repeated from the address.
     - ![](images/seq-length.png)
 
 </details>
@@ -1378,7 +1378,7 @@ For the supported architectures, see [docs/QEMU-USER-SUPPORTED-ARCH.md](docs/QEM
 
 - `u2d`: shows cast/convert u64 <-> double/float.
     - ![](images/u2d.png)
-- `unsigned`: shows unsigned value.
+- `unsigned`: shows the value as unsigned and signed in each width.
     - ![](images/unsigned.png)
 - `convert`: shows various conversions.
     - ![](images/convert.png)
@@ -1427,7 +1427,7 @@ For the supported architectures, see [docs/QEMU-USER-SUPPORTED-ARCH.md](docs/QEM
 
 - `distance`: calculates the offset from its base address.
     - ![](images/distance.png)
-- `crc32rev`: performs CRC32 reverse calculation limited to ASCII character range.
+- `crc32rev`: performs CRC32 reverse calculation that finds a bridge in an ASCII character set.
     - ![](images/crc32rev.png)
 
 </details>
@@ -1481,7 +1481,7 @@ For the supported architectures, see [docs/QEMU-USER-SUPPORTED-ARCH.md](docs/QEM
     - ![](images/gef-pyobj-list.png)
 - `gef avail-comm-list`: displays a list of commands which are available or not for the current architecture and gdb execution mode.
     - ![](images/gef-avail-comm-list.png)
-- `gef set-arch`: sets a specific architecture to GEF.
+- `gef set-arch`: sets GEF's target architecture.
 - `gef check-update`: checks for GEF updates.
 - `gef dump-commands`: dumps GEF command documentation as Markdown.
 - `aliases`: manages GEF command aliases.

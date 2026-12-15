@@ -100,6 +100,12 @@ options:
                         ignore redirect settings.
 ```
 
+### Notes
+
+```text
+The arguments are read by the default calling convention, not by that of each function (e.g., ms_abi, regparm).
+```
+
 ## `context-code`
 
 Context internal command to display code.
@@ -143,6 +149,13 @@ options:
   -h, --help            show this help message and exit
   -i, --ignore-redirect
                         ignore redirect settings.
+```
+
+### Notes
+
+```text
+`None` is an address mapped without the permissions (`---`).
+The colors of the addresses are not shown with qemu-system, KGDB and VMware, which have no memory map of the process.
 ```
 
 ## `context-mem-access`
@@ -1630,7 +1643,8 @@ command:
 ### Notes
 
 ```text
-Comments are temporary only. Note that they will be deleted when GDB exits.
+Comments are temporary only. Note that they will be deleted when GDB exits or by `gef reload`,
+and `gef save` does not save them.
 A comment is attached to the absolute address, so it stays there after re-running with ASLR,
 and is also shown at the same address of another inferior.
 The code pane shows them, except with `context_code.use_native_x_command`.
@@ -1647,7 +1661,7 @@ usage: comment add [-h] LOCATION ...
 
 positional arguments:
   LOCATION    the address to attach the comment to.
-  COMMENT     the comment to display next to the instruction in the code pane, taken as written (e.g., quotes, spaces, `-` and `#`).
+  COMMENT     the comment to display next to the instruction in the code pane, taken as written (e.g., quotes, spaces, `-` and `#`), except the quotes around a single argument.
 
 options:
   -h, --help  show this help message and exit
@@ -1663,7 +1677,8 @@ comment add main+0x10 rax -> buf, --force is not set
 ### Notes
 
 ```text
-Comments are temporary only. Note that they will be deleted when GDB exits.
+Comments are temporary only. Note that they will be deleted when GDB exits or by `gef reload`,
+and `gef save` does not save them.
 A comment is attached to the absolute address, so it stays there after re-running with ASLR,
 and is also shown at the same address of another inferior.
 The code pane shows them, except with `context_code.use_native_x_command`.
@@ -1685,7 +1700,8 @@ options:
 ### Notes
 
 ```text
-Comments are temporary only. Note that they will be deleted when GDB exits.
+Comments are temporary only. Note that they will be deleted when GDB exits or by `gef reload`,
+and `gef save` does not save them.
 A comment is attached to the absolute address, so it stays there after re-running with ASLR,
 and is also shown at the same address of another inferior.
 The code pane shows them, except with `context_code.use_native_x_command`.
@@ -1707,7 +1723,8 @@ options:
 ### Notes
 
 ```text
-Comments are temporary only. Note that they will be deleted when GDB exits.
+Comments are temporary only. Note that they will be deleted when GDB exits or by `gef reload`,
+and `gef save` does not save them.
 A comment is attached to the absolute address, so it stays there after re-running with ASLR,
 and is also shown at the same address of another inferior.
 The code pane shows them, except with `context_code.use_native_x_command`.
@@ -1733,7 +1750,8 @@ options:
 ### Notes
 
 ```text
-Comments are temporary only. Note that they will be deleted when GDB exits.
+Comments are temporary only. Note that they will be deleted when GDB exits or by `gef reload`,
+and `gef save` does not save them.
 A comment is attached to the absolute address, so it stays there after re-running with ASLR,
 and is also shown at the same address of another inferior.
 The code pane shows them, except with `context_code.use_native_x_command`.
@@ -1759,7 +1777,10 @@ command:
 
 ```text
 The commands are executed in the `extra` pane each time the context is displayed.
-They are temporary only. Note that they will be deleted when GDB exits, and `gef save` does not save them.
+They are shared by all inferiors.
+Removing them while they are executed (e.g., `extra clear` by one of them) takes effect from the next display.
+They are temporary only. Note that they will be deleted when GDB exits or by `gef reload`,
+and `gef save` does not save them.
 ```
 
 ## `extra add`
@@ -1772,8 +1793,8 @@ Add a user-specified command to execute each time the context is displayed.
 usage: extra add [-h] GDB_CMD [ARG ...]
 
 positional arguments:
-  GDB_CMD     gdb command.
-  ARG         arguments of gdb command.
+  GDB_CMD     GDB command.
+  ARG         arguments of GDB command.
 
 options:
   -h, --help  show this help message and exit
@@ -1790,7 +1811,10 @@ extra add "x/4gx $sp"   # a single argument is added without the quotes
 
 ```text
 The commands are executed in the `extra` pane each time the context is displayed.
-They are temporary only. Note that they will be deleted when GDB exits, and `gef save` does not save them.
+They are shared by all inferiors.
+Removing them while they are executed (e.g., `extra clear` by one of them) takes effect from the next display.
+They are temporary only. Note that they will be deleted when GDB exits or by `gef reload`,
+and `gef save` does not save them.
 ```
 
 ## `extra clear`
@@ -1810,7 +1834,10 @@ options:
 
 ```text
 The commands are executed in the `extra` pane each time the context is displayed.
-They are temporary only. Note that they will be deleted when GDB exits, and `gef save` does not save them.
+They are shared by all inferiors.
+Removing them while they are executed (e.g., `extra clear` by one of them) takes effect from the next display.
+They are temporary only. Note that they will be deleted when GDB exits or by `gef reload`,
+and `gef save` does not save them.
 ```
 
 ## `extra list`
@@ -1830,7 +1857,10 @@ options:
 
 ```text
 The commands are executed in the `extra` pane each time the context is displayed.
-They are temporary only. Note that they will be deleted when GDB exits, and `gef save` does not save them.
+They are shared by all inferiors.
+Removing them while they are executed (e.g., `extra clear` by one of them) takes effect from the next display.
+They are temporary only. Note that they will be deleted when GDB exits or by `gef reload`,
+and `gef save` does not save them.
 ```
 
 ## `extra remove`
@@ -1853,7 +1883,10 @@ options:
 
 ```text
 The commands are executed in the `extra` pane each time the context is displayed.
-They are temporary only. Note that they will be deleted when GDB exits, and `gef save` does not save them.
+They are shared by all inferiors.
+Removing them while they are executed (e.g., `extra clear` by one of them) takes effect from the next display.
+They are temporary only. Note that they will be deleted when GDB exits or by `gef reload`,
+and `gef save` does not save them.
 ```
 
 ## `highlight`
@@ -1971,7 +2004,7 @@ highlight remove -- -h           # use `--` for MATCH starting with `-`
 
 ## `memory`
 
-The base command to watch the memory.
+The base command to manage the memory ranges shown in `context mem_watch`.
 
 ### Syntax
 
@@ -2034,6 +2067,12 @@ memory unwatch 0x603000
 memory unwatch $sp
 ```
 
+### Notes
+
+```text
+ADDRESS is evaluated again, so give the address shown by `memory list` after it changes (e.g., `$sp`).
+```
+
 ## `memory watch`
 
 Add address ranges to the memory view.
@@ -2045,7 +2084,7 @@ usage: memory watch [-h] ADDRESS [COUNT] [{byte,word,dword,qword,pointers}]
 
 positional arguments:
   ADDRESS               the memory address to register for display in `context mem_watch`.
-  COUNT                 the number of pointers, or bytes for byte/word/dword/qword. (default: 16)
+  COUNT                 the number of pointers (backward if negative), or bytes for byte/word/dword/qword. (default: 16)
   {byte,word,dword,qword,pointers}
                         the size of unit. (default: pointers)
 
@@ -2058,6 +2097,7 @@ options:
 ```gdb
 memory watch 0x603000 0x100 byte
 memory watch $sp
+memory watch $sp -0x10    # a negative value of pointers goes backward
 ```
 
 ### Notes
@@ -2177,8 +2217,8 @@ options:
 ### Examples
 
 ```gdb
-kill-threads 2 3            # show threads whose `Thread Id` is 2 or 3 without killing them
-kill-threads 2 3 --commit   # kill threads whose `Thread Id` is 2 or 3
+kill-threads 2 3            # show threads whose `Thread ID` is 2 or 3 without killing them
+kill-threads 2 3 --commit   # kill threads whose `Thread ID` is 2 or 3
 ```
 
 ### Notes
@@ -3023,9 +3063,9 @@ usage: tls [-h] [-a | -i THREAD_ID] [-s] [-v] [-V] [-n]
 
 options:
   -h, --help            show this help message and exit
-  -a, --all             show the TLS addresses of all threads.
+  -a, --all             show only the TLS addresses of all threads.
   -i, --thread-id THREAD_ID
-                        show the TLS of the specified thread id (not TID).
+                        show the TLS of the specified thread id in the selected inferior (not TID).
   -s, --symbol-hint     show the member names of tcbhead_t from the debug info of libc (x64/x86/s390x/sparc only).
   -v, --verbose         show more entries (+16).
   -V, --more-verbose    show more entries (+256).
@@ -4151,7 +4191,7 @@ positional arguments:
 
 options:
   -h, --help            show this help message and exit
-  --hex                 interpret PATTERN as hex. invalid characters are ignored.
+  --hex                 interpret PATTERN as hex. Invalid characters are ignored.
   --hex-regex           interpret PATTERN as hex with REGEX-style. space is ignored.
   -d, --disable-utf16   disable utf16 search if PATTERN is ascii string.
   -b, --big             interpret PATTERN as big endian if PATTERN is 0xXXXXXXXX style.
@@ -4271,6 +4311,7 @@ value-scan reset            # discard the candidates
 ### Notes
 
 ```text
+The candidates are of the process where `new` ran, and `new` in another inferior replaces them.
 The candidates are discarded when the process exits or is restarted.
 ```
 
@@ -4299,6 +4340,7 @@ value-scan list -l 0    # show all candidates
 ### Notes
 
 ```text
+The candidates are of the process where `new` ran, and `new` in another inferior replaces them.
 The candidates are discarded when the process exits or is restarted.
 ```
 
@@ -4343,6 +4385,7 @@ value-scan new -u                    # take all the dword values, for a value no
 ### Notes
 
 ```text
+The candidates are of the process where `new` ran, and `new` in another inferior replaces them.
 The candidates are discarded when the process exits or is restarted.
 ```
 
@@ -4399,6 +4442,7 @@ options:
 ### Notes
 
 ```text
+The candidates are of the process where `new` ran, and `new` in another inferior replaces them.
 The candidates are discarded when the process exits or is restarted.
 ```
 
@@ -4418,6 +4462,7 @@ options:
 ### Notes
 
 ```text
+The candidates are of the process where `new` ran, and `new` in another inferior replaces them.
 The candidates are discarded when the process exits or is restarted.
 ```
 
@@ -4512,6 +4557,13 @@ options:
 hexdump $sp
 hexdump qword $sp 0x40
 hexdump byte q          # a symbol named like a format (e.g., `q`) needs the format before it
+```
+
+### Notes
+
+```text
+-r also goes to lower addresses by Enter, and shows the readable part at the end of the range first
+(the start of it is shown only if the end is unreadable).
 ```
 
 ## `hexdump-flexible`
@@ -4760,7 +4812,7 @@ options:
 xs $rdi       # like x/s $rdi
 xs 4 $rdi     # like x/4s $rdi
 xs -u $rdi    # show the characters of UTF-8
-xs -w 4 $rdi  # like x/ws $rdi for wchar_t of Linux
+xs -w 4 $rdi  # like x/ws $rdi for wchar_t on Linux
 ```
 
 ## `xxd`
@@ -4790,6 +4842,13 @@ options:
 ```gdb
 xxd $sp
 xxd $sp 0x40
+```
+
+### Notes
+
+```text
+-r also goes to lower addresses by Enter, and shows the readable part at the end of the range first
+(the start of it is shown only if the end is unreadable).
 ```
 
 # 03-c. Memory - Compare
@@ -5651,7 +5710,7 @@ positional arguments:
 
 options:
   -h, --help      show this help message and exit
-  --hex           interpret VALUE as hex. invalid characters are ignored.
+  --hex           interpret VALUE as hex. Invalid characters are ignored.
   -n, --no-pager  do not use the pager.
 ```
 
@@ -5770,7 +5829,7 @@ positional arguments:
 
 options:
   -h, --help      show this help message and exit
-  --hex           interpret VALUE as hex. invalid characters are ignored.
+  --hex           interpret VALUE as hex. Invalid characters are ignored.
   -n, --no-pager  do not use the pager.
 ```
 
@@ -5827,7 +5886,7 @@ positional arguments:
 
 options:
   -h, --help          show this help message and exit
-  -f, --filter REGEX  filter by REGEX pattern. the case and separators (-, /) are ignored, and the aliases also match.
+  -f, --filter REGEX  filter by REGEX pattern. The case and separators (-, /) are ignored, and the aliases also match.
   -r, --remote        read FILE on the target (e.g., gdbserver, qemu-user and the container attached).
   -n, --no-pager      do not use the pager.
   -q, --quiet         enable quiet mode.
@@ -5863,7 +5922,7 @@ positional arguments:
 
 options:
   -h, --help          show this help message and exit
-  -f, --filter REGEX  filter by REGEX pattern. the case and separators (-, /) are ignored, and the aliases also match.
+  -f, --filter REGEX  filter by REGEX pattern. The case and separators (-, /) are ignored, and the aliases also match.
   -n, --no-pager      do not use the pager.
   -q, --quiet         enable quiet mode.
 ```
@@ -5895,8 +5954,8 @@ positional arguments:
 
 options:
   -h, --help          show this help message and exit
-  --hex               interpret VALUE as hex. invalid characters are ignored.
-  -f, --filter REGEX  filter by REGEX pattern. the case and separators (-, /) are ignored, and the aliases also match.
+  --hex               interpret VALUE as hex. Invalid characters are ignored.
+  -f, --filter REGEX  filter by REGEX pattern. The case and separators (-, /) are ignored, and the aliases also match.
   -n, --no-pager      do not use the pager.
 ```
 
@@ -5957,7 +6016,7 @@ positional arguments:
 
 options:
   -h, --help            show this help message and exit
-  -f, --filter REGEX    filter by REGEX pattern. the case and separators (-, /) are also ignored.
+  -f, --filter REGEX    filter by REGEX pattern. The case and separators (-, /) are also ignored.
   -l, --length-filter LENGTH_FILTER
                         filter by hash byte length.
   -s, --smart           increase output smart level. (-s: hashlib only, -ss: MD5, SHA1 and SHA-256 only)
@@ -6001,7 +6060,7 @@ options:
 
 ## `hash list`
 
-List hash supported by GEF.
+List hashes supported by GEF.
 
 ### Syntax
 
@@ -6010,7 +6069,7 @@ usage: hash list [-h] [-f REGEX] [-l LENGTH_FILTER] [-s] [-n]
 
 options:
   -h, --help            show this help message and exit
-  -f, --filter REGEX    filter by REGEX pattern. the case and separators (-, /) are also ignored.
+  -f, --filter REGEX    filter by REGEX pattern. The case and separators (-, /) are also ignored.
   -l, --length-filter LENGTH_FILTER
                         filter by hash byte length.
   -s, --smart           increase output smart level. (-s: hashlib only, -ss: MD5, SHA1 and SHA-256 only)
@@ -6050,7 +6109,7 @@ positional arguments:
 
 options:
   -h, --help            show this help message and exit
-  -f, --filter REGEX    filter by REGEX pattern. the case and separators (-, /) are also ignored.
+  -f, --filter REGEX    filter by REGEX pattern. The case and separators (-, /) are also ignored.
   -l, --length-filter LENGTH_FILTER
                         filter by hash byte length.
   -s, --smart           increase output smart level. (-s: hashlib only, -ss: MD5, SHA1 and SHA-256 only)
@@ -6086,7 +6145,7 @@ usage: hash test [-h] [-f REGEX] [-l LENGTH_FILTER] [-s] [--extended | -t | -T] 
 
 options:
   -h, --help            show this help message and exit
-  -f, --filter REGEX    filter by REGEX pattern. the case and separators (-, /) are also ignored.
+  -f, --filter REGEX    filter by REGEX pattern. The case and separators (-, /) are also ignored.
   -l, --length-filter LENGTH_FILTER
                         filter by hash byte length.
   -s, --smart, --failed-only
@@ -6124,8 +6183,8 @@ positional arguments:
 
 options:
   -h, --help            show this help message and exit
-  --hex                 interpret VALUE as hex. invalid characters are ignored.
-  -f, --filter REGEX    filter by REGEX pattern. the case and separators (-, /) are also ignored.
+  --hex                 interpret VALUE as hex. Invalid characters are ignored.
+  -f, --filter REGEX    filter by REGEX pattern. The case and separators (-, /) are also ignored.
   -l, --length-filter LENGTH_FILTER
                         filter by hash byte length.
   -s, --smart           increase output smart level. (-s: hashlib only, -ss: MD5, SHA1 and SHA-256 only)
@@ -6166,7 +6225,7 @@ positional arguments:
 
 options:
   -h, --help  show this help message and exit
-  --phys      treat ADDRESS as a physical address.
+  --phys      treat ADDRESS as a physical address (qemu-system, vmware and kgdb only).
 ```
 
 ### Examples
@@ -6338,7 +6397,7 @@ Uses one space between letters and three spaces between words, and keeps line br
 
 ## `seq-length`
 
-Detect consecutive length of the same sequence.
+Detect the length of the same values repeated from the address.
 
 ### Syntax
 
@@ -6351,7 +6410,7 @@ positional arguments:
 
 options:
   -h, --help  show this help message and exit
-  --phys      treat ADDRESS as a physical address.
+  --phys      treat ADDRESS as a physical address (qemu-system, vmware and kgdb only).
 ```
 
 ### Examples
@@ -6375,7 +6434,7 @@ positional arguments:
 
 options:
   -h, --help   show this help message and exit
-  --phys       treat ADDRESS as a physical address.
+  --phys       treat ADDRESS as a physical address (qemu-system, vmware and kgdb only).
   --unit UNIT  the size of a character (default: 1).
 ```
 
@@ -6383,8 +6442,8 @@ options:
 
 ```gdb
 strlen $rdi
-strlen --unit 4 $rdi  # wchar_t of Linux
-strlen --unit 2 $rcx  # UTF-16 of Windows
+strlen --unit 4 $rdi  # wchar_t on Linux
+strlen --unit 2 $rcx  # UTF-16 on Windows
 ```
 
 ## `xor`
@@ -6945,7 +7004,7 @@ Display fpu registers (x86: x87 FPU, ARM/ARM64: VFP/NEON, others: float register
 ### Syntax
 
 ```text
-usage: fpu [-h] [-v] [--vector]
+usage: fpu [-h] [-v | --vector]
 
 options:
   -h, --help     show this help message and exit
@@ -7007,7 +7066,7 @@ options:
 
 ## `sysreg`
 
-Pretty-print system registers (not general purpose) from `info register`.
+Pretty-print system registers (not general purpose) from `info registers`.
 
 ### Syntax
 
@@ -10291,7 +10350,7 @@ options:
   -U, --exclude-user    exclude userland memory.
   -i, --include-aliased-pages
                         include aliased pages such as espfix stacks and KASAN shadow (heavy memory; x64/ARM64/LoongArch only).
-  -v, --verbose         -v: also resolve buddy, slab, vdso and zero pages. -vv: also full slabs and device physmem.
+  -v, --verbose         -v: also resolve buddy, slab, vDSO and zero pages. -vv: also full slabs and device physmem.
   -n, --no-pager        do not use the pager.
   -q, --quiet           quiet execution.
 ```
@@ -10982,7 +11041,7 @@ Display or override the kernel version.
 usage: kversion [-h] [-r] [-q] [VERSION]
 
 positional arguments:
-  VERSION       use this kernel version (e.g. 6.18.0).
+  VERSION       use this kernel version (e.g., 6.18.0).
 
 options:
   -h, --help    show this help message and exit
@@ -16286,7 +16345,7 @@ positional arguments:
 
 options:
   -h, --help      show this help message and exit
-  --hex           interpret VALUE as hex. invalid characters are ignored.
+  --hex           interpret VALUE as hex. Invalid characters are ignored.
   -e, --eval      evaluate VALUE as an expression (e.g., `$pc`), and convert the result as a number.
   -n, --no-pager  do not use the pager.
   -v, --verbose   enable verbose mode.
@@ -16343,7 +16402,7 @@ Mangle a C++ name by the Itanium C++ ABI.
 usage: cpp-mangle [-h] [-t] NAME [NAME ...]
 
 positional arguments:
-  NAME        the demangled name to mangle. the words are joined with a space into one name.
+  NAME        the demangled name to mangle. The words are joined with a space into one name.
 
 options:
   -h, --help  show this help message and exit
@@ -16414,7 +16473,7 @@ Integer round trips outside the unsigned range are marked <out of range>.
 
 ## `unsigned`
 
-Convert the negative number to unsigned.
+Show the value as unsigned and signed in each width of 8, 16, 32 and 64 bits.
 
 ### Syntax
 
@@ -16653,7 +16712,7 @@ options:
 
 ## `crc32rev`
 
-Perform CRC32 reverse calculation limited to ASCII character range.
+Perform CRC32 reverse calculation that finds a bridge in an ASCII character set.
 
 ### Syntax
 
@@ -16686,7 +16745,7 @@ options:
                         suffix string (HEX).
   --charset CHARSET     the character set (ASCII) for bruteforce (default: 0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_).
   -b, --bridge-length BRIDGE_LENGTH
-                        specific bridge length. (default: from 4 up to 10)
+                        the bridge length (default: from 4 up to 10).
   -c                    search up to the length 10, not stopping at the length (>= 6) with bridges found.
   -k, --known IDX CHAR  specified known fixed value at IDX (0-origin) of the bridge.
   -K, --known-hex IDX HEX_CHAR
@@ -16707,6 +16766,7 @@ crc32rev 0x41414141 --preset mpeg2
 
 ```text
 wanted_crc == crc(prefix + bridge + suffix).
+The preset `cksum` (`posix`) does not append the length of the data, unlike the cksum command.
 ```
 
 ## `distance`
@@ -16822,6 +16882,7 @@ diffo git-diff -2 -1  # diff between the last 2 outputs
 
 ```text
 You can check the available indexes with `diffo list`.
+The external diff of the git config (e.g., `diff.external`) is also used, and GDB waits until it exits.
 ```
 
 ## `diffo list`
@@ -16911,7 +16972,7 @@ command:
 
 ## `aliases add`
 
-Add the command alias.
+Add a command alias.
 
 ### Syntax
 
@@ -16919,12 +16980,12 @@ Add the command alias.
 usage: aliases add [-h] [-r] ALIAS ...
 
 positional arguments:
-  ALIAS         the name of new alias.
-  COMMAND       the command of new alias.
+  ALIAS         the name of the new alias.
+  COMMAND       the command to run through the new alias.
 
 options:
   -h, --help    show this help message and exit
-  -r, --repeat  enforce repeat feature (before ALIAS).
+  -r, --repeat  enable repetition of the alias (place before ALIAS).
 ```
 
 ### Examples
@@ -16949,7 +17010,7 @@ options:
 
 ## `aliases rm`
 
-Remove the command alias.
+Remove a command alias.
 
 ### Syntax
 
@@ -16957,7 +17018,7 @@ Remove the command alias.
 usage: aliases rm [-h] ALIAS
 
 positional arguments:
-  ALIAS       the name of alias to be deleted.
+  ALIAS       the name of the alias to remove.
 
 options:
   -h, --help  show this help message and exit
@@ -17016,7 +17077,7 @@ options:
 
 ## `gef check-update`
 
-Check for gef updates.
+Check for GEF updates.
 
 ### Syntax
 
@@ -17108,7 +17169,7 @@ These commands cannot be detected. Use `gef avail-comm-list -u` to check them.
 
 ## `gef pyobj-list`
 
-Display defined global python objects.
+Display defined global Python objects.
 
 ### Syntax
 
@@ -17133,9 +17194,16 @@ options:
   -h, --help  show this help message and exit
 ```
 
+### Notes
+
+```text
+It shows the report of an unexpected exception of GEF (stacktrace, last GDB commands and runtime environment).
+GDB goes on to the next command after it, as after the real exception.
+```
+
 ## `gef reload`
 
-Reload the GEF.
+Reload GEF.
 
 ### Syntax
 
@@ -17178,6 +17246,12 @@ options:
   --hard      also delete under /tmp/gef.
 ```
 
+### Notes
+
+```text
+`--hard` also deletes the files that other GDB sessions are using.
+```
+
 ## `gef restore`
 
 Load settings from '~/.gef.rc'.
@@ -17195,7 +17269,8 @@ options:
 ### Notes
 
 ```text
-The file is `$GEF_RC` instead, if the environment variable is set when GDB starts.
+If `$GEF_RC` is set when GDB starts, that file is used instead.
+The settings and the aliases not in the file keep their current values.
 ```
 
 ## `gef save`
@@ -17216,12 +17291,12 @@ options:
 ### Notes
 
 ```text
-The file is `$GEF_RC` instead, if the environment variable is set when GDB starts.
+If `$GEF_RC` is set when GDB starts, that file is used instead.
 ```
 
 ## `gef set-arch`
 
-Set a specific architecture to gef.
+Set GEF's target architecture.
 
 ### Syntax
 
@@ -17259,7 +17334,7 @@ options:
 
 ## `gef tmux-setup`
 
-Set up a comfortable tmux environment.
+Split the tmux pane of GDB and redirect the context to the new pane.
 
 - Alias: `tmux-setup`
 
@@ -17270,7 +17345,7 @@ usage: gef tmux-setup [-h] [-r]
 
 options:
   -h, --help   show this help message and exit
-  -r, --reset  reset all panes.
+  -r, --reset  kill the panes split by GEF and reset the redirects to them.
 ```
 
 ### Notes
