@@ -658,7 +658,7 @@ options:
 
 ```gdb
 down 0          # show the selected frame again
-down -- -0x1    # `--` is needed for a negative value other than decimal
+down -$n        # a negative value moves the other way
 ```
 
 ### Notes
@@ -729,6 +729,7 @@ options:
 GEF redirects `ni` when it first stops in OpenRISC 1000 or CRIS under qemu-user.
 On OpenRISC 1000, GEF puts breakpoints for the delay slot and runs native `nexti`, or `c` over a call.
 On CRIS, GEF puts breakpoints for the next instructions and runs `c` instead.
+On both, the step cannot run in the background (e.g., `ni &`).
 CRISv32 (the default CPU of qemu-cris) needs GDB which supports it (e.g., 17.1, but not gdb-multiarch 9.2).
 On other targets, COUNT is passed to GDB's `nexti` command.
 ```
@@ -757,6 +758,7 @@ Temporarily masks IRQ before `stepi`, then restores the original state
 unless the stepped instruction intentionally modified DAIF.I/CPSR.I or entered an exception.
 On ARM32, GDB steps by temporary breakpoints, which a pending IRQ handler may hit first.
 On ARM32, Thumb code is stepped without the mask.
+With `&`, it runs `stepi` in the background without the mask.
 On AArch64, DAIF.D masks the step, so the step is refused where it is set.
 GDB steps an LDXR/STXR (LDREX/STREX) sequence at once; on AArch64, the step also stops where a branch leaves it.
 ```
@@ -783,6 +785,7 @@ options:
 GEF redirects `si` when it first stops in OpenRISC 1000 or CRIS under qemu-user.
 On OpenRISC 1000, GEF puts breakpoints for the delay slot and runs native `stepi`.
 On CRIS, GEF puts breakpoints for the next instructions and runs `c` instead.
+On both, the step cannot run in the background (e.g., `si &`).
 CRISv32 (the default CPU of qemu-cris) needs GDB which supports it (e.g., 17.1, but not gdb-multiarch 9.2).
 On other targets, COUNT is passed to GDB's `stepi` command.
 ```
@@ -859,7 +862,7 @@ options:
 
 ```gdb
 up 0          # show the selected frame again
-up -- -0x1    # `--` is needed for a negative value other than decimal
+up -$n        # a negative value moves the other way
 ```
 
 ### Notes
