@@ -3162,7 +3162,8 @@ class Elf:
             if not os.access(elf, os.R_OK):
                 err("'{:s}' not found/readable".format(elf))
                 return
-            self.fd = open(elf, "rb")
+            # the path may be replaced after the check (e.g., by a FIFO, whose open waits for the writer)
+            self.fd = open(os.open(elf, os.O_RDONLY | os.O_NONBLOCK), "rb")
             self.addr = None
             self.seek_init_offset = file_offset
             self.file_size = os.fstat(self.fd.fileno()).st_size - file_offset
@@ -3374,7 +3375,8 @@ class Elf:
         """Read the file within its size (a broken header may give a huge offset or size), or None out of the file."""
         if offset > self.file_size:
             return None
-        with open(self.filename, "rb") as fd:
+        # the path may be replaced after the parse (e.g., by a FIFO, whose open waits for the writer)
+        with open(os.open(self.filename, os.O_RDONLY | os.O_NONBLOCK), "rb") as fd:
             fd.seek(self.seek_init_offset + offset)
             data = fd.read(min(size, self.file_size - offset))
         return data
@@ -3798,7 +3800,7 @@ class Elf:
                 ret[name] = sym[index_value]
         return ret
 
-    def get_wx_load_ranges(self):
+    def get_wx_load_ranges(self, page_size):
         """Return direct RWX PT_LOAD ranges and page-rounded W/X overlaps."""
         load_segments = [
             phdr for phdr in self.phdrs
@@ -3809,11 +3811,6 @@ class Elf:
             for phdr in load_segments
             if phdr.p_flags & Elf.Phdr.PF_W and phdr.p_flags & Elf.Phdr.PF_X
         ]
-
-        try:
-            page_size = get_pagesize()
-        except Exception:
-            page_size = 0x1000
 
         writable = [phdr for phdr in load_segments if phdr.p_flags & Elf.Phdr.PF_W]
         executable = [phdr for phdr in load_segments if phdr.p_flags & Elf.Phdr.PF_X]
@@ -3958,10 +3955,11 @@ class Elf:
             return None # e.g., objdump cannot disassemble AArch64
         return False
 
-    def checksec(self):
+    def checksec(self, page_size):
         """Check the following security properties of the ELF binary.
         Canary, NX, PIE, RELRO, Fortify, Static, Symbol, Debuginfo, CET,
-        AArch64 features, RISC-V CFI, RPATH/RUNPATH, Clang CFI/SafeStack, W^X, and text relocations."""
+        AArch64 features, RISC-V CFI, RPATH/RUNPATH, Clang CFI/SafeStack, W^X, and text relocations.
+        The W/X page overlap is by `page_size` of the process running it."""
 
         def exists_sym(dynstr, strtab, keywords, prefix=False, regex=False):
             for table in [dynstr, strtab]:
@@ -4240,7 +4238,7 @@ class Elf:
             sec["Clang SafeStack"] = exists_sym(dynstr, strtab, [b"__safestack_init"])
 
         # Writable and executable load segments
-        sec["W^X LOAD segments"], sec["W^X page overlap"] = self.get_wx_load_ranges()
+        sec["W^X LOAD segments"], sec["W^X page overlap"] = self.get_wx_load_ranges(page_size)
 
         # Dynamic relocations against non-writable segments
         dynamic_flags = self.get_dynamic_value(0x1e) # DT_FLAGS
@@ -8250,7 +8248,11 @@ class String:
         try:
             return bytes.fromhex(x)
         except ValueError:
-            # argparse replaces the message of ValueError (e.g., `invalid fromhex value`), but not of ArgumentTypeError
+            # argparse replaces the message of ValueError (e.g., `invalid fromhex value`), but not of ArgumentTypeError.
+            # fromhex allows the ASCII whitespace between the bytes
+            for c in x:
+                if c not in String.STRING_HEXDIGITS and c not in " \t\n\r\x0b\x0c":
+                    raise argparse.ArgumentTypeError("must be hex digits without 0x, not {!r}: {!r}".format(c, x)) from None
             raise argparse.ArgumentTypeError("must be an even number of hex digits without 0x: {!r}".format(x)) from None
 
 
@@ -16345,17 +16347,18 @@ def read_physmem(paddr, size, already_physmode=False):
             """
         except gdb.error:
             return None
-        out = b""
+        # bytes are joined at once, since appending them takes the square time (e.g., 100 seconds for 4MiB)
+        out = []
         for line in res.splitlines():
             if not line:
                 continue
             data = line.split()[1:]
             try:
-                out += bytes([int(x, 16) for x in data])
+                out.append(bytes([int(x, 16) for x in data]))
             except ValueError:
                 # e.g., "Cannot access memory"
                 return None
-        return out
+        return b"".join(out)
 
     def kgdb_use_physmap(paddr, size):
         # Use workaround value if provided. Useful if KGDB does not expose system registers.
@@ -16389,14 +16392,15 @@ def read_physmem(paddr, size, already_physmode=False):
             """
         except gdb.error:
             return None
-        out = b""
+        # bytes are joined at once, since appending them takes the square time, like `monitor xp`
+        out = []
         for line in res.splitlines():
             if not line:
                 continue
             if line.endswith("zero suppressed"):
                 start, end = AddressUtil.parse_string_range(line.split(" ")[0])
                 zlen = (end + 1) - start
-                out += b"\x00" * zlen
+                out.append(b"\x00" * zlen)
                 continue
             # 32-bit kernels print 4 words of 4 bytes (BYTESPERWORD) per line, as values of the kernel endianness
             words = line.split()[2:]
@@ -16404,8 +16408,8 @@ def read_physmem(paddr, size, already_physmode=False):
                 continue
             word_size = len(words[0]) // 2
             for word in words[:16 // word_size]:
-                out += int(word, 16).to_bytes(word_size, Endian.endian_str())
-        return out[paddr & 0xf:][:size]
+                out.append(int(word, 16).to_bytes(word_size, Endian.endian_str()))
+        return b"".join(out)[paddr & 0xf:][:size]
 
     # ----
 
@@ -50647,13 +50651,17 @@ class ElfInfoCommand(GenericCommand, BufferingOutput):
             # a huge file (e.g., a core and vmlinux) is not read at once
             h = hashlib.sha1()
             try:
-                with open(local_filepath, "rb") as fd:
+                # the path may be replaced after the parse (e.g., by a FIFO, whose open waits for the writer)
+                with open(os.open(local_filepath, os.O_RDONLY | os.O_NONBLOCK), "rb") as fd:
+                    file_stat = os.fstat(fd.fileno())
+                    if not stat.S_ISREG(file_stat.st_mode):
+                        raise gdb.GdbError("Not a regular file: {:s}".format(local_filepath))
                     while True:
                         data = fd.read(0x10_0000)
                         if not data:
                             break
                         h.update(data)
-                size = os.path.getsize(local_filepath)
+                size = file_stat.st_size
             except OSError as e:
                 # e.g., removed after the parse
                 raise gdb.GdbError("Failed to read {:s}: {:s}".format(local_filepath, e.strerror)) from None
@@ -51118,12 +51126,14 @@ class ChecksecCommand(GenericCommand):
         pid = Pid.get_pid()
         if pid is None:
             return
-        # /proc/PID of a process that is not dumpable (PR_SET_DUMPABLE) is of root
+        # /proc/PID of a process that is not dumpable (PR_SET_DUMPABLE) is of root, and reading it may fail
+        # even if os.access() allows it (e.g., EPERM), or after the process exits
         path = "/proc/{:d}/personality".format(pid)
-        if not os.access(path, os.R_OK):
+        try:
+            personality = int(open(path).read(), 16)
+        except OSError:
             gef_print("{:<40s}: {:s} (could not read {:s})".format("Process ASLR", Color.grayify("Unknown"), path))
             return
-        personality = int(open(path).read(), 16)
         # /proc/sys may not be readable apart from /proc/PID (e.g., a sandbox), as check_system_ASLR tells
         try:
             system_aslr = int(open("/proc/sys/kernel/randomize_va_space").read())
@@ -51153,10 +51163,17 @@ class ChecksecCommand(GenericCommand):
     def print_security_properties(self, filename, runtime=True):
         elf = Elf.get_elf(filename)
         if elf is None or not elf.is_valid() or elf.e_class not in (Elf.ELF_32_BITS, Elf.ELF_64_BITS):
-            err("checksec is failed")
+            err("Failed to parse ELF")
             return
 
-        sec = elf.checksec()
+        # the page size of the current process is not for another file, which takes 4KiB like get_pagesize() without auxv
+        page_size = 0x1000
+        if runtime:
+            try:
+                page_size = get_pagesize()
+            except Exception:
+                page_size = 0x1000
+        sec = elf.checksec(page_size)
 
         gef_print(titlify("Basic information"))
 
@@ -51457,14 +51474,25 @@ class KernelChecksecCommand(GenericCommand):
         kcmdline = Kernel.cmdline()
         if kcmdline is None or kcmdline.cmdline is None:
             return None, None
+        # kstrtobool() accepts "true" and "false" since v5.19, and "enable" and "disable" since v6.16
+        trues, falses = ["y", "Y", "1"], ["n", "N", "0"]
+        kversion = Kernel.version()
+        if kversion and "5.19" <= kversion:
+            trues += ["t", "T"]
+            falses += ["f", "F"]
+        if kversion and "6.16" <= kversion:
+            trues += ["e", "E"]
+            falses += ["d", "D"]
         value, word = None, None
         for w in kcmdline.cmdline.split():
-            if not w.startswith(name + "="):
+            # next_arg() drops the quotes (e.g., `name="off"`)
+            arg = w.replace('"', "")
+            if not arg.startswith(name + "="):
                 continue
-            arg = w[len(name) + 1:]
-            if arg[:1] in ("y", "Y", "1") or arg[:2].lower() == "on":
+            arg = arg[len(name) + 1:]
+            if arg[:1] in trues or arg[:2].lower() == "on":
                 value, word = True, w
-            elif arg[:1] in ("n", "N", "0") or arg[:2].lower() == "of":
+            elif arg[:1] in falses or arg[:2].lower() == "of":
                 value, word = False, w
         return value, word
 
@@ -51849,7 +51877,7 @@ class KernelChecksecCommand(GenericCommand):
         definite = False
         runtime_str = None
         if build is not False:
-            if kcmdline and "nokaslr" in kcmdline.cmdline:
+            if kcmdline and "nokaslr" in kcmdline.cmdline.split():
                 randomized, definite = False, True
                 runtime_str = "nokaslr is in cmdline"
             elif is_arm64() and Ksym.get_addr("__kaslr_is_enabled") is not None:
@@ -51963,7 +51991,7 @@ class KernelChecksecCommand(GenericCommand):
             else:
                 kcmdline = Kernel.cmdline()
                 for opt in ["nokaslr", "nofgkaslr", "fgkaslr=off"]:
-                    if kcmdline and opt in kcmdline.cmdline:
+                    if kcmdline and opt in kcmdline.cmdline.split():
                         additional += ", runtime: {:s} is in cmdline".format(opt)
                         gef_print("{:<40s}: {:s} ({:s})".format(cfg, Color.colorify("Disabled", "bold red"), additional))
                         break
@@ -52004,13 +52032,13 @@ class KernelChecksecCommand(GenericCommand):
         # commit_creds are placed dynamically.
         if swapgs_restore_regs_and_return_to_usermode < commit_creds: # For some reason this works fine
             kcmdline = Kernel.cmdline()
-            if kcmdline and "nokaslr" in kcmdline.cmdline:
+            if kcmdline and "nokaslr" in kcmdline.cmdline.split():
                 additional = "nokaslr is in cmdline"
                 gef_print("{:<40s}: {:s} ({:s})".format(cfg, Color.colorify("Disabled", "bold red"), additional))
-            elif kcmdline and "nofgkaslr" in kcmdline.cmdline:
+            elif kcmdline and "nofgkaslr" in kcmdline.cmdline.split():
                 additional = "nofgkaslr is in cmdline"
                 gef_print("{:<40s}: {:s} ({:s})".format(cfg, Color.colorify("Disabled", "bold red"), additional))
-            elif kcmdline and "fgkaslr=off" in kcmdline.cmdline:
+            elif kcmdline and "fgkaslr=off" in kcmdline.cmdline.split():
                 additional = "fgkaslr=off is in cmdline"
                 gef_print("{:<40s}: {:s} ({:s})".format(cfg, Color.colorify("Disabled", "bold red"), additional))
             else:
@@ -52071,7 +52099,8 @@ class KernelChecksecCommand(GenericCommand):
         runtime_str = None
         words = []
         if kcmdline and kcmdline.cmdline:
-            words = kcmdline.cmdline.split()
+            # next_arg() drops the quotes (e.g., `pti="off"`)
+            words = [w.replace('"', "") for w in kcmdline.cmdline.split()]
         if is_x86():
             # Since `pti=` and `nopti` became early_param() (e.g., 7.2.7), the last valid one wins.
             # Older kernels see only the last `pti=`, and `nopti` only if it is not valid.
@@ -52920,20 +52949,45 @@ class KernelChecksecCommand(GenericCommand):
             kcmdline = Kernel.cmdline()
         else:
             kcmdline = None
-        if kcmdline and "ima_appraise=enforce" in kcmdline.cmdline:
-            additional = found + ", ima_appraise=enforce is in cmdline"
-            gef_print("{:<40s}: {:s} ({:s})".format(cfg, Color.colorify("Enabled", "bold green"), additional))
-        elif kcmdline and "ima_appraise=off" in kcmdline.cmdline:
-            additional = found + ", ima_appraise=off is in cmdline"
-            gef_print("{:<40s}: {:s} ({:s})".format(cfg, Color.colorify("Disabled", "bold red"), additional))
-        elif kcmdline and "ima_appraise=log" in kcmdline.cmdline:
-            additional = found + ", ima_appraise=log is in cmdline"
-            gef_print("{:<40s}: {:s} ({:s})".format(cfg, Color.colorify("Permissive", "bold red"), additional))
-        elif kcmdline and "ima_appraise=fix" in kcmdline.cmdline:
-            additional = found + ", ima_appraise=fix is in cmdline"
-            gef_print("{:<40s}: {:s} ({:s})".format(cfg, Color.colorify("Permissive", "bold red"), additional))
-        else:
+        # The last valid one counts, whose prefix is compared, and next_arg() drops the quotes.
+        mode, word = None, None
+        if kcmdline and kcmdline.cmdline:
+            for w in kcmdline.cmdline.split():
+                arg = w.replace('"', "")
+                if not arg.startswith("ima_appraise="):
+                    continue
+                for m in ["enforce", "off", "log", "fix"]:
+                    if arg[len("ima_appraise="):].startswith(m):
+                        mode, word = m, w
+                        break
+        if mode is None:
             gef_print("{:<40s}: {:s} ({:s})".format(cfg, "Supported", found))
+            return
+
+        additional = found + ", {:s} is in cmdline".format(word)
+        # CONFIG_IMA_APPRAISE_BOOTPARAM (4.13~) ignores it if not set
+        if self.kconfig is not None and self.kconfig.get("CONFIG_IMA_APPRAISE_BOOTPARAM") == "n":
+            additional += " but ignored by " + self.config_str("CONFIG_IMA_APPRAISE_BOOTPARAM", "n")
+            gef_print("{:<40s}: {:s} ({:s})".format(cfg, "Supported", additional))
+            return
+        # The secure boot keeps the default (enforce) against it, so the runtime value is preferred
+        ima_appraise = Ksym.get_addr("ima_appraise")
+        if ima_appraise is not None:
+            v = read_int32_from_memory(ima_appraise, safe=True)
+            if v is not None:
+                additional += ", runtime: ima_appraise: {:#x}".format(v)
+                if v & 0x1: # IMA_APPRAISE_ENFORCE
+                    mode = "enforce"
+                elif v & 0x6: # IMA_APPRAISE_FIX or IMA_APPRAISE_LOG
+                    mode = "log"
+                else:
+                    mode = "off"
+        if mode == "enforce":
+            gef_print("{:<40s}: {:s} ({:s})".format(cfg, Color.colorify("Enabled", "bold green"), additional))
+        elif mode == "off":
+            gef_print("{:<40s}: {:s} ({:s})".format(cfg, Color.colorify("Disabled", "bold red"), additional))
+        else:
+            gef_print("{:<40s}: {:s} ({:s})".format(cfg, Color.colorify("Permissive", "bold red"), additional))
         return
 
     def check_loadpin(self):
@@ -53205,13 +53259,15 @@ class KernelChecksecCommand(GenericCommand):
                     addrs[cfg] = (to_unsigned_long(value.address), value.type.sizeof)
                 except (gdb.error, TypeError):
                     pass
-        if supported_cfgs and not addrs:
+        # the sysctl table resolves the limits that the debug information lacks
+        missing_cfgs = [cfg for cfg in supported_cfgs if cfg not in addrs]
+        if missing_cfgs:
             # the size of each limit is maxlen
             # ~5.13: int with proc_dointvec_minmax, 5.14~: long with proc_doulongvec_minmax
             try:
                 ksysctl = Kernel.sysctl()
                 if ksysctl.initialize():
-                    addrs = ksysctl.get_data_addresses(supported_cfgs)
+                    addrs.update(ksysctl.get_data_addresses(missing_cfgs))
             except gdb.error:
                 pass
 
@@ -53759,16 +53815,22 @@ class KernelChecksecCommand(GenericCommand):
                 enabled, runtime_str = v != 0, "validate_usercopy_range: {:d}".format(v)
         if enabled is None and Ksym.get_addr("parse_hardened_usercopy") is not None:
             v, word = self.get_cmdline_bool("hardened_usercopy")
+            default_on = None
+            if self.kconfig is not None:
+                default_on = self.kconfig.get("CONFIG_HARDENED_USERCOPY_DEFAULT_ON")
             if v is not None:
                 enabled, runtime_str = v, "{:s} is in cmdline".format(word)
-            elif self.kconfig is not None and self.kconfig.get("CONFIG_HARDENED_USERCOPY_DEFAULT_ON") == "n":
-                enabled, runtime_str = False, self.config_str("CONFIG_HARDENED_USERCOPY_DEFAULT_ON", "n")
+            elif default_on in ("y", "n"):
+                enabled, runtime_str = default_on == "y", self.config_str("CONFIG_HARDENED_USERCOPY_DEFAULT_ON", default_on)
 
         additional = build_str
         if runtime_str:
             additional += ", runtime: " + runtime_str
         if enabled is False:
             gef_print("{:<40s}: {:s} ({:s})".format(cfg, Color.colorify("Disabled", "bold red"), additional))
+        elif enabled is None and Kernel.version() >= "6.15":
+            # CONFIG_HARDENED_USERCOPY_DEFAULT_ON (6.15~) can disable it without `hardened_usercopy=`
+            gef_print("{:<40s}: {:s} ({:s})".format(cfg, Color.grayify("Unknown"), additional))
         else:
             gef_print("{:<40s}: {:s} ({:s})".format(cfg, Color.colorify("Enabled", "bold green"), additional))
         return
@@ -54195,7 +54257,10 @@ class ExploitableCommand(GenericCommand):
     def is_non_canonical(self, addr):
         """True if the address is non-canonical on x86-64, where #GP (or #SS) occurs without a fault address."""
         if is_x86_64():
-            # 48 bits of 4-level paging (5-level paging gives a user address above it only by a hint of mmap)
+            # 5-level paging (LA57) maps a user address above 48 bits only by a hint of mmap, which is in the maps
+            if Address(addr).section is not None:
+                return False
+            # 48 bits of 4-level paging
             return 0x7fffffffffff < addr < 0xffff800000000000
         return False
 
@@ -54245,15 +54310,23 @@ class ExploitableCommand(GenericCommand):
             return None
         if is_x86():
             mnemonic, operands = X86.get_mnemonic_operands(insn)
-            # push, call and enter write the stack, after reading their memory operand (e.g., `push QWORD PTR [rax]`)
+            # push, call and enter write the stack below $sp (2, 4 or 8 bytes), after reading their memory operand
+            # (e.g., `push QWORD PTR [rax]`, which may be at $sp itself)
             if mnemonic.startswith(("push", "call", "enter")):
                 if "[" not in operands:
                     return True
-                return abs(fault - current_arch.sp) < get_pagesize()
-            # movs reads at [rsi] before writing at [rdi], but movsd of SSE moves a scalar double
+                return 0 < current_arch.sp - fault <= 8
+            # pop reads the stack at $sp before writing its memory operand (e.g., `pop QWORD PTR [rax]`)
+            if mnemonic == "pop" and "[" in operands:
+                return not 0 <= fault - current_arch.sp < 8
+            # movs reads at [rsi] before writing at [rdi], but movsd of SSE moves a scalar double. The fault is at the
+            # nearer one, since the ranges may overlap (e.g., memmove) and fast strings may fault ahead of the registers
             src = re.search(r"\[(\w*si)\]", operands)
-            if src and re.fullmatch(r"movs[bwdq]?", mnemonic) and not re.search(r"\bxmm\d+\b", operands):
-                return abs(fault - get_register("$" + src.group(1))) >= 0x10
+            dst = re.search(r"\[(\w*di)\]", operands)
+            if src and dst and re.fullmatch(r"movs[bwdq]?", mnemonic) and not re.search(r"\bxmm\d+\b", operands):
+                src_distance = abs(fault - get_register("$" + src.group(1)))
+                dst_distance = abs(fault - get_register("$" + dst.group(1)))
+                return dst_distance < src_distance
             if "[" not in operands.split(",")[0]:
                 return False
             # cmp, cmps, test and bt only read the first operand
@@ -54464,9 +54537,11 @@ class ExploitableCommand(GenericCommand):
             self.details.append("=> fault address equals $pc: bad instruction fetch (controlled execution).")
             return "exploitable", "Faulted fetching an instruction at $pc (controlled jump target)."
 
+        # RET reads the return address at $sp, whose fault is of the stack (e.g., a corrupted $rsp), judged below
         if signame == "SIGSEGV" and insn is not None and current_arch.is_ret(insn):
-            self.details.append("=> faulting instruction is RET: possibly a corrupted return address.")
-            return "exploitable", "RET to a faulting address (possible return-address corruption)."
+            if read_int_from_memory(sp, safe=True) is not None:
+                self.details.append("=> faulting instruction is RET: possibly a corrupted return address.")
+                return "exploitable", "RET to a faulting address (possible return-address corruption)."
 
         # e.g., `call` pushing the return address, or a write to the new frame after unbounded recursion,
         # but a read there (e.g., `pop`) is of a broken $sp
@@ -54545,7 +54620,7 @@ class ExploitableCommand(GenericCommand):
             if insn is not None:
                 mnemonic, operands = X86.get_mnemonic_operands(insn)
                 # the stack instructions access at $rsp, and `leave` at $rbp (e.g., after an overflow over the saved $rbp)
-                if is_x86_64() and mnemonic.startswith(("push", "pop", "leave", "call", "enter")):
+                if is_x86_64() and mnemonic.startswith(("push", "pop", "leave", "call", "enter", "ret")):
                     stack = sp
                     if mnemonic == "leave":
                         stack = get_register("$rbp")
@@ -54711,9 +54786,9 @@ class DwarfExceptionHandler:
                 if debug_elf and debug_elf.is_valid() and debug_elf.read_shdr(".note.gnu.build-id") == build_id:
                     self.debug_elf = debug_elf
                     break
-        # without build-id, gdb finds it by .gnu_debuglink, which has its name and the CRC32 of its content
+        # without build-id or the file of it, gdb finds it by .gnu_debuglink, which has its name and the CRC32 of its content
         debuglink = elf.read_shdr(".gnu_debuglink")
-        if not build_id and debuglink:
+        if self.debug_elf is None and debuglink:
             name = debuglink.split(b"\0")[0]
             expected_crc = int.from_bytes(debuglink[-4:], self.endian)
             for objfile in gdb.objfiles():
@@ -58033,8 +58108,12 @@ class DwarfExceptionHandler:
             data = read_file(elf, offset, table_phdr.p_filesz)
             sec_off = table_phdr.p_vaddr - self.load_base
             if section_name == ".eh_frame":
-                _, eh_frame_ptr = self.read_encoded(data[1], data, 4)
-                sec_off = self.encoded_offset(data[1], eh_frame_ptr, sec_off + 4, data_off=sec_off)
+                # a broken segment (e.g., p_filesz shorter than the header) has no eh_frame_ptr
+                try:
+                    _, eh_frame_ptr = self.read_encoded(data[1], data, 4)
+                    sec_off = self.encoded_offset(data[1], eh_frame_ptr, sec_off + 4, data_off=sec_off)
+                except (IndexError, ValueError):
+                    sec_off = None
             elif section_name == ".gcc_except_table":
                 # the LSDAs are where the FDEs point to (see parse_eh_frame), and are read up to the end of the segment
                 sec_off = min(self.lsda_info, default=None)
@@ -58738,6 +58817,9 @@ class MainBreakCommand(GenericCommand):
             return None
         insn = get_insn(entry)
         for _ in range(32):
+            # the next one may be unreadable (e.g., the end of the mapping of a partial core)
+            if insn is None:
+                return None
             if insn.address == current_arch.pc:
                 return get_insn(entry)
             if current_arch.is_ret(insn):
@@ -58746,8 +58828,10 @@ class MainBreakCommand(GenericCommand):
                 # pass a branch to get pc or gp, which jumps to the next (e.g., `call` of i386, `bal` of MIPS and `br gp` of
                 # Alpha), or calls a function that returns soon (e.g., load_gp of RISC-V and __x86.get_pc_thunk.bx of i386)
                 next_insn = get_insn_next(insn.address)
-                if XUntilCommand.is_delayed_branch(insn):
+                if XUntilCommand.is_delayed_branch(insn) and next_insn is not None:
                     next_insn = get_insn_next(next_insn.address)
+                if next_insn is None:
+                    return None
                 # e.g., the GOT entry of __libc_start_main that ld.so has not relocated yet
                 target = ContextCodeCommand.get_branch_addr(insn, use_regs=False)
                 if target is None or not is_valid_addr(target):
@@ -58758,6 +58842,8 @@ class MainBreakCommand(GenericCommand):
                         if current_arch.is_ret(callee) or current_arch.is_call(callee) or current_arch.is_jump(callee):
                             break
                         callee = get_insn_next(callee.address)
+                        if callee is None:
+                            return None
                     if not current_arch.is_ret(callee):
                         return None
                 insn = next_insn
@@ -59435,12 +59521,17 @@ class MainBreakCommand(GenericCommand):
     @Decorator.require_arch_set
     def do_invoke(self, args):
         # not a local variable of the same name in the selected frame (e.g., `int main` in a constructor), which
-        # gdb before 14 cannot tell
+        # gdb before 14 evaluates first
         try:
             if GDB_VERSION >= (14, 0): # global_context of gdb.parse_and_eval
                 main_address = to_unsigned_long(gdb.parse_and_eval("main", global_context=True))
             else:
-                main_address = AddressUtil.parse_address("main")
+                # the global symbol of the debug info, or the minimal symbol without it
+                symbol = gdb.lookup_global_symbol("main")
+                if symbol is not None:
+                    main_address = to_unsigned_long(symbol.value())
+                else:
+                    main_address = AddressUtil.parse_address("main")
         except gdb.error:
             main_address = None
 
@@ -59513,7 +59604,11 @@ class MainBreakCommand(GenericCommand):
         # debug frames of libc. ld.so of musl is libc, which is not told from the initial stop in it.
         if main_address is None and started is None:
             elf = Elf.get_elf()
-            section = ProcessMap.process_lookup_path(Path.get_filepath(), perm_mask=Permission.EXECUTE)
+            # no local file (e.g., gdbserver without `file`) has no section to look up
+            section = None
+            filepath = Path.get_filepath()
+            if filepath is not None:
+                section = ProcessMap.process_lookup_path(filepath, perm_mask=Permission.EXECUTE)
             auxv = Auxv.get_auxiliary_values() or {}
             entry = auxv.get("AT_ENTRY")
             if elf and elf.is_valid() and not elf.is_static() and section is not None and entry is not None:
@@ -59565,7 +59660,12 @@ class MainBreakCommand(GenericCommand):
             err("Failed to find main")
             return
 
-        bp = EntryBreakBreakpoint("*{:#x}".format(main_address))
+        # the breakpoint left by the last stop before main (e.g., at a breakpoint in a constructor) is placed again
+        location = "*{:#x}".format(main_address)
+        for bp in gdb.breakpoints():
+            if isinstance(bp, EntryBreakBreakpoint) and bp.location == location and not bp.hit:
+                bp.delete()
+        bp = EntryBreakBreakpoint(location)
         try:
             with ContextManager.hidden_context():
                 gdb.execute("continue") # do not use c wrapper
@@ -59621,11 +59721,19 @@ class LoadBreakCommand(GenericCommand):
             err("stop-on-solib-events is already 1")
             return
 
+        inferior = gdb.selected_inferior()
+        program = (inferior.num, inferior.pid)
         before = gdb.execute("vmmap --quiet --no-pager", to_string=True)
         with ContextManager.gdb_parameter("stop-on-solib-events", "1"):
             gdb.execute("continue")
 
         if not is_alive():
+            return
+
+        # another inferior may stop at its event (e.g., `set schedule-multiple on`), whose maps were not taken before
+        inferior = gdb.selected_inferior()
+        if (inferior.num, inferior.pid) != program:
+            info("Stopped in another process (inferior {:d}), so the memory map diff is not shown".format(inferior.num))
             return
 
         after = gdb.execute("vmmap --quiet --no-pager", to_string=True)
@@ -59713,6 +59821,12 @@ class EntryBreakCommand(GenericCommand):
         executable_section = ProcessMap.process_lookup_path(fpath, perm_mask=Permission.EXECUTE)
         # AT_ENTRY is e_entry relocated, which needs neither the maps (e.g., context.disable_vmmap) nor the ELF file
         entry_address = (Auxv.get_auxiliary_values() or {}).get("AT_ENTRY")
+        # gdb relocates the main ELF by its own auxv (e.g., context.disable_auxv), so the entry point of `info files` is
+        # not the first pc in ld.so
+        if executable_section is None and entry_address is None:
+            m = re.search(r"\n\tEntry point: (0x[0-9a-f]+)", gdb.execute("info files", to_string=True))
+            if m:
+                entry_address = int(m.group(1), 16)
 
         # `run` resumes from the address of pc without stepping over the breakpoint there, so it is hit
         if executable_section is None and entry_address in (None, current_arch.pc):
@@ -59764,8 +59878,13 @@ class EntryBreakCommand(GenericCommand):
     @Decorator.require_arch_set
     def do_invoke(self, argv):
         # extended-remote (e.g., gdbserver --multi) can `run` again, but remote cannot
-        connection = getattr(gdb.selected_inferior(), "connection", None) # GDB 11+
-        if is_remote_debug() and (connection is None or connection.type != "extended-remote"):
+        try:
+            is_extended_remote = gdb.selected_inferior().connection.type == "extended-remote"
+        except AttributeError:
+            # before gdb 11.x (no Inferior.connection), or no connection (None)
+            res = gdb.execute("maintenance print target-stack", to_string=True)
+            is_extended_remote = "extended-remote" in res
+        if is_remote_debug() and not is_extended_remote:
             warn("This command is not supported for remote sessions")
             return
 
@@ -59775,7 +59894,7 @@ class EntryBreakCommand(GenericCommand):
             return
 
         # extended-remote runs the file on the target (e.g., `set remote exec-file`), and the local one is for the symbols
-        if connection is None or connection.type != "extended-remote":
+        if not is_extended_remote:
             if not os.access(fpath, os.X_OK):
                 warn("The file {!r} is not executable".format(fpath))
                 return
@@ -59813,6 +59932,10 @@ class EntryBreakCommand(GenericCommand):
             if objfile_name is not None and objfile_name != gdb.current_progspace().filename:
                 continue
             if section_name.startswith(".plt"):
+                continue
+            # a data symbol (e.g., an array in .data) is not a function, which gdb cannot break at by the name
+            shdr = elf.get_shdr(section_name)
+            if shdr is not None and (shdr.sh_flags & Elf.Shdr.SHF_EXECINSTR) == 0:
                 continue
 
             # symbol found; the breakpoint by the name is after the prologue, and a PIE is not relocated yet
@@ -60035,19 +60158,38 @@ class TakenOrNotBreakpoint(gdb.Breakpoint):
 
     def stop(self):
         Cache.reset_gef_caches()
-        insn = get_insn()
+        # e.g., an execute-only page and a partial core, where the condition is unknown
+        try:
+            insn = get_insn()
+        except gdb.MemoryError:
+            insn = None
         pc = current_arch.pc
 
         if is_arm32() or is_arm32_cortex_m():
             pc &= ~1 # current_arch.pc has the LSB for Thumb
             # gdb moves a breakpoint in an IT block to the `it` instruction (e.g., `it eq; bxeq lr`), so judge the requested one
-            # (e.g., `*g+4`, evaluated again like gdb does for a PIE relocated after it is set)
-            if insn.mnemonic.startswith("it") and self.location.startswith("*"):
-                requested = AddressUtil.parse_address(self.location[1:]) & ~1
+            # (e.g., `*g+4`, evaluated again like gdb does for a PIE relocated after it is set, and the addresses of
+            # FILE:LINE that gdb tells before it moves the breakpoint)
+            if insn is not None and insn.mnemonic.startswith("it"):
+                if self.location.startswith("*"):
+                    requested = [AddressUtil.parse_address(self.location[1:]) & ~1]
+                else:
+                    requested = []
+                    # an explicit location (e.g., `-source FILE -line LINE`) is not of decode_line, and is not judged
+                    try:
+                        _, sals = gdb.decode_line(self.location)
+                    except gdb.error:
+                        sals = None
+                    for sal in sals or []:
+                        requested.append(sal.pc & ~1)
                 for x in Disasm.gef_disassemble(insn.address, 5): # `it` and up to 4 instructions in the block
-                    if (x.address & ~1) == requested:
-                        insn, pc = x, requested
+                    if (x.address & ~1) in requested:
+                        insn, pc = x, x.address & ~1
                         break
+
+        if insn is None:
+            warn("Could not read the instruction at {:#x}".format(pc))
+            return True
 
         if not current_arch.is_conditional_branch(insn):
             warn("Breakpoint at {:#x} is not a conditional branch".format(pc))
@@ -64881,6 +65023,11 @@ class HexdumpFlexibleCommand(GenericCommand, BufferingOutput):
         if args.count < 1:
             err("COUNT must be positive")
             return
+        # each line is read and formatted one by one (e.g., 16M lines of `B` take minutes and GBs),
+        # so the lines are at most those of hexdump for 16 MiB
+        if args.count > 0x10_0000:
+            err("Maximum COUNT is {:#x}; split the range".format(0x10_0000))
+            return
 
         # a physical address is not truncated to the width of a virtual address (e.g., 4GiB of PAE and LPAE)
         try:
@@ -64969,8 +65116,32 @@ class LoadFileCommand(GenericCommand):
     ])
 
     def __init__(self):
-        super().__init__(complete=gdb.COMPLETE_FILENAME)
+        super().__init__(complete="use_user_complete")
         return
+
+    def complete(self, text, word):
+        # FILE_PATH is a file on the GDB host, and the others are expressions (e.g., $sp). COMPLETE_EXPRESSION takes
+        # the whole arguments, so the last argument is completed by `complete`.
+        words = text.split()
+        if not words or text.endswith(" "):
+            words.append("")
+        # neither an option nor the value of -p of load-file-mmap is completed or counted
+        value_options = ["-p", "--permission"]
+        if words[-1].startswith("-") or (len(words) >= 2 and words[-2] in value_options):
+            return []
+        positionals = []
+        for i, x in enumerate(words[:-1]):
+            if x.startswith("-") or (i >= 1 and words[i - 1] in value_options):
+                continue
+            positionals.append(x)
+        if len(positionals) == 1:
+            return gdb.COMPLETE_FILENAME
+        # gdb.execute strips the trailing space of `complete print `, so an empty one is left to GDB
+        if not words[-1]:
+            return gdb.COMPLETE_EXPRESSION
+        if word is None: # GDB asks only for the word break characters
+            return []
+        return GefUtil.complete_command("print {:s}".format(words[-1]), word)
 
     @Decorator.parse_args
     @Decorator.only_if_gdb_running
@@ -65003,6 +65174,8 @@ class LoadFileCommand(GenericCommand):
         if not stat.S_ISREG(mode) and not is_chrdev:
             err("Not a regular file: {:s}".format(args.file_path))
             return None
+        # load_file reads only the file checked here
+        args.file_id = (file_stat.st_dev, file_stat.st_ino)
         # check before load-file-mmap maps the memory
         if not os.access(args.file_path, os.R_OK):
             err("Could not read {:s}".format(args.file_path))
@@ -65036,7 +65209,14 @@ class LoadFileCommand(GenericCommand):
         written = 0
         page_size = get_pagesize()
         try:
-            with open(args.file_path, "rb") as fd:
+            # the path may be replaced after the check (e.g., by a FIFO, whose open waits for the writer)
+            with open(os.open(args.file_path, os.O_RDONLY | os.O_NONBLOCK), "rb") as fd:
+                file_stat = os.fstat(fd.fileno())
+                if (file_stat.st_dev, file_stat.st_ino) != args.file_id:
+                    err("{:s} was replaced after the check".format(args.file_path))
+                    return 0
+                # a character device may wait for the data (e.g., a pseudo terminal)
+                os.set_blocking(fd.fileno(), True)
                 # a character device may not seek (e.g., a pseudo terminal)
                 if args.file_offset:
                     fd.seek(args.file_offset)
@@ -65109,12 +65289,15 @@ class LoadFileMmapCommand(GenericCommand):
     ])
 
     def __init__(self):
-        super().__init__(complete=gdb.COMPLETE_FILENAME)
+        super().__init__(complete="use_user_complete")
         return
+
+    def complete(self, text, word):
+        return LoadFileCommand.complete(self, text, word)
 
     @Decorator.parse_args
     @Decorator.only_if_gdb_running
-    @Decorator.exclude_specific_gdb_mode(mode=("qemu-system", "kgdb", "vmware", "rr", "wine", "core"))
+    @Decorator.exclude_specific_gdb_mode(mode=("qemu-system", "kgdb", "vmware", "rr", "wine", "core", "qiling"))
     @Decorator.exclude_specific_arch(arch=("CRIS", "x86_16", "ARM32M"))
     @Decorator.require_arch_set
     def do_invoke(self, args):
@@ -65867,7 +66050,7 @@ class PatchCommand(GenericCommand):
 
 @register_command
 class PatchQwordCommand(PatchCommand):
-    """Write specified QWORD to the specified address."""
+    """Write the specified QWORD to the specified address."""
 
     _cmdline_ = "patch qword"
     _category_ = "03-d. Memory - Patch"
@@ -65897,7 +66080,7 @@ class PatchQwordCommand(PatchCommand):
 
 @register_command
 class PatchDwordCommand(PatchCommand):
-    """Write specified DWORD to the specified address."""
+    """Write the specified DWORD to the specified address."""
 
     _cmdline_ = "patch dword"
     _category_ = "03-d. Memory - Patch"
@@ -65927,7 +66110,7 @@ class PatchDwordCommand(PatchCommand):
 
 @register_command
 class PatchWordCommand(PatchCommand):
-    """Write specified WORD to the specified address."""
+    """Write the specified WORD to the specified address."""
 
     _cmdline_ = "patch word"
     _category_ = "03-d. Memory - Patch"
@@ -65957,7 +66140,7 @@ class PatchWordCommand(PatchCommand):
 
 @register_command
 class PatchByteCommand(PatchCommand):
-    """Write specified BYTE to the specified address."""
+    """Write the specified BYTE to the specified address."""
 
     _cmdline_ = "patch byte"
     _category_ = "03-d. Memory - Patch"
@@ -65987,7 +66170,7 @@ class PatchByteCommand(PatchCommand):
 
 @register_command
 class PatchStringCommand(PatchCommand):
-    """Write specified string to the specified memory address."""
+    """Write the specified string to the specified memory address."""
 
     _cmdline_ = "patch string"
     _category_ = "03-d. Memory - Patch"
@@ -66072,7 +66255,7 @@ class PatchStringCommand(PatchCommand):
 
 @register_command
 class PatchHexCommand(PatchCommand):
-    """Write specified hex string to the specified address."""
+    """Write the specified hex string to the specified address."""
 
     _cmdline_ = "patch hex"
     _category_ = "03-d. Memory - Patch"
@@ -67160,8 +67343,13 @@ class PatchRangeReplaceCommand(PatchCommand):
             # read_physmem also works without the physical mode (before qemu 4.1.0)
             if not available and not self.args.phys:
                 raise gdb.error("Could not select {:s} memory mode".format(target_mode))
+            # read_physmem there may read a chunk by `monitor xp` as text (e.g., 512K lines for 4MiB), and a failed chunk
+            # is read again page by page, so the chunk is a page
+            chunk_size = 0x400 * get_pagesize()
+            if self.args.phys and not available:
+                chunk_size = get_pagesize()
             for area_start, area_end in areas:
-                for addr, data in GefUtil.iter_readable_chunks(area_start, area_end, 0x400 * get_pagesize(), reader):
+                for addr, data in GefUtil.iter_readable_chunks(area_start, area_end, chunk_size, reader):
                     if data is None:
                         continue
                     if current < addr:
@@ -67185,6 +67373,11 @@ class PatchRangeReplaceCommand(PatchCommand):
                             err("Replacement at {:#x} would overlap a previous replacement; no patches applied".format(
                                 data_start + found_pos))
                             return
+                        # each replacement is written and kept in the history one by one (e.g., 6 seconds for 64K), and
+                        # a 1-byte pattern may fill a huge range
+                        if len(positions) >= 0x1_0000:
+                            err("Too many occurrences (over {:#x}); narrow the range; no patches applied".format(0x1_0000))
+                            return
                         positions.append(data_start + found_pos)
                         pos = found_pos + len(self.args.hstr_from)
                     current = data_start + len(data)
@@ -67204,7 +67397,16 @@ class PatchRangeReplaceCommand(PatchCommand):
         redo_history = PatchCommand.redo_history[:]
         for position in positions:
             try:
-                self.PatchInfo(position, self.args.hstr_to, phys=self.args.phys, tag=tag).patch(silent=not self.args.verbose)
+                # the memory may be changed after the search (e.g., by another thread or CPU), which is not replaced
+                with QemuMonitor.use_mmu_mode(target_mode):
+                    current_data = reader(position, len(self.args.hstr_from))
+                if current_data != self.args.hstr_from:
+                    raise gdb.error("Memory was changed after the search")
+                patch_info = self.PatchInfo(position, self.args.hstr_to, phys=self.args.phys, tag=tag)
+                patch_info.patch(silent=not self.args.verbose)
+                # a dropped write (e.g., ROM) is warned and not added to the history, and the others are restored
+                if not PatchCommand.patch_history or PatchCommand.patch_history[0][-1] is not patch_info:
+                    raise gdb.error("Memory does not hold the written bytes")
             except Exception as e:
                 err("Replacement at {:#x} failed: {!s}".format(position, e))
                 if tag in PatchCommand.PatchInfo.get_tag_set():
@@ -67216,9 +67418,6 @@ class PatchRangeReplaceCommand(PatchCommand):
                     PatchCommand.redo_history[:] = redo_history
                     info("Original memory restored")
                 return
-        # a dropped write (e.g., ROM) is warned and not added to the history
-        if not PatchCommand.patch_history or PatchCommand.patch_history[0][0].tag != tag:
-            return
         patched = PatchCommand.patch_history[0]
         end = patched[-1].addr + len(self.args.hstr_to)
         if self.args.phys:
@@ -67303,7 +67502,7 @@ class DereferenceCommand(GenericCommand):
     parser.add_argument("-u", "--uniq", action="store_true",
                         help="display with uniq.")
     parser.add_argument("-i", "--interval", type=lambda x: AddressUtil.parse_address(x, signed=True), default=1,
-                        help="the interval of the lines to display.")
+                        help="the interval of the lines to display in NB_LINES.")
     parser.add_argument("-d", "--depth", type=lambda x: AddressUtil.parse_address(x, signed=True), default=1,
                         help="depth of recursion. (default: %(default)s)")
     parser.add_argument("-D", "--depth-nb-lines", type=lambda x: AddressUtil.parse_address(x, signed=True), default=4,
@@ -67807,6 +68006,10 @@ class DereferenceCommand(GenericCommand):
                 if frame_split and step > 0:
                     out.append(titlify(""))
 
+                # the value for the recursion, which may fail to be read again (e.g., MMIO and another process)
+                if self.args.depth - 1 > 0 and not blacklisted:
+                    v = self.read_int_from_memory(current_address)
+
             except (RuntimeError, gdb.MemoryError):
                 # e.g., nop DWORD PTR [rax+rax*1+0x0]
                 msg = "Cannot access memory at address {:#x}".format(current_address)
@@ -67815,7 +68018,6 @@ class DereferenceCommand(GenericCommand):
 
             # multiple level dump
             if self.args.depth - 1 > 0 and not blacklisted:
-                v = self.read_int_from_memory(current_address)
                 if v % current_arch.ptrsize == 0 and not AddressUtil.is_in_dereference_blacklist(v) and is_valid_addr(v):
                     args = self.args # backup
                     tags_dict = self.tags_dict
@@ -67962,14 +68164,21 @@ class DereferenceCommand(GenericCommand):
         from_idx = nb_lines * self.repeat_count
         to_idx = nb_lines * (self.repeat_count + 1)
 
+        # NB_LINES is the range to display the lines of the interval, and the repeat goes on with the lines from LOCATION
+        # (e.g., 0, 2, 4 and then 6, 8 of `dereference $sp 5 -i 2`)
         if from_idx <= to_idx:
             step = 1 * args.interval
+            from_idx = -(-from_idx // args.interval) * args.interval
         else:
             step = -1 * args.interval
+            from_idx = from_idx // args.interval * args.interval
             # the default of an upward stack goes backward without -NB_LINES
             if args.depth > 1 and args.location is not None:
                 err("-NB_LINES cannot be used with -d DEPTH")
                 return
+        # e.g., the repeats of `dereference $sp 1 -i 4` before the 4th
+        if not range(from_idx, to_idx, step):
+            return
 
         # doit
         out = self.dereference_line_by_line(start_address, from_idx, to_idx, step)
@@ -69282,26 +69491,25 @@ class XorFileCommand(GenericCommand, BufferingOutput):
         super().__init__(complete=gdb.COMPLETE_FILENAME)
         return
 
-    def xor_blocks(self, filename, key, start_pos, size):
+    def xor_blocks(self, f, key, start_pos, size):
         # a large file is processed in blocks, since the whole data and its result do not fit in memory
         # 0x400 pages of 4KB. the file is on the GDB host, so the page size of the target is not used
         step = 0x400000
         done = 0
-        with open(filename, "rb") as f:
-            f.seek(start_pos)
-            while size is None or done < size:
-                if size is None:
-                    chunk_size = step
-                else:
-                    chunk_size = min(step, size - done)
-                data = f.read(chunk_size)
-                if not data:
-                    break
-                # the key continues from the previous block
-                offset = done % len(key)
-                block_key = key[offset:] + key[:offset]
-                yield data, xor(data, block_key[:len(data)])
-                done += len(data)
+        f.seek(start_pos)
+        while size is None or done < size:
+            if size is None:
+                chunk_size = step
+            else:
+                chunk_size = min(step, size - done)
+            data = f.read(chunk_size)
+            if not data:
+                break
+            # the key continues from the previous block
+            offset = done % len(key)
+            block_key = key[offset:] + key[:offset]
+            yield data, xor(data, block_key[:len(data)])
+            done += len(data)
         return
 
     @Decorator.parse_args
@@ -69317,21 +69525,31 @@ class XorFileCommand(GenericCommand, BufferingOutput):
         if os.path.exists(args.filename) and not os.path.isfile(args.filename):
             err("Not a regular file: {!r}".format(args.filename))
             return
+        # The input is opened once, since the path may be replaced after the check (e.g., by a FIFO, whose open waits
+        # for the writer), and first, since a missing one would be the new empty output of the same path
+        try:
+            in_f = open(os.open(args.filename, os.O_RDONLY | os.O_NONBLOCK), "rb")
+        except OSError as e:
+            err(str(e))
+            return
+        if not stat.S_ISREG(os.fstat(in_f.fileno()).st_mode):
+            in_f.close()
+            err("Not a regular file: {!r}".format(args.filename))
+            return
 
         if args.output is not None:
             args.output = os.path.expanduser(args.output)
-            # "x" does not replace an existing destination, and needs no hard link, which vfat and exfat lack.
-            # The input is opened first, since a missing one would be the new empty output of the same path
+            # "x" does not replace an existing destination, and needs no hard link, which vfat and exfat lack
             try:
-                open(args.filename, "rb").close()
                 f = open(args.output, "xb")
             except OSError as e:
+                in_f.close()
                 err(str(e))
                 return
             saved_size = 0
             try:
-                with f:
-                    for _, xored_data in self.xor_blocks(args.filename, args.key, args.start, args.size):
+                with in_f, f:
+                    for _, xored_data in self.xor_blocks(in_f, args.key, args.start, args.size):
                         f.write(xored_data)
                         saved_size += len(xored_data)
             except (OSError, ValueError, OverflowError) as e:
@@ -69353,10 +69571,11 @@ class XorFileCommand(GenericCommand, BufferingOutput):
         blocks = []
         xored_blocks = []
         try:
-            for data, xored_data in self.xor_blocks(args.filename, args.key, args.start, size):
-                blocks.append(data)
-                xored_blocks.append(xored_data)
-            file_size = os.path.getsize(args.filename)
+            with in_f:
+                for data, xored_data in self.xor_blocks(in_f, args.key, args.start, size):
+                    blocks.append(data)
+                    xored_blocks.append(xored_data)
+                file_size = os.fstat(in_f.fileno()).st_size
         except (OSError, ValueError, OverflowError) as e:
             err(str(e))
             return
@@ -69785,6 +70004,9 @@ class SigreturnCommand(GenericCommand):
             base = args.location
         else:
             base = current_arch.sp
+            if base is None:
+                err("Failed to get value of $SP; specify LOCATION")
+                return
             # the trampoline may move sp before the sigreturn syscall
             try:
                 insn = get_insn()
@@ -69796,13 +70018,19 @@ class SigreturnCommand(GenericCommand):
                 # The number tells the frame, e.g., 119 (sigreturn) or 173 (rt_sigreturn) on i386.
                 # Another syscall (e.g., read before sigreturn in SROP) reads no frame, and the next one starts at sp.
                 # nr_table also has the numbers of x32, unlike name_table
-                _, nr = SyscallArgsCommand.get_nr()
+                syscall_register, nr = SyscallArgsCommand.get_nr()
+                if nr is None:
+                    err("Failed to get value of {:s}; specify LOCATION".format(syscall_register))
+                    return
                 entry = Syscall.get_syscall_table(current_insn=True).nr_table.get(nr)
                 if entry is not None and entry.name in ("rt_sigreturn", "sigreturn"):
                     at_syscall = True
                     if is_alpha():
                         # they read the frame at a0 instead of sp (sigreturn_like of arch/alpha/kernel/entry.S)
                         base = get_register("$a0")
+                        if base is None:
+                            err("Failed to get value of $a0; specify LOCATION")
+                            return
                 if at_syscall and not args.rt and not args.non_rt:
                     if entry.name == "rt_sigreturn":
                         rt = True
@@ -69818,31 +70046,56 @@ class SigreturnCommand(GenericCommand):
                 if read_int_from_memory(base + 8, safe=True) == base + 16:
                     if read_int_from_memory(base + 12, safe=True) == base + 16 + 128:
                         rt = True
-            elif is_arm32() and not args.non_rt:
+            elif is_arm32() and not args.rt and not args.non_rt:
                 # the handler with SA_SIGINFO gets &frame->info and &frame->sig.uc in r1 and r2, which the non-RT one
                 # keeps (setup_rt_frame of arch/arm/kernel/signal.c)
-                if get_register("$r1") == base and get_register("$r2") == base + 128:
+                r1 = get_register("$r1")
+                r2 = get_register("$r2")
+                if r1 is None or r2 is None:
+                    err("Failed to get value of $r1 or $r2; specify -r or -N")
+                    return
+                if r1 == base and r2 == base + 128:
                     rt = True
-            elif is_mips32() and not args.rt:
+            elif is_mips32() and not args.rt and not args.non_rt:
                 # the handler without SA_SIGINFO gets &sf_sc instead of &rs_uc (arch/mips/kernel/signal.c)
-                if get_register("$a2") == base + 24:
+                a2 = get_register("$a2")
+                if a2 is None:
+                    err("Failed to get value of $a2; specify -r or -N")
+                    return
+                if a2 == base + 24:
                     rt = False
-            elif is_ppc32() and not args.rt:
+            elif is_ppc32() and not args.rt and not args.non_rt:
                 # the handler without SA_SIGINFO gets sc at sp + __SIGNAL_FRAMESIZE instead of &rt_sf->info
                 # (arch/powerpc/kernel/signal_32.c)
-                if get_register("$r4") == base + 64:
+                r4 = get_register("$r4")
+                if r4 is None:
+                    err("Failed to get value of $r4; specify -r or -N")
+                    return
+                if r4 == base + 64:
                     rt = False
-            elif is_s390x() and not args.rt:
+            elif is_s390x() and not args.rt and not args.non_rt:
                 # the handler without SA_SIGINFO gets &frame->sc instead of &frame->info (arch/s390/kernel/signal.c)
-                if get_register("$r3") == base + 160:
+                r3 = get_register("$r3")
+                if r3 is None:
+                    err("Failed to get value of $r3; specify -r or -N")
+                    return
+                if r3 == base + 160:
                     rt = False
-            elif is_sh4() and not args.rt:
+            elif is_sh4() and not args.rt and not args.non_rt:
                 # the handler without SA_SIGINFO gets 0 instead of &frame->info (arch/sh/kernel/signal_32.c)
-                if get_register("$r5") == 0:
+                r5 = get_register("$r5")
+                if r5 is None:
+                    err("Failed to get value of $r5; specify -r or -N")
+                    return
+                if r5 == 0:
                     rt = False
-            elif is_alpha() and not args.rt:
+            elif is_alpha() and not args.rt and not args.non_rt:
                 # the handler without SA_SIGINFO gets 0 instead of &frame->info (arch/alpha/kernel/signal.c)
-                if get_register("$a1") == 0:
+                a1 = get_register("$a1")
+                if a1 is None:
+                    err("Failed to get value of $a1; specify -r or -N")
+                    return
+                if a1 == 0:
                     rt = False
             elif is_m68k() and not args.rt:
                 # the handler without SA_SIGINFO gets &frame->sc (at +28, or +20 on QEMU-user without retcode) instead of
@@ -69851,7 +70104,11 @@ class SigreturnCommand(GenericCommand):
                     rt = False
             elif (is_sparc32() or is_sparc32plus()) and not args.rt:
                 # the handler without SA_SIGINFO gets &sf->info instead of &sf->regs (arch/sparc/kernel/signal_32.c)
-                if get_register("$o2") == base + 96:
+                o2 = get_register("$o2")
+                if o2 is None:
+                    err("Failed to get value of $o2; specify -r")
+                    return
+                if o2 == base + 96:
                     warn("The non-RT frame is not supported on this architecture")
                     return
 
@@ -69865,7 +70122,7 @@ class SigreturnCommand(GenericCommand):
                     # the handler gets &frame->uc in r24, which tells the frame of any size and layout below sp
                     # (setup_rt_frame of arch/parisc/kernel/signal.c)
                     uc = get_register("$r24")
-                    if base - 832 <= uc < base:
+                    if uc is not None and base - 832 <= uc < base:
                         offset = uc - base
                 base += offset
             elif not explicit and is_ppc32():
@@ -70186,6 +70443,22 @@ class SigreturnCommand(GenericCommand):
                     size = 832
                 else:
                     size = 768
+                if not machine and sp is not None:
+                    # unknown also for a stub without `remote get`, so the frame tells it: get_sigframe puts it at the saved
+                    # sp (sc_gr[30] at +284) or at the altstack (uc_stack.ss_sp at +144), and the old layout has the trampoline
+                    for candidate in (768, 832):
+                        frame = sp - candidate
+                        saved_sp = read_int32_from_memory(frame + 284, safe=True)
+                        ss_sp = read_int32_from_memory(frame + 144, safe=True)
+                        if saved_sp is not None and saved_sp & ~1 == frame:
+                            size = candidate
+                            break
+                        if ss_sp is not None and (ss_sp + 0x7f) & ~0x3f == frame:
+                            size = candidate
+                            break
+                        if read_int32_from_memory(frame + 6 * 4, safe=True) == 0x3414015a:
+                            size = candidate
+                            break
                 old_size = size
                 tramp = 6
             # The old layout has tramp[9] instead of tramp[2] before siginfo (Linux 5.17 and older), whose trampoline
@@ -70434,10 +70707,11 @@ class SigreturnCommand(GenericCommand):
                 reserved = layout["mcontext"] + current_arch.ptrsize * 32 + 516
                 fields.append((reserved, 4, "uc.uc_mcontext.sc_extdesc.reserved", "raw"))
         # uc_regs and sctx.regs of PPC32 may point outside the frame, where the kernel reads mcontext
-        # (do_setcontext and sys_sigreturn of arch/powerpc/kernel/signal_32.c), so the fields far apart are read apart
+        # (do_setcontext and sys_sigreturn of arch/powerpc/kernel/signal_32.c), so the fields far apart are read apart.
+        # A whole page between them may be unmapped, so a field is merged only up to the next page of the last range
         ranges = []
         for offset, size, _, _ in sorted(fields, key=lambda x: x[0]):
-            if ranges and offset <= ranges[-1][1] + 0x1000:
+            if ranges and base + offset < ((base + ranges[-1][1] - 1) & get_pagesize_mask_high()) + get_pagesize() * 2:
                 ranges[-1][1] = max(ranges[-1][1], offset + size)
             else:
                 ranges.append([offset, offset + size])
@@ -70976,6 +71250,9 @@ class UcontextCommand(GenericCommand):
         layout = self.get_layout()
         base = args.location
         out = []
+        # get_layout takes the layout of uClibc-ng unless it is glibc (e.g., a core file without the executable)
+        if (is_sparc32() or is_sparc32plus()) and not args.mcontext and GefUtil.identify_libc() is None:
+            warn("The libc is unknown, so uClibc-ng is assumed; give &uc->uc_mcontext (+152 on glibc) to -m")
 
         try:
             if args.mcontext:
@@ -71830,7 +72107,22 @@ class SropHintCommand(GenericCommand):
         return
 
     def complete(self, text, word):
-        return GefUtil.complete_candidates(self.architectures, text, word)
+        words = text.split()
+        # a word followed by a space is complete, and a new word starts
+        if words and not text[-1].isspace():
+            prefix = words.pop()
+        else:
+            prefix = ""
+        if word is None: # GDB asks only for the word break characters
+            return []
+        # "-" breaks the word, so the rest after `word` is returned
+        if words and words[-1] == "--abi":
+            return [x[len(prefix) - len(word):] for x in ["linux", "linux-compat", "qemu-user"] if x.startswith(prefix)]
+        if prefix.startswith("-"):
+            return [x[len(prefix) - len(word):] for x in ["--abi"] if x.startswith(prefix)]
+        if set(words) & set(self.architectures):
+            return []
+        return GefUtil.complete_candidates(self.architectures, prefix, word)
 
     @staticmethod
     def get_sparc64_fields():
@@ -71875,6 +72167,13 @@ class SropHintCommand(GenericCommand):
             "sh4": sh4_offset, "alpha": 128, "ppc32": 208, "ppc64": ppc64_offset, "s390x": 296,
             "m68k": m68k_offset, "hppa": 136, "sparc64": None,
         }[mode]
+        # old QEMU-user (e.g., 4.2.1 and 5.2.0) has tramp[9] instead of tramp[2] before siginfo, like sigreturn
+        hppa_old_qemu = False
+        if mode == "hppa" and abi == "qemu-user" and mode == detected and is_qemu_user():
+            m = re.search(r"(\d+)\.(\d+)", GefVersionCommand.qemu_user_version())
+            if m is not None and tuple(map(int, m.groups())) < (7, 2):
+                hppa_old_qemu = True
+                uc_offset = 168
         if mode == "sparc64":
             fields = self.get_sparc64_fields()
             values = {"regs.o6": 0xdeadf001, "regs.tpc": 0xdeadbeec, "regs.tnpc": 0xdeadbef0, "stack.ss_flags": 2}
@@ -71919,6 +72218,8 @@ class SropHintCommand(GenericCommand):
         elif mode == "loongarch64":
             end = (end + 15) & ~15
             end += 16
+        elif mode == "hppa" and hppa_old_qemu:
+            end = 704
         elif mode == "hppa":
             end = {"linux": 768, "linux-compat": 832, "qemu-user": 640}[abi]
         fields.append((end, 0, "end", "padding"))
@@ -71964,6 +72265,10 @@ class SropHintCommand(GenericCommand):
             s += "# set r25 = 1 (syscall path); iaoq0/iaoq1 are PC|3 and (PC+4)|3; r30 is the restored SP\n"
             s += "# linux is a 32-bit kernel; linux-compat is a 32-bit process on a 64-bit kernel\n"
             s += "# Linux requires the tramp[2] frame layout; legacy tramp[9] kernels are unsupported\n"
+            if hppa_old_qemu:
+                s += "# this QEMU-user is 7.1 or older, which reads the old frame of tramp[9]\n"
+            elif abi == "qemu-user":
+                s += "# QEMU-user 7.1 and older reads the old frame of tramp[9]: 704 bytes with ucontext at &exp + 168\n"
         s += "# byte order is '{:s}'; flip it for the opposite endianness\n".format(endian)
         pos = 0
         op = "exp  ="
@@ -72080,7 +72385,7 @@ class SropHintCommand(GenericCommand):
             s += '\n'
         elif mode == "arm":
             s += '# sigframe.uc (= sp at svc) must be 8-byte aligned\n'
-            s += 'exp += struct.pack("<I", pop_r7_pc)  # pop {r7, pc};\n'
+            s += 'exp  = struct.pack("<I", pop_r7_pc)  # pop {r7, pc};\n'
             s += 'exp += struct.pack("<I", 119)        # r7 = 119 (sigreturn)\n'
             s += 'exp += struct.pack("<I", call_svc)   #\n'
             s += 'exp += struct.pack("<I", 0x0)        # sigframe.uc.uc_flags\n'
@@ -72117,7 +72422,7 @@ class SropHintCommand(GenericCommand):
             s += 'exp += struct.pack("<B", 0x0)*280    # sigframe.uc.uc_regspace.vfp.ufp, ufp_exc\n'
         elif mode == "aarch64":
             s += '# rt_sigframe.info (= sp at svc) must be 16-byte aligned\n'
-            s += 'exp += struct.pack("<Q", ldp_x8_x9)  # ldp x8, x9, [sp], #16; ret x9;\n'
+            s += 'exp  = struct.pack("<Q", ldp_x8_x9)  # ldp x8, x9, [sp], #16; ret x9;\n'
             s += 'exp += struct.pack("<Q", 139)        # x8 = 139\n'
             s += 'exp += struct.pack("<Q", call_svc)   # \n'
             s += 'exp += struct.pack("<I", 0x0)*32     # rt_sigframe.info\n'
@@ -73510,7 +73815,12 @@ class DestructorDumpCommand(GenericCommand):
 
         # parse tls_dtor_list and print
         head_p = tls_dtor_list
-        head = ProcessMap.lookup(read_int_from_memory(head_p))
+        # e.g., --tdl at the end of a mapping
+        head_value = read_int_from_memory(head_p, safe=True)
+        if head_value is None:
+            err("Memory read error at {:#x}".format(head_p))
+            return
+        head = ProcessMap.lookup(head_value)
         current = head.value
         if head.section is None:
             gef_print("{:s}: {:s}: {!s}".format("tls_dtor_list", self.C(head_p), head))
@@ -73755,7 +74065,12 @@ class DestructorDumpCommand(GenericCommand):
             info("Could not find symbol ({:s})".format(name))
             return
 
-        head = ProcessMap.lookup(read_int_from_memory(head_p))
+        # e.g., a core file without the page
+        head_value = read_int_from_memory(head_p, safe=True)
+        if head_value is None:
+            err("Memory read error at {:#x}".format(head_p))
+            return
+        head = ProcessMap.lookup(head_value)
         current = head.value
         if head.section is None:
             gef_print("{:s}: {:s}: {!s}".format(name, self.C(head_p), head))
@@ -73910,7 +74225,11 @@ class DestructorDumpCommand(GenericCommand):
 
         head_p = heads[0]
         slot_p, slot = slots[0]
-        head = ProcessMap.lookup(read_int_from_memory(head_p))
+        head_value = read_int_from_memory(head_p, safe=True)
+        if head_value is None:
+            err("Memory read error at {:#x}".format(head_p))
+            return
+        head = ProcessMap.lookup(head_value)
         if head.section is None:
             gef_print("head: {:s}: {!s}".format(self.C(head_p), head))
         else:
@@ -74223,8 +74542,27 @@ class DestructorDumpCommand(GenericCommand):
                 codebase = ProcessMap.get_section_base_address(Path.get_filepath(append_proc_root_prefix=False))
             if codebase is None and args.file is None:
                 codebase = ProcessMap.get_section_base_address(Path.get_filepath_from_info_proc())
+            # the lists below are of the running program, and the sections need the base
+            if codebase is None and args.file is not None:
+                err("{:s} is not loaded".format(args.file))
+                return
             if codebase is None:
                 warn("Could not find codebase")
+            # the file replaced after it is mapped (e.g., rebuilt while debugging) has other sections, like codebase
+            if codebase is not None and args.file is None and not is_remote_debug() and not is_core_file():
+                section = ProcessMap.process_lookup_address(codebase)
+                if section is not None:
+                    # the file may be removed while it is checked (e.g., rebuilt), or stat may be refused
+                    try:
+                        inode = os.stat(local_filepath).st_ino
+                    except OSError:
+                        inode = None
+                    replaced = section.path.endswith(" (deleted)") or inode is None
+                    if replaced or section.inode not in (None, inode):
+                        self.elf = Elf.get_elf("/proc/{:d}/exe".format(Pid.get_pid()))
+                        if self.elf is None or not self.elf.is_valid():
+                            err("Invalid ELF")
+                            return
 
             libc = GefUtil.identify_libc()
             if libc is not None and libc != "glibc":
@@ -90284,8 +90622,13 @@ class CodeBaseCommand(GenericCommand):
             section = ProcessMap.process_lookup_address(code_base)
             local_filepath = Path.get_filepath()
             if section is not None and local_filepath is not None:
-                replaced = section.path.endswith(" (deleted)") or not os.path.exists(local_filepath)
-                if replaced or section.inode not in (None, os.stat(local_filepath).st_ino):
+                # the file may be removed while it is checked (e.g., rebuilt), or stat may be refused
+                try:
+                    inode = os.stat(local_filepath).st_ino
+                except OSError:
+                    inode = None
+                replaced = section.path.endswith(" (deleted)") or inode is None
+                if replaced or section.inode not in (None, inode):
                     filepath = "/proc/{:d}/exe".format(Pid.get_pid())
         with ContextManager.local_elf(filepath, remote=remote, prefix=self._cmdline_, error=self.quiet_err) as (filepath, _):
             if filepath is None:
@@ -98873,7 +99216,7 @@ class KernelConstsX64(KernelConstsBase):
         ksym_ret = Ksym.get_addrs("kaslr_", match="in")
         if not ksym_ret:
             self.kaslr = False
-        elif kcmdline and "nokaslr" in kcmdline.cmdline:
+        elif kcmdline and "nokaslr" in kcmdline.cmdline.split():
             self.kaslr = False
         else:
             self.kaslr = True
@@ -111847,7 +112190,7 @@ class Kernel:
                 groups.append([(page["address"], page.get("s_mem_base")) for page in KernelSlab.get_cache_pages(cache)])
         elif allocator == "SLOB":
             resolver = Kernel.slob()
-            if not resolver.initialize():
+            if not resolver.initialize() or resolver.free_slob_large is None:
                 return groups
             _, freelist = resolver.walk_caches([], simple=True, medium=False, small=False)
             groups.append([(page["address"], page["virt_addr"]) for page in freelist["large"]])
@@ -196882,8 +197225,12 @@ class BaseNDecodeFileCommand(BaseNDecodeCommand):
         if not os.path.isfile(filename):
             raise gdb.GdbError("Not a regular file")
         try:
-            with open(filename, "rb") as f:
-                file_size = os.fstat(f.fileno()).st_size
+            # the path may be replaced after the check (e.g., by a FIFO, whose open waits for the writer)
+            with open(os.open(filename, os.O_RDONLY | os.O_NONBLOCK), "rb") as f:
+                file_stat = os.fstat(f.fileno())
+                if not stat.S_ISREG(file_stat.st_mode):
+                    raise gdb.GdbError("Not a regular file")
+                file_size = file_stat.st_size
                 # st_size is not the length of the content in procfs (0) and sysfs (the page size), so read until EOF.
                 # A position after EOF is empty, while seek() fails at 2^63 or more, and beyond the maximum size of a
                 # file (e.g., EINVAL at 2^62 for an empty one of ext4), which is also after EOF.
@@ -197155,8 +197502,12 @@ class BaseNEncodeFileCommand(BaseNEncodeCommand):
         if not os.path.isfile(filename):
             raise gdb.GdbError("Not a regular file")
         try:
-            with open(filename, "rb") as f:
-                file_size = os.fstat(f.fileno()).st_size
+            # the path may be replaced after the check (e.g., by a FIFO, whose open waits for the writer)
+            with open(os.open(filename, os.O_RDONLY | os.O_NONBLOCK), "rb") as f:
+                file_stat = os.fstat(f.fileno())
+                if not stat.S_ISREG(file_stat.st_mode):
+                    raise gdb.GdbError("Not a regular file")
+                file_size = file_stat.st_size
                 # st_size is not the length of the content in procfs (0) and sysfs (the page size), so read until EOF.
                 # A position after EOF is empty, while seek() fails at 2^63 or more, and beyond the maximum size of a
                 # file (e.g., EINVAL at 2^62 for an empty one of ext4), which is also after EOF.
@@ -204850,7 +205201,7 @@ class KernelSlob(KernelSlabAllocator):
         else:
             self.meta.append(("info", "slab_caches: {:#x}".format(self.slab_caches)))
 
-        # resolve global freelists
+        # resolve global freelists, which are not needed by the list of the caches
         free_lists = {name: Ksym.get_addr("free_slob_" + name) for name in ("large", "medium", "small")}
         if not all(free_lists.values()):
             if is_x86() or is_arm() or is_riscv():
@@ -204859,22 +205210,19 @@ class KernelSlob(KernelSlabAllocator):
                 free_lists = self.resolve_free_slob_lists_from_code() or free_lists
         self.free_slob_large = free_lists["large"]
         if self.free_slob_large is None:
-            self.meta.append(("err", "Failed to resolve `free_slob_large`"))
-            return None
+            self.meta.append(("warn", "Failed to resolve `free_slob_large`"))
         else:
             self.meta.append(("info", "free_slob_large: {:#x}".format(self.free_slob_large)))
 
         self.free_slob_medium = free_lists["medium"]
         if self.free_slob_medium is None:
-            self.meta.append(("err", "Failed to resolve `free_slob_medium`"))
-            return None
+            self.meta.append(("warn", "Failed to resolve `free_slob_medium`"))
         else:
             self.meta.append(("info", "free_slob_medium: {:#x}".format(self.free_slob_medium)))
 
         self.free_slob_small = free_lists["small"]
         if self.free_slob_small is None:
-            self.meta.append(("err", "Failed to resolve `free_slob_small`"))
-            return None
+            self.meta.append(("warn", "Failed to resolve `free_slob_small`"))
         else:
             self.meta.append(("info", "free_slob_small: {:#x}".format(self.free_slob_small)))
 
@@ -204909,7 +205257,7 @@ class KernelSlob(KernelSlabAllocator):
 
         page_offset_union = current_arch.ptrsize
         if "4.18" <= kversion < "5.17":
-            heads = (self.free_slob_large, self.free_slob_medium, self.free_slob_small)
+            heads = [head for head in (self.free_slob_large, self.free_slob_medium, self.free_slob_small) if head]
             entries = (entry for head in heads for entry in KernelListHead(head).iter_entries())
             page_offset_union = GefUtil.resolve_page_slab_list_offset(entries)
 
@@ -205160,6 +205508,9 @@ class KernelSlob(KernelSlabAllocator):
             read_index = read_int32_from_memory
         base = head & -pagesize
         freelist = []
+        if not is_valid_addr(head):
+            warn("Corrupted SLOB freelist (Memory access denied at {:#x})".format(head))
+            return freelist
         current = head
         seen = set()
         while base <= current < base + pagesize:
@@ -205194,6 +205545,10 @@ class KernelSlob(KernelSlabAllocator):
             seen.add(current)
             page = {}
             page["address"] = current - self.page_offset_next
+            # a broken list is told, and the pages before it are shown
+            if not is_valid_addr(page["address"]):
+                warn("Corrupted SLOB page list (Memory access denied at {:#x})".format(page["address"]))
+                return page_freelist
             if Kernel.version() < "5.17":
                 page["units"] = read_int32_from_memory(page["address"] + self.page_offset_units)
             else:
@@ -205238,7 +205593,11 @@ class KernelSlob(KernelSlabAllocator):
                 current_kmem_cache = self.get_next_kmem_cache(current_kmem_cache, reverse_walk=reverse_walk)
                 continue
             kmem_cache["address"] = current_kmem_cache
-            kmem_cache["flags"] = read_int32_from_memory(current_kmem_cache + self.kmem_cache_offset_flags)
+            if Kernel.version() < "4.15" and is_64bit():
+                # `unsigned long flags` before slab_flags_t (v4.15~), whose low half is the latter half on big endian
+                kmem_cache["flags"] = read_int_from_memory(current_kmem_cache + self.kmem_cache_offset_flags)
+            else:
+                kmem_cache["flags"] = read_int32_from_memory(current_kmem_cache + self.kmem_cache_offset_flags)
             kmem_cache["flags_str"] = KernelSlub.get_flags_str(kmem_cache["flags"])
             kmem_cache["size"] = read_int32_from_memory(current_kmem_cache + self.kmem_cache_offset_size)
             kmem_cache["object_size"] = read_int32_from_memory(current_kmem_cache + self.kmem_cache_offset_object_size)
@@ -205250,12 +205609,13 @@ class KernelSlob(KernelSlabAllocator):
         if names_only:
             return parsed_caches, None
 
+        # an unresolved list is not walked
         parsed_freelist = {}
-        if large:
+        if large and self.free_slob_large is not None:
             parsed_freelist["large"] = self.walk_page_freelist(self.free_slob_large, simple=simple)
-        if medium:
+        if medium and self.free_slob_medium is not None:
             parsed_freelist["medium"] = self.walk_page_freelist(self.free_slob_medium, simple=simple)
-        if small:
+        if small and self.free_slob_small is not None:
             parsed_freelist["small"] = self.walk_page_freelist(self.free_slob_small, simple=simple)
 
         return parsed_caches, parsed_freelist
@@ -205406,18 +205766,28 @@ class SlobDumpCommand(GenericCommand, BufferingOutput, SlabDumpCommandMixin):
         if self.args.meta:
             return
 
+        names_only = self.args.list or self.args.list_no_sort
+        if not names_only:
+            # an unresolved list is skipped, and the others are shown
+            for name in ("large", "medium", "small"):
+                if getattr(self.args, name) and getattr(self.kslob, "free_slob_" + name) is None:
+                    self.quiet_err("Failed to resolve `free_slob_{:s}`".format(name))
+                    setattr(self.args, name, False)
+            if target_names and not self.args.verbose:
+                self.quiet_warn("Option `-v` is needed to show SLOB_CACHE_NAME")
+
         parsed_caches, parsed_freelist = self.kslob.walk_caches(
             target_names,
-            names_only=self.args.list or self.args.list_no_sort,
+            names_only=names_only,
             reverse_walk=self.args.reverse_walk,
             simple=self.args.simple,
             large=self.args.large,
             medium=self.args.medium,
             small=self.args.small,
             # the caches are used only by -v, the names and the list
-            skip_caches=not (self.args.verbose or target_names or self.args.list or self.args.list_no_sort),
+            skip_caches=not (self.args.verbose or target_names or names_only),
         )
-        if self.args.list or self.args.list_no_sort:
+        if names_only:
             self.dump_names(parsed_caches)
             return
 
@@ -254720,9 +255090,11 @@ class KernelVMMapCommand(GenericCommand, BufferingOutput):
             return
         _, freelist = resolver.walk_caches([])
         page_size = KernelAddressHeuristicFinder.consts().PAGE_SIZE
-        for page in freelist["large"] + freelist["medium"] + freelist["small"]:
-            if page["virt_addr"]:
-                self.insert_region(page["virt_addr"], page["num_pages"] * page_size, "slab cache", merge=False)
+        # an unresolved list is not walked
+        for pages in freelist.values():
+            for page in pages:
+                if page["virt_addr"]:
+                    self.insert_region(page["virt_addr"], page["num_pages"] * page_size, "slab cache", merge=False)
         return
 
     def resolve_slub_tiny(self):
@@ -286727,7 +287099,11 @@ class BincompareCommand(GenericCommand, BufferingOutput):
             err("Specified file '{:s}' does not exist".format(args.filename))
             return
         try:
-            with open(args.filename, "rb") as fd:
+            # the path may be replaced after the check (e.g., by a FIFO, whose open waits for the writer)
+            with open(os.open(args.filename, os.O_RDONLY | os.O_NONBLOCK), "rb") as fd:
+                if not stat.S_ISREG(os.fstat(fd.fileno()).st_mode):
+                    err("Specified file '{:s}' does not exist".format(args.filename))
+                    return
                 fd.seek(args.file_offset)
                 if args.size is not None:
                     file_data = fd.read(args.size)

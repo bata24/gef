@@ -310,7 +310,7 @@ options:
   -f, --frame-split     display with frame split lines (heuristics).
   -u, --uniq            display with uniq.
   -i, --interval INTERVAL
-                        the interval of the lines to display.
+                        the interval of the lines to display in NB_LINES.
   -d, --depth DEPTH     depth of recursion. (default: 1)
   -D, --depth-nb-lines DEPTH_NB_LINES
                         NB_LINES of each recursion. (default: 4)
@@ -5127,7 +5127,7 @@ command:
 
 ## `patch byte`
 
-Write specified BYTE to the specified address.
+Write the specified BYTE to the specified address.
 
 - Alias: `patch b`
 
@@ -5155,7 +5155,7 @@ patch byte -e $rip 0x41 0x41 0x41 0x41 0x41  # -e is ignored
 
 ## `patch dword`
 
-Write specified DWORD to the specified address.
+Write the specified DWORD to the specified address.
 
 - Alias: `patch d`
 
@@ -5183,7 +5183,7 @@ patch dword -e $rip 0x41424344  # write `ABCD` to [rip]
 
 ## `patch hex`
 
-Write specified hex string to the specified address.
+Write the specified hex string to the specified address.
 
 ### Syntax
 
@@ -5308,7 +5308,7 @@ patch pattern -n 4 $sp 128  # the pattern of pwntools, which `pattern search -n 
 
 ## `patch qword`
 
-Write specified QWORD to the specified address.
+Write the specified QWORD to the specified address.
 
 - Alias: `patch q`
 
@@ -5455,7 +5455,7 @@ patch revert 2  # roll back to history state [2].
 
 ## `patch string`
 
-Write specified string to the specified memory address.
+Write the specified string to the specified memory address.
 
 ### Syntax
 
@@ -5563,7 +5563,7 @@ A new patch or a successful patch revert discards the redo history for the curre
 
 ## `patch word`
 
-Write specified WORD to the specified address.
+Write the specified WORD to the specified address.
 
 - Alias: `patch w`
 
