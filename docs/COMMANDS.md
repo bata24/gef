@@ -5617,7 +5617,7 @@ usage: base-n-decode memory [-h] [-n] LOCATION SIZE
 
 positional arguments:
   LOCATION        start address for baseN decoding.
-  SIZE            the size for baseN decoding.
+  SIZE            the size for baseN decoding, which stops at the first NUL.
 
 options:
   -h, --help      show this help message and exit
@@ -5647,7 +5647,7 @@ Decode baseN from specified values.
 usage: base-n-decode value [-h] [--hex] [-n] VALUE
 
 positional arguments:
-  VALUE           the string for baseN decoding.
+  VALUE           the string for baseN decoding, whose escapes (e.g., `\x41`) are decoded. use --hex to keep `\`.
 
 options:
   -h, --help      show this help message and exit
@@ -5766,7 +5766,7 @@ Encode specified values to baseN.
 usage: base-n-encode value [-h] [--hex] [-n] VALUE
 
 positional arguments:
-  VALUE           the string for baseN encoding.
+  VALUE           the string for baseN encoding, whose escapes (e.g., `\x41`) are decoded. use --hex to keep `\`.
 
 options:
   -h, --help      show this help message and exit
@@ -5891,7 +5891,7 @@ Calculate crc from specified values.
 usage: crc value [-h] [--hex] [-f REGEX] [-n] VALUE
 
 positional arguments:
-  VALUE               the string for crc calculation.
+  VALUE               the string for crc calculation, whose escapes (e.g., `\x41`) are decoded. use --hex to keep `\`.
 
 options:
   -h, --help          show this help message and exit
@@ -6120,7 +6120,7 @@ Calculate hash from specified values.
 usage: hash value [-h] [--hex] [-f REGEX] [-l LENGTH_FILTER] [-s] [-n] [-q] VALUE
 
 positional arguments:
-  VALUE                 the string for hash calculation.
+  VALUE                 the string for hash calculation, whose escapes (e.g., `\x41`) are decoded. use --hex to keep `\`.
 
 options:
   -h, --help            show this help message and exit
@@ -6209,7 +6209,7 @@ usage: morse-decode memory [-h] LOCATION SIZE
 
 positional arguments:
   LOCATION    start address for morse code decoding.
-  SIZE        the size for morse code decoding.
+  SIZE        the size for morse code decoding, which stops at the first NUL.
 
 options:
   -h, --help  show this help message and exit
@@ -6290,7 +6290,7 @@ usage: morse-encode memory [-h] LOCATION SIZE
 
 positional arguments:
   LOCATION    start address for morse code encoding.
-  SIZE        the size for morse code encoding.
+  SIZE        the size for morse code encoding (up to 1 MiB), which stops at the first NUL.
 
 options:
   -h, --help  show this help message and exit
