@@ -3126,7 +3126,7 @@ vmmap --outer          # show qemu-user memory map; only valid in qemu-user mode
 
 ## `xfiles`
 
-Display all libraries (and sections) loaded by binary.
+Display all libraries (and sections) loaded by the binary.
 
 ### Syntax
 
@@ -3134,7 +3134,7 @@ Display all libraries (and sections) loaded by binary.
 usage: xfiles [-h] [-n] [FILTER ...]
 
 positional arguments:
-  FILTER          regex filter string.
+  FILTER          regex filter string. A section matching any of them is shown.
 
 options:
   -h, --help      show this help message and exit
@@ -3151,7 +3151,7 @@ xfiles IO_vtables
 
 ## `xinfo`
 
-Retrieve and display runtime information for the location(s) given as parameter.
+Retrieve and display runtime information for the location(s) given as parameters.
 
 ### Syntax
 
@@ -4072,6 +4072,13 @@ options:
   -c, --use-cache       use previous result.
   -n, --no-pager        do not use the pager.
   -v, --verbose         with the output of `dt` command.
+```
+
+### Notes
+
+```text
+The types of the same name (e.g., a struct defined in each source file) are shown once, and `-v` shows
+the one found from the selected frame, as ptype does.
 ```
 
 # 03-a. Memory - Search
@@ -10385,21 +10392,21 @@ Dump page tables for ARM32 Cortex-A PL1 or PL2.
 usage: pagewalk arm [-h] [-S | -s] [-L] [-N] [-P] [-Q] [-f REGEX] [-v VADDR] [-p PADDR] [-t VADDR] [--optee] [--ttbr0 TTBR0] [--ttbcr TTBCR] [-D] [-c] [-n] [-q] [TARGET_PL]
 
 positional arguments:
-  TARGET_PL             target privilege level (default: current PL)
+  TARGET_PL             target privilege level (default: PL2 in Hyp mode, otherwise PL1)
 
 options:
   -h, --help            show this help message and exit
   -S                    start the walk from TTBRn_ELm_S.
   -s                    start the walk from TTBRn_ELm.
   -L, --print-each-level
-                        show all level pagetables.
-  -N, --no-merge        do not merge similar/consecutive address.
+                        show all level page tables.
+  -N, --no-merge        do not merge similar/consecutive addresses.
   -P, --sort-by-phys    sort by physical address.
   -Q, --simple          merge the maps adjacent in virtual address even if their physical addresses are not consecutive.
   -f, --filter REGEX    filter by REGEX pattern.
   -v, --vrange VADDR    filter by the maps that include the specified virtual address.
   -p, --prange PADDR    filter by the maps that include the specified physical address.
-  -t, --trace VADDR     show all level pagetables only associated specified address.
+  -t, --trace VADDR     show all level page tables only associated with the specified address.
   --optee               show the secure world memory maps of OP-TEE.
   --ttbr0 TTBR0         use specified value as TTBR0.
   --ttbcr TTBCR         use specified value as TTBCR.
@@ -10426,14 +10433,14 @@ positional arguments:
 options:
   -h, --help            show this help message and exit
   -L, --print-each-level
-                        show all level pagetables.
-  -N, --no-merge        do not merge similar/consecutive address.
+                        show all level page tables.
+  -N, --no-merge        do not merge similar/consecutive addresses.
   -P, --sort-by-phys    sort by physical address.
   -Q, --simple          merge the maps adjacent in virtual address even if their physical addresses are not consecutive.
   -f, --filter REGEX    filter by REGEX pattern.
   -v, --vrange VADDR    filter by the maps that include the specified virtual address.
   -p, --prange PADDR    filter by the maps that include the specified physical address.
-  -t, --trace VADDR     show all level pagetables only associated specified address.
+  -t, --trace VADDR     show all level page tables only associated with the specified address.
   --optee               show the secure world memory maps of OP-TEE.
   -0, --only-TTBR0_EL1  display only TTBR0_EL1 (if target==EL1)
   -1, --only-TTBR1_EL1  display only TTBR1_EL1 (if target==EL1)
@@ -10461,14 +10468,14 @@ usage: pagewalk loongarch [-h] [-L] [-N] [-P] [-Q] [-f REGEX] [-v VADDR] [-p PAD
 options:
   -h, --help            show this help message and exit
   -L, --print-each-level
-                        show all level pagetables.
-  -N, --no-merge        do not merge similar/consecutive address.
+                        show all level page tables.
+  -N, --no-merge        do not merge similar/consecutive addresses.
   -P, --sort-by-phys    sort by physical address.
   -Q, --simple          merge the maps adjacent in virtual address even if their physical addresses are not consecutive.
   -f, --filter REGEX    filter by REGEX pattern.
   -v, --vrange VADDR    filter by the maps that include the specified virtual address.
   -p, --prange PADDR    filter by the maps that include the specified physical address.
-  -t, --trace VADDR     show all level pagetables only associated specified address.
+  -t, --trace VADDR     show all level page tables only associated with the specified address.
   --pgdl PGDL           use specified value as PGDL.
   -i, --include-aliased-pages
                         include aliased pages such as KASAN shadow (heavy memory use).
@@ -10492,14 +10499,14 @@ usage: pagewalk mips [-h] [-L] [-N] [-P] [-Q] [-f REGEX] [-v VADDR] [-p PADDR] [
 options:
   -h, --help            show this help message and exit
   -L, --print-each-level
-                        show all level pagetables.
-  -N, --no-merge        do not merge similar/consecutive address.
+                        show all level page tables.
+  -N, --no-merge        do not merge similar/consecutive addresses.
   -P, --sort-by-phys    sort by physical address.
   -Q, --simple          merge the maps adjacent in virtual address even if their physical addresses are not consecutive.
   -f, --filter REGEX    filter by REGEX pattern.
   -v, --vrange VADDR    filter by the maps that include the specified virtual address.
   -p, --prange PADDR    filter by the maps that include the specified physical address.
-  -t, --trace VADDR     show all level pagetables only associated specified address.
+  -t, --trace VADDR     show all level page tables only associated with the specified address.
   --pgd PGD             use specified physical address as PGD.
   -D, --disable-color   disable RWX colored output.
   -c, --use-cache       use previous result.
@@ -10521,14 +10528,14 @@ usage: pagewalk ppc [-h] [-L] [-N] [-P] [-Q] [-f REGEX] [-v VADDR] [-p PADDR] [-
 options:
   -h, --help            show this help message and exit
   -L, --print-each-level
-                        show all level pagetables.
-  -N, --no-merge        do not merge similar/consecutive address.
+                        show all level page tables.
+  -N, --no-merge        do not merge similar/consecutive addresses.
   -P, --sort-by-phys    sort by physical address.
   -Q, --simple          merge the maps adjacent in virtual address even if their physical addresses are not consecutive.
   -f, --filter REGEX    filter by REGEX pattern.
   -v, --vrange VADDR    filter by the maps that include the specified virtual address.
   -p, --prange PADDR    filter by the maps that include the specified physical address.
-  -t, --trace VADDR     show all level pagetables only associated specified address.
+  -t, --trace VADDR     show all level page tables only associated with the specified address.
   --pgd PGD             use specified physical address as PGD of Linux (mm->pgd - PAGE_OFFSET of the user).
   -D, --disable-color   disable RWX colored output.
   -c, --use-cache       use previous result.
@@ -10550,14 +10557,14 @@ usage: pagewalk riscv [-h] [-L] [-N] [-P] [-Q] [-f REGEX] [-v VADDR] [-p PADDR] 
 options:
   -h, --help            show this help message and exit
   -L, --print-each-level
-                        show all level pagetables.
-  -N, --no-merge        do not merge similar/consecutive address.
+                        show all level page tables.
+  -N, --no-merge        do not merge similar/consecutive addresses.
   -P, --sort-by-phys    sort by physical address.
   -Q, --simple          merge the maps adjacent in virtual address even if their physical addresses are not consecutive.
   -f, --filter REGEX    filter by REGEX pattern.
   -v, --vrange VADDR    filter by the maps that include the specified virtual address.
   -p, --prange PADDR    filter by the maps that include the specified physical address.
-  -t, --trace VADDR     show all level pagetables only associated specified address.
+  -t, --trace VADDR     show all level page tables only associated with the specified address.
   --satp SATP           use specified value as satp.
   --hgatp HGATP         use specified value as hgatp to walk satp as VS-stage (default: $hgatp if V=1, 0 for none).
   --gstage              show G-stage (guest-physical to host-physical) of hgatp instead of satp.
@@ -10581,14 +10588,14 @@ usage: pagewalk s390x [-h] [-L] [-N] [-P] [-Q] [-f REGEX] [-v VADDR] [-p PADDR] 
 options:
   -h, --help            show this help message and exit
   -L, --print-each-level
-                        show all level pagetables.
-  -N, --no-merge        do not merge similar/consecutive address.
+                        show all level page tables.
+  -N, --no-merge        do not merge similar/consecutive addresses.
   -P, --sort-by-phys    sort by physical address.
   -Q, --simple          merge the maps adjacent in virtual address even if their physical addresses are not consecutive.
   -f, --filter REGEX    filter by REGEX pattern.
   -v, --vrange VADDR    filter by the maps that include the specified virtual address.
   -p, --prange PADDR    filter by the maps that include the specified physical address.
-  -t, --trace VADDR     show all level pagetables only associated specified address.
+  -t, --trace VADDR     show all level page tables only associated with the specified address.
   --asce ASCE           walk only the specified ASCE as the user space.
   -D, --disable-color   disable RWX colored output.
   -c, --use-cache       use previous result.
@@ -10610,14 +10617,14 @@ usage: pagewalk sparc [-h] [-L] [-N] [-P] [-Q] [-f REGEX] [-v VADDR] [-p PADDR] 
 options:
   -h, --help            show this help message and exit
   -L, --print-each-level
-                        show all level pagetables.
-  -N, --no-merge        do not merge similar/consecutive address.
+                        show all level page tables.
+  -N, --no-merge        do not merge similar/consecutive addresses.
   -P, --sort-by-phys    sort by physical address.
   -Q, --simple          merge the maps adjacent in virtual address even if their physical addresses are not consecutive.
   -f, --filter REGEX    filter by REGEX pattern.
   -v, --vrange VADDR    filter by the maps that include the specified virtual address.
   -p, --prange PADDR    filter by the maps that include the specified physical address.
-  -t, --trace VADDR     show all level pagetables only associated specified address.
+  -t, --trace VADDR     show all level page tables only associated with the specified address.
   --pgd PGD             use specified physical address as PGD (the level 3 table) instead of the current context.
   -D, --disable-color   disable RWX colored output.
   -c, --use-cache       use previous result.
@@ -10639,17 +10646,17 @@ usage: pagewalk x64 [-h] [-L] [-N] [-P] [-Q] [-f REGEX] [-v VADDR] [-p PADDR] [-
 options:
   -h, --help            show this help message and exit
   -L, --print-each-level
-                        show all level pagetables.
-  -N, --no-merge        do not merge similar/consecutive address.
+                        show all level page tables.
+  -N, --no-merge        do not merge similar/consecutive addresses.
   -P, --sort-by-phys    sort by physical address.
   -Q, --simple          merge the maps adjacent in virtual address even if their physical addresses are not consecutive.
   -f, --filter REGEX    filter by REGEX pattern.
   -v, --vrange VADDR    filter by the maps that include the specified virtual address.
   -p, --prange PADDR    filter by the maps that include the specified physical address.
-  -t, --trace VADDR     show all level pagetables only associated specified address.
+  -t, --trace VADDR     show all level page tables only associated with the specified address.
   -i, --include-aliased-pages
                         include aliased pages such as espfix stacks and KASAN shadow (heavy memory use; x64 only).
-  -U, --user-pt         print userland pagetables (for KPTI, x64 or PAE only, in kernel context).
+  -U, --user-pt         print userland page tables (for KPTI, x64 or PAE only, in kernel context).
   --cr3 CR3             use specified value as cr3.
   --cr4 CR4             use specified value as cr4.
   --ept                 parse cr3 as EPT (Extended Page Table).
@@ -11200,6 +11207,8 @@ mem_map--------------->+-struct page[]--------------+
 * CONFIG_SPARSEMEM_EXTREME is supported on x86_64, arm64 and loongarch64.
 * On riscv, mips, ppc, s390x and sparc32, only a page array linear by PFN (CONFIG_FLATMEM or
   CONFIG_SPARSEMEM_VMEMMAP) is supported.
+* A page descriptor in the array does not mean usable RAM (e.g., a hole or an offline section), as `pfn_valid()`
+  of Linux tells.
 ```
 
 ## `page from_phys`
@@ -11211,14 +11220,15 @@ Resolve the struct page for a physical address.
 ### Syntax
 
 ```text
-usage: page from_phys [-h] [-r] ADDRESS
+usage: page from_phys [-h] [-r] [-n] ADDRESS
 
 positional arguments:
-  ADDRESS       the physical address to translate.
+  ADDRESS         the physical address to translate.
 
 options:
-  -h, --help    show this help message and exit
-  -r, --rescan  do not use cache.
+  -h, --help      show this help message and exit
+  -r, --rescan    do not use cache.
+  -n, --no-pager  do not use the pager.
 ```
 
 ## `page from_virt`
@@ -11230,14 +11240,15 @@ Resolve the struct page for a virtual address.
 ### Syntax
 
 ```text
-usage: page from_virt [-h] [-r] ADDRESS
+usage: page from_virt [-h] [-r] [-n] ADDRESS
 
 positional arguments:
-  ADDRESS       the virtual address to translate.
+  ADDRESS         the virtual address to translate.
 
 options:
-  -h, --help    show this help message and exit
-  -r, --rescan  do not use cache.
+  -h, --help      show this help message and exit
+  -r, --rescan    do not use cache.
+  -n, --no-pager  do not use the pager.
 ```
 
 ## `page to_phys`
@@ -11249,14 +11260,15 @@ Resolve the physical address for a struct page.
 ### Syntax
 
 ```text
-usage: page to_phys [-h] [-r] ADDRESS
+usage: page to_phys [-h] [-r] [-n] ADDRESS
 
 positional arguments:
-  ADDRESS       the page address to translate.
+  ADDRESS         the page address to translate.
 
 options:
-  -h, --help    show this help message and exit
-  -r, --rescan  do not use cache.
+  -h, --help      show this help message and exit
+  -r, --rescan    do not use cache.
+  -n, --no-pager  do not use the pager.
 ```
 
 ## `page to_virt`
@@ -11268,20 +11280,23 @@ Resolve virtual addresses mapped to the page.
 ### Syntax
 
 ```text
-usage: page to_virt [-h] [-r] ADDRESS
+usage: page to_virt [-h] [-r] [-n] [-v] ADDRESS
 
 positional arguments:
-  ADDRESS       the page address to translate.
+  ADDRESS         the page address to translate.
 
 options:
-  -h, --help    show this help message and exit
-  -r, --rescan  do not use cache.
+  -h, --help      show this help message and exit
+  -r, --rescan    do not use cache.
+  -n, --no-pager  do not use the pager.
+  -v, --verbose   a full alias walk in KGDB even if the linear map has one.
 ```
 
 ### Notes
 
 ```text
 One page may correspond to multiple virtual addresses.
+In KGDB, only the aliases of the kernel image and the linear map are shown if they have one, unless -v.
 ```
 
 ## `pageinfo`
@@ -12002,6 +12017,9 @@ Simplified task_struct structure:
 
 This command will only track tasks that can be tracked from `init_task` or the result of `kcurrent` command.
 Other tasks (such as `swapper/1` if thread 1 is running some task) will not be detected.
+
+`nsproxy->pid_ns_for_children` of -N is the PID namespace for the children, not always the task's own one
+(e.g., after unshare(CLONE_NEWPID)).
 ```
 
 # 06-g. Qemu-system/KGDB Cooperation - Linux Advanced
@@ -13236,7 +13254,7 @@ options:
   -hh, --help-simple    show help without ASCII diagram.
   -s, --resolve-symbol  try to resolve symbols.
   -a, --apply-symbol    try to apply symbol in the form 'module_name.symbol'.
-  --symbol-unsort       print resolved symbols without sorting by address.
+  --symbol-unsort       print resolved symbols without sorting by address (with -s).
   -f, --filter FILTER   REGEXP filter.
   --meta                display offset information.
   -n, --no-pager        do not use the pager.
@@ -15054,12 +15072,12 @@ options:
   --skip-partial        skip displaying slabs_partial.
   --skip-full           skip displaying slabs_full.
   --skip-free           skip displaying slabs_free.
-  --hexdump-used SIZE   hexdump `used chunks` if layout is resolved (SIZE is hex).
-  --hexdump-freed SIZE  hexdump `unused (freed) chunks` if layout is resolved (SIZE is hex).
+  --hexdump-used SIZE   hexdump `used chunks` if layout is resolved (SIZE is hex, up to the chunk size).
+  --hexdump-freed SIZE  hexdump `unused (freed) chunks` if layout is resolved (SIZE is hex, up to the chunk size).
   --telescope-used SIZE
-                        telescope `used chunks` if layout is resolved (SIZE is hex).
+                        telescope `used chunks` if layout is resolved (SIZE is hex, up to the chunk size).
   --telescope-freed SIZE
-                        telescope `unused (freed) chunks` if layout is resolved (SIZE is hex).
+                        telescope `unused (freed) chunks` if layout is resolved (SIZE is hex, up to the chunk size).
   -r, --rescan          do not use cached offset.
   -n, --no-pager        do not use the pager.
   -q, --quiet           enable quiet mode.
@@ -15219,12 +15237,12 @@ options:
   --only-partial        kernel < 7.0: dump only partial pages. kernel >= 7.0: ignored.
   --only-node           kernel < 7.0: dump only node pages. kernel >= 7.0: ignored.
   --skip-sheaf          skip dumping cpu_sheaves / slab_sheaf path (6.18+).
-  --hexdump-used SIZE   hexdump `used chunks` if layout is resolved (SIZE is hex).
-  --hexdump-freed SIZE  hexdump `unused (freed) chunks` if layout is resolved (SIZE is hex).
+  --hexdump-used SIZE   hexdump `used chunks` if layout is resolved (SIZE is hex, up to the chunk size).
+  --hexdump-freed SIZE  hexdump `unused (freed) chunks` if layout is resolved (SIZE is hex, up to the chunk size).
   --telescope-used SIZE
-                        telescope `used chunks` if layout is resolved (SIZE is hex).
+                        telescope `used chunks` if layout is resolved (SIZE is hex, up to the chunk size).
   --telescope-freed SIZE
-                        telescope `unused (freed) chunks` if layout is resolved (SIZE is hex).
+                        telescope `unused (freed) chunks` if layout is resolved (SIZE is hex, up to the chunk size).
   --slub-debug-y        dump kmem_cache_node->full slabs (CONFIG_SLUB_DEBUG=y), which only the caches with SLAB_STORE_USER (e.g., `slub_debug=U`) link.
   -r, --rescan          do not use cached offset.
   -n, --no-pager        do not use the pager.
@@ -15365,12 +15383,12 @@ options:
   --meta                display offset information.
   -R, --reverse-walk    reverse order walk for slab_caches->list_head.
   -s, --simple          skip displaying layout and freelist.
-  --hexdump-used SIZE   hexdump `used chunks` if layout is resolved (SIZE is hex).
-  --hexdump-freed SIZE  hexdump `unused (freed) chunks` if layout is resolved (SIZE is hex).
+  --hexdump-used SIZE   hexdump `used chunks` if layout is resolved (SIZE is hex, up to the chunk size).
+  --hexdump-freed SIZE  hexdump `unused (freed) chunks` if layout is resolved (SIZE is hex, up to the chunk size).
   --telescope-used SIZE
-                        telescope `used chunks` if layout is resolved (SIZE is hex).
+                        telescope `used chunks` if layout is resolved (SIZE is hex, up to the chunk size).
   --telescope-freed SIZE
-                        telescope `unused (freed) chunks` if layout is resolved (SIZE is hex).
+                        telescope `unused (freed) chunks` if layout is resolved (SIZE is hex, up to the chunk size).
   -r, --rescan          do not use cached offset.
   -n, --no-pager        do not use the pager.
   -q, --quiet           enable quiet mode.

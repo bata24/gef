@@ -618,7 +618,11 @@ class MemoryCache:
         if Config.get("gef.disable_memory_cache") is True:
             return 0, False
         # the memory changes while it runs (e.g., `continue &`), and EventHandler.continue_handler resets this
-        thread = gdb.selected_thread()
+        try:
+            thread = gdb.selected_thread()
+        except SystemError:
+            # the selected thread has terminated (e.g., in non-stop mode), while the others may run
+            return 0, False
         if thread is not None and thread.is_running():
             return 0, False
         if is_kgdb() or is_over_serial():
@@ -6141,8 +6145,11 @@ class GlibcHeap:
             return False
         if not GlibcHeap.can_eval_tls_variable():
             return False
-        if not gdb.selected_thread(): # selected_thread may be None if under winedbg
-            return False
+        try:
+            if not gdb.selected_thread(): # selected_thread may be None if under winedbg
+                return False
+        except SystemError:
+            pass # the selected thread has terminated (e.g., in non-stop mode), but the others are read
         with ContextManager.threads() as threads:
             for _thread in threads:
                 try:
@@ -6380,8 +6387,11 @@ class GlibcHeap:
                     return None
                 # tcache is per-thread, so the address obtained by a symbol is depending on the current thread.
                 # so we get all tcaches from all threads and take the address closest to self.heap_base.
-                if not gdb.selected_thread(): # selected_thread may be None if under winedbg
-                    return None
+                try:
+                    if not gdb.selected_thread(): # selected_thread may be None if under winedbg
+                        return None
+                except SystemError:
+                    pass # the selected thread has terminated (e.g., in non-stop mode), but the others are read
                 tcache = None
                 with ContextManager.threads() as threads:
                     for _thread in threads:
@@ -17829,6 +17839,11 @@ class Decorator:
         if is_in_kernel():
             return True
 
+        # gdb cannot access the unmapped segments of MIPS (i.e., the kernel image) under QEMU in user mode,
+        # and the search for the kernel there reads them page by page for a long time
+        if is_mips() and is_qemu_system():
+            return False
+
         try:
             addr = KernelAddressHeuristicFinder.get_saved_command_line()
         except gdb.MemoryError:
@@ -19233,7 +19248,12 @@ class ProcessMap:
         extra_info = []
         if with_thread_info and is_x86() and not is_qemu():
             tls_list = []
-            if gdb.selected_thread(): # selected_thread may be None if under winedbg
+            try:
+                selected_thread = gdb.selected_thread()
+            except SystemError:
+                # the selected thread has terminated (e.g., in non-stop mode), and switching the threads loses it
+                selected_thread = None
+            if selected_thread: # selected_thread may be None if under winedbg
                 threads = (thread for thread in gdb.selected_inferior().threads() if thread.is_stopped())
                 with ContextManager.threads(threads) as threads:
                     for thread in threads:
@@ -20099,6 +20119,7 @@ class ProcessMap:
         info_files = []
         seen = set()
         in_core = False
+        exec_filepath = None
         for line in lines:
             line = line.strip()
             if not line:
@@ -20107,6 +20128,10 @@ class ProcessMap:
                 # the sections of a core file (e.g., load1) are not of the executable, and have no filename
                 if line.endswith(":"):
                     in_core = line == "Local core dump file:"
+                # the sections without the filename are of the exec file, not of the symbol file (e.g., `symbol-file`)
+                match = re.match(r"`(.*)', file type ", line)
+                if match and not in_core:
+                    exec_filepath = match.group(1)
                 continue
             if in_core:
                 continue
@@ -20114,22 +20139,25 @@ class ProcessMap:
                 continue
             seen.add(line)
 
-            blobs = line.split(None, 6)
-            addr_start = int(blobs[0], 16)
-            addr_end = int(blobs[2], 16)
-            if len(blobs) > 4:
-                section_name = blobs[4]
-            else:
-                section_name = ""
-            if "system-supplied DSO" in line:
+            # e.g., `0x00007ffff7fc1120 - 0x00007ffff7fc1168 is .hash in system-supplied DSO at 0x7ffff7fc1000`.
+            # The name of a section may have spaces (e.g., `.odd section`), and `set verbose on` adds the file offset
+            match = re.fullmatch(r"(0x[0-9a-f]+) - (0x[0-9a-f]+)(?: @ 0x[0-9a-f]+)? is ?(.*?)(?: in (.*))?", line)
+            if not match:
+                continue
+            addr_start = int(match.group(1), 16)
+            addr_end = int(match.group(2), 16)
+            section_name = match.group(3)
+            filepath = match.group(4)
+            if filepath is None:
+                filepath = exec_filepath
+                if filepath is None:
+                    filepath = Path.get_filepath(append_proc_root_prefix=False) or Path.get_remote_filepath() or ""
+            # the name of a file may have the same words (e.g., `libsystem-supplied DSO.so`)
+            if re.fullmatch(r"system-supplied DSO at 0x[0-9a-f]+", filepath):
                 filepath = "[vdso]"
-            elif len(blobs) == 7:
-                # without `target:` as the executable (e.g., `target:/lib64/ld-linux-x86-64.so.2` of gdbserver)
-                filepath = blobs[6]
-                if filepath.startswith("target:"):
-                    filepath = filepath[len("target:"):]
-            else:
-                filepath = Path.get_filepath(append_proc_root_prefix=False) or Path.get_remote_filepath() or ""
+            # without `target:` as the executable (e.g., `target:/lib64/ld-linux-x86-64.so.2` of gdbserver)
+            elif filepath.startswith("target:"):
+                filepath = filepath[len("target:"):]
             Zone = collections.namedtuple("Zone", ["name", "zone_start", "zone_end", "filename"])
             info = Zone(section_name, addr_start, addr_end, filepath)
             info_files.append(info)
@@ -20253,11 +20281,11 @@ class ProcessMap:
         if not load_bases:
             return section.page_start
         load_bases.sort(reverse=True)
-        if len(load_bases) == 1:
-            return load_bases[0]
 
         # the page of the file offset 0 is mapped again if a later segment starts in it (e.g., the RW segment of
-        # `-z noseparate-code`, and of the default layout on 64KB pages). The base maps each PT_LOAD from its offset
+        # `-z noseparate-code`, and of the default layout on 64KB pages). The base maps each PT_LOAD from its offset.
+        # A part of the file mapped alone (e.g., by mmap with an offset) is out of the image of the base
+        out_of_image = False
         for load_base in load_bases:
             if read_memory(load_base, 4, safe=True) != b"\x7fELF":
                 continue
@@ -20280,8 +20308,15 @@ class ProcessMap:
                 if offsets != [phdr.p_offset]:
                     mapped = False
                     break
-            if mapped:
+            if not mapped:
+                continue
+            image_end = max(bias + phdr.p_vaddr + phdr.p_memsz for phdr in loads)
+            if section.page_start < image_end:
                 return load_base
+            out_of_image = True
+        if out_of_image:
+            return section.page_start
+        # no ELF header tells the image (e.g., a data file, or a core file without the header), so the nearest one is used
         return load_bases[0]
 
     @staticmethod
@@ -68565,7 +68600,7 @@ class VMMapCommand(GenericCommand, BufferingOutput):
         "{0:s} --outer          # show qemu-user memory map; only valid in qemu-user mode",
     ]).format(_cmdline_)
 
-    def dump_entry(self, entry, print_offset=False):
+    def dump_entry(self, entry, registers, print_offset=False):
         # get color
         line_color = ""
         # the stack of a thread is `<stack-thN>` (see Address.is_in_stack_segment)
@@ -68632,19 +68667,14 @@ class VMMapCommand(GenericCommand, BufferingOutput):
                 line += Color.colorify(" {:+#x}".format(print_offset), line_color)
 
         # register info
-        # the registers are of the guest, not of qemu-user that --outer shows
-        if not self.args.quiet and not self.args.outer and current_arch is not None:
-            register_hints = []
-            for regname in current_arch.all_registers:
-                regvalue = get_register(regname)
-                if regvalue is None:
-                    continue
-                if entry.page_start <= regvalue < entry.page_end:
-                    register_hints.append(regname)
-            if register_hints:
-                m = "  <-  {:s}".format(", ".join(list(register_hints)))
-                registers_color = Config.get("theme.dereference_register_value")
-                line += Color.colorify(m, registers_color)
+        register_hints = []
+        for regname, regvalue in registers:
+            if entry.page_start <= regvalue < entry.page_end:
+                register_hints.append(regname)
+        if register_hints:
+            m = "  <-  {:s}".format(", ".join(list(register_hints)))
+            registers_color = Config.get("theme.dereference_register_value")
+            line += Color.colorify(m, registers_color)
 
         self.out.append(line)
         return
@@ -68779,16 +68809,17 @@ class VMMapCommand(GenericCommand, BufferingOutput):
             binary_path = Path.get_binary_map_path()
         elif args.filter is not None:
             # a name of a path (e.g., heap and libc) can also be a symbol of the target, so evaluate it only if unmatched.
-            # The maps are looked up without the tag of the pointer (e.g., TBI of ARM64), as `xinfo` does
+            # The maps are looked up without the tag of the pointer (e.g., TBI of ARM64), as `xinfo` does.
+            # The host address of --outer is not cut to the width of the guest (e.g., qemu-i386 on x86-64)
             if not any(args.filter in entry.path for entry in vmmap):
                 try:
-                    filter_addr1 = Address(AddressUtil.parse_address(args.filter)).untagged_value
+                    filter_addr1 = Address(AddressUtil.parse_address(args.filter, phys=args.outer)).untagged_value
                 except gdb.error:
                     pass
             # a number is read in `set input-radix`, as gdb reads it above (e.g., `4194304` is 0x4194304 in radix 16)
             try:
                 int(args.filter, 0)
-                filter_addr2 = Address(AddressUtil.parse_address(args.filter)).untagged_value
+                filter_addr2 = Address(AddressUtil.parse_address(args.filter, phys=args.outer)).untagged_value
             except (ValueError, gdb.error):
                 pass
 
@@ -68846,7 +68877,7 @@ class VMMapCommand(GenericCommand, BufferingOutput):
                 else:
                     # a gap is between two maps, so count the maps from its both sides
                     # (-w and -x may leave no map on a side)
-                    position = sum(1 for map_index in map_indices if map_index < index)
+                    position = bisect.bisect_left(map_indices, index)
                     start = index
                     end = index
                     if before and position > 0:
@@ -68855,9 +68886,19 @@ class VMMapCommand(GenericCommand, BufferingOutput):
                         end = map_indices[min(len(map_indices) - 1, position + after - 1)]
                 displayed.update(kept.intersection(range(start, end + 1)))
 
+        # The registers are read once for all maps, and compared without the tag of the pointer (e.g., TBI of ARM64)
+        # as the filter. They are of the guest, not of qemu-user that --outer shows
+        registers = []
+        if not args.quiet and not args.outer and current_arch is not None:
+            for regname in current_arch.all_registers:
+                regvalue = get_register(regname)
+                if regvalue is None:
+                    continue
+                registers.append((regname, Address(regvalue).untagged_value))
+
         for index, entry in enumerate(vmmap):
             if index in displayed:
-                self.dump_entry(entry, print_offset=matches.get(index, False))
+                self.dump_entry(entry, registers, print_offset=matches.get(index, False))
         if not displayed:
             self.warn_add_out("No maps matched")
 
@@ -68873,13 +68914,14 @@ class VMMapCommand(GenericCommand, BufferingOutput):
 
 @register_command
 class XFilesCommand(GenericCommand, BufferingOutput):
-    """Display all libraries (and sections) loaded by binary."""
+    """Display all libraries (and sections) loaded by the binary."""
 
     _cmdline_ = "xfiles"
     _category_ = "02-c. Process Information - Memory/Section"
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
-    parser.add_argument("filter", metavar="FILTER", nargs="*", help="regex filter string.")
+    parser.add_argument("filter", metavar="FILTER", nargs="*",
+                        help="regex filter string. A section matching any of them is shown.")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     _syntax_ = parser.format_help()
 
@@ -68949,7 +68991,7 @@ class XFilesCommand(GenericCommand, BufferingOutput):
 
 @register_command
 class XInfoCommand(GenericCommand):
-    """Retrieve and display runtime information for the location(s) given as parameter."""
+    """Retrieve and display runtime information for the location(s) given as parameters."""
 
     _cmdline_ = "xinfo"
     _category_ = "02-c. Process Information - Memory/Section"
@@ -69068,6 +69110,9 @@ class XInfoCommand(GenericCommand):
     @Decorator.require_arch_set
     def do_invoke(self, args):
         if args.location == []:
+            # e.g., the selected thread is running in non-stop mode
+            if current_arch.pc is None:
+                raise gdb.GdbError("Could not get $pc")
             locations = [current_arch.pc]
         else:
             locations = args.location
@@ -100999,7 +101044,11 @@ class KernelConstsPpc(KernelConstsBase):
         # the same check as `pagewalk ppc`
         if get_register("$ptcr") is None:
             return False
-        return (get_register("$lpcr") >> 20) & 1 == 1 # LPCR.HR
+        lpcr = get_register("$lpcr")
+        if lpcr is None:
+            # unknown, so the layout of Hash is assumed
+            return False
+        return (lpcr >> 20) & 1 == 1 # LPCR.HR
 
     @property
     def KERN_VIRT_START(self):
@@ -112481,6 +112530,9 @@ class KernelLayout:
         elif is_mips():
             # The image is in an unmapped segment (KSEG0, or CKSEG0 or XKPHYS on 64-bit) that pagewalk shows as
             # a whole window. All the windows of XKPHYS alias it, so the window that the kernel runs in is used.
+            if is_qemu_system() and not is_in_kernel():
+                # gdb cannot access them in user mode, and the search below reads them page by page for a long time
+                return KernelLayout.build(dic, use_iomem)
             pc = current_arch.pc
             if pc is not None and is_in_kernel():
                 for i, entry in enumerate(dic["maps"]):
@@ -125152,32 +125204,44 @@ class KernelModule:
                     ranges.append((base, base + size, module, name))
         return ranges
 
-    def get_regions(self, module):
+    def get_regions(self, module, unreadable=None):
+        """Return [(name, base, size), ...] of the module memory.
+        An unreadable region is skipped, not to lose the others, and its name is added to the list of unreadable if given."""
         if self.memory_kind != "mem":
-            base = read_int_from_memory(module + self.offset_base)
-            size = read_int32_from_memory(module + self.offset_size)
-            regions = [("core", base, size)]
+            regions = []
+            base = read_int_from_memory(module + self.offset_base, safe=True)
+            size = read_int32_from_memory(module + self.offset_size, safe=True)
+            if base is not None and size is not None:
+                regions.append(("core", base, size))
+            elif unreadable is not None:
+                unreadable.append("core")
             # CONFIG_ARCH_WANTS_MODULES_DATA_IN_VMALLOC (PPC32) allocates the data separately
             if self.offset_data_layout is not None:
-                base = read_int_from_memory(module + self.offset_data_layout)
-                size = read_int32_from_memory(module + self.offset_data_layout + current_arch.ptrsize)
-                regions.append(("data", base, size))
+                base = read_int_from_memory(module + self.offset_data_layout, safe=True)
+                size = read_int32_from_memory(module + self.offset_data_layout + current_arch.ptrsize, safe=True)
+                if base is not None and size is not None:
+                    regions.append(("data", base, size))
+                elif unreadable is not None:
+                    unreadable.append("data")
             # the init region is NULL after the initialization, like the init ones of v6.4~
             if self.offset_init_base is not None:
-                base = read_int_from_memory(module + self.offset_init_base)
-                size = read_int32_from_memory(module + self.offset_init_size)
+                base = read_int_from_memory(module + self.offset_init_base, safe=True)
+                size = read_int32_from_memory(module + self.offset_init_size, safe=True)
                 if base and size:
                     regions.append(("init", base, size))
+                elif unreadable is not None and (base is None or size is None):
+                    unreadable.append("init")
             return regions
 
-        # v6.4~: each type is allocated separately; an empty type (and init ones after the initialization) is NULL.
-        # An unreadable one is also skipped, not to lose the others.
+        # v6.4~: each type is allocated separately; an empty type (and init ones after the initialization) is NULL
         regions = []
         for i, region_name in enumerate(self.MOD_MEM_TYPES):
             base = read_int_from_memory(module + self.offset_base + self.sizeof_module_memory * i, safe=True)
             size = read_int32_from_memory(module + self.offset_size + self.sizeof_module_memory * i, safe=True)
             if base and size:
                 regions.append((region_name, base, size))
+            elif unreadable is not None and (base is None or size is None):
+                unreadable.append(region_name)
         return regions
 
     def parse_kallsyms(self, module, progress=False, thumb_functions=None):
@@ -131686,6 +131750,8 @@ class KernelTask:
         # `count` is 4 bytes, and the pointers follow it with the alignment
         kversion = Kernel.version()
         names = names[:6]
+        if kversion < "3.11":
+            names[4] = "pid_ns"
         if "5.6" <= kversion:
             names += ["time_ns", "time_ns_for_children"]
         if "4.6" <= kversion:
@@ -132996,6 +133062,9 @@ class KernelTaskCommand(GenericCommand, BufferingOutput):
         "",
         "This command will only track tasks that can be tracked from `init_task` or the result of `kcurrent` command.",
         "Other tasks (such as `swapper/1` if thread 1 is running some task) will not be detected.",
+        "",
+        "`nsproxy->pid_ns_for_children` of -N is the PID namespace for the children, not always the task's own one",
+        "(e.g., after unshare(CLONE_NEWPID)).",
     ])
 
     @staticmethod
@@ -133123,6 +133192,27 @@ class KernelTaskCommand(GenericCommand, BufferingOutput):
                 nr_table = Syscall.get_syscall_table("MIPS", "32").nr_table
             elif flags & (1 << 23): # TIF_32BIT_ADDR
                 nr_table = Syscall.get_syscall_table("MIPS", "n32").nr_table
+        # a task trapped by other than a syscall (e.g., an interrupt in the user-land) has no number in the register
+        if is_arm64():
+            # pt_regs.syscallno follows orig_x0, and NO_SYSCALL (-1) is in the lower half (s32, or u64 until v4.18)
+            syscallno = read_int_from_memory(kstack + self.ktask.offset_ptregs + len(regs) * current_arch.ptrsize)
+            if syscallno & 0xffff_ffff == 0xffff_ffff:
+                syscall_nr_regs = []
+        elif is_mips():
+            # v0 also takes the return value on the way out, which the registers do not tell
+            if (regs["cause"] >> 2) & 0x1f != 8: # EXCCODE_SYS
+                syscall_nr_regs = []
+            elif regs["v0"] == 4000: # syscall(2) of o32 (__NR_O32_Linux) has the number in a0
+                syscall_nr_regs = ["a0"]
+        elif is_riscv():
+            if regs["cause"] != 8: # EXC_SYSCALL
+                syscall_nr_regs = []
+        elif is_ppc():
+            if regs["trap"] & ~0xf not in (0xc00, 0x3000): # sc, scv
+                syscall_nr_regs = []
+        elif is_loongarch64():
+            if (regs["estat"] >> 16) & 0x3f != 0xb: # EXCCODE_SYS
+                syscall_nr_regs = []
         for name, value in regs.items():
             if name in syscall_nr_regs:
                 nr = value
@@ -133608,8 +133698,9 @@ class KernelBacktraceCommand(GenericCommand, BufferingOutput):
 
         self.sp_base, self.offset_sp = None, None
         samples = [task for task in self.tasks if task["kstack"] and not task["current"]]
+        majority = None
         for base, offset in dict.fromkeys(candidates):
-            checked = 0
+            checked, broken = 0, 0
             for task in samples:
                 if base == "stack":
                     address = task["kstack"]
@@ -133619,12 +133710,17 @@ class KernelBacktraceCommand(GenericCommand, BufferingOutput):
                 if not sp:
                     continue
                 if sp % ptrsize or not task["kstack"] <= sp < task["kstack"] + self.kstack_size:
-                    break
-                checked += 1
-            else:
-                if checked:
-                    self.sp_base, self.offset_sp = base, offset
-                    break
+                    broken += 1
+                else:
+                    checked += 1
+            if checked and not broken:
+                self.sp_base, self.offset_sp = base, offset
+                break
+            # a task with a broken context should not reject the member, and the task is warned as outside the stack
+            if majority is None and checked > broken:
+                majority = (base, offset)
+        if self.offset_sp is None and majority is not None:
+            self.sp_base, self.offset_sp = majority
         if self.offset_sp is None:
             self.meta.append((self.err_add_out, "Could not resolve the saved kernel stack pointer"))
             return None
@@ -133643,7 +133739,8 @@ class KernelBacktraceCommand(GenericCommand, BufferingOutput):
         # TARGET is parsed before the memory scan
         target = None
         if args.target is not None:
-            if args.target.isdigit():
+            # not str.isdigit(), which is also true for `²` that int() rejects, and a PID is up to 7 digits
+            if re.fullmatch(r"\d{1,9}", args.target):
                 target = int(args.target)
             else:
                 try:
@@ -133691,8 +133788,13 @@ class KernelBacktraceCommand(GenericCommand, BufferingOutput):
         pac_mask = None
         if is_arm64():
             va_bits = KernelAddressHeuristicFinder.consts().CONFIG_ARM64_VA_BITS
-            if va_bits is None:
-                va_bits = 48 # TCR_EL1 is unreadable
+            if va_bits is None and Kernel.version() < "5.7":
+                va_bits = 48 # TCR_EL1 is unreadable, but the kernel has no PAC
+            elif va_bits is None:
+                # TCR_EL1 is unreadable (e.g., KGDB). task_struct is in the linear map [-(1 << VA_BITS), -(1 << (VA_BITS-1)))
+                # (v5.4~), i.e., the highest zero below the select bit 55 is bit VA_BITS-1. init_task is in the image.
+                linear = [task["task"] for task in self.tasks if task["task"] != self.ktask.init_task]
+                va_bits = max([(~x & ((1 << 55) - 1)).bit_length() for x in linear], default=48)
             pac_mask = (0xffff_ffff_ffff_ffff >> va_bits) << va_bits
 
         for task in ProgressBar(tasks, desc="task", disable=args.quiet):
@@ -133725,11 +133827,24 @@ class KernelBacktraceCommand(GenericCommand, BufferingOutput):
                 # reg29 (sp), reg30 (fp), reg31 (ra)
                 pc = read_int_from_memory(address + current_arch.ptrsize * 2, safe=True)
                 slots.append((address + current_arch.ptrsize * 2, pc))
-            data = read_memory(sp, kstack + self.kstack_size - sp, safe=True)
-            if data is None:
-                self.warn_add_out("Failed to read the saved kernel stack")
-                continue
-            slots.extend((sp + i * current_arch.ptrsize, pc) for i, pc in enumerate(slice_unpack(data, current_arch.ptrsize)))
+            stack_end = kstack + self.kstack_size
+            data = read_memory(sp, stack_end - sp, safe=True)
+            if data is not None:
+                chunks = [(sp, data)]
+            else:
+                # read by page to keep the readable part (e.g., a page missing in a partial core)
+                self.warn_add_out("Failed to read a part of the saved kernel stack")
+                chunks = []
+                pos = sp
+                while pos < stack_end:
+                    size = min(stack_end, (pos & ~0xfff) + 0x1000) - pos
+                    data = read_memory(pos, size, safe=True)
+                    if data is not None:
+                        chunks.append((pos, data))
+                    pos += size
+            for pos, data in chunks:
+                values = slice_unpack(data, current_arch.ptrsize)
+                slots.extend((pos + i * current_arch.ptrsize, pc) for i, pc in enumerate(values))
             count = 0
             for slot, pc in slots:
                 if not pc:
@@ -136190,7 +136305,7 @@ class KernelModuleCommand(GenericCommand, BufferingOutput):
     group.add_argument("-a", "--apply-symbol", action="store_true",
                         help="try to apply symbol in the form 'module_name.symbol'.")
     parser.add_argument("--symbol-unsort", action="store_true",
-                        help="print resolved symbols without sorting by address.")
+                        help="print resolved symbols without sorting by address (with -s).")
     parser.add_argument("-f", "--filter", action="append", type=re.compile, default=[], help="REGEXP filter.")
     parser.add_argument("--meta", action="store_true", help="display offset information.")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
@@ -136277,9 +136392,6 @@ class KernelModuleCommand(GenericCommand, BufferingOutput):
         return
 
     def apply_symbol_region(self, module_name, module, region_name, text_base, text_end, entries, thumb_functions):
-        # remove old file
-        self.remove_symbol_elf(module_name, region_name)
-
         text_base &= get_pagesize_mask_high()
 
         # modules often contain the same symbols, such as "__this_module".
@@ -136299,6 +136411,9 @@ class KernelModuleCommand(GenericCommand, BufferingOutput):
         os.close(fd)
         os.replace(sym_elf, sym_elf_path)
 
+        # remove old file after the new one is made, not to lose the symbols on a failure
+        self.remove_symbol_elf(module_name, region_name)
+
         # apply
         cmd = "add-symbol-file {:s} {:#x}".format(GefUtil.quote_gdb_argument(sym_elf_path), text_base)
         self.quiet_info("Execute `{:s}`".format(cmd))
@@ -136312,6 +136427,10 @@ class KernelModuleCommand(GenericCommand, BufferingOutput):
         # so they are skipped like is_mapping_symbol() of find_kallsyms_symbol()
         entries = [entry for entry in entries if not entry[2].startswith(("$", ".L", "L0"))]
         if not entries:
+            # the old symbols (e.g., of the module unloaded and loaded again at the same address, which is unformed yet)
+            # must not stay at the addresses of this one
+            for region_name in ["core", "init"] + KernelModule.MOD_MEM_TYPES:
+                self.remove_symbol_elf(module_name, region_name)
             self.quiet_err("{:s}: No symbols".format(module_name))
             return
 
@@ -136354,14 +136473,20 @@ class KernelModuleCommand(GenericCommand, BufferingOutput):
         return
 
     def parse_module(self):
-        if self.args.apply_symbol:
+        if self.args.apply_symbol and not self.list_complete:
+            self.quiet_warn("The module list is incomplete, so the symbols of the modules not found are kept")
+        elif self.args.apply_symbol:
             # The modules no longer loaded (e.g., unloaded, or of the kernel before a reboot or a rebuild) must not keep
             # the old symbols, even if they are not applied now (e.g., by -f).
             loaded = [(self.kmod.get_name(module), module) for module in self.module_addrs]
+            # the name of the symbols is unknown for a module whose name is unreadable
+            unnamed = [module for name, module in loaded if name is None]
             old = set()
             for objfile in gdb.objfiles():
                 r = re.fullmatch(r"kmod-(\w+)-(0x[0-9a-f]+)-([a-z_]+)-[\w-]+\.elf", os.path.basename(objfile.filename or ""))
-                if r and (r.group(1), int(r.group(2), 16)) not in loaded:
+                if not r or int(r.group(2), 16) in unnamed:
+                    continue
+                if (r.group(1), int(r.group(2), 16)) not in loaded:
                     old.add((r.group(1), r.group(3)))
             for module_name, region_name in old:
                 self.remove_symbol_elf(module_name, region_name)
@@ -136389,7 +136514,10 @@ class KernelModuleCommand(GenericCommand, BufferingOutput):
             if not GefUtil.matches_regex(name_string, self.args.filter):
                 continue
 
-            regions = self.kmod.get_regions(module)
+            unreadable = []
+            regions = self.kmod.get_regions(module, unreadable=unreadable)
+            if unreadable:
+                self.warn_add_out("{:s}: Could not read the region(s): {:s}".format(name_string, ", ".join(unreadable)))
 
             if not self.args.apply_symbol:
                 for region_name, base, size in regions:
@@ -136439,6 +136567,8 @@ class KernelModuleCommand(GenericCommand, BufferingOutput):
         self.module_addrs, meta = self.kmod.get_addrs()
         for func, line in Kernel.export_meta(self, meta):
             func(line)
+        # the warnings tell a broken walk, which may miss some modules
+        self.list_complete = not meta
         if self.module_addrs == []:
             # the symbols added by -a are removed after the last module is unloaded
             if args.apply_symbol:
@@ -136946,7 +137076,8 @@ class KernelBlockDevice:
                 for page in KernelSlab.get_cache_pages(cache):
                     if is_valid_addr(page["address"]):
                         layouts.append(KernelSlab.get_page_layout(cache, page))
-        return [chunk for layout in layouts for _, chunk, state, _ in layout if state == "in-use"]
+        # the objects after a broken freelist may be in use
+        return [chunk for layout in layouts for _, chunk, state, _ in layout if state in ("in-use", "unknown")]
 
     def get_mounted_bdev_candidates(self):
         """Get bdevs which the slab allocator lists cannot reach, as [(bdev, s_dev), ...] not yet verified.
@@ -147236,6 +147367,12 @@ class KernelDmesgOldestRing(KernelDmesgRing):
                 text += read_memory(address, length)
             except gdb.error:
                 partial = True
+        # log_end is a 32-bit counter, and only the others tell its wrap, after which the head is not shown
+        if self.log_start is None and self.logged_chars is None and size < self.buf_len:
+            self.partial_warning = (
+                "Partial dump: log_start and logged_chars are unknown, so the text before a wrap of log_end may be missing"
+            )
+            partial = True
         # each line begins with the log level (e.g., `<6>`), which is dropped as the records of v3.5~ do not show it.
         # Only `\n` ends a line as vprintk() does, and the last one ends the text unless a line is being written
         lines = text.decode("utf-8", errors="backslashreplace").split("\n")
@@ -147813,13 +147950,20 @@ class KernelDmesgModernRing(KernelDmesgRing):
                             caller = "T{:d}".format(caller_id)
                         # caller_id2 is the other one of the thread ID and the processor ID, followed by the task name
                         if "caller_id2" in ring["info_offsets"]:
-                            caller_id2 = read_int32_from_memory(info_addr + ring["info_offsets"]["caller_id2"])
-                            if caller_id2 & 0x80000000:
+                            # the text is kept even if they are unreadable
+                            try:
+                                caller_id2 = read_int32_from_memory(info_addr + ring["info_offsets"]["caller_id2"])
+                                # TASK_COMM_LEN is 16
+                                comm = read_memory(info_addr + ring["info_offsets"]["comm"], 16).split(b"\0")[0]
+                            except gdb.MemoryError:
+                                caller_id2, comm = None, b"???"
+                                partial = True
+                            if caller_id2 is None:
+                                caller2 = "?"
+                            elif caller_id2 & 0x80000000:
                                 caller2 = "C{:d}".format(caller_id2 & 0x7fffffff)
                             else:
                                 caller2 = "T{:d}".format(caller_id2)
-                            # TASK_COMM_LEN is 16
-                            comm = read_memory(info_addr + ring["info_offsets"]["comm"], 16).split(b"\0")[0]
                             comm = comm.decode("utf-8", errors="backslashreplace")
                             comm = ProcDumpCommand.escape_unprintable(comm, keep_tab=False)
                             caller = "{:>6s} {:s} {:s}".format(caller, caller2, comm)
@@ -201019,12 +201163,15 @@ class KernelSlub(KernelSlabAllocator):
         pagesize = Kernel.slab_page_size()
         node_page_list = []
         node_page_head = kmem_cache_node + offset_list
+        # a broken list is told, not to be taken as an empty or a complete one
         if not is_valid_addr(node_page_head):
+            warn("Corrupted node list (Memory access denied at {:#x})".format(node_page_head))
             return node_page_list
         current_node_page = read_int_from_memory(node_page_head)
         seen = set() # avoid infinity loop
         while current_node_page != node_page_head:
             if current_node_page in seen:
+                warn("Corrupted node list (Loop detected at {:#x})".format(current_node_page))
                 break
             seen.add(current_node_page)
             node_page = {}
@@ -201038,6 +201185,7 @@ class KernelSlub(KernelSlabAllocator):
             node_page["inuse"] = inuse
             node_page["objects"] = objects
             if node_page["objects"] == 0 or node_page["inuse"] > node_page["objects"]:
+                warn("Corrupted node list (Invalid inuse/objects at {:#x})".format(node_page["address"]))
                 break # something is wrong
             node_page["frozen"] = frozen
             node_chunk = read_int_from_memory(node_page["address"] + self.page_offset_freelist)
@@ -201178,9 +201326,16 @@ class KernelSlub(KernelSlabAllocator):
         if not sheaf["address"] or not is_valid_addr(sheaf["address"]):
             return sheaf
         sheaf["kmem_cache"] = read_int_from_memory(sheaf["address"] + self.slab_sheaf_offset_kmem_cache)
-        assert sheaf["kmem_cache"] in [0, kmem_cache_addr]
         sheaf["size"] = read_int32_from_memory(sheaf["address"] + self.slab_sheaf_offset_size)
         sheaf["objects"] = []
+        # Another cache (e.g., being updated by another cpu of KGDB) or a too large size is corrupted, whose objects are
+        # not read. The capacity is tens (calculate_sheaf_capacity()), far fewer than the pointers in a page.
+        if sheaf["kmem_cache"] not in [0, kmem_cache_addr]:
+            sheaf["corrupted"] = "Corrupted (Another kmem_cache {:#x})".format(sheaf["kmem_cache"])
+            return sheaf
+        if sheaf["size"] > Kernel.slab_page_size() // current_arch.ptrsize:
+            sheaf["corrupted"] = "Corrupted (Invalid size)"
+            return sheaf
         for i in range(sheaf["size"]):
             v = read_int_from_memory(sheaf["address"] + self.slab_sheaf_offset_objects + current_arch.ptrsize * i)
             sheaf["objects"].append(v)
@@ -201290,6 +201445,13 @@ class KernelSlub(KernelSlabAllocator):
                 kmem_cache["red_left_pad"] = read_int32_from_memory(current_kmem_cache + self.kmem_cache_offset_red_left_pad)
             kmem_cache["random"] = self.get_random(current_kmem_cache)
             kmem_cache["next"] = self.get_next_kmem_cache(current_kmem_cache, reverse_walk=reverse_walk)
+            # a broken size (e.g., of a wrong layout) would divide by zero in parsing the slabs
+            if not names_only and kmem_cache["size"] == 0:
+                warn("Corrupted kmem_cache (size=0 at {:#x})".format(current_kmem_cache))
+                if target_cache is not None:
+                    break
+                current_kmem_cache = kmem_cache["next"]
+                continue
             # parse extra members for feat. CONFIG_SLAB_VIRTUAL
             if self.slab_virtual_enabled:
                 kmem_cache["nr_freed_pages"] = read_int_from_memory(current_kmem_cache + self.kmem_cache_offset_nr_freed_pages)
@@ -201317,6 +201479,9 @@ class KernelSlub(KernelSlabAllocator):
                 for cpu in cpus:
                     kmem_cache["kmem_cache_cpu"][cpu] = {}
                     kmem_cache["kmem_cache_cpu"][cpu]["address"] = self.get_kmem_cache_cpu(kmem_cache["address"], cpu)
+                    # --only-node shows only the address, and the per-cpu area may be unreadable
+                    if not active and not partial:
+                        continue
                     active_chunk_fast = read_int_from_memory(
                         kmem_cache["kmem_cache_cpu"][cpu]["address"] + self.kmem_cache_cpu_offset_freelist,
                     )
@@ -201359,7 +201524,7 @@ class KernelSlub(KernelSlabAllocator):
     @staticmethod
     def get_page_layout(kmem_cache, page, freelist_fastpath, freelist_sheaf):
         """Return [(index, chunk, state, next), ...] of the objects in `page`. The state is "fast" or "slow" with the
-        next chunk of the freelist, "rcu_free", "sheaf", "never-used" or "in-use"."""
+        next chunk of the freelist, "rcu_free", "sheaf", "never-used", "in-use" or "unknown" (after a broken freelist)."""
         pagesize = Kernel.slab_page_size()
         freelist = page["freelist"]
         end_virt = page["virt_addr"] + page["num_pages"] * pagesize
@@ -201368,21 +201533,31 @@ class KernelSlub(KernelSlabAllocator):
         freelist_rcu = set()
         for cpu_sheaves in kmem_cache.get("cpu_sheaves", {}).values():
             freelist_rcu.update(cpu_sheaves.get("rcu_free", {}).get("objects", []))
+        # the next chunk of each freed one, not to search the freelists for each object (they have no duplicates)
+        next_fast = dict(zip(freelist_fastpath[:-1], freelist_fastpath[1:]))
+        next_slow = dict(zip(freelist[:-1], freelist[1:]))
+        # the objects after a broken freelist (ending with the message) may be freed
+        broken = False
+        for chunks in [freelist_fastpath, freelist]:
+            if chunks and isinstance(chunks[-1], str):
+                broken = True
         layout = []
         for idx, chunk in enumerate(range(start_addr, end_virt, kmem_cache["size"])):
             # an object takes `size` bytes from its left red zone, which is before `chunk`
             if chunk - kmem_cache["red_left_pad"] + kmem_cache["size"] > end_virt:
                 break
-            if chunk in freelist_fastpath[:-1]:
-                layout.append((idx, chunk, "fast", freelist_fastpath[freelist_fastpath.index(chunk) + 1]))
-            elif chunk in freelist[:-1]:
-                layout.append((idx, chunk, "slow", freelist[freelist.index(chunk) + 1]))
+            if chunk in next_fast:
+                layout.append((idx, chunk, "fast", next_fast[chunk]))
+            elif chunk in next_slow:
+                layout.append((idx, chunk, "slow", next_slow[chunk]))
             elif chunk in freelist_rcu:
                 layout.append((idx, chunk, "rcu_free", None))
             elif chunk in freelist_sheaf:
                 layout.append((idx, chunk, "sheaf", None))
             elif page["objects"] <= idx:
                 layout.append((idx, chunk, "never-used", None))
+            elif broken:
+                layout.append((idx, chunk, "unknown", None))
             else:
                 layout.append((idx, chunk, "in-use", None))
         return layout
@@ -201394,7 +201569,14 @@ class SlabDumpCommandMixin:
     def dump_names(self, parsed_caches, address_color=None):
         """Append the cache list of --list/--list-no-sort to self.out. The kmem_cache address is colored by
         `address_color` if specified."""
-        name_width = max((len(k["name"]) for k in parsed_caches[1:]), default=4)
+        caches = []
+        for kmem_cache in parsed_caches[1:]:
+            # the name may be unreadable
+            name = kmem_cache["name"]
+            if name is None:
+                name = "???"
+            caches.append((kmem_cache, name))
+        name_width = max((len(name) for _, name in caches), default=4)
 
         if not self.args.quiet:
             fmt = "{:<18s} {:<18s} {:" + str(name_width) + "s} {:20s}"
@@ -201402,14 +201584,13 @@ class SlabDumpCommandMixin:
             self.out.append(GefUtil.make_legend(fmt.format(*legend)))
 
         if self.args.list_no_sort:
-            target_caches = parsed_caches[1:]
+            target_caches = caches
         else:
-            target_caches = sorted(parsed_caches[1:], key=lambda x: (x["object_size"], x["size"], x["name"]))
+            target_caches = sorted(caches, key=lambda x: (x[0]["object_size"], x[0]["size"], x[1]))
 
-        for kmem_cache in target_caches:
+        for kmem_cache, chunk_name in target_caches:
             objsz = "{0:d} ({0:#x})".format(kmem_cache["object_size"])
             chunksz = "{0:d} ({0:#x})".format(kmem_cache["size"])
-            chunk_name = kmem_cache["name"]
             if address_color is None:
                 address = "{:#x}".format(kmem_cache["address"])
             else:
@@ -201461,13 +201642,13 @@ class SlubDumpCommand(GenericCommand, BufferingOutput, SlabDumpCommandMixin):
                        help="kernel < 7.0: dump only node pages. kernel >= 7.0: ignored.")
     parser.add_argument("--skip-sheaf", action="store_true", help="skip dumping cpu_sheaves / slab_sheaf path (6.18+).")
     parser.add_argument("--hexdump-used", metavar="SIZE", type=lambda x: int(x, 16), default=0,
-                        help="hexdump `used chunks` if layout is resolved (SIZE is hex).")
+                        help="hexdump `used chunks` if layout is resolved (SIZE is hex, up to the chunk size).")
     parser.add_argument("--hexdump-freed", metavar="SIZE", type=lambda x: int(x, 16), default=0,
-                        help="hexdump `unused (freed) chunks` if layout is resolved (SIZE is hex).")
+                        help="hexdump `unused (freed) chunks` if layout is resolved (SIZE is hex, up to the chunk size).")
     parser.add_argument("--telescope-used", metavar="SIZE", type=lambda x: int(x, 16), default=0,
-                        help="telescope `used chunks` if layout is resolved (SIZE is hex).")
+                        help="telescope `used chunks` if layout is resolved (SIZE is hex, up to the chunk size).")
     parser.add_argument("--telescope-freed", metavar="SIZE", type=lambda x: int(x, 16), default=0,
-                        help="telescope `unused (freed) chunks` if layout is resolved (SIZE is hex).")
+                        help="telescope `unused (freed) chunks` if layout is resolved (SIZE is hex, up to the chunk size).")
     parser.add_argument("--slub-debug-y", action="store_true",
                         help="dump kmem_cache_node->full slabs (CONFIG_SLUB_DEBUG=y), which only the caches "
                              "with SLAB_STORE_USER (e.g., `slub_debug=U`) link.")
@@ -201712,8 +201893,13 @@ class SlubDumpCommand(GenericCommand, BufferingOutput, SlabDumpCommandMixin):
             self.out.append("        layout: Failed to get the first page")
             return
 
+        # each chunk is dumped up to its end (the left red zone is before it), not to read a huge SIZE for each one
+        chunk_end = kmem_cache["size"] - kmem_cache["red_left_pad"]
+        hexdump_used, hexdump_freed = min(self.args.hexdump_used, chunk_end), min(self.args.hexdump_freed, chunk_end)
+        telescope_used, telescope_freed = min(self.args.telescope_used, chunk_end), min(self.args.telescope_freed, chunk_end)
+
         for idx, chunk, state, next_chunk in KernelSlub.get_page_layout(kmem_cache, page, freelist_fastpath, freelist_sheaf):
-            is_freed = state not in ("in-use", "never-used")
+            is_freed = state not in ("in-use", "never-used", "unknown")
             if not is_freed:
                 next_msg = state
             elif state == "sheaf":
@@ -201737,24 +201923,24 @@ class SlubDumpCommand(GenericCommand, BufferingOutput, SlabDumpCommandMixin):
             self.out.append("        {:7s}   {:#05x} {:s} ({:s})".format(layout_label, idx, chunk_s, next_msg))
 
             # dump chunks
-            if self.args.hexdump_used and next_msg == "in-use":
-                peeked_data = read_memory(chunk, self.args.hexdump_used)
+            if hexdump_used and next_msg == "in-use":
+                peeked_data = read_memory(chunk, hexdump_used)
                 h = hexdump(peeked_data, 0x10, base=chunk, unit=current_arch.ptrsize)
                 self.out.append(h)
 
-            if self.args.hexdump_freed and is_freed:
-                peeked_data = read_memory(chunk, self.args.hexdump_freed)
+            if hexdump_freed and is_freed:
+                peeked_data = read_memory(chunk, hexdump_freed)
                 h = hexdump(peeked_data, 0x10, base=chunk, unit=current_arch.ptrsize)
                 self.out.append(h)
 
-            if self.args.telescope_used and next_msg == "in-use":
-                n = self.args.telescope_used // current_arch.ptrsize
+            if telescope_used and next_msg == "in-use":
+                n = telescope_used // current_arch.ptrsize
                 for i in range(n):
                     line = DereferenceCommand.pprint_dereferenced(chunk, i)
                     self.out.append(line)
 
-            if self.args.telescope_freed and is_freed:
-                n = self.args.telescope_freed // current_arch.ptrsize
+            if telescope_freed and is_freed:
+                n = telescope_freed // current_arch.ptrsize
                 for i in range(n):
                     line = DereferenceCommand.pprint_dereferenced(chunk, i)
                     self.out.append(line)
@@ -201848,16 +202034,21 @@ class SlubDumpCommand(GenericCommand, BufferingOutput, SlabDumpCommandMixin):
 
         freelist = page["freelist"]
         freelist_sheaf = self.kslub.get_page_sheaf_objects(kmem_cache, page)
+        inuse_msg = ""
         if tag == "active":
             freelist_len = len({
                 x for x in freelist + freelist_fastpath + freelist_sheaf
                 if isinstance(x, int) and x != 0 # ignore str and 0
             })
             inuse = page["objects"] - freelist_len
+            # the counter of the active page is not used, so the objects after a broken freelist are counted
+            for chunks in [freelist_fastpath, freelist]:
+                if chunks and isinstance(chunks[-1], str):
+                    inuse_msg = " (at most; the freelist is broken)"
         else:
             freelist_set = {x for x in freelist if isinstance(x, int)}
             inuse = page["inuse"] - len(set(freelist_sheaf) - freelist_set)
-        self.out.append("        in-use: {:d}/{:d}".format(inuse, page["objects"]))
+        self.out.append("        in-use: {:d}/{:d}{:s}".format(inuse, page["objects"], inuse_msg))
         self.out.append("        frozen: {:d}".format(page["frozen"]))
 
         # print layout
@@ -201897,6 +202088,10 @@ class SlubDumpCommand(GenericCommand, BufferingOutput, SlabDumpCommandMixin):
         sheaf_addr_s = Color.colorify_hex(sheaf["address"], slab_address_color)
         self.out.append("      {:s}: {:s}".format(tag, sheaf_addr_s))
         self.out.append("        size: {:d}".format(sheaf["size"]))
+        if "corrupted" in sheaf:
+            corrupted_msg = Color.colorify(sheaf["corrupted"], Config.get("theme.heap_corrupted_msg"))
+            self.out.append("        objects: {:s}".format(corrupted_msg))
+            return
 
         if self.args.simple:
             return
@@ -202146,6 +202341,12 @@ class SlubDumpCommand(GenericCommand, BufferingOutput, SlabDumpCommandMixin):
                 return
             target_cpus = [cpu]
 
+        # --list is preferred, and the queue is not of a cache
+        if self.args.tlbflush_queue and (self.args.list or self.args.list_no_sort):
+            self.quiet_warn("Option `--tlbflush-queue` is ignored with `--list`")
+        elif self.args.tlbflush_queue and target_names:
+            self.quiet_warn("SLUB_CACHE_NAME is ignored with `--tlbflush-queue`")
+
         if self.args.tlbflush_queue and not (self.args.list or self.args.list_no_sort):
             if self.kslub.slab_virtual_enabled:
                 if self.kslub.slub_tlbflush_queue is None:
@@ -202156,7 +202357,7 @@ class SlubDumpCommand(GenericCommand, BufferingOutput, SlabDumpCommandMixin):
                 )
                 self.dump_slub_tlbflush_queue(parsed_queue)
             else:
-                self.quiet_warn("CONFIG_SLAB_VIRTUAL is disabled. option `--tlbflush-queue` is ignored")
+                self.quiet_warn("CONFIG_SLAB_VIRTUAL is disabled. Option `--tlbflush-queue` is ignored")
             return
 
         if self.args.list or self.args.list_no_sort:
@@ -202732,7 +202933,9 @@ class KernelSlubTiny(KernelSlabAllocator):
             current_node_page = read_int_from_memory(node_page_head)
             seen = set() # avoid infinity loop
             while current_node_page != node_page_head:
+                # a broken list is told, not to be taken as a complete one
                 if current_node_page in seen:
+                    warn("Corrupted node list (Loop detected at {:#x})".format(current_node_page))
                     break
                 seen.add(current_node_page)
                 node_page = {}
@@ -202746,6 +202949,7 @@ class KernelSlubTiny(KernelSlabAllocator):
                 node_page["inuse"] = inuse
                 node_page["objects"] = objects
                 if node_page["objects"] == 0 or node_page["inuse"] > node_page["objects"]:
+                    warn("Corrupted node list (Invalid inuse/objects at {:#x})".format(node_page["address"]))
                     break # something is wrong
                 node_chunk = read_int_from_memory(node_page["address"] + self.slab_offset_freelist)
                 node_page["freelist"] = self.walk_freelist(node_chunk, kmem_cache, simple=simple)
@@ -202794,6 +202998,11 @@ class KernelSlubTiny(KernelSlabAllocator):
             kmem_cache["offset"] = read_int32_from_memory(current_kmem_cache + self.kmem_cache_offset_offset)
             kmem_cache["red_left_pad"] = read_int32_from_memory(current_kmem_cache + self.kmem_cache_offset_red_left_pad)
             kmem_cache["next"] = self.get_next_kmem_cache(current_kmem_cache, reverse_walk=reverse_walk)
+            # a broken size (e.g., of a wrong layout) would divide by zero in parsing the slabs
+            if not names_only and kmem_cache["size"] == 0:
+                warn("Corrupted kmem_cache (size=0 at {:#x})".format(current_kmem_cache))
+                current_kmem_cache = kmem_cache["next"]
+                continue
             parsed_caches.append(kmem_cache)
             # goto next (not stopped at the target names, since some caches share a name)
             current_kmem_cache = kmem_cache["next"]
@@ -202816,21 +203025,27 @@ class KernelSlubTiny(KernelSlabAllocator):
     @staticmethod
     def get_page_layout(kmem_cache, page):
         """Return [(index, chunk, state, next), ...] of the objects in `page`. The state is "freed" with the next
-        chunk of the freelist, "never-used" or "in-use"."""
+        chunk of the freelist, "never-used", "in-use" or "unknown" (after a broken freelist)."""
         pagesize = Kernel.slab_page_size()
         freelist = page["freelist"]
         end_virt = page["virt_addr"] + page["num_pages"] * pagesize
         start_addr = page["virt_addr"] + kmem_cache["red_left_pad"]
+        # the next chunk of each freed one, not to search the freelist for each object (it has no duplicates)
+        next_chunks = dict(zip(freelist[:-1], freelist[1:]))
+        # the objects after a broken freelist (ending with the message) may be freed
+        broken = bool(freelist) and isinstance(freelist[-1], str)
         layout = []
         # like slub-dump, the index starts from the object after the left red zone (always 0 in SLUB_TINY),
         # and the remainder of a slab is not an object
         for idx, chunk in enumerate(range(start_addr, end_virt, kmem_cache["size"])):
             if chunk - kmem_cache["red_left_pad"] + kmem_cache["size"] > end_virt:
                 break
-            if chunk in freelist[:-1]:
-                layout.append((idx, chunk, "freed", freelist[freelist.index(chunk) + 1]))
+            if chunk in next_chunks:
+                layout.append((idx, chunk, "freed", next_chunks[chunk]))
             elif page["objects"] <= idx:
                 layout.append((idx, chunk, "never-used", None))
+            elif broken:
+                layout.append((idx, chunk, "unknown", None))
             else:
                 layout.append((idx, chunk, "in-use", None))
         return layout
@@ -202852,13 +203067,13 @@ class SlubTinyDumpCommand(GenericCommand, BufferingOutput, SlabDumpCommandMixin)
     parser.add_argument("-R", "--reverse-walk", action="store_true", help="reverse order walk for slab_caches->list_head.")
     parser.add_argument("-s", "--simple", action="store_true", help="skip displaying layout and freelist.")
     parser.add_argument("--hexdump-used", metavar="SIZE", type=lambda x: int(x, 16), default=0,
-                        help="hexdump `used chunks` if layout is resolved (SIZE is hex).")
+                        help="hexdump `used chunks` if layout is resolved (SIZE is hex, up to the chunk size).")
     parser.add_argument("--hexdump-freed", metavar="SIZE", type=lambda x: int(x, 16), default=0,
-                        help="hexdump `unused (freed) chunks` if layout is resolved (SIZE is hex).")
+                        help="hexdump `unused (freed) chunks` if layout is resolved (SIZE is hex, up to the chunk size).")
     parser.add_argument("--telescope-used", metavar="SIZE", type=lambda x: int(x, 16), default=0,
-                        help="telescope `used chunks` if layout is resolved (SIZE is hex).")
+                        help="telescope `used chunks` if layout is resolved (SIZE is hex, up to the chunk size).")
     parser.add_argument("--telescope-freed", metavar="SIZE", type=lambda x: int(x, 16), default=0,
-                        help="telescope `unused (freed) chunks` if layout is resolved (SIZE is hex).")
+                        help="telescope `unused (freed) chunks` if layout is resolved (SIZE is hex, up to the chunk size).")
     parser.add_argument("-r", "--rescan", action="store_true", help="do not use cached offset.")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     parser.add_argument("-q", "--quiet", action="store_true", help="enable quiet mode.")
@@ -202922,6 +203137,11 @@ class SlubTinyDumpCommand(GenericCommand, BufferingOutput, SlabDumpCommandMixin)
             self.out.append("        layout: Failed to get the first page")
             return
 
+        # each chunk is dumped up to its end (the left red zone is before it), not to read a huge SIZE for each one
+        chunk_end = kmem_cache["size"] - kmem_cache["red_left_pad"]
+        hexdump_used, hexdump_freed = min(self.args.hexdump_used, chunk_end), min(self.args.hexdump_freed, chunk_end)
+        telescope_used, telescope_freed = min(self.args.telescope_used, chunk_end), min(self.args.telescope_freed, chunk_end)
+
         for idx, chunk, state, next_chunk in KernelSlubTiny.get_page_layout(kmem_cache, page):
             if state != "freed":
                 next_msg = state
@@ -202939,24 +203159,24 @@ class SlubTinyDumpCommand(GenericCommand, BufferingOutput, SlabDumpCommandMixin)
             self.out.append("        {:7s}   {:#05x} {:s} ({:s})".format(layout_msg, idx, chunk_s, next_msg))
 
             # dump chunks
-            if self.args.hexdump_used and next_msg == "in-use":
-                peeked_data = read_memory(chunk, self.args.hexdump_used)
+            if hexdump_used and next_msg == "in-use":
+                peeked_data = read_memory(chunk, hexdump_used)
                 h = hexdump(peeked_data, 0x10, base=chunk, unit=current_arch.ptrsize)
                 self.out.append(h)
 
-            if self.args.hexdump_freed and next_msg.startswith("next: "):
-                peeked_data = read_memory(chunk, self.args.hexdump_freed)
+            if hexdump_freed and next_msg.startswith("next: "):
+                peeked_data = read_memory(chunk, hexdump_freed)
                 h = hexdump(peeked_data, 0x10, base=chunk, unit=current_arch.ptrsize)
                 self.out.append(h)
 
-            if self.args.telescope_used and next_msg == "in-use":
-                n = self.args.telescope_used // current_arch.ptrsize
+            if telescope_used and next_msg == "in-use":
+                n = telescope_used // current_arch.ptrsize
                 for i in range(n):
                     line = DereferenceCommand.pprint_dereferenced(chunk, i)
                     self.out.append(line)
 
-            if self.args.telescope_freed and next_msg.startswith("next: "):
-                n = self.args.telescope_freed // current_arch.ptrsize
+            if telescope_freed and next_msg.startswith("next: "):
+                n = telescope_freed // current_arch.ptrsize
                 for i in range(n):
                     line = DereferenceCommand.pprint_dereferenced(chunk, i)
                     self.out.append(line)
@@ -203656,6 +203876,9 @@ class KernelSlab(KernelSlabAllocator):
                 continue
             objects = read_int32_from_memory(kmem_cache + self.kmem_cache_offset_num)
             order = read_int32_from_memory(kmem_cache + self.kmem_cache_offset_gfporder)
+            # a broken order would make a huge integer
+            if order >= 32:
+                continue
             for slab in words:
                 if not slab or slab == kmem_cache:
                     continue
@@ -203892,8 +204115,13 @@ class KernelSlab(KernelSlabAllocator):
         if simple:
             return parsed
 
+        # a broken avail over limit would read beyond entry[]
+        count = parsed["avail"]
+        if count > parsed["limit"]:
+            warn("Corrupted array_cache (avail > limit at {:#x})".format(array_cache))
+            count = parsed["limit"]
         entry = array_cache + self.array_cache_offset_entry
-        end = entry + parsed["avail"] * current_arch.ptrsize
+        end = entry + count * current_arch.ptrsize
         for current in range(entry, end, current_arch.ptrsize):
             chunk = read_int_from_memory(current)
             parsed["freelist"].append(chunk)
@@ -203942,6 +204170,7 @@ class KernelSlab(KernelSlabAllocator):
                 while index != 0xffffffff:
                     if index >= kmem_cache["objperslab"] or index in freelist:
                         warn("Corrupted SLAB bufctl at {:#x}".format(node_page["address"]))
+                        node_page["freelist_broken"] = True
                         break
                     freelist.append(index)
                     index = read_int32_from_memory(node_page["address"] + self.sizeof_legacy_slab + index * 4)
@@ -203949,8 +204178,8 @@ class KernelSlab(KernelSlabAllocator):
 
             if not simple and "3.13" <= kversion:
                 freelist_addr = node_page["freelist_addr"]
+                active = read_int32_from_memory(node_page["address"] + self.page_offset_active)
                 if is_valid_addr(freelist_addr):
-                    active = read_int32_from_memory(node_page["address"] + self.page_offset_active)
                     if "3.15" <= kversion:
                         width = kmem_cache["freelist_idx_size"]
                     else:
@@ -203959,6 +204188,9 @@ class KernelSlab(KernelSlabAllocator):
                     node_page["freelist"] = list(slice_unpack(freelist, width)[active:])
                 else:
                     node_page["freelist"] = []
+                    # a full slab of OBJFREELIST_SLAB has NULL, but the others need it for the free objects
+                    if active < kmem_cache["objperslab"]:
+                        node_page["freelist_broken"] = True
 
             node_page_list.append(node_page)
             current_node_page = read_int_from_memory(node_page["address"] + self.page_offset_next)
@@ -204017,8 +204249,13 @@ class KernelSlab(KernelSlabAllocator):
             if "3.15" <= kversion:
                 kmem_cache["freelist_idx_size"] = freelist_idx_size
             gfporder = read_int32_from_memory(current_kmem_cache + self.kmem_cache_offset_gfporder)
-            kmem_cache["pagesperslab"] = 1 << gfporder
             kmem_cache["next"] = self.get_next_kmem_cache(current_kmem_cache, reverse_walk=reverse_walk)
+            # a broken order (e.g., of a wrong layout) would make a huge integer, while MAX_PAGE_ORDER is tens at most
+            if gfporder >= 32:
+                warn("Corrupted kmem_cache (gfporder={:#x} at {:#x})".format(gfporder, current_kmem_cache))
+                current_kmem_cache = kmem_cache["next"]
+                continue
+            kmem_cache["pagesperslab"] = 1 << gfporder
             parsed_caches.append(kmem_cache)
             # goto next (not stopped at the target names, since some caches share a name)
             current_kmem_cache = kmem_cache["next"]
@@ -204117,7 +204354,7 @@ class KernelSlab(KernelSlabAllocator):
     @staticmethod
     def get_page_layout(kmem_cache, page):
         """Return [(index, chunk, state, next), ...] of the objects in `page`. The state is "freed" with the next
-        index of the freelist (None at the end), "array_cache" or "in-use".
+        index of the freelist (None at the end), "array_cache", "in-use" or "unknown" (after a broken freelist).
         The colour ("never-used") and the management on the slab are the entries whose index is None."""
         pagesize = Kernel.slab_page_size()
         freelist = page["freelist"]
@@ -204149,6 +204386,8 @@ class KernelSlab(KernelSlabAllocator):
                 layout.append((idx, chunk, "freed", next_index[idx]))
             elif chunk in array_chunks:
                 layout.append((idx, chunk, "array_cache", None))
+            elif page.get("freelist_broken"):
+                layout.append((idx, chunk, "unknown", None))
             else:
                 layout.append((idx, chunk, "in-use", None))
         # freelist_idx_t[] on the slab is at the end of it since 4.6 (OBJFREELIST_SLAB uses a free object instead)
@@ -204177,13 +204416,13 @@ class SlabDumpCommand(GenericCommand, BufferingOutput, SlabDumpCommandMixin):
     parser.add_argument("--skip-full", action="store_true", help="skip displaying slabs_full.")
     parser.add_argument("--skip-free", action="store_true", help="skip displaying slabs_free.")
     parser.add_argument("--hexdump-used", metavar="SIZE", type=lambda x: int(x, 16), default=0,
-                        help="hexdump `used chunks` if layout is resolved (SIZE is hex).")
+                        help="hexdump `used chunks` if layout is resolved (SIZE is hex, up to the chunk size).")
     parser.add_argument("--hexdump-freed", metavar="SIZE", type=lambda x: int(x, 16), default=0,
-                        help="hexdump `unused (freed) chunks` if layout is resolved (SIZE is hex).")
+                        help="hexdump `unused (freed) chunks` if layout is resolved (SIZE is hex, up to the chunk size).")
     parser.add_argument("--telescope-used", metavar="SIZE", type=lambda x: int(x, 16), default=0,
-                        help="telescope `used chunks` if layout is resolved (SIZE is hex).")
+                        help="telescope `used chunks` if layout is resolved (SIZE is hex, up to the chunk size).")
     parser.add_argument("--telescope-freed", metavar="SIZE", type=lambda x: int(x, 16), default=0,
-                        help="telescope `unused (freed) chunks` if layout is resolved (SIZE is hex).")
+                        help="telescope `unused (freed) chunks` if layout is resolved (SIZE is hex, up to the chunk size).")
     parser.add_argument("-r", "--rescan", action="store_true", help="do not use cached offset.")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     parser.add_argument("-q", "--quiet", action="store_true", help="enable quiet mode.")
@@ -204269,6 +204508,11 @@ class SlabDumpCommand(GenericCommand, BufferingOutput, SlabDumpCommandMixin):
         if self.args.simple:
             return
 
+        # each chunk is dumped up to its end, not to read a huge SIZE for each one
+        chunk_end = kmem_cache["size"]
+        hexdump_used, hexdump_freed = min(self.args.hexdump_used, chunk_end), min(self.args.hexdump_freed, chunk_end)
+        telescope_used, telescope_freed = min(self.args.telescope_used, chunk_end), min(self.args.telescope_freed, chunk_end)
+
         # print layout
         for i, (idx, chunk, state, next_idx) in enumerate(KernelSlab.get_page_layout(kmem_cache, page)):
             if i == 0:
@@ -204295,30 +204539,32 @@ class SlabDumpCommand(GenericCommand, BufferingOutput, SlabDumpCommandMixin):
             self.out.append("        {:7s}   {:#04x} {:s} ({:s})".format(layout_label, idx, chunk_s, next_msg))
 
             # dump chunks
-            if self.args.hexdump_used and next_msg == "in-use":
-                peeked_data = read_memory(chunk, self.args.hexdump_used)
+            if hexdump_used and next_msg == "in-use":
+                peeked_data = read_memory(chunk, hexdump_used)
                 h = hexdump(peeked_data, 0x10, base=chunk, unit=current_arch.ptrsize)
                 self.out.append(h)
 
-            if self.args.hexdump_freed and next_msg.startswith(("next: ", "in-use (array_cache)")):
-                peeked_data = read_memory(chunk, self.args.hexdump_freed)
+            if hexdump_freed and next_msg.startswith(("next: ", "in-use (array_cache)")):
+                peeked_data = read_memory(chunk, hexdump_freed)
                 h = hexdump(peeked_data, 0x10, base=chunk, unit=current_arch.ptrsize)
                 self.out.append(h)
 
-            if self.args.telescope_used and next_msg == "in-use":
-                n = self.args.telescope_used // current_arch.ptrsize
+            if telescope_used and next_msg == "in-use":
+                n = telescope_used // current_arch.ptrsize
                 for i in range(n):
                     line = DereferenceCommand.pprint_dereferenced(chunk, i)
                     self.out.append(line)
 
-            if self.args.telescope_freed and next_msg.startswith(("next: ", "in-use (array_cache)")):
-                n = self.args.telescope_freed // current_arch.ptrsize
+            if telescope_freed and next_msg.startswith(("next: ", "in-use (array_cache)")):
+                n = telescope_freed // current_arch.ptrsize
                 for i in range(n):
                     line = DereferenceCommand.pprint_dereferenced(chunk, i)
                     self.out.append(line)
 
         # print freelist
-        if page["freelist"] == []:
+        if page["freelist"] == [] and page.get("freelist_broken"):
+            self.out.append("        freelist: (unreadable)")
+        elif page["freelist"] == []:
             self.out.append("        freelist: (none)")
         else:
             for i, idx in enumerate(page["freelist"]):
@@ -204351,9 +204597,11 @@ class SlabDumpCommand(GenericCommand, BufferingOutput, SlabDumpCommandMixin):
             self.out.append("        entry: (none)")
         else:
             for idx, f in enumerate(freelist):
-                if not is_valid_addr(f):
-                    break
-                msg = Color.colorify_hex(f, freed_address_color)
+                # an invalid one is shown as is, not to hide the following ones
+                if is_valid_addr(f):
+                    msg = Color.colorify_hex(f, freed_address_color)
+                else:
+                    msg = "{:#x} (invalid)".format(f)
                 if idx == 0:
                     self.out.append("        {:6s} {:s}".format("entry:", msg))
                 else:
@@ -204382,7 +204630,7 @@ class SlabDumpCommand(GenericCommand, BufferingOutput, SlabDumpCommandMixin):
             self.out.append("    flags: {:#x}{:s}".format(kmem_cache["flags"], flags_suffix))
             object_size_s = Color.colorify_hex(kmem_cache["object_size"], chunk_size_color)
             self.out.append("    object size: {:s} (chunk size: {:#x})".format(object_size_s, kmem_cache["size"]))
-            self.out.append("    object per slab: {:#x}".format(kmem_cache["objperslab"]))
+            self.out.append("    objects per slab: {:#x}".format(kmem_cache["objperslab"]))
             self.out.append("    pages per slab: {:#x}".format(kmem_cache["pagesperslab"]))
 
             # dump array_cache
@@ -205500,6 +205748,10 @@ class KernelSlabContains:
                 s_mem = read_int_from_memory(page + self.page_offset_s_mem)
                 color_offset = s_mem - current
                 gfporder = read_int32_from_memory(kmem_cache + self.kmem_cache_offset_gfporder)
+                # a broken order would make a huge integer, while MAX_PAGE_ORDER is tens at most
+                if gfporder >= 32:
+                    obj["error"] = "Corrupted kmem_cache (gfporder={:#x})".format(gfporder)
+                    return obj
                 num_pages = 1 << gfporder
                 objects = read_int32_from_memory(kmem_cache + self.kmem_cache_offset_num)
 
@@ -205891,7 +206143,8 @@ class KobjCommand(GenericCommand):
         return "object from '{:s}' cache (type unknown)".format(name), conf_maybe
 
     def get_slab(self, addr):
-        """Return the slab object of `addr` as `slab-contains` resolves it, or None if it is not a slab object."""
+        """Return the slab object of `addr` as `slab-contains` resolves it, False if it is not a slab object,
+        or None if it is unknown (e.g., the allocator or the page is unresolvable)."""
         allocator = Kernel.get_slab_type()
         if allocator not in ["SLUB", "SLUB_TINY", "SLAB"]:
             return None
@@ -205905,6 +206158,9 @@ class KobjCommand(GenericCommand):
             return None
         obj = resolver.get_slab_object(addr)
         if "name" not in obj:
+            # only the page told not to be a slab page denies it, not a failed resolution (e.g., a read error)
+            if obj["error"] and "not managed by slab" in obj["error"]:
+                return False
             return None
         result = {
             "name": obj["name"], "object_size": obj["object_size"], "chunk_size": obj["chunk_size"],
@@ -206041,8 +206297,15 @@ class KobjCommand(GenericCommand):
             return None
         return result["order"], Kernel.slab_page_size() << result["order"]
 
-    def report_page_alloc(self, addr):
+    def report_page_alloc(self, addr, slab):
+        """`slab` is the result of get_slab(), which is False (not a slab object) or None (unknown)."""
         page_state = self.get_page_state(addr)
+        if page_state is None and slab is None:
+            self.emit("Allocator", "unknown (slab and page metadata unavailable)")
+            self.emit("State", "unknown")
+            self.emit("Candidate", "unknown; slab/buddy/page-type data unavailable on this target")
+            self.emit("Confidence", "low")
+            return
         if page_state is None:
             self.emit("Allocator", "unknown (not slab; page metadata unavailable)")
             self.emit("State", "unknown")
@@ -206056,6 +206319,9 @@ class KobjCommand(GenericCommand):
         # but a driver may also set it on the pages from buddy (e.g. for remap_pfn_range of the old drivers)
         if not in_buddy and KernelPage.has_flag(flags, "PG_reserved"):
             self.emit("Allocator", "memblock or driver (PG_reserved)")
+        elif "slab" in ptype.lower():
+            # the page type tells a slab page, whose cache is not resolved
+            self.emit("Allocator", Kernel.get_slab_type() or "slab")
         else:
             self.emit("Allocator", "buddy (page allocator)")
         # Only the head page of a free buddy block has PG_buddy and the order, and the other pages have refcount 0.
@@ -206111,18 +206377,24 @@ class KobjCommand(GenericCommand):
             if slab:
                 self.report_slab(addr, None, slab)
                 return
-            self.emit("Allocator", "n/a (not mapped)")
-            self.emit("Candidate", "unmapped address (not a readable object)")
+            # a failed read is not always an unmapped address (e.g., a lost connection)
+            self.emit("Allocator", "n/a (unreadable)")
+            self.emit("Candidate", "unreadable address (not mapped, or not accessible)")
             self.emit("Confidence", "low")
             return
-        page = Kernel.virt2page(addr & -KernelAddressHeuristicFinder.consts().PAGE_SIZE)
+        # PAGE_SIZE may be unknown (e.g., MIPS whose page tables are unresolved)
+        page_size = KernelAddressHeuristicFinder.consts().PAGE_SIZE
+        if page_size is None:
+            page = None
+        else:
+            page = Kernel.virt2page(addr & -page_size)
         slab = self.get_slab(addr)
         if slab:
             self.report_slab(addr, page, slab)
             return
         if page is not None:
             self.emit("Page", "{:#x}".format(page))
-        self.report_page_alloc(addr)
+        self.report_page_alloc(addr, slab)
         return
 
     def report_vmemmap(self, addr):
@@ -206169,19 +206441,19 @@ class KobjCommand(GenericCommand):
         return
 
     def find_vmalloc_chunk(self, addr):
-        """Return (start, end, flags) of the vmalloc used chunk containing addr, or None.
-        `end` excludes the guard page, which may contain addr."""
+        """Return (start, end, flags) of the vmalloc used chunk containing addr, None if none contains it,
+        or False if the areas are unresolvable. `end` excludes the guard page, which may contain addr."""
         try:
             kvmalloc = Kernel.vmalloc()
             if self.args.rescan:
                 Cache.clear_cache_for(kvmalloc.initialize)
             if not kvmalloc.initialize():
-                return None
+                return False
             result = kvmalloc.get_areas(only_used=True)
         except Exception:
-            return None
+            return False
         if result is None:
-            return None
+            return False
         for state, va_start, va_end, _va_size, flags, vm in result["areas"]:
             if state != "in-use" or not va_start <= addr < va_end:
                 continue
@@ -206192,11 +206464,14 @@ class KobjCommand(GenericCommand):
             # no vm_struct, and neither the per-cpu chunk (VM_ALLOC without `pages`) nor the static mapping of ARM32
             # (mapped to the end) has the guard page.
             end = va_end
-            if vm and not flags & 0x40:
-                page_size = KernelAddressHeuristicFinder.consts().PAGE_SIZE
+            page_size = KernelAddressHeuristicFinder.consts().PAGE_SIZE
+            if vm and not flags & 0x40 and page_size:
                 pages = read_int_from_memory(vm + kvmalloc.offset_flags + current_arch.ptrsize, safe=True)
-                if (pages or not flags & 0x2) and AddrMap.v2p(va_end - page_size) is None:
-                    end -= page_size
+                # v2p() is also None if unresolvable (e.g., KGDB), so a readable page is not the guard
+                if pages or not flags & 0x2:
+                    guard = va_end - page_size
+                    if AddrMap.v2p(guard) is None and not is_valid_addr(guard):
+                        end -= page_size
             return va_start, end, "{:#x}".format(flags)
         return None
 
@@ -206223,13 +206498,19 @@ class KobjCommand(GenericCommand):
         if chunk:
             self.emit_vmalloc_chunk(addr, chunk, "vmalloc allocation")
             return
-        self.emit("Candidate", "vmalloc region (no matching used chunk found)")
+        if chunk is False:
+            self.emit("Candidate", "vmalloc region (the vmalloc areas could not be walked)")
+        else:
+            self.emit("Candidate", "vmalloc region (no matching used chunk found)")
         self.emit("Confidence", "low")
         return
 
     def report_module(self, addr, modules):
         self.emit("Allocator", "module loader (vmalloc-backed)")
         for _module, name, regions in modules:
+            # the name may be unreadable
+            if name is None:
+                name = "???"
             for region_name, base, size in regions:
                 if not base <= addr < base + size:
                     continue
@@ -206465,7 +206746,10 @@ class KernelKmemCacheAlias:
             return None
         if Kernel.get_slab_type() != "SLUB" or not self.initialize():
             return None
-        alias_groups, _meta = self.parse_kmem_cache_alias()
+        alias_groups, meta = self.parse_kmem_cache_alias()
+        # the broken slab directory of sysfs may miss the aliases
+        if any(level == "warn" for level, _ in meta):
+            return None
         return alias_groups
 
     @staticmethod
@@ -241874,7 +242158,14 @@ class CpuidCommand(GenericCommand, BufferingOutput):
         valid_max_cpuid = min(max_cpuid, 0x24) # AVX10 (0x24) is the last leaf defined in Intel SDM
         leaf1 = self.execute_cpuid(1)
         _, ebx, _, _ = leaf1
+        apic_id_leaf = 1
         apic_id = ebx >> 24
+        # the initial APIC ID of 8 bits is the same on the CPUs of x2APIC IDs 1 and 257, so the full one is used if valid
+        if max_cpuid >= 0xb:
+            _, ebx, _, edx = self.execute_cpuid(0xb, 0)
+            if ebx & 0xffff: # 0 if leaf 0xb is unsupported (Intel SDM)
+                apic_id_leaf = 0xb
+                apic_id = edx
 
         for id in range(valid_max_cpuid + 1):
             if id == 4:
@@ -241986,7 +242277,9 @@ class CpuidCommand(GenericCommand, BufferingOutput):
 
         # Extended Information
         extended_leaf0 = self.execute_cpuid(0x8000_0000)
-        valid_max_cpuid, _, _, _ = extended_leaf0
+        max_extended_cpuid, _, _, _ = extended_leaf0
+        # a broken CPU model or hypervisor may return a huge value (e.g., 0xffffffff), so cut it far above the defined ones
+        valid_max_cpuid = min(max_extended_cpuid, 0x8000_00ff)
         brand = b""
         for id in range(0x8000_0000, valid_max_cpuid + 1):
             if id == 0x8000_001d:
@@ -242032,6 +242325,8 @@ class CpuidCommand(GenericCommand, BufferingOutput):
                 brand = brand.split(b"\0")[0]
                 if brand:
                     self.out.append("0x80000002-0x80000004: Processor Brand String (={!r})".format(String.bytes2str(brand)))
+        if max_extended_cpuid > valid_max_cpuid:
+            self.warn_add_out("Extended leaf enumeration is incomplete: leaf limit reached ({:#x})".format(valid_max_cpuid))
         # Easter egg of AMD; Intel and QEMU return the values of the maximum basic leaf for out-of-range leaves
         if vendor == b"AuthenticAMD":
             eax, ebx, ecx, edx = self.execute_cpuid(0x8fff_ffff)
@@ -242039,20 +242334,30 @@ class CpuidCommand(GenericCommand, BufferingOutput):
                 self.make_out(0x8fff_ffff, None, eax, ebx, ecx, edx)
 
         # Transmeta Specific Information
-        valid_max_cpuid, _, _, _ = self.execute_cpuid(0x8086_0000)
+        max_transmeta_cpuid, _, _, _ = self.execute_cpuid(0x8086_0000)
+        valid_max_cpuid = min(max_transmeta_cpuid, 0x8086_00ff)
         for id in range(0x8086_0000, valid_max_cpuid + 1):
             eax, ebx, ecx, edx = self.execute_cpuid(id)
             self.make_out(id, None, eax, ebx, ecx, edx)
+        if max_transmeta_cpuid > valid_max_cpuid:
+            self.warn_add_out("Transmeta leaf enumeration is incomplete: leaf limit reached ({:#x})".format(valid_max_cpuid))
 
         # Centaur(VIA) Specific Information
-        valid_max_cpuid, _, _, _ = self.execute_cpuid(0xc000_0000)
+        max_centaur_cpuid, _, _, _ = self.execute_cpuid(0xc000_0000)
+        valid_max_cpuid = min(max_centaur_cpuid, 0xc000_00ff)
         for id in range(0xc000_0000, valid_max_cpuid + 1):
             eax, ebx, ecx, edx = self.execute_cpuid(id)
             self.make_out(id, None, eax, ebx, ecx, edx)
+        if max_centaur_cpuid > valid_max_cpuid:
+            self.warn_add_out("Centaur leaf enumeration is incomplete: leaf limit reached ({:#x})".format(valid_max_cpuid))
 
         # the thread is not pinned to the CPU on remote targets (e.g., gdbserver), so execute it again
-        _, ebx, _, _ = self.execute_cpuid(1, use_batch=False)
-        if ebx >> 24 != apic_id:
+        if apic_id_leaf == 0xb:
+            _, _, _, new_apic_id = self.execute_cpuid(0xb, 0, use_batch=False)
+        else:
+            _, ebx, _, _ = self.execute_cpuid(1, use_batch=False)
+            new_apic_id = ebx >> 24
+        if new_apic_id != apic_id:
             self.warn_add_out("The APIC ID changed during the run; the values of different CPUs may be mixed")
         return
 
@@ -242068,12 +242373,13 @@ class CpuidCommand(GenericCommand, BufferingOutput):
         tid = Pid.get_tid()
         affinity = None
         if is_remote_debug() is False and Pid.get_pid():
-            stat = open("/proc/{:d}/stat".format(tid)).read()
-            cpu = int(stat.rsplit(")", 1)[1].split()[36]) # the CPU number last executed on
-            affinity = os.sched_getaffinity(tid)
+            # the APIC ID checked after the dump tells the mix of CPUs if the thread is not pinned
             try:
+                stat = open("/proc/{:d}/stat".format(tid)).read()
+                cpu = int(stat.rsplit(")", 1)[1].split()[36]) # the CPU number last executed on
+                affinity = os.sched_getaffinity(tid)
                 os.sched_setaffinity(tid, [cpu])
-            except PermissionError: # e.g., another user's process without CAP_SYS_NICE
+            except OSError: # e.g., another user's process without CAP_SYS_NICE, an offline CPU, or the thread has exited
                 affinity = None
 
         try:
@@ -242159,7 +242465,10 @@ class CpuidCommand(GenericCommand, BufferingOutput):
             CpuidCommand.batch_results = None
             CpuidCommand.batch_unread = None
             if affinity:
-                os.sched_setaffinity(tid, affinity)
+                try:
+                    os.sched_setaffinity(tid, affinity)
+                except OSError as e: # e.g., the thread has exited
+                    self.warn_add_out("Failed to restore the CPU affinity: {:s}".format(e.strerror))
         self.print_output()
         return
 
@@ -244019,6 +244328,7 @@ class AddrMap:
 
     @staticmethod
     def permission_from_flags(flags):
+        # the last one is of the most privileged level (e.g., `USER/RW- KERN/---` gives `---`)
         permissions = re.findall(r"(?:^|[/\[])([R-][W-][X-])", flags, re.IGNORECASE)
         if not permissions:
             return Permission(value=Permission.ALL)
@@ -244189,8 +244499,9 @@ class AddrMap:
 
         # MIPS, PPC32 and SPARC32 read the MMU registers by executing instructions, which the stop() of a breakpoint
         # (e.g., kmalloc-tracer) cannot do while the thread is running. The maps of the last stop are reused there.
+        # the number of a thread is per inferior, and the global one is unique
         thread = gdb.selected_thread()
-        key = (force_secure, command, scope, getattr(thread, "num", None))
+        key = (force_secure, command, scope, getattr(thread, "global_num", None))
         if is_mips() or is_ppc32() or is_sparc32():
             if thread is not None and not thread.is_stopped():
                 return AddrMap.last_maps.get(key, [])
@@ -244309,13 +244620,16 @@ class AddrMap:
         return AddrMap.v2p(address, maps=maps)
 
     @staticmethod
-    def host2guest_phys(address):
-        """The reverse of guest2host_phys()."""
+    def host2guest_phys(address, unique=False):
+        """The reverse of guest2host_phys(). If `unique` is True, return None for a host page mapped from several
+        guest-physical ones (e.g., merged by KSM), which of them the first stage uses is unknown."""
         maps = AddrMap.get_stage2_maps()
         if maps is None:
             return address
         aliases = AddrMap.p2v(address, maps=maps)
         if not aliases:
+            return None
+        if unique and len(aliases) > 1:
             return None
         return aliases[0]
 
@@ -244385,6 +244699,12 @@ class AddrMap:
             if paddr is not None:
                 return paddr
 
+        # get_maps() walks the tables of the kernel (EL1, or EL2 of a VHE host), but EL2 and EL3 have their own (see p2v)
+        if maps is None and force_secure is None and is_arm64() and not is_kgdb():
+            cpsr = get_register("$cpsr")
+            if cpsr is not None and (cpsr >> 2) & 0b11 >= 2:
+                command = "pagewalk {:d} --quiet --no-pager --no-merge --disable-color".format((cpsr >> 2) & 0b11)
+                maps = AddrMap.get_maps(command=command)
         if maps is None:
             maps = AddrMap.get_maps(force_secure=force_secure)
         if not maps:
@@ -244417,11 +244737,13 @@ class AddrMap:
             # G-stage maps the guest-physical (= virtual) addresses while V=1 (see v2p)
             maps = AddrMap.get_stage2_maps()
             if maps is None:
+                # only PMP checks the access, which is not known (`???` like pagewalk)
                 size = 1 << (current_arch.ptrsize * 8)
-                maps = [AddrMap.Entry(0, size, 0, size)]
+                maps = [AddrMap.Entry(0, size, 0, size, flags="[USER/??? KERN/??? BARE]")]
             return p2v_from_map()
 
         # Without x86 paging (CR0.PG=0), a 32-bit linear address is the physical address, as `gva2gpa` in `v2p` returns.
+        # The paging checks no access then (nor does the MMU of ARM disabled below), so the permission is RWX.
         if maps is None and force_secure is None and is_x86():
             cr0 = get_register("cr0", use_monitor=True)
             if cr0 is not None and not cr0 & (1 << 31):
@@ -244469,8 +244791,9 @@ class AddrMap:
                     maps = [AddrMap.Entry(0, size, 0, size)]
                     return p2v_from_map()
 
-        # LoongArch of the direct address translation mode (CRMD.DA=1 and PG=0) and SPARC32 with the MMU disabled walk
-        # nothing, and a virtual address is the physical address, as `gva2gpa` in `v2p` returns
+        # LoongArch of the direct address translation mode (CRMD.DA=1 and PG=0) and SPARC32 with the MMU disabled map
+        # a virtual address to the physical address as it is, which pagewalk shows. If pagewalk cannot read the registers
+        # (e.g., the CSRs of LoongArch need QEMU 10.0), `gva2gpa` in `v2p` tells it.
         if maps is None and force_secure is None and (is_loongarch64() or is_sparc32()):
             if not AddrMap.get_maps(verbose=verbose) and AddrMap.v2p(address) == address:
                 size = 1 << (current_arch.ptrsize * 8)
@@ -244573,7 +244896,7 @@ class Phys2VirtCommand(GenericCommand):
     group.add_argument("-s", dest="force_normal", action="store_true",
                        help="ARMv7/v8: start the walk from TTBRn_ELm.")
     # a physical address may exceed the width of a virtual address (e.g., PAE), so do not mask it
-    parser.add_argument("address", metavar="ADDRESS", type=lambda x: AddressUtil.parse_address(x, signed=True),
+    parser.add_argument("address", metavar="ADDRESS", type=lambda x: AddressUtil.parse_address(x, phys=True),
                         help="the address of data to translate.")
     parser.add_argument("-v", "--verbose", action="store_true",
                         help="verbose output, and a full alias walk in KGDB even if the linear map has one.")
@@ -244632,7 +244955,11 @@ class Phys2VirtCommand(GenericCommand):
                 # also `KERN/???` of PPC64 (Hash MMU), whose permission is not known
                 if entry.flags.startswith("KGDB ") or "/???" in entry.flags:
                     permission = "???"
-                gef_print("Phys: {:#x} -> Virt: {:#x} [{!s}]".format(args.address, vaddr, permission))
+                line = "Phys: {:#x} -> Virt: {:#x} [{!s}]".format(args.address, vaddr, permission)
+                # the permission is of the most privileged level (e.g., KERN/ and EL1/), and -v adds those of each level
+                if args.verbose and entry.flags:
+                    line += " " + entry.flags
+                gef_print(line)
             if loop_max < len(mappings):
                 gef_print("Total {:d} results are found ({:d} shown, use -v to show all)".format(len(mappings), loop_max))
             elif len(mappings) == 1:
@@ -245261,6 +245588,10 @@ class PageTableRiscv(PageTable):
         leaf = (entry & 0b1010) != 0
         if (entry & 0b110) == 0b100:
             reason = "W=1 with R=0"
+        elif is_riscv64() and (entry >> 54) & 0x7f: # the privileged spec, Sv39: a page fault
+            reason = "Reserved bits 60-54"
+        elif leaf and entry >> 63 and (level > 1 or (entry >> 10) & 0xf != 0b1000): # Svnapot defines only 64KB
+            reason = "Reserved NAPOT encoding"
         elif not leaf and (entry & 0xe000_0000_0000_00d0):
             reason = "Reserved U/A/D/N/PBMT bits in a non-leaf entry"
         elif leaf and (entry >> 61) & 0b11 == 0b11:
@@ -245818,6 +246149,10 @@ class PageTableRiscv(PageTable):
         self.quiet_add_out(titlify("G-stage"))
         bits, tables = self.bits, self.TABLES
         self.is_gstage = True
+        # MXR of vsstatus does not work on G-stage, but MXR of HS-mode does
+        vs_mxr = self.sstatus_mxr
+        self.sstatus_mxr = self.hs_mxr
+        self.flags_strings_cache = {}
         if is_riscv64():
             self.TABLES = [(0, (hgatp & 0xfff_ffff_ffff) * get_pagesize(), [])]
             mode = (hgatp >> 60) & 0b1111
@@ -245864,6 +246199,8 @@ class PageTableRiscv(PageTable):
             self.pagewalk_L2()
             self.pagewalk_L1()
         self.is_gstage = False
+        self.sstatus_mxr = vs_mxr
+        self.flags_strings_cache = {}
         self.gstage_mappings = sorted(self.PTE)
         self.gstage_starts = [entry.vaddr for entry in self.gstage_mappings]
         self.bits, self.TABLES, self.PTE = bits, tables, []
@@ -245910,22 +246247,25 @@ class PageTableRiscv(PageTable):
         # QEMU swaps satp for vsatp of the guest while V=1 (bit 2 of priv), whose PPN is a guest-physical address.
         # gdbstub has no satp of HS then, and $vsatp is stale once the guest writes satp.
         # --satp of the guest (e.g., of another task) is also walked as VS-stage then.
-        if hgatp is None:
-            priv = get_register("priv")
-            if priv is not None and (priv >> 2) & 1:
-                hgatp = get_register("hgatp")
-                if hgatp is None:
-                    self.err_add_out("Failed to read $hgatp (V=1, $satp is vsatp of the guest)")
-                    return
+        priv = get_register("priv")
+        is_v1 = priv is not None and (priv >> 2) & 1 == 1
+        if hgatp is None and is_v1:
+            hgatp = get_register("hgatp")
+            if hgatp is None:
+                self.err_add_out("Failed to read $hgatp (V=1, $satp is vsatp of the guest)")
+                return
+        # G-stage alone needs neither satp nor sstatus
         if self.args.user_specified_satp is not None:
             satp = self.args.user_specified_satp
         else:
             satp = get_register("satp")
-        if satp is None:
+        if satp is None and not self.args.gstage:
             self.err_add_out("Failed to read $satp")
             return
-        self.quiet_info_add_out("satp: {:#018x}".format(satp))
+        if satp is not None:
+            self.quiet_info_add_out("satp: {:#018x}".format(satp))
         # Bare G-stage maps guest-physical addresses as they are
+        has_hgatp = hgatp is not None
         if hgatp is not None and is_riscv64() and (hgatp >> 60) & 0b1111 == 0:
             hgatp = None
         if hgatp is not None and is_riscv32() and (hgatp >> 31) & 0b1 == 0:
@@ -245936,11 +246276,52 @@ class PageTableRiscv(PageTable):
                 self.err_add_out("RV64 unknown G-stage mode")
                 return
 
+        # SUM and MXR of VS-stage are in vsstatus, which QEMU swaps for $sstatus while V=1. MXR of HS-mode works also on
+        # G-stage, but it is assumed 0 while V=1, since gdbstub has no sstatus of HS then.
+        # (the privileged spec, Hypervisor Extension, Two-Stage Address Translation)
+        status_name = "sstatus"
         sstatus = get_register("sstatus")
-        if sstatus is None:
-            self.err_add_out("Failed to read $sstatus")
+        self.hs_mxr = 0
+        if has_hgatp and not is_v1:
+            if sstatus is not None:
+                self.hs_mxr = (sstatus >> 19) & 1
+            status_name = "vsstatus"
+            sstatus = get_register("vsstatus")
+        if sstatus is None and not self.args.gstage:
+            self.err_add_out("Failed to read ${:s}".format(status_name))
             return
-        self.quiet_info_add_out("sstatus: {:#018x}".format(sstatus))
+        if sstatus is not None:
+            self.quiet_info_add_out("{:s}: {:#018x}".format(status_name, sstatus))
+            self.sstatus_sum = (sstatus >> 18) & 1
+            self.sstatus_mxr = ((sstatus >> 19) & 1) | self.hs_mxr
+        else:
+            self.sstatus_sum = 0
+            self.sstatus_mxr = self.hs_mxr
+
+        # Bare maps up to the width of the physical address, but a virtual address of RV32 has only 32 bits
+        if is_riscv64():
+            pa_size = 1 << 56
+            bare_size = pa_size
+        else:
+            pa_size = 1 << 34
+            bare_size = 1 << 32
+        if self.args.gstage:
+            if not has_hgatp:
+                self.err_add_out("G-stage is unused (V=0 without --hgatp)")
+                return
+            self.flags_strings_cache = {}
+            self.bits, self.TABLES, self.PTE = None, None, []
+            if hgatp is None:
+                # only PMP checks the access (the privileged spec, Physical Memory Protection)
+                self.quiet_info_add_out("G-stage: Bare (a guest-physical address is a host-physical address)")
+                self.mappings = [PageTable.Entry(0, 0, pa_size, 1, "USER/??? KERN/??? BARE")]
+            else:
+                self.pagewalk_gstage(hgatp)
+                self.mappings = self.gstage_mappings
+                self.merge_mappings()
+            self.flags_strings_cache = {}
+            self.make_out(self.mappings)
+            return
 
         if is_riscv64():
             mode = (satp >> 60) & 0b1111 # upper 4 bit
@@ -245948,21 +246329,6 @@ class PageTableRiscv(PageTable):
         else:
             mode = (satp >> 31) & 0b1 # upper 1 bit
             pagewalk_base = (satp & 0x3f_ffff) * get_pagesize() # lower 22 bit
-        self.sstatus_sum = (sstatus >> 18) & 1
-        self.sstatus_mxr = (sstatus >> 19) & 1
-
-        if self.args.gstage:
-            if hgatp is None:
-                self.err_add_out("G-stage is unused (V=0 without --hgatp, or Bare)")
-                return
-            self.flags_strings_cache = {}
-            self.bits, self.TABLES, self.PTE = None, None, []
-            self.pagewalk_gstage(hgatp)
-            self.mappings = self.gstage_mappings
-            self.merge_mappings()
-            self.flags_strings_cache = {}
-            self.make_out(self.mappings)
-            return
 
         # virtual address base
         va_base = 0
@@ -245973,11 +246339,26 @@ class PageTableRiscv(PageTable):
         self.TABLES = [(va_base, pagewalk_base, flags)]
         self.flags_strings_cache = {}
 
+        # Bare maps a virtual address to the physical address as it is, and only PMP checks the access,
+        # but G-stage translates it and checks the access of VS-stage
+        if mode == 0:
+            if is_riscv64():
+                self.quiet_info_add_out("RV64 Bare (a virtual address is a physical address)")
+            else:
+                self.quiet_info_add_out("RV32 Bare (a virtual address is a physical address)")
+            if hgatp is None:
+                self.mappings = [PageTable.Entry(0, 0, bare_size, 1, "USER/??? KERN/??? BARE")]
+            else:
+                self.bits = None
+                self.pagewalk_gstage(hgatp)
+                self.mappings = self.translate_gstage_mappings([PageTable.Entry(0, 0, bare_size, 1, "USER/RWX KERN/RWX BARE")])
+                self.merge_mappings()
+            self.flags_strings_cache = {}
+            self.make_out(self.mappings)
+            return
+
         if is_riscv64():
-            if mode == 0:
-                self.err_add_out("RV64 bare page table is unsupported")
-                return
-            elif mode == 11: # Sv64 is unsupported
+            if mode == 11: # Sv64 is unsupported
                 self.err_add_out("RV64 Sv64 page table is unsupported")
                 return
             elif mode == 10: # Sv57
@@ -245987,7 +246368,7 @@ class PageTableRiscv(PageTable):
                     "L5_BITS": 9, "L4_BITS": 9, "L3_BITS": 9, "L2_BITS": 9, "L1_BITS": 9, "OFFSET": 12,
                 }
                 if not self.use_cached_mapping(
-                    "mappings", satp=satp, hgatp=hgatp or 0, sum=self.sstatus_sum, mxr=self.sstatus_mxr,
+                    "mappings", satp=satp, hgatp=hgatp or 0, sum=self.sstatus_sum, mxr=self.sstatus_mxr, hs_mxr=self.hs_mxr,
                 ):
                     self.mappings = None
                     if hgatp is not None:
@@ -246007,7 +246388,7 @@ class PageTableRiscv(PageTable):
                     "L4_BITS": 9, "L3_BITS": 9, "L2_BITS": 9, "L1_BITS": 9, "OFFSET": 12,
                 }
                 if not self.use_cached_mapping(
-                    "mappings", satp=satp, hgatp=hgatp or 0, sum=self.sstatus_sum, mxr=self.sstatus_mxr,
+                    "mappings", satp=satp, hgatp=hgatp or 0, sum=self.sstatus_sum, mxr=self.sstatus_mxr, hs_mxr=self.hs_mxr,
                 ):
                     self.mappings = None
                     if hgatp is not None:
@@ -246026,7 +246407,7 @@ class PageTableRiscv(PageTable):
                     "L3_BITS": 9, "L2_BITS": 9, "L1_BITS": 9, "OFFSET": 12,
                 }
                 if not self.use_cached_mapping(
-                    "mappings", satp=satp, hgatp=hgatp or 0, sum=self.sstatus_sum, mxr=self.sstatus_mxr,
+                    "mappings", satp=satp, hgatp=hgatp or 0, sum=self.sstatus_sum, mxr=self.sstatus_mxr, hs_mxr=self.hs_mxr,
                 ):
                     self.mappings = None
                     if hgatp is not None:
@@ -246041,17 +246422,14 @@ class PageTableRiscv(PageTable):
                 self.err_add_out("RV64 unknown mode")
                 return
         else:
-            if mode == 0:
-                self.err_add_out("RV32 bare page table is unsupported")
-                return
-            elif mode == 1: # Sv32
+            if mode == 1: # Sv32
                 self.quiet_info_add_out("RV32 Sv32 page table")
                 self.bits = {
                     "ENTRY_SIZE": 4,
                     "L2_BITS": 10, "L1_BITS": 10, "OFFSET": 12,
                 }
                 if not self.use_cached_mapping(
-                    "mappings", satp=satp, hgatp=hgatp or 0, sum=self.sstatus_sum, mxr=self.sstatus_mxr,
+                    "mappings", satp=satp, hgatp=hgatp or 0, sum=self.sstatus_sum, mxr=self.sstatus_mxr, hs_mxr=self.hs_mxr,
                 ):
                     self.mappings = None
                     if hgatp is not None:
@@ -246409,7 +246787,14 @@ class PageTableMips(PageTable):
         is_huge_level = level == len(self.levels) - 2
         size = 1 << shift
         found = 0
-        entries = slice_unpack(self.read_memory(table, count * current_arch.ptrsize), current_arch.ptrsize)
+        try:
+            data = self.read_memory(table, count * current_arch.ptrsize)
+        except gdb.MemoryError:
+            # e.g., a broken pointer, which is read only once
+            self.warn_add_out("Could not read the table at {:#x}; skipped".format(table))
+            self.empty_tables.add(table)
+            return 0
+        entries = slice_unpack(data, current_arch.ptrsize)
         for i, entry in enumerate(entries):
             if entry == 0:
                 continue
@@ -246463,9 +246848,15 @@ class PageTableMips(PageTable):
         if self.has_rixi:
             return
 
-        # D is set only with M
+        # D is set only with M, and V is set only with A (e.g., all the pages are clean)
         dirty = [pte for _, pte, _, _ in self.leaves if (pte >> (g + 2)) & 1]
-        if dirty and all((pte >> 4) & 1 for pte in dirty):
+        young = [pte for _, pte, _, _ in self.leaves if (pte >> (g + 1)) & 1]
+        without_rixi = False
+        if dirty:
+            without_rixi = all((pte >> 4) & 1 for pte in dirty)
+        elif young:
+            without_rixi = all((pte >> 3) & 1 for pte in young)
+        if without_rixi:
             self.write_shift = 2
             self.read_shift = 1
             # Bit 1 was _PAGE_READ on old kernels and is _PAGE_NO_READ now. V is set only on readable pages.
@@ -246745,29 +247136,49 @@ class PageTablePpc(PageTable):
         Linux aligns the process table to its size of 1MB or more, and the entry of PID 0 maps the PACA.
         Linux allocates it from the top of the memory, so look from there."""
         ptcr = get_register("$ptcr")
-        if ptcr:
+        msr = get_register("$msr")
+        if ptcr and msr is not None:
             lpid = 0
-            if ((get_register("$msr") >> 60) & 1) == 0: # HV
+            if ((msr >> 60) & 1) == 0: # HV
                 lpid = get_register("$lpidr")
-            _, prtb = self.read_be64((ptcr & self.RPN_MASK) + lpid * 16, 2)
-            return prtb & self.RPN_MASK
+            # without LPIDR or the partition table, the process table is looked for in the memory
+            if lpid is not None:
+                partition = (ptcr & self.RPN_MASK) + lpid * 16
+                try:
+                    _, prtb = self.read_be64(partition, 2)
+                    return prtb & self.RPN_MASK
+                except gdb.MemoryError:
+                    self.warn_add_out("Could not read the partition table at {:#x}; skipped".format(partition))
 
         paca = get_register("$sprg1")
         for start, end in reversed(self.ram_ranges):
             for base in reversed(range(start, end, 0x10_0000)):
-                entry0, entry1 = self.read_be64(base, 2)
+                try:
+                    entry0, entry1 = self.read_be64(base, 2)
+                except gdb.MemoryError:
+                    continue
                 if entry1 != 0 or self.parse_process_table_entry(entry0) is None:
                     continue
-                if paca >> 60 != 0xc or self.translate_radix(entry0, paca) == paca & 0x0fff_ffff_ffff_ffff:
+                if paca is None or paca >> 60 != 0xc or self.translate_radix(entry0, paca) == paca & 0x0fff_ffff_ffff_ffff:
                     return base
         return None
 
     def pagewalk_radix(self):
         pid = get_register("$pidr")
+        if pid is None:
+            # the user space is walked only by --pgd
+            self.warn_add_out("Could not read $pidr, so the process table entry of PID 0 is walked")
+            pid = 0
         # key 0 of AMR and IAMR for the access of the kernel to the pages of the user
-        self.kern_deny_write = get_register("$amr") >> 63
-        self.kern_deny_read = (get_register("$amr") >> 62) & 1
-        self.kern_deny_exec = (get_register("$iamr") >> 62) & 1
+        amr = get_register("$amr")
+        iamr = get_register("$iamr")
+        if amr is None or iamr is None:
+            self.warn_add_out("Could not read $amr or $iamr, so the kernel is assumed to access the pages of the user")
+            amr = 0
+            iamr = 0
+        self.kern_deny_write = amr >> 63
+        self.kern_deny_read = (amr >> 62) & 1
+        self.kern_deny_exec = (iamr >> 62) & 1
 
         prtb = self.find_process_table()
         if prtb is None:
@@ -246785,7 +247196,11 @@ class PageTablePpc(PageTable):
         if pid != 0 and pgd is None:
             targets.append((pid, 0))
         for target_pid, base in targets:
-            entry, = self.read_be64(prtb + target_pid * 16)
+            try:
+                entry, = self.read_be64(prtb + target_pid * 16)
+            except gdb.MemoryError:
+                self.warn_add_out("Could not read the table at {:#x}; skipped".format(prtb + target_pid * 16))
+                continue
             parsed = self.parse_process_table_entry(entry)
             if parsed is None:
                 self.warn_add_out("Invalid process table entry for PID {:d}: {:#x}".format(target_pid, entry))
@@ -246839,7 +247254,12 @@ class PageTablePpc(PageTable):
         for start, end in self.ram_ranges:
             if start <= paddr < end:
                 size = min(size, end - paddr)
-        return slice_unpack(self.read_memory(paddr, size), 8)
+        try:
+            data = self.read_memory(paddr, size)
+        except gdb.MemoryError:
+            # the callers tell what is not found
+            return []
+        return slice_unpack(data, 8)
 
     def find_current_task(self, paca):
         """paca->__current is followed by paca->kstack, which is in the stack of the task."""
@@ -247003,7 +247423,10 @@ class PageTablePpc(PageTable):
         if get_register("$ibat0u") is None:
             return
         # cleared by ExecAsm, which restores a breakpoint stop by continuing in the original mode
-        regs = {"$msr": get_register("$msr") & ~(1 << 14)}
+        msr = get_register("$msr")
+        regs = None
+        if msr is not None:
+            regs = {"$msr": msr & ~(1 << 14)}
         self.segment_registers = self.run_move_from([0x7c00_04a6 | (i << 16) for i in range(16)], regs) # mfsr
         # IBATn at 528, DBATn at 536, and IBATn at 560, DBATn at 568 if n >= 4
         for kind, low, high in (("i", 528, 560), ("d", 536, 568)):
@@ -247145,8 +247568,11 @@ class PageTablePpc(PageTable):
                         continue
                     leaves.append((pde + j * 4, pte, va | (j << 12)))
 
-        # _PAGE_EXEC (0x200) is unused before v5.4, where the segment (SR.N) and the guarded page (WIMG.G) decide it
-        has_exec_bit = any(pte & 0x200 for _, pte, _ in leaves)
+        # _PAGE_EXEC (0x200) is unused before v5.4, where the segment (SR.N) and the guarded page (WIMG.G) decide it.
+        # hash_page() tells the version. Without it (e.g., --pgd), an executable page does, but all may be NX.
+        has_exec_bit = self.has_exec_bit
+        if has_exec_bit is None:
+            has_exec_bit = any(pte & 0x200 for _, pte, _ in leaves)
         for addr, pte, page_va in leaves:
             if user_segments:
                 is_user = page_va >> 28 in user_segments
@@ -247253,6 +247679,7 @@ class PageTablePpc(PageTable):
                         elif op == 31 and ((insn >> 1) & 0x3ff) == 266 and rt == ra and ra == pgdir_reg: # add
                             if rb in lis and "swapper" in info_dict:
                                 info_dict["to_phys"] = lis[rb]
+                                info_dict["no_exec_bit"] = True # v5.3 and before
                         elif op == 20 and ra == pgdir_reg and "to_phys" in info_dict: # rlwimi
                             if rt == 4 and (insn >> 1) & 0x7fff == (12 << 10) | (20 << 5) | 29:
                                 info_dict["page_offset"] = -info_dict["to_phys"] & 0xffff_ffff
@@ -247264,7 +247691,9 @@ class PageTablePpc(PageTable):
                     break
                 blocks = targets
         swapper = None
+        self.has_exec_bit = None
         if handler is not None:
+            self.has_exec_bit = "no_exec_bit" not in handler
             if handler["pgdir_offset"] is None:
                 pgdir = get_register("$sprg2")
             else:
@@ -247300,7 +247729,10 @@ class PageTablePpc(PageTable):
             value = get_register(name)
             if value is not None:
                 pids.append(value)
-        address_space = (get_register("$msr") >> 4) & 1 # DS
+        msr = get_register("$msr")
+        address_space = 0 # Linux uses only AS 0
+        if msr is not None:
+            address_space = (msr >> 4) & 1 # DS
 
         def make_entry(va, pa, size, tid):
             size = int(size[:-1]) << units[size[-1].upper()]
@@ -247353,7 +247785,11 @@ class PageTablePpc(PageTable):
             ...
             rlwimi  r12, r13, 23, 20, 28    # the offset in PTE table
         Return a dict, or None if the code is not like this."""
-        vector = (get_register("$ivpr") & 0xffff_0000) | (get_register("$ivor13") & 0xfff0)
+        ivpr = get_register("$ivpr")
+        ivor13 = get_register("$ivor13")
+        if ivpr is None or ivor13 is None:
+            return None
+        vector = (ivpr & 0xffff_0000) | (ivor13 & 0xfff0)
         paddr = self.booke_to_phys(vector)
         if paddr is None:
             return None
@@ -247471,7 +247907,11 @@ class PageTablePpc(PageTable):
         is_bap = self.is_e500 and pte_size == 8
         for i in range(start, end):
             addr = pgd_paddr + i * pgd_size
-            entry = int.from_bytes(self.read_memory(addr, pgd_size), "big")
+            try:
+                entry = int.from_bytes(self.read_memory(addr, pgd_size), "big")
+            except gdb.MemoryError:
+                self.warn_add_out("Could not read the table at {:#x}; skipped".format(pgd_paddr))
+                return
             if entry & 0xffff_ffff == 0:
                 continue
             va = i << shift
@@ -247481,8 +247921,12 @@ class PageTablePpc(PageTable):
             table = self.booke_to_phys(entry & 0xffff_f800)
             if table is None:
                 continue
+            try:
+                data = self.read_memory(table, pte_count * pte_size)
+            except gdb.MemoryError:
+                self.warn_add_out("Could not read the table at {:#x}; skipped".format(table))
+                continue
             self.add_level_line(2, addr, entry, va, va + (1 << shift), "TABLE")
-            data = self.read_memory(table, pte_count * pte_size)
             for j in range(pte_count):
                 pte = int.from_bytes(data[j * pte_size:(j + 1) * pte_size], "big")
                 if pte & 1:
@@ -247578,6 +248022,10 @@ class PageTablePpc(PageTable):
             self.pagewalk_book3s32()
         elif get_register("$mas0") is not None or get_register("$mmucr") is not None:
             self.pagewalk_booke()
+        elif get_register("$ptcr") is not None and get_register("$lpcr") is None:
+            # LPCR.HR tells Radix or Hash
+            self.err_add_out("Failed to read $lpcr")
+            return
         elif get_register("$ptcr") is not None and (get_register("$lpcr") >> 20) & 1: # HR
             self.pagewalk_radix()
         elif get_register("$sprg1") is not None and current_arch.ptrsize == 8:
@@ -247617,7 +248065,12 @@ class PageTableS390x(PageTable):
 
     def find_user_asce(self, home):
         """In the lowcore of Linux, user_asce follows kernel_asce, whose offset depends on the version."""
-        members = self.read_be64(self.prefix + 0x300, 32)
+        try:
+            members = self.read_be64(self.prefix + 0x300, 32)
+        except gdb.MemoryError:
+            # e.g., a part of the memory is not in the dump, but the other spaces are still walked
+            self.warn_add_out("Could not read the lowcore at {:#x}; user_asce is skipped".format(self.prefix + 0x300))
+            return None
         for kernel_asce, user_asce in zip(members, members[1:]):
             if kernel_asce == home:
                 return user_asce
@@ -247681,6 +248134,11 @@ class PageTableS390x(PageTable):
         self.mappings = []
         if asce & 0x20: # R
             self.quiet_info_add_out("Real space designation (the virtual address is used as the real address)")
+            # the first two pages and those at the prefix are swapped (see real_to_absolute)
+            bounds = sorted({0, 0x2000, self.prefix, self.prefix + 0x2000, 1 << 64})
+            for start, end in zip(bounds, bounds[1:]):
+                self.PTE.append(PageTable.Entry(start, self.real_to_absolute(start), end - start, 1, self.format_flags(0, 0)))
+            self.finish_pagewalk()
             return
         # DT is 0 for a segment table, and 1-3 for a region table.
         self.walk(asce & ~0xfff, ((asce >> 2) & 0b11) + 2, 0, ((asce & 0b11) << 9) | 0x1ff, 0, 0)
@@ -247875,6 +248333,8 @@ class PageTableLoongarch(PageTable):
         return
 
     def add_direct_mapping_windows(self, csrs):
+        # VA[PALEN-1:0] of a window is the physical address, and the rest of the window aliases it, which is omitted.
+        # PALEN is assumed 48 (QEMU TCG, but KVM may have 47), since neither gdbstub nor the monitor shows CPUCFG.
         for i in range(4):
             dmw = csrs["DMW{:d}".format(i)]
             if dmw & 0b1111 == 0:
@@ -247900,7 +248360,10 @@ class PageTableLoongarch(PageTable):
         self.quiet_info_add_out("PGDL: {:#x}, PGDH: {:#x}".format(pgdl, pgdh))
         if crmd & 0b1_1000 == 0b0_1000: # DA and not PG
             self.quiet_info_add_out("Direct address translation mode (the virtual address is used as the physical address)")
-            self.make_out([])
+            # no access is checked in any PLV, and the bits above PALEN are ignored like DMW
+            flags = self.format_access("RWX", 0b1111) + ["DA"]
+            self.mappings = [PageTable.Entry(0, 0, self.PA_MASK + 1, 1, " ".join(flags))]
+            self.make_out(self.mappings)
             return
 
         self.levels = self.parse_layout(pwcl, pwch)
@@ -248012,7 +248475,9 @@ class PageTableSparc32(PageTable):
         self.quiet_info_add_out("Control: {:#x}, Context table: {:#x}, Context: {:d}".format(control, root, context))
         if control & 1 == 0: # E
             self.quiet_info_add_out("MMU is disabled (the virtual address is used as the physical address)")
-            self.make_out([])
+            # no access is checked
+            self.mappings = [PageTable.Entry(0, 0, 1 << 32, 1, "USER/RWX KERN/RWX MMU-DISABLED")]
+            self.make_out(self.mappings)
             return
 
         pgd = self.args.user_specified_pgd
@@ -248602,6 +249067,10 @@ class PageTableX64(PageTable):
                 if self.trace_only and self.is_not_trace_target(virt_addr, virt_addr_end):
                     continue
 
+                # the bits above MAXPHYADDR are reserved like those of the upper levels
+                if entry & self.reserved_high_bits:
+                    continue
+
                 # calc flags
                 flags = parent_flags.copy()
                 if self.args.ept:
@@ -248712,6 +249181,8 @@ class PageTableX64(PageTable):
         else:
             self.LMA = is_x86_64()
             self.NXE = True
+            if not self.args.ept:
+                self.quiet_info_add_out("EFER is unknown, so EFER.NXE=1 is assumed")
         self.PSE = bool(cr4 & (1 << 4))
         # protection keys are only in 4-level and 5-level paging
         self.PKE = self.LMA and bool(cr4 & (1 << 22))
@@ -248722,6 +249193,9 @@ class PageTableX64(PageTable):
             self.reserved_high_bits = (1 << 52) - (1 << maxphyaddr)
         else:
             self.reserved_high_bits = (1 << 63) - (1 << maxphyaddr)
+        # bit 63 is XD only with EFER.NXE (Intel SDM Vol.3A 4.4.2 and 4.5.4)
+        if not self.args.ept and not self.NXE:
+            self.reserved_high_bits |= 1 << 63
 
         cr0 = None
         if self.args.user_specified_cr3 is None and not self.args.ept:
@@ -249008,11 +249482,21 @@ class PageTableArm32(PageTable):
             elif XN is True and PXN is True:
                 flags += ["PL0/R--", "PL1/R--"] # XN, PXN
 
+        # SCTLR.WXN makes the writable regions XN, and SCTLR.UWXN makes the regions writable at PL0 XN at PL1
+        pl0_flag, pl1_flag = flags
+        if self.WXN and pl0_flag[5] == "W":
+            pl0_flag = pl0_flag[:6] + "-"
+        if self.WXN and pl1_flag[5] == "W":
+            pl1_flag = pl1_flag[:6] + "-"
+        if self.UWXN and pl0_flag[5] == "W":
+            pl1_flag = pl1_flag[:6] + "-"
+        flags = [pl0_flag, pl1_flag]
+
         if "NS" in flag_info:
             flags += ["NS"]
 
         # The domain type in DACR decides whether AP is checked (e.g., Linux with CONFIG_CPU_SW_DOMAIN_PAN makes
-        # the user domain No access in the kernel). Manager does not check AP and XN, and Reserved faults in QEMU.
+        # the user domain No access in the kernel). Manager does not check AP, XN and WXN, and Reserved faults in QEMU.
         if self.DACR is not None:
             domain = 0 # a supersection is in the domain 0
             for x in flag_info:
@@ -250028,8 +250512,9 @@ class PageTableArm32(PageTable):
         target_pl = getattr(args, "target_pl", None)
         if target_pl is None:
             cpsr = get_register("$cpsr")
-            # -S and -s are for PL1 (e.g., the internal walks of --optee and AddrMap.get_maps(force_secure=...))
-            if cpsr is not None and cpsr & 31 == 0x1a and self.args.force_prefix_s is None:
+            # -S, -s, --ttbr0 and --ttbcr are for PL1 (e.g., the internal walks of --optee and get_maps(force_secure=...))
+            pl1_options = (self.args.force_prefix_s, self.args.user_specified_ttbr0, self.args.user_specified_ttbcr)
+            if cpsr is not None and cpsr & 31 == 0x1a and all(option is None for option in pl1_options):
                 target_pl = 2
             else:
                 target_pl = 1
@@ -251915,8 +252400,12 @@ class PageTableArm64(PageTable):
             return None
         PIR = get_register("$PIR_EL{:d}".format(el))
         PIRE0 = get_register("$PIRE0_EL{:d}".format(el))
+        for name, value in (("PIR", PIR), ("PIRE0", PIRE0)):
+            if value is None:
+                self.warn_add_out(
+                    "TCR2_EL{0:d}.PIE=1, but ${1:s}_EL{0:d} is not found; the permissions may be wrong".format(el, name),
+                )
         if PIR is None or PIRE0 is None:
-            self.warn_add_out("TCR2_EL{0:d}.PIE=1, but $PIR_EL{0:d} is not found; the permissions may be wrong".format(el))
             return None
         self.quiet_info_add_out("TCR2_EL{0:d}.PIE: 1 ($PIR_EL{0:d}: {1:#x}, $PIRE0_EL{0:d}: {2:#x})".format(el, PIR, PIRE0))
         return PIR, PIRE0
@@ -251947,6 +252436,9 @@ class PageTableArm64(PageTable):
             return
         if TTBR0_EL1 == 0:
             self.warn_add_out("Maybe unused TTBR0_EL1")
+            return
+        if TCR_EL1 is None:
+            self.warn_add_out("Could not read TCR_EL1")
             return
 
         self.TCR_ELx_DS = ((TCR_EL1 >> 59) & 1) == 1
@@ -252015,6 +252507,9 @@ class PageTableArm64(PageTable):
             return
         if TTBR1_EL1 == 0:
             self.warn_add_out("Maybe unused TTBR1_EL1")
+            return
+        if TCR_EL1 is None:
+            self.warn_add_out("Could not read TCR_EL1")
             return
 
         self.TCR_ELx_DS = ((TCR_EL1 >> 59) & 1) == 1
@@ -252203,6 +252698,9 @@ class PageTableArm64(PageTable):
 
         TTBR0_EL2 = get_register("$TTBR0_EL2")
         TCR_EL2 = get_register("$TCR_EL2")
+        if TTBR0_EL2 is None or TCR_EL2 is None:
+            self.warn_add_out("Could not read TTBR0_EL2 or TCR_EL2")
+            return
         if TTBR0_EL2 == 0:
             self.warn_add_out("Maybe unused TTBR0_EL2")
             return
@@ -252287,6 +252785,9 @@ class PageTableArm64(PageTable):
 
         TTBR1_EL2 = get_register("$TTBR1_EL2")
         TCR_EL2 = get_register("$TCR_EL2")
+        if TTBR1_EL2 is None or TCR_EL2 is None:
+            self.warn_add_out("Could not read TTBR1_EL2 or TCR_EL2")
+            return
         if TTBR1_EL2 == 0:
             self.warn_add_out("Maybe unused TTBR1_EL2")
             return
@@ -252355,6 +252856,9 @@ class PageTableArm64(PageTable):
 
         TTBR0_EL3 = get_register("$TTBR0_EL3")
         TCR_EL3 = get_register("$TCR_EL3")
+        if TTBR0_EL3 is None or TCR_EL3 is None:
+            self.warn_add_out("Could not read TTBR0_EL3 or TCR_EL3")
+            return
         if TTBR0_EL3 == 0:
             self.warn_add_out("Maybe unused TTBR0_EL3")
             return
@@ -252386,6 +252890,9 @@ class PageTableArm64(PageTable):
         self.quiet_info_add_out("EL3 Region: {:#018x} - {:#018x} ({:d} bits)".format(region_start, region_end - 1, region_bits))
         self.quiet_info_add_out("EL3 Page Size: {:d}KB (per page)".format(page_size))
         self.TCR_ELx_HPD = ((TCR_EL3 >> 24) & 1) == 1 # HPD
+        # the walk of the EL3 regime drops AP[1] and bit 53, which are a part of the index of PIE (like EL2 without E2H)
+        if (TCR_EL3 >> 35) & 1:
+            self.warn_add_out("TCR_EL3.PIE of the EL3 regime is not decoded; the permissions may be wrong")
         self.PIE = None
         self.MAIR = get_register("$MAIR_EL3")
 
@@ -252419,8 +252926,11 @@ class PageTableArm64(PageTable):
             self.EL1_M = (SCTLR_EL1 & 1) == 1
             self.EL1_WXN = ((SCTLR_EL1 >> 19) & 1) == 1
         else:
-            self.EL1_M = False
+            # unknown (e.g., a stub of KGDB), and the tables are walked if TTBR0_EL1 or TTBR1_EL1 is read
+            self.EL1_M = True
             self.EL1_WXN = False
+            if self.args.target_el == 1:
+                self.warn_add_out("Could not read SCTLR_EL1, so the MMU of EL1 is assumed to be enabled")
 
         HCR_EL2 = get_register("$HCR_EL2")
         if HCR_EL2 is not None:
@@ -252507,8 +253017,17 @@ class PageTableArm64(PageTable):
 
     def pagewalk(self, args):
         self.prepare_pagewalk(args)
+        # the options of the tables of EL1 or EL2 select it
+        if self.args.target_el is None:
+            if self.args.user_specified_ttbr0 is not None or self.args.only_TTBR0_EL1 or self.args.only_TTBR1_EL1:
+                self.args.target_el = 1
+            elif self.args.only_VTTBR_EL2:
+                self.args.target_el = 2
         if self.args.target_el is None:
             cpsr = get_register("$cpsr")
+            if cpsr is None:
+                self.err_add_out("Could not read $cpsr (specify TARGET_EL)")
+                return
             self.args.target_el = (cpsr >> 2) & 0b11
             if self.args.target_el == 2 and is_kgdb():
                 # A VHE kernel runs at EL2, where `mrs` of the registers of EL1 accesses those of EL2 (HCR_EL2.E2H=1).
@@ -252524,6 +253043,15 @@ class PageTableArm64(PageTable):
 
         if is_kgdb() and self.args.target_el != 1:
             self.err_add_out("Unsupported target EL")
+            return
+        if self.args.target_el != 1 and (self.args.user_specified_ttbr0 is not None or self.args.only_TTBR0_EL1):
+            self.err_add_out("Unsupported --ttbr0 and -0 options for EL{:d}".format(self.args.target_el))
+            return
+        if self.args.target_el != 1 and self.args.only_TTBR1_EL1:
+            self.err_add_out("Unsupported -1 option for EL{:d}".format(self.args.target_el))
+            return
+        if self.args.target_el != 2 and self.args.only_VTTBR_EL2:
+            self.err_add_out("Unsupported --only-VTTBR_EL2 option for EL{:d}".format(self.args.target_el))
             return
 
         # TBI0/TBI1 ignore the top byte (e.g., the tags of MTE, KASAN and the heap of Android), so -v and -t drop it
@@ -252551,11 +253079,25 @@ class PageTableArm64(PageTable):
         SCR_EL3 = get_register("$SCR_EL3")
         if self.args.target_el == 1 and SCR_EL3 is not None:
             # EL3 has the EL1&0 regime of the security state selected by SCR_EL3.NS
-            if ((get_register("$cpsr") >> 2) & 0b11) == 3 and SCR_EL3 & 1:
+            cpsr = get_register("$cpsr")
+            if cpsr is not None and ((cpsr >> 2) & 0b11) == 3 and SCR_EL3 & 1:
                 self.EL2_SECURE = False
             # the secure state has EL2 (and its stage2) only with SCR_EL3.EEL2, so HCR_EL2.VM does not apply
             if self.EL2_SECURE and ((SCR_EL3 >> 18) & 1) == 0:
                 self.EL2_VM = False
+
+        # FEAT_D128 makes the descriptors 128-bit (VMSAv9-128), which are unsupported
+        if self.args.target_el == 3:
+            d128_fields = [("TCR_EL3", 38)]
+        else:
+            d128_fields = [("TCR2_EL{:d}".format(self.args.target_el), 5)]
+        if self.EL2_VM and self.args.target_el < 3:
+            d128_fields.append(("VTCR_EL2", 38))
+        for name, bit in d128_fields:
+            value = get_register("$" + name)
+            if value is not None and (value >> bit) & 1:
+                self.err_add_out("{:s}.D128=1 (128-bit descriptors) is unsupported".format(name))
+                return
 
         # do pagewalk
         if self.args.target_el < 1 or 3 < self.args.target_el:
@@ -252714,9 +253256,11 @@ class PagewalkCommand(GenericCommand, BufferingOutput):
 
     # Need not @Decorator.parse_args because argparse can't stop interpreting options for pagewalk sub-command.
     def do_invoke(self, argv):
-        if not is_alive() and ("-h" in argv or "--help" in argv):
-            self.usage()
-            return
+        # the help does not depend on the mode, and the supported modes show the one of the sub-command
+        if "-h" in argv or "--help" in argv:
+            if not is_alive() or not (is_qemu_system() or is_vmware() or is_kgdb()):
+                self.usage()
+                return
         self.invoke_subcommand(argv)
         return
 
@@ -252762,9 +253306,9 @@ class PagewalkRiscvCommand(PagewalkCommand):
     _aliases_ = ["pagewalk riscv32", "pagewalk riscv64"]
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
-    parser.add_argument("-L", "--print-each-level", action="store_true", help="show all level pagetables.")
+    parser.add_argument("-L", "--print-each-level", action="store_true", help="show all level page tables.")
     parser.add_argument("-N", "--no-merge", action="store_true",
-                        help="do not merge similar/consecutive address.")
+                        help="do not merge similar/consecutive addresses.")
     parser.add_argument("-P", "--sort-by-phys", action="store_true",
                         help="sort by physical address.")
     parser.add_argument("-Q", "--simple", action="store_true",
@@ -252778,7 +253322,7 @@ class PagewalkRiscvCommand(PagewalkCommand):
                         type=lambda x: AddressUtil.parse_address(x, phys=True),
                         help="filter by the maps that include the specified physical address.")
     parser.add_argument("-t", "--trace", metavar="VADDR", action="append", type=AddressUtil.parse_address, default=[],
-                        help="show all level pagetables only associated specified address.")
+                        help="show all level page tables only associated with the specified address.")
     parser.add_argument("--satp", dest="user_specified_satp", metavar="SATP", type=AddressUtil.parse_address,
                         help="use specified value as satp.")
     parser.add_argument("--hgatp", dest="user_specified_hgatp", metavar="HGATP", type=AddressUtil.parse_address,
@@ -252814,9 +253358,9 @@ class PagewalkMipsCommand(PagewalkCommand):
     _aliases_ = ["pagewalk mips32", "pagewalk mips64"]
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
-    parser.add_argument("-L", "--print-each-level", action="store_true", help="show all level pagetables.")
+    parser.add_argument("-L", "--print-each-level", action="store_true", help="show all level page tables.")
     parser.add_argument("-N", "--no-merge", action="store_true",
-                        help="do not merge similar/consecutive address.")
+                        help="do not merge similar/consecutive addresses.")
     parser.add_argument("-P", "--sort-by-phys", action="store_true",
                         help="sort by physical address.")
     parser.add_argument("-Q", "--simple", action="store_true",
@@ -252830,8 +253374,10 @@ class PagewalkMipsCommand(PagewalkCommand):
                         type=lambda x: AddressUtil.parse_address(x, phys=True),
                         help="filter by the maps that include the specified physical address.")
     parser.add_argument("-t", "--trace", metavar="VADDR", action="append", type=AddressUtil.parse_address, default=[],
-                        help="show all level pagetables only associated specified address.")
-    parser.add_argument("--pgd", dest="user_specified_pgd", metavar="PGD", type=AddressUtil.parse_address,
+                        help="show all level page tables only associated with the specified address.")
+    # a physical address may be above the width of a virtual address (e.g., XPA)
+    parser.add_argument("--pgd", dest="user_specified_pgd", metavar="PGD",
+                        type=lambda x: AddressUtil.parse_address(x, phys=True),
                         help="use specified physical address as PGD.")
     parser.add_argument("-D", "--disable-color", action="store_true", help="disable RWX colored output.")
     parser.add_argument("-c", "--use-cache", action="store_true", help="use previous result.")
@@ -252863,9 +253409,9 @@ class PagewalkPpcCommand(PagewalkCommand):
     _aliases_ = ["pagewalk ppc32", "pagewalk ppc64"]
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
-    parser.add_argument("-L", "--print-each-level", action="store_true", help="show all level pagetables.")
+    parser.add_argument("-L", "--print-each-level", action="store_true", help="show all level page tables.")
     parser.add_argument("-N", "--no-merge", action="store_true",
-                        help="do not merge similar/consecutive address.")
+                        help="do not merge similar/consecutive addresses.")
     parser.add_argument("-P", "--sort-by-phys", action="store_true",
                         help="sort by physical address.")
     parser.add_argument("-Q", "--simple", action="store_true",
@@ -252879,8 +253425,10 @@ class PagewalkPpcCommand(PagewalkCommand):
                         type=lambda x: AddressUtil.parse_address(x, phys=True),
                         help="filter by the maps that include the specified physical address.")
     parser.add_argument("-t", "--trace", metavar="VADDR", action="append", type=AddressUtil.parse_address, default=[],
-                        help="show all level pagetables only associated specified address.")
-    parser.add_argument("--pgd", dest="user_specified_pgd", metavar="PGD", type=AddressUtil.parse_address,
+                        help="show all level page tables only associated with the specified address.")
+    # a physical address may be above the width of a virtual address (e.g., 36-bit of PPC32)
+    parser.add_argument("--pgd", dest="user_specified_pgd", metavar="PGD",
+                        type=lambda x: AddressUtil.parse_address(x, phys=True),
                         help="use specified physical address as PGD of Linux (mm->pgd - PAGE_OFFSET of the user).")
     parser.add_argument("-D", "--disable-color", action="store_true", help="disable RWX colored output.")
     parser.add_argument("-c", "--use-cache", action="store_true", help="use previous result.")
@@ -252912,9 +253460,9 @@ class PagewalkS390xCommand(PagewalkCommand):
     _aliases_ = ["pagewalk s390"]
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
-    parser.add_argument("-L", "--print-each-level", action="store_true", help="show all level pagetables.")
+    parser.add_argument("-L", "--print-each-level", action="store_true", help="show all level page tables.")
     parser.add_argument("-N", "--no-merge", action="store_true",
-                        help="do not merge similar/consecutive address.")
+                        help="do not merge similar/consecutive addresses.")
     parser.add_argument("-P", "--sort-by-phys", action="store_true",
                         help="sort by physical address.")
     parser.add_argument("-Q", "--simple", action="store_true",
@@ -252928,7 +253476,7 @@ class PagewalkS390xCommand(PagewalkCommand):
                         type=lambda x: AddressUtil.parse_address(x, phys=True),
                         help="filter by the maps that include the specified physical address.")
     parser.add_argument("-t", "--trace", metavar="VADDR", action="append", type=AddressUtil.parse_address, default=[],
-                        help="show all level pagetables only associated specified address.")
+                        help="show all level page tables only associated with the specified address.")
     parser.add_argument("--asce", dest="user_specified_asce", metavar="ASCE", type=AddressUtil.parse_address,
                         help="walk only the specified ASCE as the user space.")
     parser.add_argument("-D", "--disable-color", action="store_true", help="disable RWX colored output.")
@@ -252960,9 +253508,9 @@ class PagewalkLoongarchCommand(PagewalkCommand):
     _aliases_ = ["pagewalk loongarch64"]
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
-    parser.add_argument("-L", "--print-each-level", action="store_true", help="show all level pagetables.")
+    parser.add_argument("-L", "--print-each-level", action="store_true", help="show all level page tables.")
     parser.add_argument("-N", "--no-merge", action="store_true",
-                        help="do not merge similar/consecutive address.")
+                        help="do not merge similar/consecutive addresses.")
     parser.add_argument("-P", "--sort-by-phys", action="store_true",
                         help="sort by physical address.")
     parser.add_argument("-Q", "--simple", action="store_true",
@@ -252976,7 +253524,7 @@ class PagewalkLoongarchCommand(PagewalkCommand):
                         type=lambda x: AddressUtil.parse_address(x, phys=True),
                         help="filter by the maps that include the specified physical address.")
     parser.add_argument("-t", "--trace", metavar="VADDR", action="append", type=AddressUtil.parse_address, default=[],
-                        help="show all level pagetables only associated specified address.")
+                        help="show all level page tables only associated with the specified address.")
     parser.add_argument("--pgdl", dest="user_specified_pgdl", metavar="PGDL", type=AddressUtil.parse_address,
                         help="use specified value as PGDL.")
     parser.add_argument("-i", "--include-aliased-pages", action="store_true",
@@ -253010,9 +253558,9 @@ class PagewalkSparc32Command(PagewalkCommand):
     _aliases_ = ["pagewalk sparc32"]
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
-    parser.add_argument("-L", "--print-each-level", action="store_true", help="show all level pagetables.")
+    parser.add_argument("-L", "--print-each-level", action="store_true", help="show all level page tables.")
     parser.add_argument("-N", "--no-merge", action="store_true",
-                        help="do not merge similar/consecutive address.")
+                        help="do not merge similar/consecutive addresses.")
     parser.add_argument("-P", "--sort-by-phys", action="store_true",
                         help="sort by physical address.")
     parser.add_argument("-Q", "--simple", action="store_true",
@@ -253026,8 +253574,10 @@ class PagewalkSparc32Command(PagewalkCommand):
                         type=lambda x: AddressUtil.parse_address(x, phys=True),
                         help="filter by the maps that include the specified physical address.")
     parser.add_argument("-t", "--trace", metavar="VADDR", action="append", type=AddressUtil.parse_address, default=[],
-                        help="show all level pagetables only associated specified address.")
-    parser.add_argument("--pgd", dest="user_specified_pgd", metavar="PGD", type=AddressUtil.parse_address,
+                        help="show all level page tables only associated with the specified address.")
+    # a physical address may be above the width of a virtual address (e.g., 36-bit of SRMMU)
+    parser.add_argument("--pgd", dest="user_specified_pgd", metavar="PGD",
+                        type=lambda x: AddressUtil.parse_address(x, phys=True),
                         help="use specified physical address as PGD (the level 3 table) instead of the current context.")
     parser.add_argument("-D", "--disable-color", action="store_true", help="disable RWX colored output.")
     parser.add_argument("-c", "--use-cache", action="store_true", help="use previous result.")
@@ -253059,9 +253609,9 @@ class PagewalkX64Command(PagewalkCommand):
     _aliases_ = ["pagewalk x86"]
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
-    parser.add_argument("-L", "--print-each-level", action="store_true", help="show all level pagetables.")
+    parser.add_argument("-L", "--print-each-level", action="store_true", help="show all level page tables.")
     parser.add_argument("-N", "--no-merge", action="store_true",
-                        help="do not merge similar/consecutive address.")
+                        help="do not merge similar/consecutive addresses.")
     parser.add_argument("-P", "--sort-by-phys", action="store_true",
                         help="sort by physical address.")
     parser.add_argument("-Q", "--simple", action="store_true",
@@ -253075,12 +253625,14 @@ class PagewalkX64Command(PagewalkCommand):
                         type=lambda x: AddressUtil.parse_address(x, phys=True),
                         help="filter by the maps that include the specified physical address.")
     parser.add_argument("-t", "--trace", metavar="VADDR", action="append", type=AddressUtil.parse_address, default=[],
-                        help="show all level pagetables only associated specified address.")
+                        help="show all level page tables only associated with the specified address.")
     parser.add_argument("-i", "--include-aliased-pages", action="store_true",
                         help="include aliased pages such as espfix stacks and KASAN shadow (heavy memory use; x64 only).")
     parser.add_argument("-U", "--user-pt", action="store_true",
-                        help="print userland pagetables (for KPTI, x64 or PAE only, in kernel context).")
-    parser.add_argument("--cr3", dest="user_specified_cr3", metavar="CR3", type=AddressUtil.parse_address,
+                        help="print userland page tables (for KPTI, x64 or PAE only, in kernel context).")
+    # a physical address may be above the width of a virtual address (e.g., EPTP with --ept on x86_32)
+    parser.add_argument("--cr3", dest="user_specified_cr3", metavar="CR3",
+                        type=lambda x: AddressUtil.parse_address(x, phys=True),
                         help="use specified value as cr3.")
     parser.add_argument("--cr4", dest="user_specified_cr4", metavar="CR4", type=AddressUtil.parse_address,
                         help="use specified value as cr4.")
@@ -253110,12 +253662,15 @@ class PagewalkX64Command(PagewalkCommand):
             return
 
         # the KPTI user page table next to the current cr3 is used only in the kernel, but --cr3 is not the current one
-        if args.user_specified_cr3 is None:
-            if not is_in_kernel():
-                args.user_pt = False
+        if args.user_specified_cr3 is None and not is_in_kernel():
+            if args.user_pt:
+                self.page_table.warn_add_out("-U is ignored outside the kernel, where cr3 is of the user page table")
+            args.user_pt = False
         if args.ept and args.user_specified_cr3 is None:
             err("Unsupported --ept option without --cr3 option")
             return
+        if args.ept_levels is not None and not args.ept:
+            self.page_table.warn_add_out("--ept-levels is ignored without --ept")
 
         with self.page_table:  # context manager for temporary physical-memory mode
             self.page_table.pagewalk(args)
@@ -253134,14 +253689,14 @@ class PagewalkArmCommand(PagewalkCommand):
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("target_pl", metavar="TARGET_PL", nargs="?", type=int, choices=(1, 2),
-                        help="target privilege level (default: current PL)")
+                        help="target privilege level (default: PL2 in Hyp mode, otherwise PL1)")
     group = parser.add_mutually_exclusive_group()
     group.add_argument("-S", dest="force_prefix_s", action="store_const", const=True,
                        help="start the walk from TTBRn_ELm_S.")
     group.add_argument("-s", dest="force_prefix_s", action="store_const", const=False,
                        help="start the walk from TTBRn_ELm.")
-    parser.add_argument("-L", "--print-each-level", action="store_true", help="show all level pagetables.")
-    parser.add_argument("-N", "--no-merge", action="store_true", help="do not merge similar/consecutive address.")
+    parser.add_argument("-L", "--print-each-level", action="store_true", help="show all level page tables.")
+    parser.add_argument("-N", "--no-merge", action="store_true", help="do not merge similar/consecutive addresses.")
     parser.add_argument("-P", "--sort-by-phys", action="store_true", help="sort by physical address.")
     parser.add_argument("-Q", "--simple", action="store_true",
                         help="merge the maps adjacent in virtual address even if their physical addresses are not consecutive.")
@@ -253154,9 +253709,11 @@ class PagewalkArmCommand(PagewalkCommand):
                         type=lambda x: AddressUtil.parse_address(x, phys=True),
                         help="filter by the maps that include the specified physical address.")
     parser.add_argument("-t", "--trace", metavar="VADDR", action="append", type=AddressUtil.parse_address, default=[],
-                        help="show all level pagetables only associated specified address.")
+                        help="show all level page tables only associated with the specified address.")
     parser.add_argument("--optee", action="store_true", help="show the secure world memory maps of OP-TEE.")
-    parser.add_argument("--ttbr0", dest="user_specified_ttbr0", metavar="TTBR0", type=AddressUtil.parse_address,
+    # a physical address may be above the width of a virtual address (e.g., LPAE)
+    parser.add_argument("--ttbr0", dest="user_specified_ttbr0", metavar="TTBR0",
+                        type=lambda x: AddressUtil.parse_address(x, phys=True),
                         help="use specified value as TTBR0.")
     parser.add_argument("--ttbcr", dest="user_specified_ttbcr", metavar="TTBCR", type=AddressUtil.parse_address,
                         help="use specified value as TTBCR.")
@@ -253174,6 +253731,9 @@ class PagewalkArmCommand(PagewalkCommand):
         self.page_table = PageTableArm32()
         if args.target_pl == 2 and args.force_prefix_s is not None:
             err("Unsupported -S and -s options for PL2")
+            return
+        if args.target_pl == 2 and (args.user_specified_ttbr0 is not None or args.user_specified_ttbcr is not None):
+            err("Unsupported --ttbr0 and --ttbcr options for PL2")
             return
         if args.optee and is_qemu_system():
             if args.target_pl == 2:
@@ -253209,8 +253769,8 @@ class PagewalkArm64Command(PagewalkCommand):
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("target_el", metavar="TARGET_EL", nargs="?", type=int, choices=range(4),
                         help="target Exception Level. (default: current EL, or EL1 (EL2 of a VHE host) for EL0)")
-    parser.add_argument("-L", "--print-each-level", action="store_true", help="show all level pagetables.")
-    parser.add_argument("-N", "--no-merge", action="store_true", help="do not merge similar/consecutive address.")
+    parser.add_argument("-L", "--print-each-level", action="store_true", help="show all level page tables.")
+    parser.add_argument("-N", "--no-merge", action="store_true", help="do not merge similar/consecutive addresses.")
     parser.add_argument("-P", "--sort-by-phys", action="store_true", help="sort by physical address.")
     parser.add_argument("-Q", "--simple", action="store_true",
                         help="merge the maps adjacent in virtual address even if their physical addresses are not consecutive.")
@@ -253223,7 +253783,7 @@ class PagewalkArm64Command(PagewalkCommand):
                         type=lambda x: AddressUtil.parse_address(x, phys=True),
                         help="filter by the maps that include the specified physical address.")
     parser.add_argument("-t", "--trace", metavar="VADDR", action="append", type=AddressUtil.parse_address, default=[],
-                        help="show all level pagetables only associated specified address.")
+                        help="show all level page tables only associated with the specified address.")
     parser.add_argument("--optee", action="store_true", help="show the secure world memory maps of OP-TEE.")
     parser.add_argument("-0", "--only-TTBR0_EL1", action="store_true", help="display only TTBR0_EL1 (if target==EL1)")
     parser.add_argument("-1", "--only-TTBR1_EL1", action="store_true", help="display only TTBR1_EL1 (if target==EL1)")
@@ -254780,9 +255340,13 @@ class KernelPage:
             return None
 
         if self.mode == "SPARSEMEM":
-            return self.sparse_page2phys(page)
+            phys = self.sparse_page2phys(page)
+            if phys is None:
+                return None
+            # the pfn is checked below like the others
+            pfn = phys >> self.PAGE_SHIFT
 
-        if is_x86_64():
+        elif is_x86_64():
             delta = page - self.VMEMMAP_START
             # the vmemmap region is 1TiB (512TiB of 5-level paging), above which the kernel text, modules and fixmap are
             if delta < 0:
@@ -254911,7 +255475,7 @@ class KernelPage:
             return None
         return page
 
-    def page2virt(self, page):
+    def page2virt(self, page, verbose=False):
         phys = self.page2phys(page)
         if phys is None:
             return None
@@ -254919,15 +255483,16 @@ class KernelPage:
         phys = AddrMap.guest2host_phys(phys)
         if phys is None:
             return None
-        return AddrMap.p2v(phys)
+        # KGDB walks the full tables only if verbose (see p2v_mappings)
+        return [vaddr for vaddr, _ in AddrMap.p2v_mappings(phys, verbose=verbose)]
 
     def virt2page(self, virt):
         mask = -(1 << self.PAGE_SHIFT)
         phys = AddrMap.v2p(virt & mask)
         if phys is None:
             return None
-        # the guest-physical address while the CPU runs a guest (see page2virt)
-        phys = AddrMap.host2guest_phys(phys)
+        # the guest-physical address while the CPU runs a guest (see page2virt), not another one sharing the host page
+        phys = AddrMap.host2guest_phys(phys, unique=True)
         if phys is None:
             return None
         return self.phys2page(phys & mask)
@@ -255694,6 +256259,8 @@ class PageCommand(GenericCommand):
         "* CONFIG_SPARSEMEM_EXTREME is supported on x86_64, arm64 and loongarch64.",
         "* On riscv, mips, ppc, s390x and sparc32, only a page array linear by PFN (CONFIG_FLATMEM or",
         "  CONFIG_SPARSEMEM_VMEMMAP) is supported.",
+        "* A page descriptor in the array does not mean usable RAM (e.g., a hole or an offline section), as `pfn_valid()`",
+        "  of Linux tells.",
     ])
 
     def __init__(self, *args, **kwargs):
@@ -255735,10 +256302,14 @@ class PageToVirtCommand(PageCommand, BufferingOutput):
     parser.add_argument("page", metavar="ADDRESS", type=AddressUtil.parse_address,
                         help="the page address to translate.")
     parser.add_argument("-r", "--rescan", action="store_true", help="do not use cache.")
+    parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
+    parser.add_argument("-v", "--verbose", action="store_true",
+                        help="a full alias walk in KGDB even if the linear map has one.")
     _syntax_ = parser.format_help()
 
     _note_ = "\n".join([
         "One page may correspond to multiple virtual addresses.",
+        "In KGDB, only the aliases of the kernel image and the linear map are shown if they have one, unless -v.",
     ])
 
     def __init__(self):
@@ -255765,7 +256336,7 @@ class PageToVirtCommand(PageCommand, BufferingOutput):
             err("Failed to resolve phys")
             return
         # A page may be associated with multiple virtual addresses.
-        vaddrs = resolver.page2virt(args.page)
+        vaddrs = resolver.page2virt(args.page, verbose=args.verbose)
         if not vaddrs:
             err("Failed to resolve virt")
             return
@@ -255788,6 +256359,7 @@ class PageFromVirtCommand(PageCommand, BufferingOutput):
     parser.add_argument("virt", metavar="ADDRESS", type=AddressUtil.parse_address,
                         help="the virtual address to translate.")
     parser.add_argument("-r", "--rescan", action="store_true", help="do not use cache.")
+    parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     _syntax_ = parser.format_help()
 
     _note_ = None
@@ -255818,12 +256390,15 @@ class PageFromVirtCommand(PageCommand, BufferingOutput):
 
         # the walk of KGDB for an address out of the linear map is not cached, so translate it only once
         paddr = AddrMap.v2p(vaddr)
-        # the guest-physical address while the CPU runs a guest (see KernelPage.virt2page)
-        if paddr is not None:
-            paddr = AddrMap.host2guest_phys(paddr)
         if paddr is None:
             err("Failed to resolve phys")
             return
+        # the guest-physical address while the CPU runs a guest (see KernelPage.virt2page)
+        guest_paddr = AddrMap.host2guest_phys(paddr, unique=True)
+        if guest_paddr is None:
+            err("Failed to resolve the guest-physical address of {:#x} (unmapped, or shared by several ones)".format(paddr))
+            return
+        paddr = guest_paddr
         page = resolver.phys2page(paddr & -(1 << resolver.PAGE_SHIFT))
         if page is None:
             err("Failed to resolve page")
@@ -255846,6 +256421,7 @@ class PageToPhysCommand(PageCommand, BufferingOutput):
     parser.add_argument("page", metavar="ADDRESS", type=AddressUtil.parse_address,
                         help="the page address to translate.")
     parser.add_argument("-r", "--rescan", action="store_true", help="do not use cache.")
+    parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     _syntax_ = parser.format_help()
 
     _note_ = None
@@ -255889,9 +256465,10 @@ class PageFromPhysCommand(PageCommand, BufferingOutput):
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
     # a physical address may exceed the width of a virtual address (e.g., PAE), so do not mask it
-    parser.add_argument("phys", metavar="ADDRESS", type=lambda x: AddressUtil.parse_address(x, signed=True),
+    parser.add_argument("phys", metavar="ADDRESS", type=lambda x: AddressUtil.parse_address(x, phys=True),
                         help="the physical address to translate.")
     parser.add_argument("-r", "--rescan", action="store_true", help="do not use cache.")
+    parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     _syntax_ = parser.format_help()
 
     _note_ = None
@@ -256587,11 +257164,14 @@ class PageInfoCommand(GenericCommand):
             err("Invalid page address")
             return
 
-        # the descriptor is still worth dumping without its virtual address (e.g., HighMem, incomplete dumps)
+        # the descriptor is still worth dumping without its virtual address (e.g., HighMem, incomplete dumps),
+        # but not out of the page array (e.g., an unaligned address), which has no physical address
         phys = resolver.page2phys(page_addr)
+        if phys is None:
+            err("Invalid page address (not in the page array)")
+            return
         # the mappings of pagewalk have the host-physical address while the CPU runs a guest (RISC-V V=1, ARM64 stage 2)
-        if phys is not None:
-            phys = AddrMap.guest2host_phys(phys)
+        phys = AddrMap.guest2host_phys(phys)
         page_offset = KernelAddressHeuristicFinder.get_PAGE_OFFSET()
         page_offset_end = KernelAddressHeuristicFinder.get_PAGE_OFFSET_END()
         if phys is None or page_offset is None or page_offset_end is None:
@@ -286232,7 +286812,8 @@ class SymbolsCommand(GenericCommand, BufferingOutput):
             build_id = self.get_build_id(filename)
             if build_id is None:
                 continue
-            build_id_dict[build_id] = filename
+            # copies of the same file may be loaded from different directories
+            build_id_dict.setdefault(build_id, []).append(filename)
         return build_id_dict
 
     def get_symbols(self):
@@ -286264,8 +286845,9 @@ class SymbolsCommand(GenericCommand, BufferingOutput):
                 build_id = self.get_build_id(filename)
                 if build_id in build_id_dict:
                     # the same file may be mapped via a symlink (e.g., /lib64 -> /usr/lib/x86_64-linux-gnu)
-                    if os.path.realpath(build_id_dict[build_id]) != os.path.realpath(filename):
-                        self.out.append("(={:s})".format(build_id_dict[build_id]))
+                    loaded_paths = [os.path.realpath(x) for x in build_id_dict[build_id]]
+                    if os.path.realpath(filename) not in loaded_paths:
+                        self.out.append("(={:s})".format(", ".join(sorted(build_id_dict[build_id]))))
                 continue
 
             # symbol info line
@@ -286337,6 +286919,11 @@ class TypesCommand(GenericCommand, BufferingOutput):
     parser.add_argument("-v", "--verbose", action="store_true", help="with the output of `dt` command.")
     _syntax_ = parser.format_help()
 
+    _note_ = "\n".join([
+        "The types of the same name (e.g., a struct defined in each source file) are shown once, and `-v` shows",
+        "the one found from the selected frame, as ptype does.",
+    ])
+
     def get_type_names(self):
         """Parse and filter type names from GDB's 'info types', skipping basic types and applying
         user-specified filters."""
@@ -286371,7 +286958,14 @@ class TypesCommand(GenericCommand, BufferingOutput):
             elif line.startswith("enum "):
                 type_code = gdb.TYPE_CODE_ENUM
             elif line.startswith("typedef "):
-                pass
+                # the typedef of a struct, union or enum itself (e.g., `typedef enum {...} color_t`), not of its pointer
+                match = re.fullmatch(r"typedef (struct|union|enum) \S+ \w+", line)
+                if match and match.group(1) == "struct":
+                    type_code = gdb.TYPE_CODE_STRUCT
+                elif match and match.group(1) == "union":
+                    type_code = gdb.TYPE_CODE_UNION
+                elif match and match.group(1) == "enum":
+                    type_code = gdb.TYPE_CODE_ENUM
             elif self.args.no_enum or self.args.no_struct or self.args.no_union:
                 try:
                     type_code = gdb.lookup_type(line).code
@@ -286437,7 +287031,15 @@ class TypesCommand(GenericCommand, BufferingOutput):
         options = [
             args.smart, args.filter, args.exclude, args.no_enum, args.no_struct, args.no_typedef, args.no_union, args.verbose,
         ]
-        cache_source = (gdb.selected_inferior().num, tuple(gdb.objfiles()), options)
+        # dt of -v finds a type in the selected frame first (e.g., a struct of the same name in another file)
+        scope = None
+        if args.verbose:
+            try:
+                block = gdb.selected_frame().block()
+                scope = (block.start, block.end)
+            except (gdb.error, RuntimeError):
+                scope = None
+        cache_source = (gdb.selected_inferior().num, tuple(gdb.objfiles()), options, scope)
         if args.use_cache and getattr(self, "cache_source", None) == cache_source and self.cache:
             self.out = self.cache[::]
             self.print_output()
@@ -289412,6 +290014,11 @@ class ContextManager:
                 yield None, None
                 return
             local_filepath = Path.get_filepath()
+            # only `exec-file` is given (Progspace.executable_filename of GDB 14+), but not of the remote target
+            if local_filepath is None:
+                exec_filepath = getattr(gdb.current_progspace(), "executable_filename", None)
+                if exec_filepath and not exec_filepath.startswith("target:"):
+                    local_filepath = exec_filepath
 
         if remote:
             with ContextManager.temporary_file(data, prefix=prefix, suffix=".elf") as local_filepath:
@@ -291367,6 +291974,11 @@ class Gef:
         gdb.execute(
             "define hookpost-queue-signal\n"
             "python __import__({!r}).ExecAsm.clear_queued_signal(None)\nend".format(__name__)
+        )
+        # `section` moves a section of the exec file without an event, which ProcessMap.get_info_files caches
+        gdb.execute(
+            "define hookpost-section\n"
+            "python __import__({!r}).Cache.reset_gef_caches(new_objfile=True)\nend".format(__name__)
         )
         EventHandler.connect()
 
