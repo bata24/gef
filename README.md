@@ -585,15 +585,15 @@ For the usage and options of each command, see [docs/COMMANDS.md](docs/COMMANDS.
     - It will try heuristic search if the binary has no symbol.
     - How to test:
         - See [dev/partition-alloc-dump/downloader.py](dev/partition-alloc-dump/downloader.py).
-- `v8`: displays v8 (Chromium and `d8`) tagged object.
+- `v8`: displays V8 (Chromium and `d8`) tagged object.
     - ![](images/v8.png)
-    - It also loads more commands from latest gdbinit for v8.
+    - It also loads more commands from latest gdbinit for V8.
     - ![](images/v8-load.png)
-- `cage`: displays v8 (Chromium and `d8`) ubercage.
+- `cage`: displays V8 (Chromium and `d8`) ubercage.
     - ![](images/cage.png)
-- `v8-list-maps`: lists v8 (Chromium and `d8`) built-in maps.
+- `v8-list-maps`: lists V8 (Chromium and `d8`) built-in maps.
     - ![](images/v8-list-maps.png)
-- `v8-dump-space`: dumps v8 (Chromium and `d8`) heap objects in each space.
+- `v8-dump-space`: dumps V8 (Chromium and `d8`) heap objects in each space.
     - ![](images/v8-dump-space.png)
 
 </details>

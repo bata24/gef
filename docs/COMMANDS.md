@@ -2738,8 +2738,8 @@ onegadget -o raw
 ### Notes
 
 ```text
-`-s` evaluates the constraints with the registers where it stops, which may differ from those at the gadget
-(e.g., rsp before the ret or call to the gadget differs by 8 bytes).
+`-s` evaluates the constraints with the registers and the memory at the current stop, which may differ from
+those when the gadget runs (e.g., rsp before the ret or call to the gadget differs by 8 bytes).
 ```
 
 ## `ropper`
@@ -2929,7 +2929,7 @@ options:
   -h, --help        show this help message and exit
   -a, --attach PID  attach to PID. REGEX_PATTERN is ignored.
   -n, --no-pager    do not use the pager.
-  -v, --verbose     include kernel thread, socat, grep, gdb, sshd, bash, systemd, etc.
+  -v, --verbose     include kernel threads, socat, grep, gdb, sshd, bash, systemd, etc.
 ```
 
 ### Examples
@@ -4744,8 +4744,8 @@ struct sigcontext is not mcontext_t on PPC32, s390x, m68k and SPARC, and -m cann
 uc_mcontext of PPC32 is a union of pointers, so give its uc_regs, which points to mcontext_t, to -m.
 SPARC64 passes &sf->info and SPARC32 passes &sf->regs to the 3rd argument of a SA_SIGINFO handler, which are
 not ucontext_t, so show the frame by sigreturn instead.
-On QEMU-user of SH4, give the 3rd argument of a SA_SIGINFO handler + 8, since uc_stack and the later fields
-are 8 bytes behind in its frame, where uc_flags and uc_link are not shown correctly.
+On QEMU-user of SH4 on a 64-bit host, give the 3rd argument of a SA_SIGINFO handler + 8, since uc_stack and
+the later fields are 8 bytes behind in its frame, where uc_flags and uc_link are not shown correctly.
 QEMU-user of Nios II has gregs of 8 bytes each in the frame of a signal handler, so show it by sigreturn instead.
 ```
 
@@ -8492,7 +8492,7 @@ options:
 
 ## `cage`
 
-Display v8 (Chromium and d8) ubercage area.
+Display V8 (Chromium and d8) ubercage area.
 
 ### Syntax
 
@@ -8625,7 +8625,7 @@ Simplified partition alloc structure:
 
 ## `v8`
 
-Print v8 tagged object, or load more commands from internet.
+Print V8 tagged object, or load more commands from the Internet.
 
 ### Syntax
 
@@ -8638,14 +8638,14 @@ positional arguments:
 options:
   -h, --help            show this help message and exit
   -l, --load-v8-gdbinit
-                        load gdbinit for v8 from internet.
-  -L, --list-command    show newly added commands from v8 gdbinit.
+                        load gdbinit for V8 from the Internet.
+  -L, --list-command    show newly added commands from V8 gdbinit.
   --revision REVISION   V8 revision or tag for the external gdbinit. (default: main, or the last loaded one for -L)
 ```
 
 ## `v8-dump-space`
 
-Dump v8 (Chromium and d8) heap objects in each space.
+Dump V8 (Chromium and d8) heap objects in each space.
 
 ### Syntax
 
@@ -8677,7 +8677,7 @@ v8-dump-space o -m 10          # same above
 ```text
 It only works with the debug build of d8 or Chromium.
 Since many parts are detected heuristically and testing is insufficient,
-it is highly likely that it will not work depending on the version of v8.
+it is highly likely that it will not work depending on the version of V8.
 
 For Chromium: this command needs `--no-sandbox` to bypass `seccomp`.
 Also, since it uses V8 commands internally, `_v8_internal_Print_Object` must be resolvable.
@@ -8685,7 +8685,7 @@ Also, since it uses V8 commands internally, `_v8_internal_Print_Object` must be 
 
 ## `v8-list-maps`
 
-List v8 (Chromium and d8) built-in maps.
+List V8 (Chromium and d8) built-in maps.
 
 ### Syntax
 
@@ -14890,16 +14890,16 @@ options:
   -P, --only-pcp        dump only per-cpu pages.
   -F, --skip-pcp        skip dumping per-cpu pages (dump only free_area).
   --cpu CPU             filter by specific cpu for per-cpu pages.
-  -s, --sort            sort by page address instead of linked list order of each list. overrides -c to 0.
-  -S, --sort-verbose    enable --sort and add used area. filtered areas are treated as used. overrides -c to 0.
+  -s, --sort            sort by physical address instead of linked list order of each list. Overrides -c to 0.
+  -S, --sort-verbose    enable --sort and add used area. Filtered areas are treated as used. Overrides -c to 0.
   -Q, --skip-phys       do not show the phys column.
   --MIGRATE_PCPTYPES {3,4}
                         use the specified value instead of the one from NR_PCP_LISTS; linux: 3, android: 4 (2023~).
   --meta                display offset information.
   -r, --rescan          do not use cache.
   -c, --count N         max entries to read per list (default: 5, 0=unlimited). -s/-S/-v/-vv override this to 0.
-  -v, --verbose         show all entries for non-sort mode. equivalent to -c 0.
-  -vv, --vverbose       show empty entries too for non-sort mode. overrides -c to 0.
+  -v, --verbose         show all entries for non-sort mode. Equivalent to -c 0.
+  -vv, --vverbose       show empty entries too for non-sort mode. Overrides -c to 0.
   -n, --no-pager        do not use the pager.
   -q, --quiet           show result only.
 ```
