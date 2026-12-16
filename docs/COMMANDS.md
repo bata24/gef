@@ -2707,6 +2707,7 @@ format-string-helper -r             # remove the breakpoints set by `--setup-onl
 
 ```text
 It stops only if the format string is in a writable page; a read-only one (e.g., in .rodata) is not checked.
+With the explored maps (e.g., qemu-user of old GDB), it also stops at a page of unknown permission (<explored>).
 The breakpoints are internal, so `info breakpoints` does not show them unless `-v` is used.
 ```
 
@@ -4118,8 +4119,9 @@ find-syscall 0x400000 0x4000        # another valid format
 ### Notes
 
 ```text
-x86 searches `int 0x80`, `syscall` and `sysenter`, ARM32 searches both ARM and Thumb `svc #0`,
-PPC64 searches `sc` and `scv 0`, and SH4 searches `trapa #0x10`-`#0x1f`.
+x86 searches `int 0x80`, `syscall` and `sysenter`, ARM32 searches both ARM and Thumb `svc #0` and
+`svc #0x900000`-`#0x9fffff` of OABI (not on an arm64 kernel), PPC64 searches `sc` and `scv 0`,
+and SH4 searches `trapa #0x10`-`#0x1f`.
 ```
 
 ## `scan-section`
@@ -4623,7 +4625,7 @@ options:
 ### Examples
 
 ```gdb
-jmpbuf &env                 # jmp_buf env; / sigjmp_buf env;
+jmpbuf &env                 # jmp_buf env; or sigjmp_buf env;
 jmpbuf $rdi                 # the 1st argument of setjmp, longjmp, siglongjmp, etc.
 ```
 
@@ -7596,6 +7598,15 @@ options:
 heap extract-heap-addr 0x000055500000C7F9
 ```
 
+### Notes
+
+```text
+The protected fd is `(pos >> 12) ^ ptr`, where pos is the address of the fd itself.
+VALUE is decoded on the assumption that pos and ptr are in the same 16 MiB-aligned area.
+Otherwise, the result is wrong even if it is mapped (e.g., a link across a 16 MiB boundary or between two heaps).
+If pos is known, `heap calc-protected-fd VALUE POS` gives ptr exactly.
+```
+
 ## `heap find-fake-fast`
 
 Find candidate fake fast chunks from RW memory.
@@ -8145,7 +8156,8 @@ heap visual-heap -c 10 0x555555559290
 
 ```text
 Each line shows the address, the offset from the chunk, the offset from arena.heap_base and the data.
-Only the first 3 lines of the top chunk are shown, and `...` follows if it continues.
+Only the first 3 lines of the top chunk and the first 16 MiB of another chunk are shown,
+and `...` follows if it continues.
 ```
 
 # 05-b. Heap - uClibc-ng
@@ -9190,6 +9202,7 @@ Simplified Mesh structure:
   and cb40600 (2025/12/01) - 3957e05 (2026/11/23) with 4KB or 16KB pages. Mesh does not support 32-bit.
 * `_fullList` (-2024/07) is displayed only with `-v`.
 * Since 158afda (after cb40600), a detached miniheap 80% or more used is on no list, so it is not displayed.
+* `--heap` selects only ThreadLocalHeap; GlobalHeap, which all threads share, is displayed entirely.
 ```
 
 ## `mimalloc-heap-dump`
@@ -9360,7 +9373,8 @@ options:
 ```text
 Supports mallocng (1.2.1~) and the legacy malloc (0.5.0~1.2.0, or 1.2.1~ built with --with-malloc=oldmalloc).
 Without the __malloc_context symbol, specify --malloc-context; x86 also has heuristic detection.
-By default, unused lists only groups on active[48]; individually mapped large allocations are not enumerated.
+By default, the unused mode lists only the groups on active[0..47]; individually mapped large allocations
+are not enumerated.
 Use find ADDRESS to inspect the innermost slot containing its start, user address, or another address inside it.
 Find can also locate full groups and individually mapped large allocations.
 Without the mal symbol, specify --mal if mal is not found.
@@ -10712,10 +10726,10 @@ options:
 
 ```text
 This command is intended to dump the GDTR and LDTR when working with qemu-system or VMware.
-When you're debugging a normal userland app you can't read the GDTR or LDTR,
+When you're debugging a normal userland app, you can't read the GDTR or LDTR,
 so this is just to show you an example of what information is stored there.
 However, the segment registers show the correct (real) values.
-KGDB can't read them either, so it shows the per-cpu `gdt_page` of Linux, and the LDT of
+KGDB can't read them either, so it shows the per-CPU `gdt_page` of Linux, and the LDT of
 `current->active_mm` if the type information is loaded (e.g., `file vmlinux`).
 The segment names follow Linux, and they are omitted if the TSS is not at the index used by Linux.
 In long-mode compatibility code, QEMU may print only the low 32 bits of the cached LDT base.
@@ -10745,7 +10759,7 @@ options:
 
 ```text
 This command is intended to dump the IDTR when working with qemu-system or VMware.
-When you're debugging a normal userland app you can't read the IDTR,
+When you're debugging a normal userland app, you can't read the IDTR,
 so this is just to show you an example of what information is stored there.
 KGDB can't read it either, so it shows `idt_table` of Linux.
 ```
@@ -11028,7 +11042,7 @@ options:
 ### Notes
 
 ```text
-Each finder is run twice, and the results are compared.
+Each finder is compared with the value resolved from kallsyms.
   direct   : the value resolved from the symbol of the target in kallsyms.
   heuristic: the value that the finder finds without that symbol (USE_DIRECTLY=False).
 False means explicitly unsupported; None means not found; '-' means unavailable or not run.
