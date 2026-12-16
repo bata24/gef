@@ -311,7 +311,7 @@ options:
   -u, --uniq            display with uniq.
   -i, --interval INTERVAL
                         the interval of the lines to display in NB_LINES.
-  -d, --depth DEPTH     depth of recursion. (default: 1)
+  -d, --depth DEPTH     depth of recursion, up to 100. (default: 1)
   -D, --depth-nb-lines DEPTH_NB_LINES
                         NB_LINES of each recursion. (default: 4)
   -p, --phys            treat LOCATION as a physical address (qemu-system, vmware and kgdb only).
@@ -2436,7 +2436,7 @@ options:
   -f, --find FIND       addresses to find.
   -a, --avoid AVOID     addresses to avoid.
   -s, --sym LOCATION SIZE
-                        make memory symbolic.
+                        make memory symbolic, SIZE up to 0x10000.
   -t, --type TYPE       symbolic variable type. (A:A-Z, a:a-z, 0:0-9, s:0x20-0x7e, ?:0x00-0xff, z:0x00)
   -S, --skip-execution  do not execute, just save the script.
   -H, --hook-stack-chk-fail-by-direct-return
@@ -4484,7 +4484,7 @@ usage: xref-telescope [-h] [-l LIMIT] [-s MAX_REGION_SIZE] [-v] [-n] PATTERN [DE
 
 positional arguments:
   PATTERN               search pattern.
-  DEPTH                 max recursive depth. (default: 1)
+  DEPTH                 max recursive depth, up to 100. (default: 1)
 
 options:
   -h, --help            show this help message and exit
@@ -6867,7 +6867,7 @@ positional arguments:
 
 options:
   -h, --help           show this help message and exit
-  -l, --length LENGTH  the number of bytes to scan. (default: up to the end of the stack)
+  -l, --length LENGTH  the number of bytes to scan, up to 16 MiB. (default: up to the end of the stack)
   -v, --verbose        also show the code pointers that are not adopted.
   -n, --no-pager       do not use the pager.
 ```
@@ -7620,7 +7620,7 @@ options:
 ### Notes
 
 ```text
-It is not possible to find candidates that straddle the two regions.
+It is not possible to find candidates that straddle adjacent memory regions.
 [Misaligned] and [Incorrect arena] mark the candidates that malloc rejects.
 ```
 
@@ -7942,17 +7942,18 @@ heap try-calloc -c "visual-heap" 0x10 1     # execute visual-heap
 ### Notes
 
 ```text
-It may work even if NOT Glibc (untested).
+It may work even if not glibc (untested).
 It may be detected as a failure even though it actually succeeded.
   - A system call that is not emulated was called
   - Any interrupt was raised
-  - An instruction that unicorn does not support was executed
+  - An instruction that Unicorn does not support was executed
   - The number of the emulated instructions reached the limit
 They are emulated to the best extent possible, but the emulation may be incomplete.
   - Only mmap, munmap, mremap, brk, mprotect, madvise and the read of /proc/sys/vm/overcommit_memory are emulated
     among system calls, and the first one is shown as `System call emulated` on success.
   - The address returned by mmap or mremap can differ from the actual one; this is an emulation limitation.
 The failure message may not be detected because it is searched for heuristically.
+The changes reflected for -c are kept if a command resumes the process (e.g., `continue`).
 ```
 
 ## `heap try-free`
@@ -7991,17 +7992,18 @@ heap try-free -c "visual-heap" 0x555555579930     # execute visual-heap
 ### Notes
 
 ```text
-It may work even if NOT Glibc (untested).
+It may work even if not glibc (untested).
 It may be detected as a failure even though it actually succeeded.
   - A system call that is not emulated was called
   - Any interrupt was raised
-  - An instruction that unicorn does not support was executed
+  - An instruction that Unicorn does not support was executed
   - The number of the emulated instructions reached the limit
 They are emulated to the best extent possible, but the emulation may be incomplete.
   - Only mmap, munmap, mremap, brk, mprotect, madvise and the read of /proc/sys/vm/overcommit_memory are emulated
     among system calls, and the first one is shown as `System call emulated` on success.
   - The address returned by mmap or mremap can differ from the actual one; this is an emulation limitation.
 The failure message may not be detected because it is searched for heuristically.
+The changes reflected for -c are kept if a command resumes the process (e.g., `continue`).
 ```
 
 ## `heap try-malloc`
@@ -8040,17 +8042,18 @@ heap try-malloc -c "visual-heap" 0x120     # execute visual-heap
 ### Notes
 
 ```text
-It may work even if NOT Glibc (untested).
+It may work even if not glibc (untested).
 It may be detected as a failure even though it actually succeeded.
   - A system call that is not emulated was called
   - Any interrupt was raised
-  - An instruction that unicorn does not support was executed
+  - An instruction that Unicorn does not support was executed
   - The number of the emulated instructions reached the limit
 They are emulated to the best extent possible, but the emulation may be incomplete.
   - Only mmap, munmap, mremap, brk, mprotect, madvise and the read of /proc/sys/vm/overcommit_memory are emulated
     among system calls, and the first one is shown as `System call emulated` on success.
   - The address returned by mmap or mremap can differ from the actual one; this is an emulation limitation.
 The failure message may not be detected because it is searched for heuristically.
+The changes reflected for -c are kept if a command resumes the process (e.g., `continue`).
 ```
 
 ## `heap try-realloc`
@@ -8090,17 +8093,18 @@ heap try-realloc -c "visual-heap" 0x555555579930 0x120     # execute visual-heap
 ### Notes
 
 ```text
-It may work even if NOT Glibc (untested).
+It may work even if not glibc (untested).
 It may be detected as a failure even though it actually succeeded.
   - A system call that is not emulated was called
   - Any interrupt was raised
-  - An instruction that unicorn does not support was executed
+  - An instruction that Unicorn does not support was executed
   - The number of the emulated instructions reached the limit
 They are emulated to the best extent possible, but the emulation may be incomplete.
   - Only mmap, munmap, mremap, brk, mprotect, madvise and the read of /proc/sys/vm/overcommit_memory are emulated
     among system calls, and the first one is shown as `System call emulated` on success.
   - The address returned by mmap or mremap can differ from the actual one; this is an emulation limitation.
 The failure message may not be detected because it is searched for heuristically.
+The changes reflected for -c are kept if a command resumes the process (e.g., `continue`).
 ```
 
 ## `heap visual-heap`
@@ -12956,7 +12960,7 @@ options:
                         filter by specific task_struct address.
   -f, --filter FILTER   comm string REGEXP filter.
   -d, --max-depth MAX_DEPTH
-                        maximum nested keyring depth (default: 6).
+                        maximum nested keyring depth, up to 100 (default: 6).
   --max-keys MAX_KEYS   maximum number of keys to walk (default: 0x1000).
   --meta                display offset information.
   -n, --no-pager        do not use the pager.

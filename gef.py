@@ -34371,6 +34371,8 @@ class EditFlagsCommand(GenericCommand):
 
             operations.append((name, action))
 
+        # the flags written before a failure are restored, as the names are checked before any write
+        orig_flags = get_register(current_arch.flag_register)
         # the casts are of C, which another language does not know (e.g., Rust) or cannot parse (`set language unknown`)
         with ContextManager.gdb_parameter("language", "c"):
             for name, action in operations:
@@ -34396,6 +34398,8 @@ class EditFlagsCommand(GenericCommand):
                     except gdb.error as e:
                         # e.g., a core file, or Linux rejects I of cpsr on ARM
                         err("Failed to write {:s}: {:s}".format(current_arch.flag_register, str(e)))
+                        if get_register(current_arch.flag_register) != orig_flags:
+                            gdb.execute("set ({:s}) = ({:s}){:#x}".format(current_arch.flag_register, reg_type, orig_flags))
                         return False
 
                     # the target may drop the bit silently (e.g., IF, ID and VM of x86 and F of cpsr on ARM by Linux)
@@ -34759,9 +34763,14 @@ class CallSyscallCommand(GenericCommand):
             return
 
         # get syscall entry
-        # name_table keeps the first entry, which is not the x32 one on x86_64
         name = args.syscall_name
         entry = syscall_table.name_table.get(name)
+        # name_table keeps the first entry, which is not the x32 one on x86_64, but an x32 process uses the x32 one
+        # (e.g., readv of 0x40000203, whose struct iovec has 32-bit members)
+        if entry is not None and (syscall_table.arch, syscall_table.mode) == ("X86", "64") and is_32bit():
+            x32_entries = [x for x in syscall_table.nr_table.values() if x.name == name and x.nr >= 0x4000_0000]
+            if x32_entries:
+                entry = x32_entries[0]
         if entry is not None:
             nr = entry.nr
             args_full = entry.args_full
@@ -34780,6 +34789,15 @@ class CallSyscallCommand(GenericCommand):
                 return
             if nr < 0:
                 err("Invalid syscall number")
+                return
+            # The kernel reads the number in 32 bits (e.g., int of do_syscall_64 on x86_64, and the 32-bit registers) or
+            # 16 bits (__do_syscall on s390x), so the upper bits would be dropped to call another syscall
+            if is_s390x():
+                nr_width = 16
+            else:
+                nr_width = 32
+            if nr >> nr_width:
+                err("Syscall number out of range for {:d} bits".format(nr_width))
                 return
             # the number of a known one is warned about as its name (e.g., 57 of fork on x86_64)
             if nr in syscall_table.nr_table:
@@ -39362,6 +39380,10 @@ class UnicornEmulateScriptCommand(GenericCommand):
             content += " from {:#x} to {:#x}\n".format(kwargs["start_insn"], kwargs["end_insn"])
         content += "#\n"
         content += "# Powered by gef, unicorn-engine, and capstone-engine\n"
+        # the Python running it may have other versions (e.g., capstone 6 renames some constants of capstone 5)
+        major, minor, _ = sys.modules["capstone"].cs_version()
+        unicorn_version = sys.modules["unicorn"].__version__
+        content += "# Generated with unicorn {:s} and capstone {:d}.{:d}\n".format(unicorn_version, major, minor)
         content += "#\n"
         content += "# Original: by @_hugsy_\n"
         content += "# Improvement: by @bata_24\n"
@@ -39392,6 +39414,9 @@ class UnicornEmulateScriptCommand(GenericCommand):
         content += "only_insns = {!s}\n".format(kwargs["only_insns"])
         content += "syscall_register = '{:s}'\n".format(current_arch.syscall_register)
         content += "count = 0\n"
+        content += "rounds = 0 # the rounds of rep after the first one, which unicorn counts as instructions\n"
+        if is_x86_32() or is_x86_64():
+            content += "last_insn = (None, None, None) # address, size, and whether it is a string instruction with rep\n"
         content += "changed_mem = {}\n"
         content += "\n"
         content += "registers = collections.OrderedDict({\n"
@@ -39421,6 +39446,13 @@ class UnicornEmulateScriptCommand(GenericCommand):
         content += "    for insn in cs.disasm(code, addr):\n"
         content += "        return insn\n"
         content += "\n"
+        if is_x86_32() or is_x86_64():
+            content += "def is_rep(emu, address, size):\n"
+            content += "    insn = disassemble(emu, emu.mem_read(address, size), address)\n"
+            content += "    if insn is None:\n"
+            content += "        return False\n"
+            content += "    return re.match(r'rep(?:n?[ez])? (?:movs|stos|lods|cmps|scas)', insn.mnemonic) is not None\n"
+            content += "\n"
 
         # hook functions
         content += "# stops the emulation, and the reason is shown without a traceback\n"
@@ -39429,6 +39461,17 @@ class UnicornEmulateScriptCommand(GenericCommand):
         content += "\n"
         content += "def code_hook(emu, address, size, user_data):\n"
         content += "    global count\n"
+        if is_x86_32() or is_x86_64():
+            content += "    global rounds, last_insn\n"
+            content += "    # unicorn calls it at each round of rep, but a string instruction with rep is one\n"
+            content += "    # instruction (the same as unicorn-emulate), so the next rounds are not shown nor counted\n"
+            content += "    if (address, size) == last_insn[:2]:\n"
+            content += "        if last_insn[2] is None:\n"
+            content += "            last_insn = (address, size, is_rep(emu, address, size))\n"
+            content += "        if last_insn[2]:\n"
+            content += "            rounds += 1\n"
+            content += "            return\n"
+            content += "    last_insn = (address, size, None)\n"
         content += "    if not quiet:\n"
         content += "        # unicorn passes 0xf1f1_f1f1 as size if opcode is unsupported.\n"
         content += "        # this causes memory read error, so we need to fix the size.\n"
@@ -39442,8 +39485,14 @@ class UnicornEmulateScriptCommand(GenericCommand):
             content += "                size = min(size, end + 1 - address)\n"
             content += "                break\n"
         content += "        # from unicorn 2.1.0, size as 4 if opcode is unsupported.\n"
+        content += "        code = b''\n"
+        content += "        insn = None\n"
         content += "        for i in range(10):\n"
-        content += "            code = emu.mem_read(address, size + i)\n"
+        content += "            try:\n"
+        content += "                code = emu.mem_read(address, size + i)\n"
+        content += "            except unicorn.UcError:\n"
+        content += "                # the next page may be unmapped, while unicorn runs the instruction before it\n"
+        content += "                break\n"
         content += "            insn = disassemble(emu, code, address)\n"
         content += "            if insn:\n"
         content += "                break\n"
@@ -39642,13 +39691,17 @@ class UnicornEmulateScriptCommand(GenericCommand):
             content += "\n"
             content += "    a1 = emu.reg_read(registers['{:s}'])\n".format(munmap_entry.arg_regs[0])
             content += "    a2 = emu.reg_read(registers['{:s}'])\n".format(munmap_entry.arg_regs[1])
-            content += "    if a2 == 0:\n"
+            content += "    if a2 == 0 or a1 & {:#x}:\n".format(get_pagesize_mask_low())
             content += "        return False\n"
             content += "\n"
-            content += "    try:\n"
-            content += "        emu.mem_unmap(a1, (a2 + {0:#x}) & ~{0:#x}) # the kernel rounds it up to the page size\n".format(
+            content += "    end = a1 + ((a2 + {0:#x}) & ~{0:#x}) # the kernel rounds it up to the page size\n".format(
                 get_pagesize_mask_low(),
             )
+            content += "    # the kernel succeeds also for the unmapped pages (e.g., a double munmap), which are skipped\n"
+            content += "    try:\n"
+            content += "        for start, last, perm in list(emu.mem_regions()):\n"
+            content += "            if start < end and a1 <= last:\n"
+            content += "                emu.mem_unmap(max(start, a1), min(last + 1, end) - max(start, a1))\n"
             content += "        emu.reg_write(registers['{:s}'], 0)\n".format(munmap_entry.ret_regs[0])
             content += "    except Exception:\n"
             content += "        return False\n"
@@ -40057,7 +40110,8 @@ class UnicornEmulateScriptCommand(GenericCommand):
         # the name of the file may be up to NAME_MAX by itself, so it is cut to leave room for the address
         prefix = filename
         name_limit = os.pathconf(kwargs["dloc"], "PC_NAME_MAX") - len("-{:#x}.raw".format(AddressUtil.get_vmem_end()))
-        while len(os.fsencode(prefix)) > name_limit:
+        # NAME_MAX may be shorter than the address (e.g., 14 of minix), and then open fails below
+        while prefix and len(os.fsencode(prefix)) > name_limit:
             prefix = prefix[:-1]
         sp = current_arch.sp
         for sect in vmmap:
@@ -40226,12 +40280,17 @@ class UnicornEmulateScriptCommand(GenericCommand):
         content += "                    raise EmulationStop('Instruction fetch outside mapped memory')\n"
         content += "                before = count\n"
         content += "                emu.emu_start(pc, region_end, count=limit - count)\n"
+        if is_x86_32() or is_x86_64():
+            content += "                # unicorn counts the rounds of rep, so it may stop in the middle of them\n"
+            content += "                pc = emu.reg_read(pc_reg)\n"
+            content += "                if pc == last_insn[0] and is_rep(emu, pc, last_insn[1]):\n"
+            content += "                    emu.emu_start(pc, pc + last_insn[1])\n"
         content += "                if count == before:\n"
         content += "                    raise EmulationStop('Emulation stopped before executing an instruction')\n"
         content += "        else:\n"
         content += "            # safety cap so -t/-n runs cannot loop forever (the same as unicorn-emulate)\n"
         content += "            emu.emu_start(start_addr, end_addr, count={:d})\n".format(UnicornEmulator.Emulator.MAX_INSNS)
-        content += "            if count >= {:d}:\n".format(UnicornEmulator.Emulator.MAX_INSNS)
+        content += "            if count + rounds >= {:d}:\n".format(UnicornEmulator.Emulator.MAX_INSNS)
         content += "                raise EmulationStop('Instruction limit reached')\n"
         if is_mips():
             content += "            # unicorn does not update the pc of MIPS at the end (e.g., stopped before a delay slot)\n"
@@ -40336,11 +40395,14 @@ class UnicornEmulateScriptCommand(GenericCommand):
             return
 
         # the script runs by another Python, which may not have the packages that gdb loads (e.g., by sys.path)
-        if not args.skip_emulation:
-            python = GefUtil.which_python()
-            try:
-                GefUtil.gef_execute_external([python, "-c", "import capstone, unicorn"])
-            except subprocess.CalledProcessError as e:
+        python = GefUtil.which_python()
+        try:
+            GefUtil.gef_execute_external([python, "-c", "import capstone, unicorn"])
+        except subprocess.CalledProcessError as e:
+            # -s only saves the script, which may run by another Python later
+            if args.skip_emulation:
+                warn("{:s} cannot import capstone and unicorn, which the script needs".format(python))
+            else:
                 err("{:s} cannot import capstone and unicorn".format(python))
                 gef_print(e.output.decode("utf-8").rstrip())
                 return
@@ -40942,13 +41004,15 @@ class AngrCommand(GenericCommand):
     _cmdline_ = "angr"
     _category_ = "01-h. Debugging Support - Emulation"
 
+    MAX_SYM_SIZE = 0x10000
+
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("-f", "--find", action="append", default=[],
                         type=AddressUtil.parse_address, help="addresses to find.")
     parser.add_argument("-a", "--avoid", action="append", default=[],
                         type=AddressUtil.parse_address, help="addresses to avoid.")
     parser.add_argument("-s", "--sym", nargs=2, action="append", metavar=("LOCATION", "SIZE"), default=[],
-                        help="make memory symbolic.")
+                        help="make memory symbolic, SIZE up to {:#x}.".format(MAX_SYM_SIZE))
     parser.add_argument("-t", "--type", action="append", default=[],
                         help="symbolic variable type. (A:A-Z, a:a-z, 0:0-9, s:0x20-0x7e, ?:0x00-0xff, z:0x00)")
     parser.add_argument("-S", "--skip-execution", action="store_true", help="do not execute, just save the script.")
@@ -40987,22 +41051,31 @@ class AngrCommand(GenericCommand):
         return valid_plt
 
     def save_memories(self, dloc):
-        """Dump all readable memory regions to files and yield their section info and file paths."""
+        """Dump all readable memory regions to files and return their section info and file paths, or None."""
         filename = Path.get_filename()
         # the name of the file may be up to NAME_MAX by itself, so it is cut to leave room for the address
         name_limit = os.pathconf(dloc, "PC_NAME_MAX") - len("-{:#x}.raw".format(AddressUtil.get_vmem_end()))
-        while len(os.fsencode(filename)) > name_limit:
+        # NAME_MAX may be shorter than the address (e.g., 14 of minix), and then open fails below
+        while filename and len(os.fsencode(filename)) > name_limit:
             filename = filename[:-1]
+        mems = []
         vmmap = ProcessMap.get_process_maps_exclude_special_regions(allow_vdso=True, allow_vsyscall=True)
         for sect in vmmap:
             if sect.permission & Permission.READ:
-                # some pages may not be readable (e.g., beyond the EOF of a mapped file), so they are zero-filled
-                code = GefUtil.read_memory_padded(sect.page_start, sect.size)
                 loc = os.path.join(dloc, "{:s}-{:#x}.raw".format(filename, sect.page_start))
-                with open(loc, "wb") as fdw:
-                    fdw.write(bytes(code))
-                yield sect, loc
-        return None
+                try:
+                    with open(loc, "wb") as fdw:
+                        # by 1 MiB, since a map may be huge (e.g., a large anonymous map)
+                        for chunk_addr in range(sect.page_start, sect.page_end, 0x10_0000):
+                            chunk_size = min(0x10_0000, sect.page_end - chunk_addr)
+                            # some pages may not be readable (e.g., beyond the EOF of a mapped file), so they are zero-filled
+                            fdw.write(GefUtil.read_memory_padded(chunk_addr, chunk_size))
+                except OSError as e:
+                    # e.g., GEF_TEMP_DIR is full
+                    err("Failed to create a temporary file: {!s}".format(e))
+                    return None
+                mems.append((sect, loc))
+        return mems
 
     def make_angr_script(self, dloc):
         """Generate an angr analysis script with memory, register, and symbolic constraints setup."""
@@ -41043,6 +41116,8 @@ class AngrCommand(GenericCommand):
         # load memories
         content += "# load memories\n"
         mems = self.save_memories(dloc)
+        if mems is None:
+            return None
         for sect, loc in mems:
             content += "# {!r} {!s}\n".format(sect.path or "", sect.permission)
             content += "state.memory.store({:#x}, open(os.path.join(dump_dir, {!r}), 'rb').read())\n".format(
@@ -41195,6 +41270,8 @@ class AngrCommand(GenericCommand):
         saved = False
         try:
             content = self.make_angr_script(dloc)
+            if content is None:
+                return
 
             # write it
             tmp_fd, tmp_filename = GefUtil.mkstemp(prefix="angr", dir=dloc, suffix=".py", dt=dt)
@@ -41211,6 +41288,8 @@ class AngrCommand(GenericCommand):
                 gef_print("\n".join(res))
             except subprocess.CalledProcessError as e:
                 gef_print(e.output.decode("utf-8").rstrip())
+                # e.g., the angr of another version raises an exception (the status is 1), or the OOM killer (-9)
+                err("The script exited with status {:d}".format(e.returncode))
         finally:
             # the dumps are as large as the process memory, so they are kept only for the script of -S
             if not saved:
@@ -41223,10 +41302,12 @@ class AngrCommand(GenericCommand):
     # so angr finds no solution
     @Decorator.exclude_specific_gdb_mode(mode=("core", "qemu-system", "kgdb", "vmware", "wine"))
     @Decorator.only_if_specific_arch(arch=("x86_32", "x86_64", "ARM32", "ARM64"))
-    @ModuleLoader.load_angr
     def do_invoke(self, args):
-        if not args.find or not args.sym:
-            self.usage()
+        if not args.find:
+            err("--find is required")
+            return
+        if not args.sym:
+            err("--sym is required")
             return
 
         # SIZE is parsed as signed, unlike LOCATION (e.g., `0-1` is not a huge size)
@@ -41237,6 +41318,10 @@ class AngrCommand(GenericCommand):
         for _, size in args.sym:
             if size <= 0:
                 err("SIZE must be positive")
+                return
+            # the script makes a constraint for each byte, and angr takes much time and memory for them
+            if size > self.MAX_SYM_SIZE:
+                err("Maximum SIZE is {:#x}".format(self.MAX_SYM_SIZE))
                 return
 
         if args.type:
@@ -41255,6 +41340,10 @@ class AngrCommand(GenericCommand):
         if Path.get_filepath() is None:
             err("File name could not be determined")
             return
+
+        # the script of -S may run by another Python (e.g., on another host), so it does not need angr here
+        if not args.skip_execution:
+            ModuleLoader.load_angr(lambda: None)()
 
         self.run_angr()
         return
@@ -42614,16 +42703,20 @@ class GlibcHeapBinsSimpleCommand(GenericCommand):
                                 if isinstance(c, int) and libc_version >= (2, 32) and c & MALLOC_ALIGN_MASK:
                                     m[-1] += Color.colorify(" [Misaligned]", corrupted_msg_color)
                             if m or self.args.verbose:
-                                count = arena.tcachebins_i_count(i)
+                                # the count may be unreadable (e.g., a broken tcache pointer and a partial core file)
+                                try:
+                                    count = "{:d}".format(arena.tcachebins_i_count(i))
+                                except gdb.MemoryError:
+                                    count = Color.colorify("unreadable", corrupted_msg_color)
                                 if "size" in GlibcHeap.get_binsize_table()["tcache"][i]:
                                     size = GlibcHeap.get_binsize_table()["tcache"][i]["size"]
-                                    gef_print("{:#x} [{:d}] ({:d}/{:d}): {:s}".format(
+                                    gef_print("{:#x} [{:d}] ({:s}/{:d}): {:s}".format(
                                         size, i, count, TCACHE_FILL_COUNT, " -> ".join(m),
                                     ).rstrip())
                                 else:
                                     size_min = GlibcHeap.get_binsize_table()["tcache"][i]["size_min"]
                                     size_max = GlibcHeap.get_binsize_table()["tcache"][i]["size_max"]
-                                    gef_print("{:#x}-{:#x} [{:d}] ({:d}/{:d}): {:s}".format(
+                                    gef_print("{:#x}-{:#x} [{:d}] ({:s}/{:d}): {:s}".format(
                                         size_min, size_max, i, count, TCACHE_FILL_COUNT, " -> ".join(m),
                                     ).rstrip())
                 finally:
@@ -42818,18 +42911,25 @@ class GlibcHeapBinsDump:
                     break
 
             if m or verbose:
-                count = arena.tcachebins_i_count(i)
                 bins_addr = ProcessMap.lookup(arena.addrof_tcachebins_i(i))
-                fd = ProcessMap.lookup(read_int_from_memory(bins_addr.value))
+                # the entry and the count may be unreadable (e.g., a broken tcache pointer and a partial core file)
+                try:
+                    fd = ProcessMap.lookup(read_int_from_memory(bins_addr.value))
+                except gdb.MemoryError:
+                    fd = Color.colorify("unreadable", corrupted_msg_color)
+                try:
+                    count = "{:d}".format(arena.tcachebins_i_count(i))
+                except gdb.MemoryError:
+                    count = Color.colorify("unreadable", corrupted_msg_color)
                 if "size" in GlibcHeap.get_binsize_table()["tcache"][i]:
                     size = GlibcHeap.get_binsize_table()["tcache"][i]["size"]
-                    self.out.append("tcachebins[idx={:d}, size={:#x}, @{!s}]: fd={!s} count={:d}".format(
+                    self.out.append("tcachebins[idx={:d}, size={:#x}, @{!s}]: fd={!s} count={:s}".format(
                         i, size, bins_addr, fd, count,
                     ))
                 else:
                     size_min = GlibcHeap.get_binsize_table()["tcache"][i]["size_min"]
                     size_max = GlibcHeap.get_binsize_table()["tcache"][i]["size_max"]
-                    self.out.append("tcachebins[idx={:d}, size={:#x}-{:#x}, @{!s}]: fd={!s} count={:d}".format(
+                    self.out.append("tcachebins[idx={:d}, size={:#x}-{:#x}, @{!s}]: fd={!s} count={:s}".format(
                         i, size_min, size_max, bins_addr, fd, count,
                     ))
                 if m:
@@ -42866,7 +42966,20 @@ class GlibcHeapBinsDump:
                 if i != index_filter:
                     continue
 
-            chunk = arena.get_fastbins_i(i)
+            bin_table = GlibcHeap.get_binsize_table()["fastbins"]
+            bins_addr = ProcessMap.lookup(arena.addrof_fastbins_i(i))
+            # the head may be unreadable (e.g., a partial core file), and then the other bins are shown
+            try:
+                chunk = arena.get_fastbins_i(i)
+            except gdb.MemoryError:
+                fd = Color.colorify("unreadable", corrupted_msg_color)
+                if i in bin_table:
+                    self.out.append("fastbins[idx={:d}, size={:#x}, @{!s}]: fd={:s}".format(
+                        i, bin_table[i]["size"], bins_addr, fd,
+                    ))
+                else:
+                    self.out.append("fastbins[idx={:d}, @{!s}]: fd={:s}".format(i, bins_addr, fd))
+                continue
             chunk_addresses = set()
             m = []
 
@@ -42909,8 +43022,6 @@ class GlibcHeapBinsDump:
                     break
 
             if m or verbose:
-                bin_table = GlibcHeap.get_binsize_table()["fastbins"]
-                bins_addr = ProcessMap.lookup(arena.addrof_fastbins_i(i))
                 fd = ProcessMap.lookup(read_int_from_memory(bins_addr.value))
                 if i in bin_table:
                     self.out.append("fastbins[idx={:d}, size={:#x}, @{!s}]: fd={!s}".format(
@@ -42927,7 +43038,14 @@ class GlibcHeapBinsDump:
     def pprint_bin(self, arena, index, bin_name, verbose=False):
         """Pretty-print the contents of a heap bin, following forward and backward links
         and checking for corruption."""
-        fw, bk = arena.get_bins_i(index)
+        # the bins may be unreadable (e.g., a partial core file), and then the other bins are shown
+        try:
+            fw, bk = arena.get_bins_i(index)
+        except gdb.MemoryError:
+            self.warn_add_out("{:s}[idx={:d}]: Cannot read the bin pointers at {:#x}".format(
+                bin_name, index, arena.addrof_bins_i(index),
+            ))
+            return 0
 
         if bk == 0 and fw == 0:
             self.warn_add_out("{:s}[idx={:d}]: Invalid backward and forward bin pointers (fd==bk==NULL)".format(
@@ -43566,17 +43684,18 @@ class GlibcHeapTryFreeCommand(GenericCommand):
     ]).format(_cmdline_)
 
     _note_ = "\n".join([
-        "It may work even if NOT Glibc (untested).",
+        "It may work even if not glibc (untested).",
         "It may be detected as a failure even though it actually succeeded.",
         "  - A system call that is not emulated was called",
         "  - Any interrupt was raised",
-        "  - An instruction that unicorn does not support was executed",
+        "  - An instruction that Unicorn does not support was executed",
         "  - The number of the emulated instructions reached the limit",
         "They are emulated to the best extent possible, but the emulation may be incomplete.",
         "  - Only mmap, munmap, mremap, brk, mprotect, madvise and the read of /proc/sys/vm/overcommit_memory are emulated",
         "    among system calls, and the first one is shown as `System call emulated` on success.",
         "  - The address returned by mmap or mremap can differ from the actual one; this is an emulation limitation.",
         "The failure message may not be detected because it is searched for heuristically.",
+        "The changes reflected for -c are kept if a command resumes the process (e.g., `continue`).",
     ])
 
     def __init__(self):
@@ -43603,11 +43722,16 @@ class GlibcHeapTryFreeCommand(GenericCommand):
             filepath = Path.get_binary_map_path()
             x = ProcessMap.lookup(got)
             if x and x.section and x.section.path == filepath:
-                caller_address = read_int_from_memory(got)
-                # an unresolved GOT points to the PLT of the binary
-                x = ProcessMap.lookup(caller_address)
-                if x and x.section and x.section.path != filepath:
-                    return caller_address
+                # the GOT may be unreadable (e.g., a partial core file), and then the real address is used
+                caller_address = read_int_from_memory(got, safe=True)
+                if caller_address is not None:
+                    x = ProcessMap.lookup(caller_address)
+                    if x and x.section and x.section.path != filepath:
+                        return caller_address
+                    # an unresolved GOT points to the PLT of the binary, but the GOT may be overwritten with another
+                    # function of the binary (the sections are unknown without the file)
+                    if x and x.section and x.info and not x.info.name.startswith(".plt"):
+                        return caller_address
 
         # real address (not PLT)
         return GlibcHeap.resolve_function(name)
@@ -43729,7 +43853,7 @@ class GlibcHeapTryFreeCommand(GenericCommand):
             return str(list(message_strings))
 
         if emulator.failed and "UC_ERR_INSN_INVALID" in emulator.failed:
-            return "An instruction that unicorn does not support may have been executed"
+            return "An instruction that Unicorn does not support may have been executed"
         return emulator.failed or "???"
 
     def get_syscall(self, sysno):
@@ -43825,6 +43949,16 @@ class GlibcHeapTryFreeCommand(GenericCommand):
     def doit(self, name, arg1, arg2):
         """For each of free, malloc, realloc, and calloc, generate a patch to the emulator,
         emulate the execution, and read the result directly from the emulator."""
+        try:
+            thread = gdb.selected_thread()
+        except SystemError:
+            # e.g., `call (void)pthread_exit(0)`
+            err("The current thread has terminated")
+            return
+        # e.g., `continue &` in non-stop mode, where gdb has no frame
+        if thread is not None and thread.is_running():
+            err("Selected thread is running")
+            return
         # -c writes the modified memories to the process temporarily
         if self.args.command and (is_rr() or is_core_file()):
             warn("-c is not supported in this gdb mode")
@@ -43845,9 +43979,10 @@ class GlibcHeapTryFreeCommand(GenericCommand):
         initial_brk = getattr(self.args, "initial_brk", None)
         if initial_brk is None and (is_rr() or is_core_file() or is_qiling()):
             arena = GlibcHeap.get_main_arena()
-            if arena is not None:
+            # top is 0 before the first malloc, and then the break is unknown (only brk fails in the emulation)
+            if arena is not None and arena.top != 0:
                 initial_brk = arena.top + GlibcHeap.GlibcChunk(arena, arena.top, from_base=True).size
-            elif is_rr() or is_core_file():
+            elif arena is None and (is_rr() or is_core_file()):
                 err("Could not find glibc main arena")
                 return
 
@@ -43911,6 +44046,14 @@ class GlibcHeapTryFreeCommand(GenericCommand):
         redo_history = PatchCommand.redo_history[:]
         live_brk = None
         protected = []
+        resumed = []
+
+        def on_resume(event):
+            # ExecAsm restores the process after it runs (e.g., get_tls for a command)
+            if not ExecAsm.executing:
+                resumed.append(event)
+            return
+
         try:
             # The heap extended by the emulation (sbrk of main_arena and grow_heap of a thread arena) is also extended
             # in the process while the changes are reflected.
@@ -43953,23 +44096,29 @@ class GlibcHeapTryFreeCommand(GenericCommand):
             if skipped:
                 warn("Skipped {:d} emulated memory change(s) outside the original writable mappings".format(skipped))
             # do command
-            for cmd in self.args.command:
-                try:
-                    gef_print(titlify(cmd, color="bold", msg_color="bold"))
-                    gdb.execute(cmd)
-                except Exception:
-                    exc_type, exc_value, exc_traceback = sys.exc_info()
-                    gef_print(exc_value)
+            with EventHooking.temporary("cont", on_resume):
+                for cmd in self.args.command:
+                    try:
+                        gef_print(titlify(cmd, color="bold", msg_color="bold"))
+                        gdb.execute(cmd)
+                    except Exception:
+                        exc_type, exc_value, exc_traceback = sys.exc_info()
+                        gef_print(exc_value)
         finally:
-            # revert (memories)
-            if tag in PatchCommand.PatchInfo.get_tag_set():
-                PatchCommand.PatchInfo.revert_to_tag(tag, silent=not self.args.verbose)
-            if tag not in PatchCommand.PatchInfo.get_tag_set():
-                PatchCommand.redo_history[:] = redo_history
-            if live_brk is not None:
-                Checksec.call_syscall("brk", [live_brk])
-            for address, size, _ in protected:
-                Checksec.call_syscall("mprotect", [address, size, Permission.NONE])
+            # The process resumed by a command (e.g., `continue` and `call malloc(16)`) may have changed the heap and
+            # the break after the changes, which the revert would break.
+            if resumed:
+                warn("The process was resumed by -c, so the changes are kept")
+            else:
+                # revert (memories)
+                if tag in PatchCommand.PatchInfo.get_tag_set():
+                    PatchCommand.PatchInfo.revert_to_tag(tag, silent=not self.args.verbose)
+                if tag not in PatchCommand.PatchInfo.get_tag_set():
+                    PatchCommand.redo_history[:] = redo_history
+                if live_brk is not None:
+                    Checksec.call_syscall("brk", [live_brk])
+                for address, size, _ in protected:
+                    Checksec.call_syscall("mprotect", [address, size, Permission.NONE])
             Cache.reset_gef_caches()
         return
 
@@ -44095,7 +44244,8 @@ class GlibcHeapTryCallocCommand(GlibcHeapTryFreeCommand):
     @ModuleLoader.load_capstone
     @ModuleLoader.load_unicorn
     def do_invoke(self, args):
-        self.doit("calloc", args.size, args.nmemb)
+        # calloc(nmemb, size), while SIZE is given first
+        self.doit("calloc", args.nmemb, args.size)
         return
 
 
@@ -44251,11 +44401,11 @@ class GlibcHeapFindFakeFastCommand(GenericCommand, BufferingOutput):
     _syntax_ = parser.format_help()
 
     _note_ = "\n".join([
-        "It is not possible to find candidates that straddle the two regions.",
+        "It is not possible to find candidates that straddle adjacent memory regions.",
         "[Misaligned] and [Incorrect arena] mark the candidates that malloc rejects.",
     ])
 
-    def print_result(self, m, addr):
+    def print_result(self, m, addr, in_thread_heap):
         """Display the result of a memory search, including address, flags, and a memory dump with colored highlights."""
         if m.path == "":
             path = "unknown"
@@ -44272,7 +44422,7 @@ class GlibcHeapFindFakeFastCommand(GenericCommand, BufferingOutput):
                 msg += Color.colorify(" [Misaligned]", corrupted_msg_color)
         # __libc_malloc asserts that the arena of a chunk without IS_MMAPPED is ar_ptr, and NON_MAIN_ARENA takes it from
         # the heap_info at the aligned address, which is valid only in a heap of a thread arena
-        if chunk.has_n_bit() and not chunk.has_m_bit():
+        if chunk.has_n_bit() and not chunk.has_m_bit() and not in_thread_heap:
             msg += Color.colorify(" [Incorrect arena]", corrupted_msg_color)
         self.info_add_out(msg)
 
@@ -44330,10 +44480,21 @@ class GlibcHeapFindFakeFastCommand(GenericCommand, BufferingOutput):
             for arena in GlibcHeap.get_all_arenas()[1:]:
                 for start, _, _ in arena.get_heaps():
                     heap_starts.append(start)
+        # NON_MAIN_ARENA takes the arena from the heap_info of the heap, which is valid in a heap of a thread arena
+        thread_heaps = []
+        if self.args.include_heap and get_libc_version(silent=True) is not None:
+            for arena in GlibcHeap.get_all_arenas()[1:]:
+                try:
+                    regions = GlibcHeapTimelineCommand.heap_regions(arena, arena.top)
+                except (OSError, gdb.MemoryError):
+                    continue
+                for region in regions:
+                    thread_heaps.append((region["base"], region["end"]))
 
         reader = lambda addr, size: read_memory(addr, size, safe=True)
         vmmap = ProcessMap.get_process_maps_exclude_special_regions()
 
+        unreadable = []
         for m in vmmap:
             # RW permission required
             if not (m.permission & Permission.READ):
@@ -44359,12 +44520,25 @@ class GlibcHeapFindFakeFastCommand(GenericCommand, BufferingOutput):
                 ))
                 continue
 
+            # Read by chunks not to hold a large region at once (e.g., by a large --region-size-threshold).
             # A region may have unreadable pages (e.g., the guard page at the start of a thread stack), so skip only them.
             found_readable = False
-            for chunk_addr, data in GefUtil.iter_readable_chunks(m.page_start, m.page_end, m.size, reader, merge_adjacent=True):
-                if data is None:
+            region_unreadable = []
+            tail = b""
+            for chunk_addr, mem in GefUtil.iter_readable_chunks(m.page_start, m.page_end, 0x40_0000, reader):
+                if mem is None:
+                    # the chunks start at page boundaries, so an unreadable one ends at the next page
+                    if region_unreadable and region_unreadable[-1][1] == chunk_addr:
+                        region_unreadable[-1][1] = chunk_addr + get_pagesize()
+                    else:
+                        region_unreadable.append([chunk_addr, chunk_addr + get_pagesize()])
+                    tail = b""
                     continue
                 found_readable = True
+                # a candidate may straddle the chunks
+                data = tail + mem
+                data_addr = chunk_addr - len(tail)
+                tail = mem[-(current_arch.ptrsize * 2 - 1):]
                 # fast skip for all zero, because there may be huge mmapped memory
                 if data.count(0) == len(data):
                     continue
@@ -44383,14 +44557,25 @@ class GlibcHeapFindFakeFastCommand(GenericCommand, BufferingOutput):
 
                     # glibc aligns the user data (chunk2mem), so the base of an aligned chunk is 2 * SIZE_SZ before it
                     # (e.g., i386 has the base at 8 mod 16).
-                    if (chunk_addr + pos + current_arch.ptrsize * 2) % unit:
+                    if (data_addr + pos + current_arch.ptrsize * 2) % unit:
                         continue
 
                     # found
-                    self.print_result(m, chunk_addr + pos)
+                    addr = data_addr + pos
+                    in_thread_heap = any(base <= addr < end for base, end in thread_heaps)
+                    self.print_result(m, addr, in_thread_heap)
 
             if not found_readable:
                 self.warn_add_out("Cannot read region {:#x}-{:#x}; skipped".format(m.page_start, m.page_end))
+            else:
+                unreadable += region_unreadable
+
+        # once, since each thread stack has its own guard page (e.g., MADV_GUARD_INSTALL of glibc 2.42+)
+        if len(unreadable) == 1:
+            self.warn_add_out("Cannot read {:#x}-{:#x}; skipped".format(unreadable[0][0], unreadable[0][1]))
+        elif unreadable:
+            size = sum(range_end - range_start for range_start, range_end in unreadable)
+            self.warn_add_out("Cannot read {:d} ranges ({:#x} bytes); skipped".format(len(unreadable), size))
         return
 
     @Decorator.parse_args
@@ -44409,8 +44594,21 @@ class GlibcHeapFindFakeFastCommand(GenericCommand, BufferingOutput):
         if args.size < MIN_SIZE:
             err("Wrong size")
             return
+        if args.region_size_threshold <= 0:
+            err("--region-size-threshold must be positive")
+            return
 
         self.out = []
+        # fastbin_index() of a larger size is out of fastbinsY, which malloc uses only if global_max_fast is overwritten
+        fastbins = GlibcHeap.get_binsize_table()["fastbins"]
+        if current_arch.ptrsize == 8:
+            index = ((args.size & 0xffff_ffff) >> 4) - 2
+        else:
+            index = (args.size >> 3) - 2
+        if index > max(fastbins):
+            self.warn_add_out("SIZE is out of the fastbins (up to {:#x}) unless global_max_fast is overwritten".format(
+                max(x["size"] for x in fastbins.values()),
+            ))
         self.find_fake_fast(args.size)
         self.print_output(check_terminal_size=True)
         return
@@ -46295,6 +46493,7 @@ class GlibcHeapTimelineCommand(GenericCommand):
         if(session!==null&&data.session!==session){location.reload();return}
         session=data.session;
         for(const event of data.events)events.push(event);
+        if(data.more)setTimeout(refresh,0);
         const changed=applyDeleted(data.deleted||[]);
         if(data.events.length||changed)rebuildTimelineOrder();
         byId('status').textContent=(data.recording?'Recording':'Stopped')+' / '+
@@ -46474,13 +46673,29 @@ class GlibcHeapTimelineCommand(GenericCommand):
                     if not after_text.isdecimal():
                         self.send_error(400)
                         return
-                    after = int(after_text)
+                    # int() raises ValueError for over 4300 digits (Python 3.11+)
+                    try:
+                        after = int(after_text)
+                    except ValueError:
+                        self.send_error(400)
+                        return
+                    # A long recording is sent in parts of about 16 MiB, which the viewer fetches one after another,
+                    # not to build the whole response at once (each event has all the chunks of the heap).
+                    events = []
+                    size = 0
+                    for event in state["events"][after:]:
+                        if events and size >= 0x100_0000:
+                            break
+                        events.append(json.dumps(event, ensure_ascii=False))
+                        size += len(events[-1])
                     payload = {
-                        "events": state["events"][after:], "recording": state["enabled"],
-                        "deleted": sorted(state["deleted"]), "skip_remaining": state["skip_remaining"],
-                        "session": state["session"],
+                        "recording": state["enabled"], "deleted": sorted(state["deleted"]),
+                        "skip_remaining": state["skip_remaining"], "session": state["session"],
+                        "more": after + len(events) < len(state["events"]),
                     }
-                    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                    # the events are serialized above
+                    body = '{{"events": [{:s}], {:s}'.format(", ".join(events), json.dumps(payload, ensure_ascii=False)[1:])
+                    body = body.encode("utf-8")
                     content_type = "application/json; charset=utf-8"
                 elif path == "/api/chunk":
                     params = urllib.parse.parse_qs(query)
@@ -47048,6 +47263,9 @@ class GlibcHeapTimelineCommand(GenericCommand):
                     tids[thread.num] = thread.ptid[1] or thread.ptid[2]
                 getters = []
                 for number, _, tcache in tcaches:
+                    # a thread may exit after get_thread_tcaches (e.g., in non-stop mode)
+                    if number not in tids:
+                        continue
                     name = "tcache"
                     if tids[number] != state["pid"]:
                         name = "tcache@{:d}".format(tids[number])
@@ -47579,8 +47797,12 @@ class GlibcHeapTimelineCommand(GenericCommand):
             state["preview_label"] = label
             state["preview_operation"] = name
             state["preview_arguments"] = tuple(arguments)
+            # heap try-calloc takes SIZE before NMEMB, unlike calloc(nmemb, size)
+            command_values = values
+            if name == "calloc":
+                command_values = values[::-1]
             command = "heap try-{:s} -B {:#x} -c {:s} {:s}".format(
-                name, source["heap_end"], GefUtil.quote_gdb_argument("heap timeline mark"), " ".join(values),
+                name, source["heap_end"], GefUtil.quote_gdb_argument("heap timeline mark"), " ".join(command_values),
             )
             # the address given to start, since heap try-* cannot resolve it either
             if name in state["caller_addresses"]:
@@ -48768,7 +48990,8 @@ class RopperCommand(GenericCommand):
                         name = os.path.basename(remote_path)
                         name_limit = os.pathconf(GEF_TEMP_DIR, "PC_NAME_MAX")
                         name_limit -= len("ropper-{:s}-XXXXXXXX-".format(GefUtil.now_str()))
-                        while len(os.fsencode(name)) > name_limit:
+                        # NAME_MAX may be shorter than them (e.g., 14 of minix), and then GefUtil.mkstemp fails
+                        while name and len(os.fsencode(name)) > name_limit:
                             name = name[:-1]
                         try:
                             fd, remote_copy = GefUtil.mkstemp(prefix="ropper", suffix="-" + name)
@@ -48855,7 +49078,8 @@ class RpCommand(GenericCommand, BufferingOutput):
         # longer than what GefUtil.mkstemp adds to the copy of the input ("rp-DATETIME-XXXXXXXX-")
         name = os.path.basename(path)
         name_limit = os.pathconf(GEF_TEMP_DIR, "PC_NAME_MAX") - len("rp{:d}abth_-{:s}.txt".format(ropN, h))
-        while len(os.fsencode(name)) > name_limit:
+        # NAME_MAX may be shorter than the others (e.g., 14 of minix), and then creating the files fails below
+        while name and len(os.fsencode(name)) > name_limit:
             name = name[:-1]
         output_file = "rp{:d}{:s}_{:s}-{:s}.txt".format(ropN, astr, name, h)
         output_path = os.path.join(GEF_TEMP_DIR, output_file)
@@ -48935,6 +49159,11 @@ class RpCommand(GenericCommand, BufferingOutput):
 
     @Decorator.parse_args
     def do_invoke(self, args):
+        # rp-lin takes an unsigned 32-bit integer (0 is its default of 5), and the digits are a part of the names
+        if args.rop_N <= 0 or args.rop_N > 0xffff_ffff:
+            err("ROP_N must be from 1 to 0xffffffff")
+            return
+
         # --file reads only the local file, but --bin and --libc need the process
         if is_kgdb() or is_vmware():
             if args.bin or args.libc:
@@ -67729,6 +67958,9 @@ class DereferenceCommand(GenericCommand):
     _repeat_ = True
     _aliases_ = ["telescope"]
 
+    # each depth runs the command again in it, so the depth must be far less than the recursion limit of Python
+    MAX_DEPTH = 100
+
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("location", metavar="LOCATION", nargs="?",
                         help="the memory address to dump. (default: current_arch.sp)")
@@ -67765,7 +67997,7 @@ class DereferenceCommand(GenericCommand):
     parser.add_argument("-i", "--interval", type=lambda x: AddressUtil.parse_address(x, signed=True), default=1,
                         help="the interval of the lines to display in NB_LINES.")
     parser.add_argument("-d", "--depth", type=lambda x: AddressUtil.parse_address(x, signed=True), default=1,
-                        help="depth of recursion. (default: %(default)s)")
+                        help="depth of recursion, up to {:d}. (default: %(default)s)".format(MAX_DEPTH))
     parser.add_argument("-D", "--depth-nb-lines", type=lambda x: AddressUtil.parse_address(x, signed=True), default=4,
                         help="NB_LINES of each recursion. (default: %(default)s)")
     parser.add_argument("-p", "--phys", action="store_true",
@@ -68340,6 +68572,9 @@ class DereferenceCommand(GenericCommand):
             return
         if args.depth <= 0:
             err("DEPTH must be positive")
+            return
+        if args.depth > self.MAX_DEPTH:
+            err("Maximum DEPTH is {:d}".format(self.MAX_DEPTH))
             return
         if args.depth > 1 and args.depth_nb_lines <= 0:
             err("DEPTH_NB_LINES must be positive")
@@ -76812,13 +77047,22 @@ class GotAllCommand(GenericCommand, BufferingOutput):
                     pid = Pid.get_pid()
                     exe_path = "/proc/{:d}/exe".format(pid)
                     map_files_path = "/proc/{:d}/map_files/{:x}-{:x}".format(pid, m.page_start, m.page_end)
-                    if os.readlink(exe_path) == m.path:
+                    try:
+                        exe_link = os.readlink(exe_path)
+                    except OSError:
+                        # e.g., the leader has exited (pthread_exit of main), or the process has exited in non-stop mode
+                        exe_link = None
+                    if exe_link == m.path:
                         filepath = exe_path
                     elif os.access(map_files_path, os.R_OK):
                         filepath = map_files_path
                     else:
                         fd_dir = "/proc/{:d}/fd".format(pid)
-                        for fd in os.listdir(fd_dir):
+                        try:
+                            fds = os.listdir(fd_dir)
+                        except OSError:
+                            fds = [] # the same as above
+                        for fd in fds:
                             fd_path = os.path.join(fd_dir, fd)
                             try:
                                 # the name may be shared (e.g., memfd_create of the same name), so the inode is compared
@@ -89159,7 +89403,7 @@ class SyscallPPC32(Syscall):
         ], # arch/powerpc/kernel/signal_32.c
         "ppc_fadvise64_64": [
             "int fd", "int advice", "u32 offset_high", "u32 offset_low", "u32 len_high", "u32 len_low",
-        ], # arch/poerpc/kernel/syscalls.c
+        ], # arch/powerpc/kernel/syscalls.c
         "sys_rtas": [
             "struct rtas_args __user *uargs",
         ], # arch/powerpc/include/asm/syscalls.h
@@ -91678,6 +91922,10 @@ class MagicCommand(GenericCommand):
                 if section is not None and section.is_executable():
                     addr &= ~1
         if sym.startswith("*"):
+            # a core file may lack the page (e.g., the anonymous regions excluded by coredump_filter)
+            if not is_valid_addr(addr):
+                self.print_line("{:45s} {:>{:d}s}".format(sym, "Inaccessible", width))
+                return
             addr = read_int_from_memory(addr)
 
         addr = ProcessMap.lookup(addr)
@@ -91693,6 +91941,10 @@ class MagicCommand(GenericCommand):
         # of the mapping that has the address
         if base_section:
             base = ProcessMap.get_section_load_base_address(ProcessMap.lookup_file_section(addr.value))
+
+        if not is_valid_addr(addr.value):
+            self.print_line("{:45s} {!s} [{!s}] ({:+#011x}) -> Inaccessible".format(sym, addr, perm, addr.value - base))
+            return
 
         # a variable narrower than a pointer needs its type (e.g., `static uint8_t global_max_fast` of glibc 2.37-2.42)
         value = read_int_from_memory(addr.value)
@@ -91978,7 +92230,9 @@ class MagicCommand(GenericCommand):
                 self.resolve_and_print("_rtld_global->_dl_rtld_unlock_recursive", ld)
             self.resolve_and_print("error_print_progname", libc)
             self.title = titlify("Unwind")
-            self.resolve_and_print("'DW.ref.__gxx_personality_v0'", codebase)
+            # the offset is from codebase, which may be unknown (e.g., no auxv from gdbserver)
+            if codebase is not None:
+                self.resolve_and_print("'DW.ref.__gxx_personality_v0'", codebase)
         return
 
     @Decorator.parse_args
@@ -97132,6 +97386,10 @@ class CppMangleCommand(GenericCommand):
             mangled = self.mangle(name, is_type=args.type)
         except ValueError as e:
             err("Failed to mangle: {!s}".format(e))
+            return
+        except RecursionError:
+            # each nested type and declarator is parsed recursively
+            err("Failed to mangle: too deeply nested")
             return
 
         gef_print("{:10s} {:s}".format("Mangled:", mangled))
@@ -135624,6 +135882,10 @@ class KernelKeyringCommand(GenericCommand, BufferingOutput):
     _cmdline_ = "kkeyring"
     _category_ = "06-g. Qemu-system/KGDB Cooperation - Linux Advanced"
 
+    # each nested keyring is a recursive call, so the depth must be far less than the recursion limit of Python
+    # (Linux refuses a link that nests keyrings deeper than KEYRING_SEARCH_MAX_DEPTH (6))
+    MAX_DEPTH = 100
+
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("-hh", "--help-simple", action="store_true", help="show help without ASCII diagram.")
     group = parser.add_mutually_exclusive_group()
@@ -135636,7 +135898,7 @@ class KernelKeyringCommand(GenericCommand, BufferingOutput):
                         help="filter by specific task_struct address.")
     parser.add_argument("-f", "--filter", action="append", type=re.compile, default=[], help="comm string REGEXP filter.")
     parser.add_argument("-d", "--max-depth", type=lambda x: int(x, 0), default=6,
-                        help="maximum nested keyring depth (default: 6).")
+                        help="maximum nested keyring depth, up to {:d} (default: 6).".format(MAX_DEPTH))
     parser.add_argument("--max-keys", type=lambda x: int(x, 0), default=0x1000,
                         help="maximum number of keys to walk (default: 0x1000).")
     parser.add_argument("--meta", action="store_true", help="display offset information.")
@@ -135857,8 +136119,8 @@ class KernelKeyringCommand(GenericCommand, BufferingOutput):
     @Decorator.only_if_in_kernel_or_kpti_disabled
     def do_invoke(self, args):
         self.quiet_info("Scanning memory...")
-        if args.max_depth < 0 or args.max_keys <= 0:
-            err("--max-depth must be non-negative and --max-keys must be positive")
+        if not 0 <= args.max_depth <= self.MAX_DEPTH or args.max_keys <= 0:
+            err("--max-depth must be between 0 and {:d}, and --max-keys must be positive".format(self.MAX_DEPTH))
             return
         if (args.key is not None or args.all_keys) and (args.pid is not None or args.task_filter or args.filter):
             warn("-p, -T and -f are ignored with KEY_ADDR or --all-keys")
@@ -147579,10 +147841,17 @@ class KernelDiffCommand(GenericCommand, BufferingOutput):
             return []
         paths = []
         for name in os.listdir(directory):
+            if not name.endswith(".json"):
+                continue
             path = os.path.join(directory, name)
-            if name.endswith(".json") and stat.S_ISREG(os.lstat(path).st_mode):
-                paths.append(path)
-        return sorted(paths, key=os.path.getmtime)
+            # another gdb may delete it meanwhile (e.g., `kdiff clear`)
+            try:
+                st = os.lstat(path)
+            except FileNotFoundError:
+                continue
+            if stat.S_ISREG(st.st_mode):
+                paths.append((st.st_mtime, path))
+        return [path for _, path in sorted(paths)]
 
     @staticmethod
     def load_snapshot(path):
@@ -147660,7 +147929,8 @@ class KernelDiffCommand(GenericCommand, BufferingOutput):
 
     @staticmethod
     def normalize_output(output):
-        lines = Color.remove_color(output).rstrip().splitlines()
+        # only the newlines at the end, since the spaces at the end of a line may be the output
+        lines = Color.remove_color(output).rstrip("\n").splitlines()
         normalized = []
         for line in lines:
             match = re.fullmatch(r"-+ (.*?) -+", line)
@@ -147678,6 +147948,7 @@ class KernelDiffCommand(GenericCommand, BufferingOutput):
         original_terminal_size = GefUtil.__dict__["get_terminal_size"]
         GefUtil.get_terminal_size = staticmethod(lambda redirect="": (600, 200))
         # the progress bar of a command is also captured, and its time and speed differ every time
+        original_progress_disabled = ProgressBar.disabled
         ProgressBar.disabled = True
         try:
             for command in commands:
@@ -147712,7 +147983,7 @@ class KernelDiffCommand(GenericCommand, BufferingOutput):
                 snapshot[command] = lines
         finally:
             GefUtil.get_terminal_size = original_terminal_size
-            ProgressBar.disabled = False
+            ProgressBar.disabled = original_progress_disabled
         return snapshot
 
     @staticmethod
@@ -147777,9 +148048,14 @@ class KernelDiffCommand(GenericCommand, BufferingOutput):
                 text_base = "{:#x}".format(text_base)
             else:
                 text_base = "?"
-            mtime = datetime.datetime.fromtimestamp(os.path.getmtime(path))
+            # another gdb may delete it meanwhile (e.g., `kdiff clear`)
+            try:
+                st = os.stat(path)
+            except FileNotFoundError:
+                continue
+            mtime = datetime.datetime.fromtimestamp(st.st_mtime)
             self.out.append(fmt.format(
-                index, str(mtime), GefUtil.get_size_str(os.path.getsize(path), enable_color=False),
+                index, str(mtime), GefUtil.get_size_str(st.st_size, enable_color=False),
                 str(arch), version, text_base, str(len(snapshot.get("commands", {}))), path,
             ))
         self.print_output()
@@ -147800,7 +148076,9 @@ class KernelDiffCommand(GenericCommand, BufferingOutput):
                     paths.append(path)
 
         for path in paths:
-            os.unlink(path)
+            # another gdb may delete it meanwhile
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(path)
         info("Removed {:d} snapshot(s)".format(len(paths)))
         return
 
@@ -147830,8 +148108,12 @@ class KernelDiffCommand(GenericCommand, BufferingOutput):
         path = self.save_snapshot(kernel_id, jiffies, canary, snapshot)
         if path is None:
             return
-        index = self.get_saved_files().index(path)
-        ok("Kernel snapshot saved as [{:d}]: {:s}".format(index, path))
+        files = self.get_saved_files()
+        # another gdb may delete it meanwhile (e.g., `kdiff clear all`)
+        if path not in files:
+            err("{:s} was deleted by another session".format(path))
+            return
+        ok("Kernel snapshot saved as [{:d}]: {:s}".format(files.index(path), path))
         return
 
     @Decorator.only_if_gdb_running
@@ -150586,10 +150868,14 @@ class ExecSyscall(ExecAsm):
             elif regs.get("$psr", 0) & (1 << 20):
                 return value
             return None
-        if AddressUtil.is_msb_on(value):
-            errno = -u2i(value, current_arch.ptrsize * 8)
-            if 0 < errno <= 4095:
-                return errno
+        # x32 returns a 64-bit value in rax, unlike its 32-bit pointer (e.g., the 64-bit offset of lseek)
+        if is_x86_64():
+            width = 64
+        else:
+            width = current_arch.ptrsize * 8
+        errno = -u2i(value, width)
+        if 0 < errno <= 4095:
+            return errno
         return None
 
     def __init__(self, nr, args, debug=False, use_bp=False):
@@ -223482,91 +223768,112 @@ class PartitionAllocDumpCommand(GenericCommand, BufferingOutput):
         roots = []
         blink_roots = set()
         malloc_roots = []
+        reader = lambda addr, size: read_memory(addr, size, safe=True)
         for start, end in chromium_rw_ranges:
-            # explode to each qword (if 64 bit arch) or dword (if 32 bit arch)
-            data_list = slice_unpack(read_memory(start, end - start), current_arch.ptrsize)
-            addr_list = list(range(start, end, current_arch.ptrsize))
-
-            """
-            https://source.chromium.org/chromium/chromium/src/+/main:third_party/blink/renderer/  \
-            platform/wtf/allocator/partitions.cc
-
-            partition_alloc::PartitionRoot* Partitions::fast_malloc_root_ = nullptr;
-            partition_alloc::PartitionRoot* Partitions::array_buffer_root_ = nullptr;
-            partition_alloc::PartitionRoot* Partitions::buffer_root_ = nullptr;
-
-            Observed v160 Linux x64 snapshot 1742397 (2026-11-15):
-            0x62264f791780 <blink::Partitions::fast_malloc_root_>: 0x0000000000000000
-            0x62264f791788 <blink::Partitions::array_buffer_root_>: 0x000062264f7953c0
-            0x62264f791790 <blink::Partitions::buffer_root_>: 0x000062264f7917c0
-            0x62264f791798 <guard variable for blink::Partitions::Initialize()::initialized>: 0x00184c7700000101
-
-            [blink::Partitions::InitializeOnce()::buffer_allocator]
-            0x62264f7917c0: 0x0000000000000000
-
-            [blink::Partitions::InitializeArrayBufferPartition()::array_buffer_allocator]
-            0x62264f7953c0: 0x0000000000000000
-            """
-            # check consecutive quadruples
-            for addr, data in zip(n_gram(addr_list, 4), n_gram(data_list, 4)):
-                # Debian v156 x64 omits fast_malloc_root_; data[0] can be unrelated to Blink.
-                # array_buffer_root_, buffer_root_ and the initialization guard remain adjacent.
-                # array_buffer_root_ and buffer_root_ must both be non-zero.
-                # Both roots and their pointers must lie in the writable image/BSS range.
-                if not roots_start <= data[1] < roots_end or not roots_start <= data[2] < roots_end:
+            # read by 4 MiB not to hold a large .data/.bss at once, where a quadruple may straddle the chunks
+            pointers = []
+            tail = b""
+            for chunk_addr, mem in GefUtil.iter_readable_chunks(start, end, 0x40_0000, reader):
+                if mem is None:
+                    tail = b""
                     continue
-                # On Linux, PartitionRoot::Settings has 64-byte cacheline alignment; the roots must be distinct.
-                if data[1] & 0x3f or data[2] & 0x3f or data[1] == data[2]:
-                    continue
-                # initialized must be bool 0x01; only the guard's low byte is the initialization flag.
-                if data[3] & 0xff != 1:
-                    continue
-                # Root spacing and Settings flag bytes vary; check inverted_self_ and extent backlinks.
-                # A fixed buffer_root_size range or zero-word pattern in Settings is not required.
-                # read_root() checks initialized_ == 1 after the buckets and inverted_self_ == ~root.addr.
-                # validate_root() checks the sentinel, ring bounds and extent -> root backlinks, if extents exist.
-                try:
-                    for root_addr in data[1:3]:
-                        root, _ = self.read_root(root_addr, "candidate")
-                        self.root = root
-                        self.validate_root(root)
-                except gdb.error:
-                    continue
-                # check root struct.
+                mem = tail + mem
+                # the words of the tail are already checked as the pointers to the root of malloc
+                skip = len(tail) // current_arch.ptrsize
+                mem_addr = chunk_addr - len(tail)
+                tail = mem[-current_arch.ptrsize * 3:]
+                # explode to each qword (if 64 bit arch) or dword (if 32 bit arch)
+                data_list = slice_unpack(mem, current_arch.ptrsize)
+                addr_list = list(range(mem_addr, mem_addr + len(mem), current_arch.ptrsize))
+
                 """
-                Settings values vary with the build and runtime configuration.
+                https://source.chromium.org/chromium/chromium/src/+/main:third_party/blink/renderer/  \
+                platform/wtf/allocator/partitions.cc
+
+                partition_alloc::PartitionRoot* Partitions::fast_malloc_root_ = nullptr;
+                partition_alloc::PartitionRoot* Partitions::array_buffer_root_ = nullptr;
+                partition_alloc::PartitionRoot* Partitions::buffer_root_ = nullptr;
+
                 Observed v160 Linux x64 snapshot 1742397 (2026-11-15):
+                0x62264f791780 <blink::Partitions::fast_malloc_root_>: 0x0000000000000000
+                0x62264f791788 <blink::Partitions::array_buffer_root_>: 0x000062264f7953c0
+                0x62264f791790 <blink::Partitions::buffer_root_>: 0x000062264f7917c0
+                0x62264f791798 <guard variable for blink::Partitions::Initialize()::initialized>: 0x00184c7700000101
 
                 [blink::Partitions::InitializeOnce()::buffer_allocator]
-                0x62264f7917c0: 0x0000000000000000      0xffffffffffffffff
-                0x62264f7917d0: 0x0000000200000001      0x00002b8400000000
-                0x62264f7917e0: 0xfffffffc00000000      0x000062264f566008
-                0x62264f7917f0: 0x00002b8400000000      0xfffffffc00000000
+                0x62264f7917c0: 0x0000000000000000
 
                 [blink::Partitions::InitializeArrayBufferPartition()::array_buffer_allocator]
-                0x62264f7953c0: 0x0000000000000000      0xffffffffffffffff
-                0x62264f7953d0: 0x0000000300000000      0x000009c800000000
-                0x62264f7953e0: 0xfffffffc00000000      0x000062264f56a008
-                0x62264f7953f0: 0x000009c800000000      0xfffffffc00000000
+                0x62264f7953c0: 0x0000000000000000
                 """
-                Root = collections.namedtuple("Root", ["name", "address"])
-                root_candidate = [
-                    Root("array_buffer_root_", addr[1]),
-                    Root("buffer_root_", addr[2]),
-                ]
-                # fast_malloc_root_ may be zero; a non-zero predecessor needs the same root validation.
-                if data[0] == 0:
-                    root_candidate.insert(0, Root("fast_malloc_root_", addr[0]))
-                elif roots_start <= data[0] < roots_end and data[0] & 0x3f == 0:
+                # check consecutive quadruples
+                for addr, data in zip(n_gram(addr_list, 4), n_gram(data_list, 4)):
+                    # Debian v156 x64 omits fast_malloc_root_; data[0] can be unrelated to Blink.
+                    # array_buffer_root_, buffer_root_ and the initialization guard remain adjacent.
+                    # array_buffer_root_ and buffer_root_ must both be non-zero.
+                    # Both roots and their pointers must lie in the writable image/BSS range.
+                    if not roots_start <= data[1] < roots_end or not roots_start <= data[2] < roots_end:
+                        continue
+                    # On Linux, PartitionRoot::Settings has 64-byte cacheline alignment; the roots must be distinct.
+                    if data[1] & 0x3f or data[2] & 0x3f or data[1] == data[2]:
+                        continue
+                    # initialized must be bool 0x01; only the guard's low byte is the initialization flag.
+                    if data[3] & 0xff != 1:
+                        continue
+                    # Root spacing and Settings flag bytes vary; check inverted_self_ and extent backlinks.
+                    # A fixed buffer_root_size range or zero-word pattern in Settings is not required.
+                    # read_root() checks initialized_ == 1 after the buckets and inverted_self_ == ~root.addr.
+                    # validate_root() checks the sentinel, ring bounds and extent -> root backlinks, if extents exist.
                     try:
-                        root, _ = self.read_root(data[0], "candidate")
-                        self.root = root
-                        self.validate_root(root)
-                        root_candidate.insert(0, Root("fast_malloc_root_", addr[0]))
+                        for root_addr in data[1:3]:
+                            root, _ = self.read_root(root_addr, "candidate")
+                            self.root = root
+                            self.validate_root(root)
                     except gdb.error:
-                        pass
-                roots.append(root_candidate)
-                blink_roots.update(data[1:3])
+                        continue
+                    # check root struct.
+                    """
+                    Settings values vary with the build and runtime configuration.
+                    Observed v160 Linux x64 snapshot 1742397 (2026-11-15):
+
+                    [blink::Partitions::InitializeOnce()::buffer_allocator]
+                    0x62264f7917c0: 0x0000000000000000      0xffffffffffffffff
+                    0x62264f7917d0: 0x0000000200000001      0x00002b8400000000
+                    0x62264f7917e0: 0xfffffffc00000000      0x000062264f566008
+                    0x62264f7917f0: 0x00002b8400000000      0xfffffffc00000000
+
+                    [blink::Partitions::InitializeArrayBufferPartition()::array_buffer_allocator]
+                    0x62264f7953c0: 0x0000000000000000      0xffffffffffffffff
+                    0x62264f7953d0: 0x0000000300000000      0x000009c800000000
+                    0x62264f7953e0: 0xfffffffc00000000      0x000062264f56a008
+                    0x62264f7953f0: 0x000009c800000000      0xfffffffc00000000
+                    """
+                    Root = collections.namedtuple("Root", ["name", "address"])
+                    root_candidate = [
+                        Root("array_buffer_root_", addr[1]),
+                        Root("buffer_root_", addr[2]),
+                    ]
+                    # fast_malloc_root_ may be zero; a non-zero predecessor needs the same root validation.
+                    if data[0] == 0:
+                        root_candidate.insert(0, Root("fast_malloc_root_", addr[0]))
+                    elif roots_start <= data[0] < roots_end and data[0] & 0x3f == 0:
+                        try:
+                            root, _ = self.read_root(data[0], "candidate")
+                            self.root = root
+                            self.validate_root(root)
+                            root_candidate.insert(0, Root("fast_malloc_root_", addr[0]))
+                        except gdb.error:
+                            pass
+                    roots.append(root_candidate)
+                    blink_roots.update(data[1:3])
+
+                # the pointers to the root of malloc are checked after the range, since they skip the roots of Blink
+                for addr, data in zip(addr_list[skip:], data_list[skip:]):
+                    if addr & 0x3f or data & 0x3f:
+                        continue
+                    if not roots_start <= data < roots_end:
+                        continue
+                    pointers.append((addr, data))
 
             """
             https://source.chromium.org/chromium/chromium/src/+/main:base/allocator/partition_allocator/  \
@@ -223586,11 +223893,7 @@ class PartitionAllocDumpCommand(GenericCommand, BufferingOutput):
             """
             # instance_ of g_roots[0] (g_root until v145) points to the root constructed just after it in instance_buffer_,
             # until ConfigurePartitions() replaces it with a new root. The original root stays in instance_buffer_.
-            for addr, data in zip(addr_list, data_list):
-                if addr & 0x3f or data & 0x3f:
-                    continue
-                if not roots_start <= data < roots_end:
-                    continue
+            for addr, data in pointers:
                 # &fast_malloc_root_ + 0x40 is buffer_allocator in v160 x64, which matches if fast_malloc_root_ is set.
                 if addr + 0x40 in blink_roots:
                     continue
@@ -223724,11 +224027,21 @@ class PartitionAllocDumpCommand(GenericCommand, BufferingOutput):
             chromium_rw_ranges = self.get_writable_ranges()
             if chromium_rw_ranges is None:
                 return None
+            reader = lambda addr, size: read_memory(addr, size, safe=True)
             for start, end in chromium_rw_ranges:
-                data_list = slice_unpack(read_memory(start, end - start), ptrsize)
-                for idx in range(len(data_list) - 3):
-                    if data_list[idx] == needle1 and data_list[idx + 3] == needle2:
-                        needle = start + idx * ptrsize
+                # read by 4 MiB not to hold a large .data/.bss at once, where the needles may straddle the chunks
+                tail = b""
+                for chunk_addr, mem in GefUtil.iter_readable_chunks(start, end, 0x40_0000, reader):
+                    if mem is None:
+                        tail = b""
+                        continue
+                    mem = tail + mem
+                    mem_addr = chunk_addr - len(tail)
+                    tail = mem[-ptrsize * 3:]
+                    data_list = slice_unpack(mem, ptrsize)
+                    for idx in range(len(data_list) - 3):
+                        if data_list[idx] == needle1 and data_list[idx + 3] == needle2:
+                            needle = mem_addr + idx * ptrsize
         tids = set()
         if needle is not None:
             if read_int_from_memory(needle) != needle1 or read_int_from_memory(needle + 3 * ptrsize) != needle2:
@@ -223760,26 +224073,29 @@ class PartitionAllocDumpCommand(GenericCommand, BufferingOutput):
             heads = {}
             checked = set()
             for start, end in chromium_rw_ranges:
-                data_list = slice_unpack(read_memory(start, end - start), ptrsize)
-                for idx, x in enumerate(data_list):
-                    if x == 0 or x & (ptrsize - 1) or rw_start <= x < rw_end or x in checked:
+                # read by 4 MiB not to hold a large .data/.bss at once
+                for chunk_addr, mem in GefUtil.iter_readable_chunks(start, end, 0x40_0000, reader):
+                    if mem is None:
                         continue
-                    checked.add(x)
-                    i = bisect.bisect_right(writable_starts, x) - 1
-                    if i < 0 or writable_ranges[i][1] <= x:
-                        continue
-                    # read_thread_cache() searches root_ within 0x2000 bytes, where most pointers do not have the root
-                    data = read_memory(x, 0x2000, safe=True)
-                    if data is not None and root.addr not in slice_unpack(data, ptrsize):
-                        continue
-                    thread_cache = self.read_thread_cache(x, root)
-                    if thread_cache is None:
-                        continue
-                    if read_int_from_memory(thread_cache.root_addr + 3 * ptrsize, safe=True) != 0: # prev_
-                        continue
-                    if tids and thread_cache.thread_id_ not in tids:
-                        continue
-                    heads.setdefault(x, start + idx * ptrsize)
+                    for idx, x in enumerate(slice_unpack(mem, ptrsize)):
+                        if x == 0 or x & (ptrsize - 1) or rw_start <= x < rw_end or x in checked:
+                            continue
+                        checked.add(x)
+                        i = bisect.bisect_right(writable_starts, x) - 1
+                        if i < 0 or writable_ranges[i][1] <= x:
+                            continue
+                        # read_thread_cache() searches root_ within 0x2000 bytes, where most pointers do not have the root
+                        data = read_memory(x, 0x2000, safe=True)
+                        if data is not None and root.addr not in slice_unpack(data, ptrsize):
+                            continue
+                        thread_cache = self.read_thread_cache(x, root)
+                        if thread_cache is None:
+                            continue
+                        if read_int_from_memory(thread_cache.root_addr + 3 * ptrsize, safe=True) != 0: # prev_
+                            continue
+                        if tids and thread_cache.thread_id_ not in tids:
+                            continue
+                        heads.setdefault(x, chunk_addr + idx * ptrsize)
             # The whole list is checked below. Other pointers to a ThreadCache, such as a stale one, make it ambiguous.
             if len(heads) != 1:
                 self.err_add_out("Could not find the ThreadCache registry (no symbol, kThreadCacheNeedleArray or list_head_)")
@@ -225552,6 +225868,7 @@ class SsmallocHeapDumpCommand(GenericCommand, BufferingOutput):
         # gpool_init() sets pool_start, pool_end and free_start to RAW_POOL_START, and they keep
         # pool_start <= free_start <= pool_end. The pool grows by ALLOC_UNIT and is cut into CHUNK_SIZE.
         raw_pool_start = (0x600000000000 // self.CHUNK_SIZE + 1) * self.CHUNK_SIZE
+        reader = lambda addr, size: read_memory(addr, size, safe=True)
         for zone in ProcessMap.get_info_files():
             # the stripped static binary has no symbol, but has the sections
             if zone.name not in (".data", ".bss"):
@@ -225559,19 +225876,26 @@ class SsmallocHeapDumpCommand(GenericCommand, BufferingOutput):
             start = align_to_ptrsize(zone.zone_start)
             if zone.zone_end - start < 0x18:
                 continue
-            data = read_memory(start, zone.zone_end - start, safe=True)
-            if data is None:
-                continue
-            values = slice_unpack(data[:len(data) & ~7], 8)
-            for i in range(len(values) - 2):
-                if values[i] != raw_pool_start:
+            # read by 4 MiB not to hold a large .data/.bss at once, where the 3 words may straddle the chunks
+            tail = b""
+            for chunk_addr, mem in GefUtil.iter_readable_chunks(start, zone.zone_end, 0x40_0000, reader):
+                if mem is None:
+                    tail = b""
                     continue
-                pool_end, free_start = values[i + 1:i + 3]
-                if not raw_pool_start <= free_start <= pool_end:
-                    continue
-                if (pool_end - raw_pool_start) % 0x400000 or (free_start - raw_pool_start) % self.CHUNK_SIZE:
-                    continue
-                return start + i * 8 - self.offset_gpool_pool_start
+                data = tail + mem
+                data_addr = chunk_addr - len(tail)
+                data = data[:len(data) & ~7]
+                tail = data[-0x10:]
+                values = slice_unpack(data, 8)
+                for i in range(len(values) - 2):
+                    if values[i] != raw_pool_start:
+                        continue
+                    pool_end, free_start = values[i + 1:i + 3]
+                    if not raw_pool_start <= free_start <= pool_end:
+                        continue
+                    if (pool_end - raw_pool_start) % 0x400000 or (free_start - raw_pool_start) % self.CHUNK_SIZE:
+                        continue
+                    return data_addr + i * 8 - self.offset_gpool_pool_start
         return None
 
     def read_dchunk(self, addr):
@@ -230536,22 +230860,26 @@ class StreamflowHeapDumpCommand(GenericCommand, BufferingOutput):
                     break
                 end += 1
             start, end = maps[start].page_start, maps[end].page_end
-        data = read_memory(start, end - start)
         page_pools = [read_int_from_memory(superpage) for superpage in superpages]
         zero_page = bytes(self.PAGE_SIZE)
         fmt = Endian.arrow_str() + "Q"
-        for page in range(0, len(data), self.PAGE_SIZE):
-            if data[page:page + self.PAGE_SIZE] == zero_page:
+        # read by 4 MiB not to hold a large .data/.bss at once, where the slots do not straddle the pages
+        reader = lambda addr, size: read_memory(addr, size, safe=True)
+        for chunk_addr, data in GefUtil.iter_readable_chunks(start, end, 0x40_0000, reader):
+            if data is None:
                 continue
-            for offset in range(page, min(page + self.PAGE_SIZE, len(data) - 7), current_arch.ptrsize):
-                top = self.decode_top(struct.unpack_from(fmt, data, offset)[0])
-                if not any(x <= top < x + self.SUPERPAGE_SIZE for x in page_pools) or not self.is_pageblock(top):
+            for page in range(0, len(data), self.PAGE_SIZE):
+                if data[page:page + self.PAGE_SIZE] == zero_page:
                     continue
-                # the slot is queue.both of global_partial_pageblocks[cl]
-                cl = self.class_to_size.index(self.read_pageblock(top).object_size)
-                addr = start + offset - 0x40 - self.sizeof_counting_lf_lifo_queue * cl
-                if self.is_global_partial(addr):
-                    return addr
+                for offset in range(page, min(page + self.PAGE_SIZE, len(data) - 7), current_arch.ptrsize):
+                    top = self.decode_top(struct.unpack_from(fmt, data, offset)[0])
+                    if not any(x <= top < x + self.SUPERPAGE_SIZE for x in page_pools) or not self.is_pageblock(top):
+                        continue
+                    # the slot is queue.both of global_partial_pageblocks[cl]
+                    cl = self.class_to_size.index(self.read_pageblock(top).object_size)
+                    addr = chunk_addr + offset - 0x40 - self.sizeof_counting_lf_lifo_queue * cl
+                    if self.is_global_partial(addr):
+                        return addr
         return None
 
     def get_list(self, head, is_valid):
@@ -230725,6 +231053,9 @@ class StreamflowHeapDumpCommand(GenericCommand, BufferingOutput):
         if superpage_list is None:
             self.err_add_out("Could not find superpage_list")
             return
+        # it may be found from the other threads (see get_superpage_list)
+        if not heap_list:
+            self.info_add_out("Only the global data are shown")
         superpages, error = self.get_list(read_int_from_memory(superpage_list), self.is_superpage)
 
         try:
@@ -230755,8 +231086,10 @@ class StreamflowHeapDumpCommand(GenericCommand, BufferingOutput):
             except gdb.error:
                 err("Cannot read local_heap")
                 return
-            if not heap_list:
-                self.err_add_out("Could not find local_heap; specify --heap")
+            if not heap_list and args.all:
+                self.err_add_out("Could not find local_heap of any thread; specify --heap")
+            elif not heap_list:
+                self.err_add_out("Could not find local_heap of the selected thread; specify --heap, or -a for all threads")
 
         for thread_num, local_heap in heap_list:
             try:
@@ -231142,14 +231475,15 @@ class SupermallocHeapDumpCommand(GenericCommand, BufferingOutput):
             return addr, read_int_from_memory(addr)
         except gdb.error:
             pass
+        # read by 4 MiB not to hold a large .data/.bss at once
+        reader = lambda addr, size: read_memory(addr, size, safe=True)
         for _, start, end in self.get_data_regions():
-            try:
-                words = slice_unpack(read_memory(start, end - start), 8)
-            except gdb.MemoryError:
-                continue
-            for i, value in enumerate(words):
-                if value and value % self.CHUNK_SIZE == 0 and self.is_chunk_infos(value):
-                    return start + i * 8, value
+            for chunk_addr, data in GefUtil.iter_readable_chunks(start, end, 0x40_0000, reader):
+                if data is None:
+                    continue
+                for i, value in enumerate(slice_unpack(data, 8)):
+                    if value and value % self.CHUNK_SIZE == 0 and self.is_chunk_infos(value):
+                        return chunk_addr + i * 8, value
         return None
 
     def get_static_candidates(self):
@@ -231695,23 +232029,30 @@ class DlmallocHeapDumpCommand(GenericCommand, BufferingOutput):
                 regions[-1][1] = m.page_end
             else:
                 regions.append([m.page_start, m.page_end])
+        reader = lambda addr, size: read_memory(addr, size, safe=True)
         for start, end in regions:
-            try:
-                words = slice_unpack(read_memory(start, end - start), ptrsize)
-            except gdb.MemoryError:
-                continue
-            for i in range(len(words) - 5):
-                bin0 = start + ptrsize * i
-                if not words[i + 2] == words[i + 3] == bin0 or not words[i + 4] == words[i + 5] == bin0 + ptrsize * 2:
+            # read by 4 MiB not to hold a large .data/.bss at once, where the 6 words may straddle the chunks
+            tail = b""
+            for chunk_addr, mem in GefUtil.iter_readable_chunks(start, end, 0x40_0000, reader):
+                if mem is None:
+                    tail = b""
                     continue
-                # smallbins follow 7 fields (2.8.0~2.8.3) or 8 fields with release_checks (2.8.4~)
-                for nfields in (7, 8):
-                    try:
-                        ms = self.read_mstate(bin0 - 8 - ptrsize * nfields)
-                    except gdb.MemoryError:
+                data = tail + mem
+                data_addr = chunk_addr - len(tail)
+                tail = data[-ptrsize * 5:]
+                words = slice_unpack(data, ptrsize)
+                for i in range(len(words) - 5):
+                    bin0 = data_addr + ptrsize * i
+                    if not words[i + 2] == words[i + 3] == bin0 or not words[i + 4] == words[i + 5] == bin0 + ptrsize * 2:
                         continue
-                    if self.is_mstate(ms):
-                        return ms
+                    # smallbins follow 7 fields (2.8.0~2.8.3) or 8 fields with release_checks (2.8.4~)
+                    for nfields in (7, 8):
+                        try:
+                            ms = self.read_mstate(bin0 - 8 - ptrsize * nfields)
+                        except gdb.MemoryError:
+                            continue
+                        if self.is_mstate(ms):
+                            return ms
         return None
 
     def read_chunk(self, ms, addr, nwords):
@@ -232908,13 +233249,24 @@ class JemallocHeapDumpCommand(GenericCommand, BufferingOutput):
         for m in targets:
             if m.is_writable() or not m.is_readable():
                 continue
-            # a map of a core file may have unreadable pages (e.g., the end of a segment on gdb 9.2)
-            data = GefUtil.read_memory_padded(m.page_start, m.size)
-            if m.path not in paths and b"<jemalloc>" not in data:
-                continue
-            found = pattern.search(data)
-            if found:
-                return (int(found.group(1)), int(found.group(2)), int(found.group(3))), found.group(0).decode()
+            # read by 4 MiB not to hold a large text at once, where the strings may straddle the chunks
+            has_prefix = m.path in paths
+            found = None
+            tail = b""
+            for addr in range(m.page_start, m.page_end, 0x40_0000):
+                size = min(0x40_0000, m.page_end - addr)
+                # a map of a core file may have unreadable pages (e.g., the end of a segment on gdb 9.2)
+                data = tail + GefUtil.read_memory_padded(addr, size)
+                tail = data[-0x100:]
+                if b"<jemalloc>" in data:
+                    has_prefix = True
+                if found is None:
+                    found = pattern.search(data)
+                    # the string at the end may continue in the next chunk, and it is searched again there
+                    if found and found.end() == len(data) and addr + size < m.page_end:
+                        found = None
+                if has_prefix and found:
+                    return (int(found.group(1)), int(found.group(2)), int(found.group(3))), found.group(0).decode()
         return None, None
 
     def region_state(self, record, i):
@@ -233449,7 +233801,10 @@ class MozjemallocHeapDumpCommand(GenericCommand, BufferingOutput):
                 cur = left
             cur = stack.pop()
             nodes.append(cur)
-            cur = read_int_from_memory(cur + link + self.ptrsize) & ~1
+            right = read_int_from_memory(cur + link + self.ptrsize, safe=True)
+            if right is None:
+                return nodes, "{:#x} (corrupted)".format(cur)
+            cur = right & ~1
         return nodes, None
 
     def walk_list(self, head, is_valid):
@@ -233468,7 +233823,9 @@ class MozjemallocHeapDumpCommand(GenericCommand, BufferingOutput):
             nodes.append(cur)
             seen.add(cur)
             previous = cur
-            cur = read_int_from_memory(cur + self.run_layout["list"])
+            cur = read_int_from_memory(cur + self.run_layout["list"], safe=True)
+            if cur is None:
+                return nodes, "{:#x} (corrupted)".format(previous)
         return nodes, None
 
     def link_runs(self, b, records):
@@ -233553,27 +233910,44 @@ class MozjemallocHeapDumpCommand(GenericCommand, BufferingOutput):
             else:
                 regions.append([m.page_start, m.page_end])
         best, best_distance = (None, []), None
+        reader = lambda addr, size: read_memory(addr, size, safe=True)
         for start, end in regions:
-            words = self.read_words(start, end - start)
-            if words is None:
+            # read by 4 MiB not to hold a large .data/.bss at once
+            candidates = []
+            for chunk_addr, data in GefUtil.iter_readable_chunks(start, end, 0x40_0000, reader):
+                if data is None:
+                    continue
+                for k, value in enumerate(slice_unpack(data, self.ptrsize)):
+                    index = bisect.bisect_right(starts, value) - 1
+                    if index < 0 or value >= anon[index][1] or not self.is_extent_node(value):
+                        continue
+                    # mLinkByAddr
+                    nodes, error = self.walk_tree(value, self.ptrsize * 2, self.is_extent_node)
+                    if error:
+                        continue
+                    values = [self.read_words(node + self.ptrsize * 4, self.ptrsize * 3) for node in nodes]
+                    if any(x[0] >= y[0] for x, y in zip(values, values[1:])):
+                        continue
+                    candidates.append((chunk_addr + k * self.ptrsize, nodes, values, sum(x[1] for x in values)))
+            if not candidates:
                 continue
-            for k, value in enumerate(words):
-                index = bisect.bisect_right(starts, value) - 1
-                if index < 0 or value >= anon[index][1] or not self.is_extent_node(value):
+            # huge_allocated in the same module is the total of mSize. It rejects the free list of extent_node_t,
+            # whose stale links may still form a tree.
+            totals = {total for _, _, _, total in candidates}
+            distances = [None] * len(candidates)
+            for chunk_addr, data in GefUtil.iter_readable_chunks(start, end, 0x40_0000, reader):
+                if data is None:
                     continue
-                # mLinkByAddr
-                nodes, error = self.walk_tree(value, self.ptrsize * 2, self.is_extent_node)
-                if error:
-                    continue
-                values = [self.read_words(node + self.ptrsize * 4, self.ptrsize * 3) for node in nodes]
-                if any(x[0] >= y[0] for x, y in zip(values, values[1:])):
-                    continue
-                # huge_allocated in the same module is the total of mSize. It rejects the free list of extent_node_t,
-                # whose stale links may still form a tree.
-                total = sum(x[1] for x in values)
-                distance = min((abs(i - k) for i, x in enumerate(words) if x == total), default=None)
+                for i, x in enumerate(slice_unpack(data, self.ptrsize)):
+                    if x not in totals:
+                        continue
+                    for n, (addr, _, _, total) in enumerate(candidates):
+                        distance = abs(chunk_addr + i * self.ptrsize - addr)
+                        if x == total and (distances[n] is None or distance < distances[n]):
+                            distances[n] = distance
+            for (addr, nodes, values, _), distance in zip(candidates, distances):
                 if distance is not None and (best_distance is None or distance < best_distance):
-                    best = start + k * self.ptrsize, [(node,) + tuple(x) for node, x in zip(nodes, values)]
+                    best = addr, [(node,) + tuple(x) for node, x in zip(nodes, values)]
                     best_distance = distance
         return best
 
@@ -237346,7 +237720,7 @@ class NewlibHeapDumpCommand(GenericCommand, BufferingOutput):
                 return False
         return True
 
-    def get_data_regions(self):
+    def get_data_ranges(self):
         # newlib is linked statically, so its variables are in the writable segments of the ELF, also on bare-metal
         filepath = Path.get_filepath() or Path.get_remote_filepath()
         elf = None
@@ -237380,24 +237754,35 @@ class NewlibHeapDumpCommand(GenericCommand, BufferingOutput):
             for m in ProcessMap.get_process_maps_exclude_special_regions():
                 if m.is_writable() and not m.path.startswith("[stack"):
                     ranges.append((m.page_start, m.page_end))
+        return ranges
+
+    def iter_data_words(self, ranges):
+        """Yield the address and the words of the ranges by 4 MiB, not to hold a large RAM of qemu-system at once.
+        The chunks overlap by the words of __malloc_av_ but one, so that it is found across the chunks."""
         ptrsize = current_arch.ptrsize
-        regions = []
+        overlap = (self.NAV * 2 + 1) * ptrsize
+        reader = lambda addr, size: read_memory(addr, size, safe=True)
         for start, end in ranges:
-            if end - start < ptrsize:
-                continue
-            data = read_memory(start, end - start - (end - start) % ptrsize, safe=True)
-            if data is not None:
-                regions.append((start, slice_unpack(data, ptrsize)))
+            tail = b""
+            for chunk_addr, mem in GefUtil.iter_readable_chunks(start, end, 0x40_0000, reader):
+                if mem is None:
+                    tail = b""
+                    continue
+                data = tail + mem
+                data_addr = chunk_addr - len(tail)
+                data = data[:len(data) - len(data) % ptrsize]
+                tail = data[-overlap:]
+                yield data_addr, slice_unpack(data, ptrsize)
                 # pointers are aligned to 2 bytes on m68k, so -fdata-sections may place the variables there
                 if is_m68k():
-                    regions.append((start + 2, slice_unpack(data[2:len(data) - 2], ptrsize)))
-        return regions
+                    yield data_addr + 2, slice_unpack(data[2:len(data) - 2], ptrsize)
+        return
 
-    def find_av(self, regions):
+    def find_av(self, ranges):
         ptrsize = current_arch.ptrsize
         nwords = self.NAV * 2 + 2
         found = None
-        for start, words in regions:
+        for start, words in self.iter_data_words(ranges):
             for i in range(len(words) - nwords + 1):
                 addr = start + ptrsize * i
                 if words[i + 3] != addr:
@@ -237422,10 +237807,10 @@ class NewlibHeapDumpCommand(GenericCommand, BufferingOutput):
                     found = av
         return found
 
-    def find_free_list(self, regions):
+    def find_free_list(self, ranges):
         ptrsize = current_arch.ptrsize
         found = None
-        for start, words in regions:
+        for start, words in self.iter_data_words(ranges):
             for i in range(len(words) - 1):
                 # __malloc_free_list and __malloc_sbrk_start are defined together in either order
                 for j, k in ((i, i + 1), (i + 1, i)):
@@ -237564,10 +237949,10 @@ class NewlibHeapDumpCommand(GenericCommand, BufferingOutput):
                 err("Cannot read __malloc_free_list at {:#x}".format(free_list))
                 return
         else:
-            regions = self.get_data_regions()
-            av = self.find_av(regions)
+            ranges = self.get_data_ranges()
+            av = self.find_av(ranges)
             if av is None:
-                free_list, sbrk_addr, swappable = self.find_free_list(regions) or (None, None, False)
+                free_list, sbrk_addr, swappable = self.find_free_list(ranges) or (None, None, False)
             if av is None and free_list is None:
                 err("Could not find __malloc_av_ or __malloc_free_list")
                 return
@@ -267369,10 +267754,16 @@ class UefiOvmfInfoCommand(GenericCommand, BufferingOutput):
     def scan_memory_iter(self):
         keywords = (b"PEI SERV", b"BOOTSERV", b"DXE_SERV", b"IBI SYST", b"RUNTSERV", b"mmap")
         ranges = self.get_search_ranges()
+        total = sum(end - start for start, end in ranges)
+        scanned = 0
         for start, end in sorted(ranges, reverse=True):
             tail = b""
             while end > start:
                 current = max(start, end - 0x100000)
+                # the scan reads about 40 MiB per second (e.g., 3 minutes for 6 GiB), and the tables may be low in RAM
+                if scanned < 0x4000_0000 <= scanned + end - current:
+                    info("Scanned 1 GiB of {:d} MiB of RAM from the top; --start and --end narrow it".format(total >> 20))
+                scanned += end - current
                 try:
                     data = read_physmem(current, end - current)
                 except (gdb.MemoryError, ValueError, OverflowError):
@@ -267718,6 +268109,9 @@ class UefiOvmfInfoCommand(GenericCommand, BufferingOutput):
 
         if not self.mEfiSystemTable:
             return None
+        # EDK2 has some tens of entries, and a broken count would make a huge read
+        if self.mEfiSystemTable["NumberOfConfigurationTableEntries"] > 0x1000:
+            return None
         # EFI_CONFIGURATION_TABLE is a GUID and a pointer
         entry_size = 0x10 + self.mEfiSystemTable["__ptrsize"]
         size = entry_size * self.mEfiSystemTable["NumberOfConfigurationTableEntries"]
@@ -268018,7 +268412,7 @@ class UefiOvmfInfoCommand(GenericCommand, BufferingOutput):
         ]
         images = []
         table = header["EfiDebugImageInfoTable"]
-        # an unloaded image leaves NULL in its slot
+        # TableSize counts the images, not the slots, since an unloaded image left NULL in its slot before EDK2 of 2025-05
         for slot in range(table, table + 0x10000 * ptrsize, ptrsize):
             if len(images) >= header["TableSize"]:
                 break
@@ -268027,17 +268421,28 @@ class UefiOvmfInfoCommand(GenericCommand, BufferingOutput):
                 if normal_image == 0:
                     continue
                 normal = self.read_structure(normal_image, normal_structure, ptrsize)
+                # EDK2 makes only EFI_DEBUG_IMAGE_INFO_TYPE_NORMAL, so another type is past the table (e.g., while updated)
+                if normal["ImageInfoType"] != 1:
+                    raise ValueError("not EFI_DEBUG_IMAGE_INFO_TYPE_NORMAL ({:#x})".format(normal["ImageInfoType"]))
                 image = self.read_structure(normal["LoadedImageProtocolInstance"], loaded_image_structure, ptrsize)
                 file_path = "-"
                 if image["FilePath"]:
+                    instances = []
                     texts = []
                     node_addr = image["FilePath"]
                     prev_is_file = False
                     # a path may be split into nodes (e.g., the directory and the file name) up to the end node
                     for _ in range(0x100):
                         node = self.read_structure(node_addr, [[1, "Type"], [1, "SubType"], [2, "Length"]])
-                        if node["Type"] == 0x7f or node["Length"] < 4:
+                        if (node["Type"] == 0x7f and node["SubType"] != 0x01) or node["Length"] < 4:
                             break
+                        # the end of this instance, which another instance follows in a multi-instance path
+                        if node["Type"] == 0x7f:
+                            instances.append("/".join(texts))
+                            texts = []
+                            prev_is_file = False
+                            node_addr += node["Length"]
+                            continue
                         data = read_physmem(node_addr, node["Length"])
                         if data is None or len(data) != node["Length"]:
                             raise gdb.MemoryError("Cannot read the device path at {:#x}".format(node_addr))
@@ -268055,7 +268460,8 @@ class UefiOvmfInfoCommand(GenericCommand, BufferingOutput):
                             texts.append(text)
                         prev_is_file = is_file
                         node_addr += node["Length"]
-                    file_path = "/".join(texts) or "-"
+                    # the text of a device path separates the instances by a comma
+                    file_path = ",".join(instances + ["/".join(texts)]) or "-"
             except (gdb.MemoryError, ValueError, OverflowError) as error:
                 self.err_add_out("Cannot read EFI_DEBUG_IMAGE_INFO at {:#x}: {}".format(slot, error))
                 break
@@ -284656,7 +285062,7 @@ class StackRecoverCommand(GenericCommand, BufferingOutput):
     parser.add_argument("address", metavar="ADDRESS", nargs="?", type=AddressUtil.parse_address,
                         help="the stack address to start scanning from. (default: current_arch.sp, plus the bias on SPARC64)")
     parser.add_argument("-l", "--length", type=lambda x: AddressUtil.parse_address(x, signed=True),
-                        help="the number of bytes to scan. (default: up to the end of the stack)")
+                        help="the number of bytes to scan, up to 16 MiB. (default: up to the end of the stack)")
     parser.add_argument("-v", "--verbose", action="store_true",
                         help="also show the code pointers that are not adopted.")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
@@ -284707,6 +285113,8 @@ class StackRecoverCommand(GenericCommand, BufferingOutput):
     # The stack of the user without the maps (e.g., qemu-system) ends at the unmapped page, within _STK_LIM (8MB), the default
     # limit of the stack (also of a thread of glibc), since the kernel may be readable in the user mode (e.g., x86 without PTI)
     USER_STACK_SIZE = 0x800000
+    # each slot is kept with its value and the candidates, which take far more memory than the scanned bytes
+    MAX_SCAN_SIZE = 0x1000000
 
     X86_CALL_LENGTHS = [5, 6, 2, 3, 7, 4, 8, 9]
     # brasl, bras/bas/bal, basr/balr; the longer first, since the tail of `brasl` may be decoded as `bal`
@@ -284763,6 +285171,11 @@ class StackRecoverCommand(GenericCommand, BufferingOutput):
                         size = self.USER_STACK_SIZE
                         msg = "The end of the stack is unknown, so {:#x} bytes are scanned (use --length to change it)"
                         self.warn_add_out(msg.format(size))
+                # [stack] may grow over _STK_LIM by the raised limit (e.g., `ulimit -s unlimited`)
+                elif size > self.MAX_SCAN_SIZE:
+                    size = self.MAX_SCAN_SIZE
+                    msg = "The stack is too large, so {:#x} bytes are scanned (use ADDRESS to scan the older frames)"
+                    self.warn_add_out(msg.format(size))
             elif self.user_without_maps:
                 size = self.USER_STACK_SIZE
             else:
@@ -284864,6 +285277,13 @@ class StackRecoverCommand(GenericCommand, BufferingOutput):
             return [(ret_addr - 8, ret_addr - 2), (ret_addr - 4, ret_addr - 2)]
         length = current_arch.instruction_length
         if length:
+            if is_mips() and ret_addr & 1:
+                # microMIPS and MIPS16e (the ISA bit) have the calls and the delay slots of 16 or 32 bits (e.g., `jalrs`
+                # and a 16-bit nop), and the compact calls have no delay slot (e.g., `jalrc16` of microMIPS R6)
+                return [
+                    (ret_addr - 8, ret_addr - 4), (ret_addr - 6, ret_addr - 2), (ret_addr - 6, ret_addr - 4),
+                    (ret_addr - 4, ret_addr - 2), (ret_addr - 4, ret_addr), (ret_addr - 2, ret_addr),
+                ]
             if is_mips():
                 # the compact calls of R6 (e.g., `balc` and `jalrc`) have no delay slot
                 return [(ret_addr - length * 2, ret_addr - length), (ret_addr - length, ret_addr)]
@@ -286587,6 +287007,10 @@ class StackRecoverCommand(GenericCommand, BufferingOutput):
     @Decorator.require_arch_set
     @Decorator.switch_to_intel_syntax
     def do_invoke(self, args):
+        if args.length is not None and args.length > self.MAX_SCAN_SIZE:
+            err("Maximum length is 16 MiB; use ADDRESS to scan another part")
+            return
+
         pc = current_arch.pc
         sp = current_arch.sp
         # $sp of SPARC64 is the stack minus BIAS (an odd value), but some frames give it without BIAS
@@ -286754,10 +287178,13 @@ class XRefTelescopeCommand(SearchPatternCommand, BufferingOutput):
     _repeat_ = False # re-overwrite
     _aliases_ = [] # re-overwrite
 
+    # each depth is a recursive call, so the depth must be far less than the recursion limit of Python
+    MAX_DEPTH = 100
+
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("pattern", metavar="PATTERN", help="search pattern.")
     parser.add_argument("depth", metavar="DEPTH", nargs="?", type=int, default=1,
-                        help="max recursive depth. (default: %(default)s)")
+                        help="max recursive depth, up to {:d}. (default: %(default)s)".format(MAX_DEPTH))
     parser.add_argument("-l", "--limit", type=lambda x: AddressUtil.parse_address(x, signed=True),
                         help="the limit of the matches in all depths.")
     parser.add_argument("-s", "--max-region-size", type=lambda x: AddressUtil.parse_address(x, signed=True),
@@ -286881,6 +287308,9 @@ class XRefTelescopeCommand(SearchPatternCommand, BufferingOutput):
             return
         if args.depth <= 0:
             err("DEPTH must be positive")
+            return
+        if args.depth > self.MAX_DEPTH:
+            err("Maximum DEPTH is {:d}".format(self.MAX_DEPTH))
             return
         if args.limit is not None and args.limit <= 0:
             err("Invalid limit value")
@@ -287711,6 +288141,8 @@ class VisualDumpCommand(GenericCommand):
                     e = GefUtil.os_system(cmd)
                     if os.WIFSIGNALED(e) or os.WEXITSTATUS(e) == 128 + signal.SIGINT:
                         break
+                    if e != 0:
+                        err("Failed to convert")
         return
 
 
@@ -287752,13 +288184,18 @@ class FiletypeMemoryCommand(GenericCommand):
                 ret = GefUtil.os_system("{:s} {:s}".format(shlex.quote(file_command), shlex.quote(filepath)))
                 if os.WIFSIGNALED(ret) or os.WEXITSTATUS(ret) == 128 + signal.SIGINT:
                     return
+                # e.g., a broken magic file, and then magika is still tried
+                if ret != 0:
+                    err("file failed")
             except FileNotFoundError as e:
                 warn("{}".format(e))
 
             try:
                 gef_print(titlify("magika {!r}".format(filepath)))
                 magika_command = GefUtil.which("magika")
-                GefUtil.os_system("{:s} {:s}".format(shlex.quote(magika_command), shlex.quote(filepath)))
+                ret = GefUtil.os_system("{:s} {:s}".format(shlex.quote(magika_command), shlex.quote(filepath)))
+                if ret != 0:
+                    err("magika failed")
             except FileNotFoundError as e:
                 warn("{}".format(e))
         return
@@ -287862,7 +288299,8 @@ class BinwalkMemoryCommand(GenericCommand):
                     warn("Memory read error; skipped")
                     continue
                 prefix = dumpfile_name[:-4]
-                while len(os.fsencode(prefix)) > name_limit:
+                # NAME_MAX may be shorter than the others (e.g., 14 of minix), and then creating the file fails below
+                while prefix and len(os.fsencode(prefix)) > name_limit:
                     prefix = prefix[:-1]
                 with contextlib.ExitStack() as stack:
                     try:
@@ -289370,6 +289808,9 @@ class GefAvailableCommandListCommand(GenericCommand, BufferingOutput):
         # the package which only an option needs (the dry run works without it)
         if cls is BinwalkMemoryCommand:
             decorators = decorators + [("ModuleLoader.load_binwalk", ("--commit",))]
+        # the package which do_invoke checks unless -S, which only saves the script
+        if cls is AngrCommand:
+            decorators = decorators + [("ModuleLoader.load_angr", ())]
         return decorators
 
     @staticmethod
