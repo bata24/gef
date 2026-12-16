@@ -1038,7 +1038,7 @@ options:
 ```gdb
 exec-until cond "$rax==0xdead && $rbx==0xcafe"  # execute until the specified condition is met
 exec-until cond "*(int*)$rbx==0x12"             # memory access is supported
-exec-until cond "$ALL_REG==0x34"                # compare with all general regs. e.g., `($rax==0x34||$rbx==0x34||...)`
+exec-until cond "$ALL_REG==0x34"                # compare with all general-purpose registers (e.g., `($rax==0x34||...)`)
 ```
 
 ## `exec-until indirect-branch`
@@ -2238,7 +2238,7 @@ Allocate new memory.
 usage: mmap [-h] [LOCATION] [SIZE] [PERMISSION]
 
 positional arguments:
-  LOCATION    the address to allocate by MAP_FIXED. (default: 0, chosen by the kernel)
+  LOCATION    the address to allocate at. (default: 0, chosen by the kernel)
   SIZE        the size to allocate. (default: one target page)
   PERMISSION  the permission to allocate. `_` is interpreted as `-`. (default: rwx)
 
@@ -2264,11 +2264,11 @@ usage: mprotect [-h] [-s SIZE] LOCATION [PERMISSION]
 
 positional arguments:
   LOCATION         the address to change the permission.
-  PERMISSION       the permission you set to the LOCATION. `_` is interpreted as `-`. (default: rwx)
+  PERMISSION       the permission to set for LOCATION. `_` is interpreted as `-`. (default: rwx)
 
 options:
   -h, --help       show this help message and exit
-  -s, --size SIZE  the size to change the permission (must be a multiple of the page size).
+  -s, --size SIZE  the size to change the permission, rounded up to the page size.
 ```
 
 ### Examples
@@ -2297,7 +2297,7 @@ usage: munmap [-h] LOCATION [SIZE]
 
 positional arguments:
   LOCATION    the address to unmap.
-  SIZE        the size to unmap (must be a multiple of the page size). (default: the entire map)
+  SIZE        the size to unmap, rounded up to the page size. (default: the entire map)
 
 options:
   -h, --help  show this help message and exit
@@ -7720,7 +7720,7 @@ options:
   -e, --extra           display extra chunk info.
   -f, --full            display after `top` chunk.
   -n, --no-pager        do not use the pager.
-  -q, --quiet           quiet execution.
+  -q, --quiet           disable the progress bar.
 ```
 
 ### Examples
@@ -8426,7 +8426,7 @@ options:
   -s, --safe-linking-decode
                         decode Safe-Linking fastbin links during traversal and display (default: plain links).
   -n, --no-pager        do not use the pager.
-  -q, --quiet           quiet execution.
+  -q, --quiet           disable the progress bar.
 ```
 
 ### Examples
@@ -13921,7 +13921,7 @@ Display the RCU callbacks waiting for a grace period. Useful for tracing delayed
 ### Syntax
 
 ```text
-usage: krcu [-h] [-hh] [--cpu CPU] [--meta] [-n] [-q] [ADDRESS]
+usage: krcu [-h] [-hh] [--cpu CPU] [-m N] [--meta] [-n] [-q] [ADDRESS]
 
 positional arguments:
   ADDRESS             show only the entries of the object (a slab object or a vmalloc area) that contains ADDRESS.
@@ -13930,6 +13930,7 @@ options:
   -h, --help          show this help message and exit
   -hh, --help-simple  show help without ASCII diagram.
   --cpu CPU           filter by specific cpu.
+  -m, --max-count N   display at most N entries of each queue (0: unlimited).
   --meta              display offset information.
   -n, --no-pager      do not use the pager.
   -q, --quiet         enable quiet mode.
@@ -13941,6 +13942,7 @@ options:
 krcu                     # display all the queues
 krcu 0xffff888003a1c000  # display the entries of the object that contains the address
 krcu --cpu 1             # display the queues of cpu1
+krcu -m 0x10             # display the first 16 entries of each queue
 ```
 
 ### Notes
@@ -14598,7 +14600,7 @@ positional arguments:
 options:
   -h, --help            show this help message and exit
   -o, --root-offset ROOT_OFFSET
-                        offsetof(the struct, ma_root). it is searched if not given.
+                        offsetof(the struct, ma_root), which is searched if not given.
   -m, --max-offset MAX_OFFSET
                         the search range of offsetof(the struct, ma_root). (default: ptrsize*0x40)
   -C, --container-of CONTAINER_OF
@@ -14637,7 +14639,7 @@ positional arguments:
 options:
   -h, --help            show this help message and exit
   -o, --rnode-offset RNODE_OFFSET
-                        offsetof(the struct, rnode). it is searched if not given.
+                        offsetof(the struct, rnode), which is searched if not given.
   -m, --max-offset MAX_OFFSET
                         the search range of offsetof(the struct, rnode). (default: ptrsize*0x20)
   -C, --container-of CONTAINER_OF
@@ -14715,7 +14717,7 @@ positional arguments:
 options:
   -h, --help            show this help message and exit
   -o, --head-offset HEAD_OFFSET
-                        offsetof(the struct, xa_head). it is searched if not given.
+                        offsetof(the struct, xa_head), which is searched if not given.
   -m, --max-offset MAX_OFFSET
                         the search range of offsetof(the struct, xa_head). (default: ptrsize*0x20)
   -C, --container-of CONTAINER_OF

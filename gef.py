@@ -19194,10 +19194,11 @@ class Path:
         # qemu-user opens a relative path from the fd 0 (stdin), not from the working directory (e.g., `checksec -r -f a.out`)
         if is_qemu_user() and not os.path.isabs(filepath):
             filepath = os.path.join("/proc/self/cwd", filepath)
-        # a fixed name is removed by another gdb that runs in parallel
-        tmp_fd, tmp_name = GefUtil.mkstemp(prefix="read_remote_file", suffix=".tmp")
-        os.close(tmp_fd)
+        tmp_name = None
         try:
+            # a fixed name is removed by another gdb that runs in parallel
+            tmp_fd, tmp_name = GefUtil.mkstemp(prefix="read_remote_file", suffix=".tmp")
+            os.close(tmp_fd)
             gdb.execute("remote get {:s} {:s}".format(
                 GefUtil.quote_gdb_argument(filepath), GefUtil.quote_gdb_argument(tmp_name),
             ), to_string=True)
@@ -19205,8 +19206,8 @@ class Path:
                 data = open(tmp_name, "rb").read()
             else:
                 data = open(tmp_name, "r", errors="backslashreplace").read()
-        except gdb.error:
-            # e.g., the stub of Pin does not support `remote get`
+        except (gdb.error, OSError):
+            # e.g., the stub of Pin does not support `remote get`, and GEF_TEMP_DIR is not writable
             if none_on_error:
                 data = None
             elif as_byte:
@@ -19214,7 +19215,8 @@ class Path:
             else:
                 data = ""
         finally:
-            os.unlink(tmp_name)
+            if tmp_name is not None:
+                os.unlink(tmp_name)
         return data
 
 
@@ -33238,6 +33240,19 @@ class ValueScanNextCommand(ValueScanCommand):
 
         history.append((addrs, values))
         info("{:d} candidate(s) remain".format(len(addrs)))
+
+        # Each `next` keeps the remaining candidates again for `undo`, so the oldest scans are dropped beyond twice the
+        # limit of `new`. The last two scans are always kept, since the candidates do not increase.
+        total = sum(len(a) for a, _ in history)
+        dropped = 0
+        while len(history) > 2 and total > 0x800_0000:
+            total -= len(history[0][0])
+            history.pop(0)
+            dropped += 1
+        if dropped:
+            warn("Dropped the {:d} oldest scan(s) from the history for memory, so `undo` does not go back to them".format(
+                dropped,
+            ))
         return
 
 
@@ -34061,15 +34076,30 @@ class SearchCfiGadgetsCommand(GenericCommand, BufferingOutput):
         else:
             endbr = b"\xf3\x0f\x1e\xfa" # endbr64
 
-        data = read_memory(start, end - start)
-
-        pos = -1
+        # read by chunks not to hold a large map at once, and skip the unreadable pages (e.g., beyond the EOF of a mapped
+        # file, or not dumped in a core file) instead of giving up the rest
         addrs = []
-        while True:
-            pos = data.find(endbr, pos + 1)
-            if pos == -1:
-                break
-            addrs.append(start + pos)
+        tail = b""
+        skipped = False
+        reader = functools.partial(read_memory, safe=True)
+        for chunk_addr, mem in GefUtil.iter_readable_chunks(start, end, 0x40_0000, reader):
+            if mem is None:
+                if not skipped:
+                    self.warn_add_out("Skipped unreadable memory at {:#x}".format(chunk_addr))
+                tail = b""
+                skipped = True
+                continue
+            skipped = False
+
+            # an endbr may cross the boundary of the chunks
+            data = tail + mem
+            pos = -1
+            while True:
+                pos = data.find(endbr, pos + 1)
+                if pos == -1:
+                    break
+                addrs.append(chunk_addr - len(tail) + pos)
+            tail = mem[-(len(endbr) - 1):]
         return addrs
 
     def filter_gadgets(self, endbr_addrs, end):
@@ -34209,11 +34239,13 @@ class SearchCfiGadgetsCommand(GenericCommand, BufferingOutput):
                 h.update(String.str2bytes("{:#x}-{:#x} {:d}\n".format(
                     entry.page_start, entry.page_end, entry.permission.value,
                 )))
+            reader = functools.partial(read_memory, safe=True)
             for entry, start, end in maps:
                 h.update(String.str2bytes("{:#x}-{:#x} {:s}\n".format(start, end, entry.path)))
-                data = read_memory(start, end - start, safe=True)
-                if data is not None:
-                    h.update(data)
+                # by chunks as find_endbr, which skips the unreadable pages
+                for _, data in GefUtil.iter_readable_chunks(start, end, 0x40_0000, reader):
+                    if data is not None:
+                        h.update(data)
             output_file = "cfi_{:s}-{:s}.txt".format(os.path.basename(filepath), h.hexdigest()[-16:])
             output_path = os.path.join(GEF_TEMP_DIR, output_file)
 
@@ -34844,7 +34876,7 @@ class MmapMemoryCommand(GenericCommand):
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("location", metavar="LOCATION", nargs="?", type=AddressUtil.parse_address, default=None,
-                        help="the address to allocate by MAP_FIXED. (default: 0, chosen by the kernel)")
+                        help="the address to allocate at. (default: 0, chosen by the kernel)")
     parser.add_argument("size", metavar="SIZE", nargs="?", type=AddressUtil.parse_address, default=None,
                         help="the size to allocate. (default: one target page)")
     parser.add_argument("permission", metavar="PERMISSION", nargs="?", default="rwx",
@@ -34904,10 +34936,10 @@ class MmapMemoryCommand(GenericCommand):
                 err("Invalid address")
                 return
             auxval = Auxv.get_auxiliary_values()
-            if not auxval or "AT_PAGESZ" not in auxval:
+            # get_pagesize() takes 4KiB for a broken one (e.g., 0 of a remote stub), which is not the page size either
+            if not auxval or auxval.get("AT_PAGESZ") != page_size:
                 err("Could not get the page size from auxv; omit LOCATION to let the kernel choose the address")
                 return
-            page_size = auxval["AT_PAGESZ"]
         if args.location and args.location % page_size:
             err("Address is not a multiple of {:#x}".format(page_size))
             return
@@ -34918,16 +34950,16 @@ class MmapMemoryCommand(GenericCommand):
         if args.size <= 0 or AddressUtil.get_vmem_end() <= args.size:
             err("Invalid size")
             return
-        if args.size % page_size:
-            err("Size is not a multiple of {:#x}".format(page_size))
+        # Linux rounds it up to the page size
+        size = align(args.size, page_size)
+        if args.location and AddressUtil.get_vmem_end() < args.location + size:
+            err("LOCATION + SIZE exceeds {:#x}".format(AddressUtil.get_vmem_end()))
             return
 
-        # MAP_FIXED silently replaces the existing mappings
-        maps = []
+        # the mapping that MAP_FIXED_NOREPLACE fails for (see flags) is told here
         if args.location:
-            maps = ProcessMap.get_process_maps()
-            for sect in maps:
-                if sect.page_start < args.location + args.size and args.location < sect.page_end:
+            for sect in ProcessMap.get_process_maps():
+                if sect.page_start < args.location + size and args.location < sect.page_end:
                     err("It overlaps the existing mapping {:#x}-{:#x}".format(sect.page_start, sect.page_end))
                     return
 
@@ -34946,31 +34978,23 @@ class MmapMemoryCommand(GenericCommand):
 
         # flags
         flags = 0x22 # MAP_ANONYMOUS | MAP_PRIVATE
-        map_fixed = 0x10
         # Linux 4.17+ returns EEXIST instead of replacing a mapping that the check above misses (e.g., with
-        # context.disable_vmmap or in the explored maps), and the older ones ignore it as MAP_FIXED alone
+        # context.disable_vmmap, in the explored maps, or mapped by another thread). The older ones take it as a hint,
+        # and map it at another address if LOCATION is not free, so MAP_FIXED, which replaces such one, is not given
         map_fixed_noreplace = 0x10_0000
         if is_alpha():
             flags = 0x12
-            map_fixed = 0x100
             map_fixed_noreplace = 0x20_0000
         elif is_hppa32():
             flags = 0x12
-            map_fixed = 0x04
         elif is_mips() or is_xtensa():
             flags = 0x802 # MAP_ANONYMOUS is 0x800 (0x20 is MAP_RENAME)
         if args.location:
             flags |= map_fixed_noreplace
-            # without the maps (e.g., context.disable_vmmap), the check above passes for any LOCATION,
-            # so MAP_FIXED is not given, which the older ones would take to replace a mapping there
-            if maps:
-                flags |= map_fixed
-            else:
-                warn("The mappings are unknown, so Linux before 4.17 may map it at another address")
 
         # doit
         if is_s390x():
-            mmap_values = [args.location or 0, args.size, perm, flags, 0xffff_ffff_ffff_ffff, 0]
+            mmap_values = [args.location or 0, size, perm, flags, 0xffff_ffff_ffff_ffff, 0]
             mmap_args = b"".join(p64(x) for x in mmap_values)
             address = current_arch.sp
             with ContextManager.temporary_memory(address, mmap_args, safe=True) as backup:
@@ -34979,17 +35003,37 @@ class MmapMemoryCommand(GenericCommand):
                     return
                 # call-syscall shows only the address of the arguments, which are restored after the call
                 info("Arguments at {:#x}: ({:s})".format(address, ", ".join(["{:#x}".format(x) for x in mmap_values])))
-                gdb.execute("call-syscall {:s} {:#x}".format(mmap_syscall_name, address))
+                res = gdb.execute("call-syscall {:s} {:#x}".format(mmap_syscall_name, address), to_string=True)
         else:
             cmd = "call-syscall {:s} {:#x} {:#x} {:#x} {:#x} -1 0".format(
-                mmap_syscall_name, args.location or 0, args.size, perm, flags,
+                mmap_syscall_name, args.location or 0, size, perm, flags,
             )
-            gdb.execute(cmd)
+            res = gdb.execute(cmd, to_string=True)
+        gef_print(res, end="", skip_color=True)
         if is_qemu_user():
             # the memory map is changed, so retry memory exploring in get_process_maps()
             Cache.reset_gef_caches(all=True)
         else:
             Cache.reset_gef_caches()
+
+        # call-syscall tells the errno of each arch after the value (e.g., MIPS returns the positive errno and sets $a3),
+        # or the reason instead if the syscall is not executed
+        output_lines = Color.remove_color(res).splitlines()
+        if not output_lines:
+            raise gdb.GdbError("Failed to mmap")
+        # the reason is also in the error, since the output is lost if the caller takes it (e.g., load-file-mmap)
+        reason = re.fullmatch(r"\[!\] (.*)", output_lines[-1])
+        if reason:
+            raise gdb.GdbError("Failed to mmap ({:s})".format(reason.group(1)))
+        match = re.fullmatch(r"\S+ = (0x[0-9a-f]+)(?: \((.*)\))?", output_lines[-1])
+        if match is None:
+            raise gdb.GdbError("Failed to mmap")
+        if match.group(2):
+            raise gdb.GdbError("Failed to mmap ({:s})".format(match.group(2)))
+        # the older ones map it at another address if LOCATION is not free (see flags)
+        ret = AddressUtil.normalize_address(int(match.group(1), 16))
+        if args.location and ret != args.location:
+            raise gdb.GdbError("Failed to mmap at {:#x} (returned {:#x})".format(args.location, ret))
         return
 
 
@@ -35004,7 +35048,7 @@ class MunmapMemoryCommand(GenericCommand):
     parser.add_argument("location", metavar="LOCATION", type=AddressUtil.parse_address,
                         help="the address to unmap.")
     parser.add_argument("size", metavar="SIZE", nargs="?", type=AddressUtil.parse_address,
-                        help="the size to unmap (must be a multiple of the page size). (default: the entire map)")
+                        help="the size to unmap, rounded up to the page size. (default: the entire map)")
     _syntax_ = parser.format_help()
 
     _example_ = "\n".join([
@@ -35039,25 +35083,26 @@ class MunmapMemoryCommand(GenericCommand):
         # size
         if args.size is not None:
             auxval = Auxv.get_auxiliary_values()
-            if not auxval or "AT_PAGESZ" not in auxval:
+            page_size = get_pagesize()
+            # get_pagesize() takes 4KiB for a broken one (e.g., 0 of a remote stub), which is not the page size either
+            if not auxval or auxval.get("AT_PAGESZ") != page_size:
                 err("Could not get the page size from auxv; omit SIZE to unmap the entire map")
                 return
-            page_size = auxval["AT_PAGESZ"]
             if args.location < 0:
                 err("Invalid address")
                 return
             if args.location % page_size:
                 err("Address is not a multiple of {:#x}".format(page_size))
                 return
-            if args.size % page_size:
-                err("Size is not a multiple of {:#x}".format(page_size))
-                return
             if args.size <= 0 or AddressUtil.get_vmem_end() <= args.size:
                 err("Invalid size")
                 return
-            # not estimation
+            # not estimation, where Linux rounds the size up to the page size
             location = args.location
-            size = args.size
+            size = align(args.size, page_size)
+            if AddressUtil.get_vmem_end() < location + size:
+                err("LOCATION + SIZE exceeds {:#x}".format(AddressUtil.get_vmem_end()))
+                return
         else:
             # use estimation
             if not ProcessMap.get_process_maps():
@@ -35087,12 +35132,27 @@ class MunmapMemoryCommand(GenericCommand):
 
         # doit
         cmd = "call-syscall munmap {:#x} {:#x}".format(location, size)
-        gdb.execute(cmd)
+        res = gdb.execute(cmd, to_string=True)
+        gef_print(res, end="", skip_color=True)
         if is_qemu_user():
             # the memory map is changed, so retry memory exploring in get_process_maps()
             Cache.reset_gef_caches(all=True)
         else:
             Cache.reset_gef_caches()
+
+        # call-syscall tells the errno of each arch after the value, or the reason instead if the syscall is not executed
+        output_lines = Color.remove_color(res).splitlines()
+        if not output_lines:
+            raise gdb.GdbError("Failed to munmap")
+        # the reason is also in the error, since the output is lost if the caller takes it (e.g., load-file-mmap)
+        reason = re.fullmatch(r"\[!\] (.*)", output_lines[-1])
+        if reason:
+            raise gdb.GdbError("Failed to munmap ({:s})".format(reason.group(1)))
+        match = re.fullmatch(r"\S+ = 0x[0-9a-f]+(?: \((.*)\))?", output_lines[-1])
+        if match is None:
+            raise gdb.GdbError("Failed to munmap")
+        if match.group(1):
+            raise gdb.GdbError("Failed to munmap ({:s})".format(match.group(1)))
         return
 
 
@@ -35107,9 +35167,9 @@ class MprotectCommand(GenericCommand):
     parser.add_argument("location", metavar="LOCATION", type=AddressUtil.parse_address,
                         help="the address to change the permission.")
     parser.add_argument("permission", metavar="PERMISSION", nargs="?", default="rwx",
-                        help="the permission you set to the LOCATION. `_` is interpreted as `-`. (default: %(default)s)")
+                        help="the permission to set for LOCATION. `_` is interpreted as `-`. (default: %(default)s)")
     parser.add_argument("-s", "--size", type=AddressUtil.parse_address,
-                        help="the size to change the permission (must be a multiple of the page size).")
+                        help="the size to change the permission, rounded up to the page size.")
     _syntax_ = parser.format_help()
 
     _example_ = "\n".join([
@@ -35145,25 +35205,26 @@ class MprotectCommand(GenericCommand):
         # size
         if args.size is not None:
             auxval = Auxv.get_auxiliary_values()
-            if not auxval or "AT_PAGESZ" not in auxval:
+            page_size = get_pagesize()
+            # get_pagesize() takes 4KiB for a broken one (e.g., 0 of a remote stub), which is not the page size either
+            if not auxval or auxval.get("AT_PAGESZ") != page_size:
                 err("Could not get the page size from auxv; omit `-s` to change the entire map")
                 return
-            page_size = auxval["AT_PAGESZ"]
             if args.location < 0:
                 err("Invalid address")
                 return
             if args.location % page_size:
                 err("Address is not a multiple of {:#x}".format(page_size))
                 return
-            if args.size % page_size:
-                err("Size is not a multiple of {:#x}".format(page_size))
-                return
             if args.size <= 0 or AddressUtil.get_vmem_end() <= args.size:
                 err("Invalid size")
                 return
-            # not estimation
+            # not estimation, where Linux rounds the size up to the page size
             location = args.location
-            size = args.size
+            size = align(args.size, page_size)
+            if AddressUtil.get_vmem_end() < location + size:
+                err("LOCATION + SIZE exceeds {:#x}".format(AddressUtil.get_vmem_end()))
+                return
             # Linux changes the mappings up to a hole and then returns ENOMEM, so check the range if the maps are known
             if ProcessMap.get_process_maps() and not ProcessMap.uses_explored_regions():
                 current = location
@@ -35204,12 +35265,28 @@ class MprotectCommand(GenericCommand):
 
         # doit
         cmd = "call-syscall mprotect {:#x} {:#x} {:#x}".format(location, size, perm)
-        gdb.execute(cmd)
+        res = gdb.execute(cmd, to_string=True)
+        gef_print(res, end="", skip_color=True)
         if is_qemu_user():
             # the memory map is changed, so retry memory exploring in get_process_maps()
             Cache.reset_gef_caches(all=True)
         else:
             Cache.reset_gef_caches()
+
+        # call-syscall tells the errno of each arch after the value, or the reason instead if the syscall is not executed.
+        # Linux may have changed the mappings before a hole (ENOMEM), which a thread can make after the check above
+        output_lines = Color.remove_color(res).splitlines()
+        if not output_lines:
+            raise gdb.GdbError("Failed to mprotect")
+        # the reason is also in the error, since the output is lost if the caller takes it (e.g., load-file-mmap)
+        reason = re.fullmatch(r"\[!\] (.*)", output_lines[-1])
+        if reason:
+            raise gdb.GdbError("Failed to mprotect ({:s})".format(reason.group(1)))
+        match = re.fullmatch(r"\S+ = 0x[0-9a-f]+(?: \((.*)\))?", output_lines[-1])
+        if match is None:
+            raise gdb.GdbError("Failed to mprotect")
+        if match.group(1):
+            raise gdb.GdbError("Failed to mprotect ({:s})".format(match.group(1)))
         return
 
 
@@ -37754,10 +37831,12 @@ class UnicornEmulator:
             if a1 != 0:
                 return False
             a2 = self.emu.reg_read(self.regs[entry.arg_regs[1]])
-            if a2 == 0 or (a2 & 0xfff) != 0:
+            if a2 == 0:
                 return False
             if a2 > 0x1000_0000: # heuristic value (0x800_0000 is used to create thread arena)
                 return False
+            # the kernel rounds the length up to the page size
+            size = (a2 + self.page_size - 1) & self.page_mask
             a3 = self.emu.reg_read(self.regs[entry.arg_regs[2]]) & 7
             a4 = self.emu.reg_read(self.regs[entry.arg_regs[3]])
             flags = 0x22 # MAP_ANONYMOUS|MAP_PRIVATE
@@ -37778,15 +37857,15 @@ class UnicornEmulator:
                 if self.emu.mem_read(pc - 2, 2) == b"\x0f\x34":
                     a6 = read_arg("$esp+0")
 
-            map_start = self.find_free_area(a2)
+            map_start = self.find_free_area(size)
             if map_start is None:
                 return False # no free space found
             try:
-                self.emu.mem_map(map_start, a2, a3)
+                self.emu.mem_map(map_start, size, a3)
                 self.emu.reg_write(self.regs[entry.ret_regs[0]], map_start)
             except Exception:
                 return False
-            for page in range(map_start & self.page_mask, map_start + a2, self.page_size):
+            for page in range(map_start & self.page_mask, map_start + size, self.page_size):
                 self.mapped.add(page)
                 self.synthetic_pages.add(page)
             if not self.kwargs["quiet"]:
@@ -37803,7 +37882,8 @@ class UnicornEmulator:
                 return False
             a1 = self.emu.reg_read(self.regs[entry.arg_regs[0]])
             a2 = self.emu.reg_read(self.regs[entry.arg_regs[1]])
-            if a2 == 0 or (a2 & 0xfff) != 0:
+            # the kernel rounds the length up to the page size (see below), but not the address
+            if a2 == 0 or (a1 & 0xfff) != 0:
                 return False
             # Only the touched pages are mapped (e.g., a mmapped chunk of try-free), so unmap them one by one.
             for page in range(a1 & self.page_mask, a1 + a2, self.page_size):
@@ -37832,24 +37912,27 @@ class UnicornEmulator:
             a4 = self.emu.reg_read(self.regs[entry.arg_regs[3]])
             if a4 != 1: # MREMAP_MAYMOVE only, as mremap_chunk of glibc
                 return False
-            if a2 == 0 or a3 == 0 or ((a1 | a2 | a3) & 0xfff) != 0:
+            # the kernel rounds the lengths up to the page size, but not the address
+            if a2 == 0 or a3 == 0 or (a1 & 0xfff) != 0:
                 return False
             if a3 > 0x1000_0000: # the same heuristic value as mmap
                 return False
+            old_size = (a2 + self.page_size - 1) & self.page_mask
+            new_size = (a3 + self.page_size - 1) & self.page_mask
 
             new_start = a1
-            if a3 > a2:
+            if new_size > old_size:
                 # The kernel expands it in place if the next area is free, otherwise moves it
                 regions = [(section.page_start, section.page_end) for section in ProcessMap.get_process_maps()]
                 regions += [(start, end + 1) for start, end, perm in self.emu.mem_regions()]
-                if any(start < a1 + a3 and a1 + a2 < end for start, end in regions):
-                    new_start = self.find_free_area(a3)
+                if any(start < a1 + new_size and a1 + old_size < end for start, end in regions):
+                    new_start = self.find_free_area(new_size)
                     if new_start is None:
                         return False # no free space found
 
             if new_start == a1:
                 # Only the touched pages are mapped, so map or unmap the difference page by page
-                for page in range(a1 + a3, a1 + a2, self.page_size):
+                for page in range(a1 + new_size, a1 + old_size, self.page_size):
                     if page not in self.mapped:
                         continue
                     try:
@@ -37858,7 +37941,7 @@ class UnicornEmulator:
                         return False
                     self.mapped.discard(page)
                     self.synthetic_pages.discard(page)
-                for page in range(a1 + a2, a1 + a3, self.page_size):
+                for page in range(a1 + old_size, a1 + new_size, self.page_size):
                     try:
                         self.emu.mem_map(page, self.page_size, Permission.ALL)
                     except Exception:
@@ -37868,19 +37951,19 @@ class UnicornEmulator:
             else:
                 # The untouched pages are also copied from the process
                 data = bytearray()
-                for page in range(a1, a1 + a2, self.page_size):
+                for page in range(a1, a1 + old_size, self.page_size):
                     if not self.map_page(page, emu_address=True):
                         return False
                     data += self.emu.mem_read(page, self.page_size)
                 try:
-                    self.emu.mem_map(new_start, a3, Permission.ALL)
+                    self.emu.mem_map(new_start, new_size, Permission.ALL)
                     self.emu.mem_write(new_start, bytes(data))
                 except Exception:
                     return False
-                for page in range(new_start, new_start + a3, self.page_size):
+                for page in range(new_start, new_start + new_size, self.page_size):
                     self.mapped.add(page)
                     self.synthetic_pages.add(page)
-                for page in range(a1, a1 + a2, self.page_size):
+                for page in range(a1, a1 + old_size, self.page_size):
                     self.emu.mem_unmap(page, self.page_size)
                     self.mapped.discard(page)
                     self.synthetic_pages.discard(page)
@@ -39504,10 +39587,13 @@ class UnicornEmulateScriptCommand(GenericCommand):
             content += "    if a1 != 0:\n"
             content += "        return False\n"
             content += "    a2 = emu.reg_read(registers['{:s}'])\n".format(mmap_entry.arg_regs[1])
-            content += "    if a2 == 0 or (a2 & 0xfff) != 0:\n"
+            content += "    if a2 == 0:\n"
             content += "        return False\n"
             content += "    if a2 > 0x1000_0000: # heuristic value (0x800_0000 is used to create thread arena)\n"
             content += "        return False\n"
+            content += "    size = (a2 + {0:#x}) & ~{0:#x} # the kernel rounds it up to the page size\n".format(
+                get_pagesize_mask_low(),
+            )
             content += "    a3 = emu.reg_read(registers['{:s}'])\n".format(mmap_entry.arg_regs[2])
             content += "    a3 &= 7\n"
             content += "    a4 = emu.reg_read(registers['{:s}'])\n".format(mmap_entry.arg_regs[3])
@@ -39529,13 +39615,13 @@ class UnicornEmulateScriptCommand(GenericCommand):
             if is_64bit():
                 content += "        if mr1[0] >= 0x8000_0000_0000_0000: # avoid around [vsyscall]\n"
                 content += "            continue\n"
-            content += "        if mr1[0] - mr2[1] >= a2:\n"
-            content += "            map_start = mr1[0] - a2\n"
+            content += "        if mr1[0] - mr2[1] >= size:\n"
+            content += "            map_start = mr1[0] - size\n"
             content += "            break\n"
             content += "    else:\n"
             content += "        return False # no free space found\n"
             content += "    try:\n"
-            content += "        emu.mem_map(map_start, a2, a3)\n"
+            content += "        emu.mem_map(map_start, size, a3)\n"
             content += "        emu.reg_write(registers['{:s}'], map_start)\n".format(mmap_entry.ret_regs[0])
             content += "    except Exception:\n"
             content += "        return False\n"
@@ -39551,11 +39637,13 @@ class UnicornEmulateScriptCommand(GenericCommand):
             content += "\n"
             content += "    a1 = emu.reg_read(registers['{:s}'])\n".format(munmap_entry.arg_regs[0])
             content += "    a2 = emu.reg_read(registers['{:s}'])\n".format(munmap_entry.arg_regs[1])
-            content += "    if a2 == 0 or (a2 & 0xfff) != 0:\n"
+            content += "    if a2 == 0:\n"
             content += "        return False\n"
             content += "\n"
             content += "    try:\n"
-            content += "        emu.mem_unmap(a1, a2)\n"
+            content += "        emu.mem_unmap(a1, (a2 + {0:#x}) & ~{0:#x}) # the kernel rounds it up to the page size\n".format(
+                get_pagesize_mask_low(),
+            )
             content += "        emu.reg_write(registers['{:s}'], 0)\n".format(munmap_entry.ret_regs[0])
             content += "    except Exception:\n"
             content += "        return False\n"
@@ -39997,8 +40085,13 @@ class UnicornEmulateScriptCommand(GenericCommand):
                     if code.count(0) == len(code):
                         continue
                     loc = os.path.join(kwargs["dloc"], "{:s}-{:#x}.raw".format(prefix, chunk_addr))
-                    with open(loc, "wb") as fdw:
-                        fdw.write(bytes(code))
+                    try:
+                        with open(loc, "wb") as fdw:
+                            fdw.write(bytes(code))
+                    except OSError as e:
+                        # e.g., GEF_TEMP_DIR is full
+                        err("Failed to create a temporary file: {!s}".format(e))
+                        return
                     content += "    emu.mem_write({:#x}, open(os.path.join(dump_dir, {!r}), 'rb').read())\n".format(
                         chunk_addr, os.path.basename(loc),
                     )
@@ -40179,15 +40272,20 @@ class UnicornEmulateScriptCommand(GenericCommand):
         return content
 
     def run_unicorn(self, content, kwargs):
-        tmp_fd, tmp_filename = GefUtil.mkstemp(
-            prefix="unicorn-emulate", dir=kwargs["dloc"], suffix=".py", dt=kwargs["dt"],
-        )
-        with os.fdopen(tmp_fd, "w") as fdw:
-            fdw.write(content)
+        try:
+            tmp_fd, tmp_filename = GefUtil.mkstemp(
+                prefix="unicorn-emulate", dir=kwargs["dloc"], suffix=".py", dt=kwargs["dt"],
+            )
+            with os.fdopen(tmp_fd, "w") as fdw:
+                fdw.write(content)
+        except OSError as e:
+            # e.g., GEF_TEMP_DIR is full
+            err("Failed to create a temporary file: {!s}".format(e))
+            return False
         if kwargs["skip_emulation"]:
             info("Unicorn script generated as '{:s}'".format(tmp_filename))
             os.chmod(tmp_filename, 0o600)
-            return
+            return True
 
         if kwargs["nb_gadget"] is None:
             ok("Starting emulation: {:#x}  ->  {:#x}".format(
@@ -40205,7 +40303,7 @@ class UnicornEmulateScriptCommand(GenericCommand):
             gef_print(e.output.decode("utf-8").rstrip())
 
         os.unlink(tmp_filename)
-        return
+        return True
 
     @Decorator.parse_args
     @Decorator.only_if_gdb_running
@@ -40298,7 +40396,8 @@ class UnicornEmulateScriptCommand(GenericCommand):
                 script = self.make_script(kwargs)
             if script is None:
                 return
-            self.run_unicorn(script, kwargs)
+            if not self.run_unicorn(script, kwargs):
+                return
             saved = kwargs["skip_emulation"]
         finally:
             if not saved:
@@ -44762,11 +44861,27 @@ class GlibcHeapDumpImageCommand(GenericCommand):
         pbar = ProgressBar(total=end - dump_start)
         noncontiguous = arena.is_main_arena and arena.flags & 2 # NONCONTIGUOUS_BIT
         fenceposts = 0
+        MALLOC_ALIGNMENT = GlibcHeap.HeapInfo.MALLOC_ALIGNMENT()
 
         # The data of chunks is not read, since only the size and whether it is used are drawn.
         # A corrupted chunk is drawn up to the limit (e.g., top) with `corrupted_size`,
         # so that it does not take the whole image.
-        chunks = []
+        # Only the lines and the state of each chunk are kept for make_raw_image, since a large heap has millions of chunks.
+        line_nums = []
+        used_or_freed = []
+
+        def add(chunk):
+            size = getattr(chunk, "corrupted_size", chunk.size)
+            # in proportion to the size (make_raw_image divides by the total)
+            line_nums.append(max(size // MALLOC_ALIGNMENT, 1))
+            if hasattr(chunk, "corrupted_size"):
+                used_or_freed.append(None) # corrupted
+            elif chunk.is_top():
+                used_or_freed.append("top")
+            else:
+                used_or_freed.append(chunk.is_real_used())
+            return
+
         err_msg = None
         addr = dump_start
         i = 0
@@ -44778,12 +44893,12 @@ class GlibcHeapDumpImageCommand(GenericCommand):
                     break # the last fencepost of an old heap of a thread arena
                 err_msg = "{} Corrupted (chunk.size == 0)".format(Color.colorify("[!]", "bold red"))
                 chunk.corrupted_size = 0
-                chunks.append(chunk)
+                add(chunk)
                 break
             elif top is not None and addr != top and addr + chunk.size > top:
                 err_msg = "{} Corrupted (addr + chunk.size > arena.top)".format(Color.colorify("[!]", "bold red"))
                 chunk.corrupted_size = max(top - addr, 0)
-                chunks.append(chunk)
+                add(chunk)
                 break
             elif addr + chunk.size > end:
                 err_msg = "{} Corrupted (addr + chunk.size > {:s})".format(Color.colorify("[!]", "bold red"), end_name)
@@ -44791,7 +44906,15 @@ class GlibcHeapDumpImageCommand(GenericCommand):
                 if chunk.is_top() and not self.args.include_top:
                     break
                 chunk.corrupted_size = end - addr
-                chunks.append(chunk)
+                add(chunk)
+                break
+            elif chunk.size % (current_arch.ptrsize * 2):
+                # a chunk is at a multiple of 2 words, and the fencepost (2 words) is also a multiple of it
+                err_msg = "{} Corrupted (chunk.size is not aligned)".format(Color.colorify("[!]", "bold red"))
+                if chunk.is_top() and not self.args.include_top:
+                    break
+                chunk.corrupted_size = chunk.size
+                add(chunk)
                 break
             # maybe not corrupted
             if not is_valid_addr(addr + chunk.size - 1):
@@ -44801,7 +44924,7 @@ class GlibcHeapDumpImageCommand(GenericCommand):
             if chunk.is_top():
                 if not self.args.include_top:
                     break
-            chunks.append(chunk)
+            add(chunk)
             if chunk.is_top():
                 break
             addr += chunk.size
@@ -44823,27 +44946,7 @@ class GlibcHeapDumpImageCommand(GenericCommand):
                 end = GlibcHeap.get_heap_mapping_end(top, top) or end
 
         pbar.close()
-        return chunks, err_msg
-
-    def generate_image(self, chunks):
-        MALLOC_ALIGNMENT = GlibcHeap.HeapInfo.MALLOC_ALIGNMENT()
-
-        def chunk_size_to_line_number(chunk):
-            size = getattr(chunk, "corrupted_size", chunk.size)
-            # in proportion to the size (make_raw_image divides by the total)
-            line_num = size // MALLOC_ALIGNMENT
-            return max(line_num, 1)
-
-        def chunk_state(chunk):
-            if hasattr(chunk, "corrupted_size"):
-                return None # corrupted
-            if chunk.is_top():
-                return "top"
-            return chunk.is_real_used()
-
-        line_nums = [chunk_size_to_line_number(c) for c in chunks]
-        used_or_freed = [chunk_state(c) for c in chunks]
-        return GlibcHeapDumpImageCommand.make_raw_image(line_nums, used_or_freed)
+        return line_nums, used_or_freed, err_msg
 
     @staticmethod
     def make_raw_image(line_nums, used_or_freed):
@@ -44893,15 +44996,9 @@ class GlibcHeapDumpImageCommand(GenericCommand):
 
             data_parts.append(color * (px * target_w))
 
-        data = b"".join(data_parts)
+        return b"".join(data_parts)
 
-        tmp_fd, tmp_path = GefUtil.mkstemp(prefix="heap-dump-image", suffix=".raw")
-        with os.fdopen(tmp_fd, "wb") as fdw:
-            fdw.write(data)
-        return tmp_path
-
-    def make_command_line(self, image_path):
-        img_height = os.path.getsize(image_path) // 3 # RGB
+    def make_command_line(self, img_height):
         img_width = 1
 
         command_options = [
@@ -44933,26 +45030,54 @@ class GlibcHeapDumpImageCommand(GenericCommand):
             "-resize {:d}x{:d}!".format(term_width_px, term_height_px),
         ])
 
+        # the raw image is read from stdin, and the png is written to stdout (see draw_image)
         if self.args.save_as_png:
-            # GEF_TEMP_DIR has no sticky bit, so the png is created here, not by following a link put by another user.
-            png_path = image_path[:-4] + ".png"
-            try:
-                os.close(os.open(png_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644))
-            except OSError as e:
-                err("Failed to create {:s}: {!s}".format(png_path, e))
-                return None
-            cmd = "{:s} {:s} {:s} {:s}".format(
-                shlex.quote(GefUtil.which("convert")),
-                " ".join(command_options),
-                shlex.quote("rgb:" + image_path), shlex.quote("PNG:" + png_path),
-            )
+            output = "PNG:-"
         else:
-            cmd = "{:s} {:s} {:s} sixel:-".format(
-                shlex.quote(GefUtil.which("convert")),
-                " ".join(command_options),
-                shlex.quote("rgb:" + image_path),
-            )
+            output = "sixel:-"
+        cmd = "{:s} {:s} rgb:- {:s}".format(
+            shlex.quote(GefUtil.which("convert")),
+            " ".join(command_options),
+            output,
+        )
         return cmd
+
+    def draw_image(self, data):
+        cmd = self.make_command_line(len(data) // 3) # RGB
+        if cmd is None:
+            return
+
+        # GEF_TEMP_DIR has no sticky bit, so convert opens no path there, which another user may replace after the check
+        # (e.g., by a link to a file of the user of gdb). The png is written to stdout, which is the file created here.
+        png_fd = None
+        png_path = None
+        if self.args.save_as_png:
+            try:
+                png_fd, png_path = GefUtil.mkstemp(prefix="heap-dump-image", suffix=".png")
+            except OSError as e:
+                # e.g., GEF_TEMP_DIR is full
+                err("Failed to create a temporary file: {!s}".format(e))
+                return
+        try:
+            # flush as GefUtil.os_system does, since convert writes the sixel to our stdout directly
+            sys.stdout.flush()
+            ret = subprocess.run(cmd, shell=True, input=data, stdout=png_fd).returncode
+        except BaseException:
+            # also by Ctrl-C
+            if png_path:
+                os.unlink(png_path)
+            raise
+        finally:
+            if png_fd is not None:
+                os.close(png_fd)
+
+        if ret != 0:
+            err("Failed to convert")
+            if png_path:
+                os.unlink(png_path)
+        elif png_path:
+            info("Saved as {!r}".format(png_path))
+        return
 
     @Decorator.parse_args
     @Decorator.only_if_gdb_running
@@ -44994,38 +45119,26 @@ class GlibcHeapDumpImageCommand(GenericCommand):
                 return
 
         # parse chunks
-        chunks = []
+        line_nums = []
+        used_or_freed = []
         err_msg = None
         for dump_start, end, top in heaps:
             # -c is the number of the chunks of all heaps
             max_count = args.max_count
             if max_count is not None:
-                max_count -= len(chunks)
+                max_count -= len(line_nums)
                 if max_count <= 0:
                     break
-            heap_chunks, err_msg = self.collect_chunks(arena, dump_start, end, top, max_count)
-            chunks.extend(heap_chunks)
+            heap_line_nums, heap_used_or_freed, err_msg = self.collect_chunks(arena, dump_start, end, top, max_count)
+            line_nums.extend(heap_line_nums)
+            used_or_freed.extend(heap_used_or_freed)
             if err_msg:
                 break
 
         # make image
-        image_path = self.generate_image(chunks)
-        if image_path:
-            try:
-                cmd = self.make_command_line(image_path)
-                if cmd is None:
-                    return
-                ret = GefUtil.os_system(cmd)
-            finally:
-                os.unlink(image_path)
-
-            if ret != 0:
-                err("Failed to convert")
-                # the png is created before converting (see make_command_line)
-                if args.save_as_png:
-                    os.unlink(image_path[:-4] + ".png")
-            elif args.save_as_png:
-                info("Saved as {!r}".format(image_path[:-4] + ".png"))
+        data = self.make_raw_image(line_nums, used_or_freed)
+        if data:
+            self.draw_image(data)
         else:
             # e.g., LOCATION is top without -t
             err("No chunk to draw")
@@ -45142,6 +45255,10 @@ class GlibcHeapSnapshotCommand(GenericCommand):
                 if current_chunk.size == 0:
                     break
                 chunks[-1]["extra"] = ",".join(arena.get_bins_info(current_chunk))
+                # a chunk is at a multiple of 2 words, and the fencepost (2 words) is also a multiple of it
+                if current_chunk.size % (current_arch.ptrsize * 2):
+                    stopped = "{:#x} (Corrupted: chunk.size is not aligned)".format(current_chunk.chunk_base_address)
+                    break
                 if current_chunk.chunk_base_address == top:
                     break
 
@@ -45259,18 +45376,37 @@ class GlibcHeapSnapshotCommand(GenericCommand):
             err("Invalid file path: {:s}".format(json_path))
             return None
 
+        # The comparison holds both snapshots and all the lines (about 50 times the heap), so a snapshot is read up to
+        # the largest heap of a thread arena (HEAP_MAX_SIZE of 64-bit), and the metadata up to 4 times of it (about 90
+        # bytes for each chunk of 32 bytes). The path may be replaced after the check (e.g., by a FIFO, whose open waits
+        # for the writer).
+        max_size = 0x400_0000
+        max_json_size = max_size * 4
         try:
-            with open(raw_path, "rb") as file:
-                raw = file.read()
+            with open(os.open(raw_path, os.O_RDONLY | os.O_NONBLOCK), "rb") as file:
+                if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
+                    err("Invalid file path: {:s}".format(raw_path))
+                    return None
+                raw = file.read(max_size + 1)
         except OSError as e:
             err("Cannot read snapshot {:s}: {:s}".format(raw_path, str(e)))
             return None
         if not raw:
             err("Empty snapshot: {:s}".format(raw_path))
             return None
+        if len(raw) > max_size:
+            err("Too large snapshot: {:s} (over {:d} MiB)".format(raw_path, max_size >> 20))
+            return None
         try:
-            with open(json_path) as file:
-                info = json.load(file)
+            with open(os.open(json_path, os.O_RDONLY | os.O_NONBLOCK), "rb") as file:
+                if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
+                    err("Invalid file path: {:s}".format(json_path))
+                    return None
+                data = file.read(max_json_size + 1)
+                if len(data) > max_json_size:
+                    err("Too large snapshot: {:s} (over {:d} MiB)".format(json_path, max_json_size >> 20))
+                    return None
+                info = json.loads(data)
         except (OSError, ValueError) as e:
             err("Cannot read snapshot {:s}: {:s}".format(json_path, str(e)))
             return None
@@ -47698,7 +47834,7 @@ class GlibcHeapSnapshotCompareCommand(GenericCommand, BufferingOutput):
     parser.add_argument("-e", "--extra", action="store_true", help="display extra chunk info.")
     parser.add_argument("-f", "--full", action="store_true", help="display after `top` chunk.")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
-    parser.add_argument("-q", "--quiet", action="store_true", help="quiet execution.")
+    parser.add_argument("-q", "--quiet", action="store_true", help="disable the progress bar.")
     _syntax_ = parser.format_help()
 
     _example_ = "\n".join([
@@ -54757,6 +54893,17 @@ class ExploitableCommand(GenericCommand):
     @Decorator.exclude_specific_gdb_mode(mode=("qemu-system", "kgdb", "vmware"))
     @Decorator.switch_to_intel_syntax # the operands are checked in Intel syntax (e.g., `[rax]` and XMMWORD PTR)
     def do_invoke(self, args):
+        try:
+            thread = gdb.selected_thread()
+        except SystemError:
+            # e.g., `call (void)pthread_exit(0)`
+            err("The current thread has terminated")
+            return
+        # e.g., `continue &` in non-stop mode, where gdb has no frame
+        if thread is not None and thread.is_running():
+            err("Selected thread is running")
+            return
+
         self.details = []
         # judge by the newest frame also after `up`, since $pc, $sp and the stop thread check of GDB 13 and earlier
         # (`Program stopped at` of `info program`) are of the selected frame
@@ -58550,6 +58697,10 @@ class UnwindInfoCommand(GenericCommand):
             checks = [] # [(vaddr, data)]
             if note:
                 checks.append((note.sh_addr, candidate.read_shdr(".note.gnu.build-id")))
+                # and .eh_frame, which may be replaced keeping build-id (e.g., objcopy --update-section), unless it is
+                # writable, where the dynamic relocations change it in memory
+                if eh_frame and not eh_frame.sh_flags & Elf.Shdr.SHF_WRITE:
+                    checks.append((eh_frame.sh_addr, candidate.read_shdr(".eh_frame")))
             else:
                 # Without build-id, compare also the ELF header and the program headers, since .eh_frame may be missing
                 # (e.g., -fno-asynchronous-unwind-tables) or only the terminator (e.g., of ARM), or the sections
@@ -58648,6 +58799,16 @@ class UnwindInfoCommand(GenericCommand):
     @Decorator.require_arch_set
     def do_invoke(self, args):
         if args.location is None:
+            try:
+                thread = gdb.selected_thread()
+            except SystemError:
+                # e.g., `call (void)pthread_exit(0)`
+                err("The current thread has terminated; specify PC")
+                return
+            # e.g., `continue &` in non-stop mode, where gdb has no frame
+            if thread is not None and thread.is_running():
+                err("Selected thread is running; specify PC")
+                return
             # the pc of the frame without the Thumb bit, unlike current_arch.pc
             frame = gdb.selected_frame()
             pc = frame.pc()
@@ -59567,6 +59728,17 @@ class MainBreakCommand(GenericCommand):
     @Decorator.exclude_specific_gdb_mode(mode=("core", "qemu-system", "kgdb", "vmware", "wine"))
     @Decorator.require_arch_set
     def do_invoke(self, args):
+        try:
+            thread = gdb.selected_thread()
+        except SystemError:
+            # e.g., `call (void)pthread_exit(0)`
+            err("The current thread has terminated")
+            return
+        # e.g., `continue &` in non-stop mode, where gdb has no frame
+        if thread is not None and thread.is_running():
+            err("Selected thread is running")
+            return
+
         # not a local variable of the same name in the selected frame (e.g., `int main` in a constructor), which
         # gdb before 14 evaluates first
         try:
@@ -65358,9 +65530,10 @@ class LoadFileMmapCommand(GenericCommand):
             err("Invalid permission")
             return
 
-        # mmap needs AT_PAGESZ to map at LOCATION, and its message suggests omitting LOCATION, which this command cannot
+        # mmap needs AT_PAGESZ to map at LOCATION, and its message suggests omitting LOCATION, which this command cannot.
+        # get_pagesize() takes 4KiB for a broken one (e.g., 0 of a remote stub), which is not the page size either
         auxval = Auxv.get_auxiliary_values()
-        if not auxval or "AT_PAGESZ" not in auxval:
+        if not auxval or auxval.get("AT_PAGESZ") != get_pagesize():
             err("Could not get the page size from auxv")
             return
 
@@ -65390,7 +65563,11 @@ class LoadFileMmapCommand(GenericCommand):
         # mmap
         # a leading `-` would be taken as an option of mmap
         perm = args.permission.replace("-", "_")
-        res = gdb.execute("mmap {:#x} {:#x} {:s}".format(mmap_start, mmap_size, perm), to_string=True)
+        # mmap tells the failure of the syscall (e.g., the errno and another address of Linux before 4.17) by the error
+        try:
+            res = gdb.execute("mmap {:#x} {:#x} {:s}".format(mmap_start, mmap_size, perm), to_string=True)
+        except gdb.error as e:
+            raise gdb.GdbError(str(e)) from None
         if "[!]" in res:
             # show the reason (e.g., the existing mapping that overlaps)
             for line in res.splitlines():
@@ -65398,31 +65575,16 @@ class LoadFileMmapCommand(GenericCommand):
                     gef_print(line)
             err("Failed to mmap")
             return
-
-        output_lines = Color.remove_color(res).splitlines()
-        if output_lines:
-            match = re.fullmatch(r"\S+ = (0x[0-9a-fA-F]+)(?: \((.*)\))?", output_lines[-1])
-        else:
-            match = None
-        if match is None:
-            err("Failed to mmap")
-            return
-        ret = int(match.group(1), 16)
-
-        # call-syscall tells the errno of each arch (e.g., MIPS returns the positive errno and sets $a3)
-        if match.group(2):
-            err("Failed to mmap at {:#x} ({:s})".format(mmap_start, match.group(2)))
-            return
-        ret = AddressUtil.normalize_address(ret)
-        if ret != mmap_start:
-            err("Failed to mmap at {:#x} (returned {:#x})".format(mmap_start, ret))
-            return
         info("Mapped {:#x}-{:#x} ({:s})".format(mmap_start, mmap_end, args.permission.replace("_", "-")))
 
         written = LoadFileCommand.load_file(args, data_size)
         # the mapping without the data is not left, since it would refuse the next load at the same LOCATION
         if written == 0:
-            gdb.execute("munmap {:#x} {:#x}".format(mmap_start, mmap_size), to_string=True)
+            # munmap tells the failure of the syscall (e.g., the errno of seccomp), which leaves the mapping
+            try:
+                gdb.execute("munmap {:#x} {:#x}".format(mmap_start, mmap_size), to_string=True)
+            except gdb.error as e:
+                raise gdb.GdbError(str(e)) from None
             info("Unmapped {:#x}-{:#x}".format(mmap_start, mmap_end))
         return
 
@@ -65989,20 +66151,27 @@ class PatchCommand(GenericCommand):
                 current = self.read()
                 if current != self.after_data:
                     warn("Memory at {:s} was changed after the patch".format(self.format_addr()))
-                self.write(self.before_data)
-                # QEMU drops a write to ROM or to the physical address without RAM, and the stub tells no error.
-                # The patch stays in the history until it is restored as a whole, and the callers stop there not to restore
-                # the older patches first.
-                written = self.read(safe=True)
+                written = None
+                try:
+                    self.write(self.before_data)
+                    # QEMU drops a write to ROM or to the physical address without RAM, and the stub tells no error.
+                    # The patch stays in the history until it is restored as a whole, and the callers stop there not to
+                    # restore the older patches first.
+                    written = self.read(safe=True)
+                finally:
+                    # also after an interrupt (e.g., Ctrl-C) or an error of the write, a restored patch leaves the history
+                    if written is None:
+                        written = self.read(safe=True)
+                    if written == self.before_data:
+                        self.remove_history()
+                        if undo:
+                            self.insert_history(redo=True)
+                        else:
+                            PatchCommand.clear_redo_history()
                 if written is None:
                     raise gdb.error("Memory could not be checked after the write")
                 if written != self.before_data:
                     raise gdb.error("Memory does not hold the written bytes: {:s}".format(self.format_bytes(written)))
-                self.remove_history()
-                if undo:
-                    self.insert_history(redo=True)
-                else:
-                    PatchCommand.clear_redo_history()
 
             # print
             if not silent:
@@ -213124,10 +213293,10 @@ class KtypesCommand(GenericCommand, BufferingOutput):
         base_path = self.get_base_name(module_btf)
         header_path = base_path + ".h"
 
-        # use cache
-        if not self.args.rescan:
-            if os.path.exists(header_path) and os.path.getsize(header_path) > 0:
-                return header_path
+        # use cache. GEF_TEMP_DIR has no sticky bit, so a file put by another user (e.g., root) is not reused
+        owned = os.path.isfile(header_path) and os.stat(header_path).st_uid == os.geteuid()
+        if not self.args.rescan and owned and os.path.getsize(header_path) > 0:
+            return header_path
 
         with tempfile.TemporaryDirectory(dir=GEF_TEMP_DIR) as directory:
             raw_path = os.path.join(directory, "vmlinux.btf")
@@ -213185,8 +213354,12 @@ class KtypesCommand(GenericCommand, BufferingOutput):
 
         self.out = []
         for header_path in header_paths:
-            content = open(header_path, "r").read()
-            self.out.extend(content.splitlines())
+            fd = GefUtil.open_own_file(header_path)
+            if fd is None:
+                err("{:s} was replaced by another user".format(header_path))
+                return
+            with os.fdopen(fd) as file:
+                self.out.extend(file.read().splitlines())
         self.print_output(check_terminal_size=True)
         return
 
@@ -213278,16 +213451,21 @@ class KtypesLoadCommand(KtypesCommand):
         if compiler is None:
             return None
         gcc, opt = compiler
-        with open(header_path, "rb") as file:
+        # the header checked above is read by its fd
+        fd = GefUtil.open_own_file(header_path)
+        if fd is None:
+            err("{:s} was replaced by another user".format(header_path))
+            return None
+        with os.fdopen(fd, "rb") as file:
             content = file.read()
         options = [gcc] + opt + ["-std=c11", "-fms-extensions", "-g", "-O0", "-fno-eliminate-unused-debug-types", "-w", "-c"]
         h = hashlib.sha256(content + repr(options).encode()).hexdigest()
         obj_path = header_path[:-2] + "-" + h + ".o"
 
-        # use cache
-        if not self.args.rescan:
-            if os.path.exists(obj_path) and os.path.getsize(obj_path) > 0:
-                return obj_path
+        # use cache. GEF_TEMP_DIR has no sticky bit, so a file put by another user (e.g., root) is not reused
+        owned = os.path.isfile(obj_path) and os.stat(obj_path).st_uid == os.geteuid()
+        if not self.args.rescan and owned and os.path.getsize(obj_path) > 0:
+            return obj_path
 
         with tempfile.TemporaryDirectory(dir=GEF_TEMP_DIR) as directory:
             source_path = os.path.join(directory, "vmlinux.c")
@@ -213353,22 +213531,45 @@ class KtypesLoadCommand(KtypesCommand):
             r"ktypes-[0-9a-f]{64}-[0-9a-f]{64}\.o", os.path.basename(path),
         )
         # gdb looks up the objfiles in order, so the types of the previous one win.
-        # `file` does not remove the ones added by add-symbol-file (e.g., the types of the modules).
-        for objfile in gdb.objfiles():
-            if objfile.filename == main_path:
-                continue
-            if not is_ktypes_obj(objfile.filename or ""):
-                continue
-            gdb.execute("remove-symbol-file {:s}".format(GefUtil.quote_gdb_argument(objfile.filename)), to_string=True)
-        # `file` replaces the main symbol file (e.g., vmlinux whose debug info is stripped), so the types are added to it
-        if main_path is None or is_ktypes_obj(main_path):
-            gdb.execute("file {:s}".format(GefUtil.quote_gdb_argument(obj_path)), to_string=True)
-        else:
-            gdb.execute("add-symbol-file {:s}".format(GefUtil.quote_gdb_argument(obj_path)), to_string=True)
-        # the objects of the modules also have the types of vmlinux, so they follow the object of vmlinux
-        for module_obj_path in module_obj_paths:
-            info(module_obj_path)
-            gdb.execute("add-symbol-file {:s}".format(GefUtil.quote_gdb_argument(module_obj_path)), to_string=True)
+        # `symbol-file` does not remove the ones added by add-symbol-file (e.g., the types of the modules).
+        olds = [x.filename for x in gdb.objfiles() if x.filename != main_path and is_ktypes_obj(x.filename or "")]
+        paths = [obj_path] + module_obj_paths
+        news = [os.path.realpath(path) for path in paths]
+        # the objects checked above are read by their fds
+        fds = [GefUtil.open_own_file(path) for path in paths]
+        # The old ones are removed after the new ones are added, so that a failure keeps them. The one of the same name
+        # has the same types (the name is the hash of the content), so it is kept as is.
+        added = []
+        try:
+            if None in fds:
+                err("{:s} was replaced by another user".format(paths[fds.index(None)]))
+                return
+            # `symbol-file` replaces the main symbol file (e.g., vmlinux whose debug info is stripped), so the types are added
+            # to it. Not `file`, whose exec file would keep the name of the fd, which is closed below
+            if main_path is None or is_ktypes_obj(main_path):
+                gdb.execute("symbol-file /proc/self/fd/{:d}".format(fds[0]), to_string=True)
+            elif news[0] not in olds:
+                gdb.execute("add-symbol-file /proc/self/fd/{:d}".format(fds[0]), to_string=True)
+                added.append(news[0])
+            # the objects of the modules also have the types of vmlinux, so they follow the object of vmlinux
+            for module_obj_path, new, fd in zip(paths[1:], news[1:], fds[1:]):
+                info(module_obj_path)
+                if new not in olds:
+                    gdb.execute("add-symbol-file /proc/self/fd/{:d}".format(fd), to_string=True)
+                    added.append(new)
+        except gdb.error as e:
+            # the ones added here have the names not of the old ones
+            for filename in added:
+                gdb.execute("remove-symbol-file {:s}".format(GefUtil.quote_gdb_argument(filename)), to_string=True)
+            err("Failed to load kernel types: {:s}".format(str(e)))
+            return
+        finally:
+            for fd in fds:
+                if fd is not None:
+                    os.close(fd)
+        for filename in olds:
+            if filename not in news:
+                gdb.execute("remove-symbol-file {:s}".format(GefUtil.quote_gdb_argument(filename)), to_string=True)
         info("Kernel types are loaded successfully")
         return
 
@@ -215739,12 +215940,19 @@ class VmlinuxToElfApplyCommand(GenericCommand):
         # gdb looks up the objfiles in order, so the ELF of the previous boot (another KASLR offset) would win.
         # gdb holds the realpath (e.g., TMPDIR via a symlink), which remove-symbol-file also needs.
         temp_dir = os.path.realpath(GEF_TEMP_DIR)
+        olds = []
         for objfile in gdb.objfiles():
             if os.path.dirname(objfile.filename or "") != temp_dir:
                 continue
             if not re.fullmatch(r"dump-memory-[\w-]+\.elf", os.path.basename(objfile.filename)):
                 continue
-            gdb.execute("remove-symbol-file {:s}".format(GefUtil.quote_gdb_argument(objfile.filename)), to_string=True)
+            olds.append(objfile.filename)
+
+        # the file checked above is read by its fd
+        fd = GefUtil.open_own_file(symboled_vmlinux_file)
+        if fd is None:
+            err("{:s} was replaced by another user".format(symboled_vmlinux_file))
+            return
 
         # load symbol
         info("Adding symbol")
@@ -215753,11 +215961,19 @@ class VmlinuxToElfApplyCommand(GenericCommand):
         #   gdb 8.x: Usage: add-symbol-file FILE ADDR [-readnow | -readnever | -s SECT-NAME SECT-ADDR]...
         # But the created ELF has no .text, only a .kernel
         # Applying an empty symbol has no effect, so tentatively specify the same address as the .kernel.
-        cmd = "add-symbol-file {:s} {:#x} -s .kernel {:#x}".format(
-            GefUtil.quote_gdb_argument(symboled_vmlinux_file), text_base, text_base,
-        )
-        warn("Execute `{:s}`".format(cmd))
-        gdb.execute(cmd)
+        cmd = "add-symbol-file {:s} {:#x} -s .kernel {:#x}"
+        warn("Execute `{:s}`".format(cmd.format(GefUtil.quote_gdb_argument(symboled_vmlinux_file), text_base, text_base)))
+        try:
+            gdb.execute(cmd.format("/proc/self/fd/{:d}".format(fd), text_base, text_base))
+        except gdb.error as e:
+            err("Failed to add the symbols: {:s}".format(str(e)))
+            return
+        finally:
+            os.close(fd)
+        # the old ones are removed after the new one is added, so that a failure keeps them.
+        # remove-symbol-file removes the first one of the name, which is the old one (e.g., the same ELF at another base)
+        for filename in olds:
+            gdb.execute("remove-symbol-file {:s}".format(GefUtil.quote_gdb_argument(filename)), to_string=True)
         return
 
 
@@ -235336,9 +235552,14 @@ class LibpasHeapDumpCommand(GenericCommand, BufferingOutput):
         for directory in directories:
             if self.base:
                 break
+            # the fields are read again after is_size_directory, and each may be unreadable (e.g., of a remote target)
             heap = read_int_from_memory(directory + 16, safe=True)
+            if heap is None:
+                continue
             alloc_table = read_int_from_memory(heap + 16, safe=True)
             dir_table = read_int_from_memory(heap + 24, safe=True)
+            if alloc_table is None or dir_table is None:
+                continue
             bound = read_int32_from_memory(heap + 44, safe=True) or 0
             allocator_index = read_int32_from_memory(directory + 36, safe=True)
             for i in range(min(bound, self.LIST_LIMIT)):
@@ -235504,7 +235725,13 @@ class LibpasHeapDumpCommand(GenericCommand, BufferingOutput):
         head = self.compact(read_int32_from_memory(heap + 32, safe=True) or 0)
         seen = set()
         directory = head
-        while directory and directory not in seen and len(seen) < self.LIST_LIMIT:
+        while directory:
+            if directory in seen:
+                self.warn_add_out("Corrupted directory list of heap {:#x} (loop detected at {:#x})".format(heap, directory))
+                break
+            if len(seen) >= self.LIST_LIMIT:
+                self.warn_add_out("Directory list of heap {:#x} truncated at {:#x} directories".format(heap, self.LIST_LIMIT))
+                break
             seen.add(directory)
             self.dump_segregated_directory(directory)
             directory = self.compact(read_int32_from_memory(directory + self.d_next, safe=True) or 0)
@@ -235593,6 +235820,13 @@ class LibpasHeapDumpCommand(GenericCommand, BufferingOutput):
         if self.args.log:
             index = read_int32_from_memory(tlc + self.c_log_index, safe=True) or 0
             self.out.append("    deallocation log (count={:#x}):".format(index))
+            # the log is the array before deallocation_log_index (PAS_DEALLOCATION_LOG_SIZE entries), which the slow path
+            # fills up to the end before it flushes, so a larger count is corrupted
+            log_size = self.c_log_index // self.ptrsize
+            if index > log_size:
+                msg = "corrupted (the log has only {:#x} entries)".format(log_size)
+                self.out.append("        -> {:s}".format(Color.colorify(msg, Config.get("theme.heap_corrupted_msg"))))
+                index = log_size
             data = read_memory(tlc, index * self.ptrsize, safe=True)
             if data is not None:
                 for entry in slice_unpack(data, self.ptrsize):
@@ -235664,7 +235898,11 @@ class LibpasHeapDumpCommand(GenericCommand, BufferingOutput):
             seen = set()
             node = read_int_from_memory(first, safe=True)
             while node:
-                if node in seen or len(seen) >= self.LIST_LIMIT:
+                if node in seen:
+                    self.warn_add_out("Corrupted cache node list (loop detected at {:#x})".format(node))
+                    break
+                if len(seen) >= self.LIST_LIMIT:
+                    self.warn_add_out("Cache node list truncated at {:#x} nodes".format(self.LIST_LIMIT))
                     break
                 seen.add(node)
                 tlc = read_int_from_memory(node + 24, safe=True)
@@ -235682,6 +235920,8 @@ class LibpasHeapDumpCommand(GenericCommand, BufferingOutput):
     @Decorator.only_if_specific_arch(arch=("x86_64", "ARM64"))
     def do_invoke(self, args):
         self.initialize()
+        # also for the warnings of get_cache_list
+        self.out = []
         cache_list, error = self.get_cache_list()
         if cache_list is None:
             err(error)
@@ -235696,7 +235936,6 @@ class LibpasHeapDumpCommand(GenericCommand, BufferingOutput):
             self.quiet_info("overaligned compact-pointer scale: {:d}".format(self.over))
             return
 
-        self.out = []
         # the headers of medium pages are in the exported page header table ({page_size, table}), which main splits into
         # the segregated and bitfit ones. The table is {previous, table_size, table_mask, key_count, {boundary, header}[]}
         # with the array at +32
@@ -235732,7 +235971,11 @@ class LibpasHeapDumpCommand(GenericCommand, BufferingOutput):
                 next_heap = 112
             heap = read_int_from_memory(address, safe=True)
             while heap:
-                if heap in heaps or len(heaps) >= self.LIST_LIMIT:
+                if heap in heaps:
+                    self.warn_add_out("Corrupted heap list (loop detected at {:#x})".format(heap))
+                    break
+                if len(heaps) >= self.LIST_LIMIT:
+                    self.warn_add_out("Heap list truncated at {:#x} heaps".format(self.LIST_LIMIT))
                     break
                 heaps.append(heap)
                 value = read_int_from_memory(heap + next_heap, safe=True) or 0
@@ -238925,7 +239168,7 @@ class UclibcNgSnapshotCompareCommand(UclibcNgSnapshotCommand, GlibcHeapSnapshotC
     parser.add_argument("-s", "--safe-linking-decode", action="store_true",
                         help="decode Safe-Linking fastbin links during traversal and display (default: plain links).")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
-    parser.add_argument("-q", "--quiet", action="store_true", help="quiet execution.")
+    parser.add_argument("-q", "--quiet", action="store_true", help="disable the progress bar.")
     _syntax_ = parser.format_help()
 
     _example_ = "\n".join([
@@ -239079,23 +239322,9 @@ class UclibcNgDumpImageCommand(UclibcNgHeapDumpCommand, GlibcHeapDumpImageComman
                 break
 
         # make image
-        image_path = self.make_raw_image(line_nums, used_or_freed)
-        if image_path:
-            try:
-                cmd = self.make_command_line(image_path)
-                if cmd is None:
-                    return
-                ret = GefUtil.os_system(cmd)
-            finally:
-                os.unlink(image_path)
-
-            if ret != 0:
-                err("Failed to convert")
-                # the png is created before converting (see make_command_line)
-                if args.save_as_png:
-                    os.unlink(image_path[:-4] + ".png")
-            elif args.save_as_png:
-                info("Saved as {!r}".format(image_path[:-4] + ".png"))
+        data = self.make_raw_image(line_nums, used_or_freed)
+        if data:
+            self.draw_image(data)
         else:
             # e.g., LOCATION is top without -t
             err("No chunk to draw")
@@ -239858,13 +240087,16 @@ class WSecureMemAddrCommand(GenericCommand):
                     err('Could not decode "\\xXX" encoded string')
                     return
             elif args.mode == "hex":
-                data = ""
-                for c in args.value.lower():
-                    if c in "0123456789abcdef":
-                        data += c
-                data = bytes.fromhex(data)
+                # the 0x of each token (e.g., "0x41 0x42") is not a part of the value, and odd digits are told
+                data = GefUtil.fromhex_ignore_invalid(args.value)
+                if data is None:
+                    return
         except Exception:
             self.usage()
+            return
+        # e.g., no hex digit, which would succeed in writing nothing
+        if not data:
+            err("Nothing to write")
             return
 
         # initialize
@@ -239911,6 +240143,19 @@ class BreakSecureMemAddrCommand(GenericCommand):
             info("No EL3 mapping (EL3 is absent, its MMU is disabled, or switching to EL3 failed)")
         return maps
 
+    @staticmethod
+    def set_breakpoints(virt_addrs):
+        """Set a breakpoint at each of `virt_addrs`, and return the number of the ones set. A failure of one is told and
+        the others are still set."""
+        count = 0
+        for virt_addr in virt_addrs:
+            try:
+                gdb.execute("break *{:#x}".format(virt_addr))
+                count += 1
+            except gdb.error as e:
+                err("Could not set a breakpoint at {:#x}: {:s}".format(virt_addr, str(e)))
+        return count
+
     @Decorator.parse_args
     @Decorator.only_if_gdb_running
     @Decorator.only_if_specific_gdb_mode(mode=("qemu-system",))
@@ -239919,16 +240164,17 @@ class BreakSecureMemAddrCommand(GenericCommand):
         if args.verbose:
             info("Phys address: {:#x}".format(args.location))
 
+        count = 0
         el3_virt_addrs = []
         if is_arm64():
             # TF-A also maps the memory of BL32 identically but as XN, so only the executable ones (e.g., BL31) are used
             maps = [entry for entry in self.aarch64_get_maps_el3() if entry.is_executable()]
             el3_virt_addrs = AddrMap.p2v(args.location, maps=maps)
             if el3_virt_addrs:
+                # switch_el() tells why it fails
                 with ContextManager.exception_level(3, info=info) as switched:
                     if switched:
-                        for virt_addr in el3_virt_addrs:
-                            gdb.execute("break *{:#x}".format(virt_addr))
+                        count += self.set_breakpoints(el3_virt_addrs)
 
         # the alias of S-EL1 is always added since OP-TEE runs there (e.g., the random address of CFG_CORE_ASLR)
         maps = AddrMap.get_maps(force_secure=True, verbose=args.verbose)
@@ -239940,8 +240186,10 @@ class BreakSecureMemAddrCommand(GenericCommand):
             warn("Could not find virtual address")
             return
 
-        for virt_addr in virt_addrs:
-            gdb.execute("break *{:#x}".format(virt_addr))
+        count += self.set_breakpoints(virt_addrs)
+        # e.g., only the aliases of EL3, which it could not switch to
+        if count == 0:
+            err("No breakpoint was set")
         return
 
 
@@ -259748,9 +259996,10 @@ class StringsContinueCommand(GenericCommand):
     _category_ = "01-d. Debugging Support - Execution"
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
-    parser.add_argument("-m", "--max-length", type=AddressUtil.parse_address, default=0x100,
+    # signed, since `0-1` would wrap around to a huge length
+    parser.add_argument("-m", "--max-length", type=lambda x: AddressUtil.parse_address(x, signed=True), default=0x100,
                         help="maximum C-string length to inspect. (default: %(default)s)")
-    parser.add_argument("-n", "--min-length", type=AddressUtil.parse_address, default=4,
+    parser.add_argument("-n", "--min-length", type=lambda x: AddressUtil.parse_address(x, signed=True), default=4,
                         help="minimum C-string length to display. (default: %(default)s)")
     _syntax_ = parser.format_help()
 
@@ -259807,16 +260056,24 @@ class StringsContinueCommand(GenericCommand):
 
             if not string or len(string) < min_length:
                 continue
+            # a string longer than max_length is read up to max_length or the page boundary after it, so it is compared
+            # up to max_length, and the cut one of the two may be the head of the other
+            raw = raw[:max_length]
             duplicate = False
-            for seen_addr, seen_raw in seen:
+            # the strings that include addr are in its block
+            for seen_addr, seen_raw in seen.get(addr >> 12, []):
                 offset = addr - seen_addr
-                if 0 <= offset < len(seen_raw) and raw == seen_raw[offset:]:
-                    duplicate = True
-                    break
+                if 0 <= offset < len(seen_raw):
+                    tail = seen_raw[offset:]
+                    if raw == tail or (len(seen_raw) == max_length and raw.startswith(tail)):
+                        duplicate = True
+                        break
             if duplicate:
                 continue
 
-            seen.append((addr, raw))
+            # seen is indexed by the 4KiB blocks of each string, not to compare all of them at each step
+            for block in range(addr >> 12, ((addr + len(raw) - 1) >> 12) + 1):
+                seen.setdefault(block, []).append((addr, raw))
             gef_print("{:s} = {:#x} -> {:s}".format(Color.greenify(regname), addr, Color.colorify(repr(string), string_color)))
         return
 
@@ -259830,11 +260087,15 @@ class StringsContinueCommand(GenericCommand):
         if args.max_length <= 0:
             err("--max-length must be greater than zero")
             return
+        # it is read for each changed register at each step, and kept for the duplicate check
+        if args.max_length > 0x10_0000:
+            err("Maximum --max-length is 1 MiB")
+            return
         if args.min_length > args.max_length:
             err("--min-length must not exceed --max-length")
             return
 
-        seen = []
+        seen = {} # {block: [(addr, raw), ...]}
         previous_registers = {}
         stop_event = None
 
@@ -259855,7 +260116,9 @@ class StringsContinueCommand(GenericCommand):
                     self.dump_new_strings(seen, previous_registers, args.min_length, args.max_length)
                     while is_alive():
                         stop_event = None
-                        if ExecUntilCommand.requires_continue(get_insn()):
+                        # $pc may not be readable (e.g., a jump to an unmapped address), where `si` stops with SIGSEGV
+                        insn = get_insn()
+                        if insn and ExecUntilCommand.requires_continue(insn):
                             gdb.execute("xuntil", to_string=True)
                         else:
                             gdb.execute("si", to_string=True) # use si wrapper
@@ -261102,7 +261365,7 @@ class ExecUntilCondCommand(ExecUntilCommand):
     _example_ = "\n".join([
         '{0:s} "$rax==0xdead && $rbx==0xcafe"  # execute until the specified condition is met',
         '{0:s} "*(int*)$rbx==0x12"             # memory access is supported',
-        '{0:s} "$ALL_REG==0x34"                # compare with all general regs. e.g., `($rax==0x34||$rbx==0x34||...)`',
+        '{0:s} "$ALL_REG==0x34"                # compare with all general-purpose registers (e.g., `($rax==0x34||...)`)',
     ]).format(_cmdline_)
 
     def __init__(self):
@@ -261738,8 +262001,12 @@ class CallUsermodehelperSetupBreakpoint(gdb.Breakpoint):
         elif self.static_path is not None:
             path_s += " (CONFIG_STATIC_USERMODEHELPER executes '{:s}' instead)".format(self.static_path)
         argv = []
-        while True:
-            string_addr = read_int_from_memory(addr2)
+        # a broken argv may lack the NULL or be unreadable, then the arguments so far are shown with the reason
+        for _ in range(0x100):
+            string_addr = read_int_from_memory(addr2, safe=True)
+            if string_addr is None:
+                argv.append("<unreadable argv>")
+                break
             if string_addr == 0:
                 break
             string = read_cstring_from_memory(string_addr, max_length=0x1000, raw=True)
@@ -261748,6 +262015,8 @@ class CallUsermodehelperSetupBreakpoint(gdb.Breakpoint):
             else:
                 argv.append(String.repr_os_path(string.decode("utf-8", "surrogateescape")))
             addr2 += current_arch.ptrsize
+        else:
+            argv.append("<no NULL in 0x100 arguments>")
         gef_print("{:s}: {:#x} -> {:s}".format(ptr1, addr1, path_s))
         gef_print("{:s}: {:#x} -> [{:s}]".format(ptr2, argv_addr, ",".join(argv)))
         return False # continue
@@ -266100,8 +266369,8 @@ class KpageWatchBatchFreeBreakpoint(KernelWatchBreakpoint):
                 # falls inside its struct page (no need to know offsetof(page, lru)).
                 for page in self.watcher.watched_pages_in_list(arg0):
                     stop |= self.watcher.record("free", self.sym, page, order=0, caller_pc=caller_pc)
-        except gdb.error:
-            pass
+        except gdb.error as e:
+            warn("Could not read the pages freed by {:s}: {:s}".format(self.sym, str(e)))
         return stop
 
 
@@ -266225,14 +266494,21 @@ class KpageWatchCommand(GenericCommand):
         if not is_valid_addr(list_head):
             return []
         found = []
-        node = read_int_from_memory(list_head)
-        for _ in range(4096):
-            if node == list_head or not is_valid_addr(node):
+        seen = set()
+        node = read_int_from_memory(list_head, safe=True)
+        # the pages found before a broken node are returned with a warning, since a watched page may be after it
+        while node != list_head:
+            if node is None or not is_valid_addr(node) or node in seen:
+                warn("The page list at {:#x} is broken; a free of a watched page may be missed".format(list_head))
                 break
+            if len(seen) >= 0x10000:
+                warn("Stopped walking the page list at {:#x} after 0x10000 pages".format(list_head))
+                break
+            seen.add(node)
             for target_page, _virt in self.watched.values():
                 if target_page <= node < target_page + self.sizeof_struct_page:
                     found.append(target_page)
-            node = read_int_from_memory(node)
+            node = read_int_from_memory(node, safe=True)
         return found
 
     def watched_pages_in_bulk(self, page_list, page_array, nr_pages):
@@ -267732,17 +268008,24 @@ class AddSymbolTemporaryCommand(GenericCommand):
         ))
         # gdb holds the realpath (e.g., TMPDIR via a symlink), which remove-symbol-file also needs
         real_path = os.path.realpath(sym_elf_path)
-        for objfile in gdb.objfiles():
-            if objfile.filename == real_path:
-                gdb.execute("remove-symbol-file {:s}".format(GefUtil.quote_gdb_argument(real_path)), to_string=True)
+        olds = [objfile.filename for objfile in gdb.objfiles() if objfile.filename == real_path]
+        fd = GefUtil.open_own_file(sym_elf)
+        if fd is None:
+            err("{:s} was replaced by another user".format(sym_elf))
+            return
         os.rename(sym_elf, sym_elf_path)
 
         # add symbol to gdb
-        cmd = "add-symbol-file {:s} {:#x}".format(GefUtil.quote_gdb_argument(sym_elf_path), text_base)
+        cmd = "add-symbol-file /proc/self/fd/{:d} {:#x}".format(fd, text_base)
         try:
             gdb.execute(cmd, to_string=True)
+            # the old ones are removed after the new one is added, so that a failure keeps them.
+            # remove-symbol-file removes the first one of the name, which is the old one
+            for filename in olds:
+                gdb.execute("remove-symbol-file {:s}".format(GefUtil.quote_gdb_argument(filename)), to_string=True)
         except gdb.error as e:
             err(e)
+        os.close(fd)
         os.unlink(sym_elf_path)
         return
 
@@ -267818,28 +268101,45 @@ class KsymaddrRemoteApplyCommand(GenericCommand):
             if not ret:
                 return
 
+        # the file checked here is read by its fd
+        fd = GefUtil.open_own_file(sym_elf_path)
+        if fd is None:
+            err("{:s} was replaced by another user".format(sym_elf_path))
+            return
+
         # add symbol to gdb
         text_base = Ksym.get_text_base() & get_pagesize_mask_high()
         # The ELF made at another KASLR offset is reused, but `add-symbol-file FILE ADDR` relocates only .text,
-        # so pass the slide of all the sections instead. It is read before the symbols are removed below.
-        text_shdr = Elf(sym_elf_path).get_shdr(".text")
+        # so pass the slide of all the sections instead.
+        text_shdr = Elf("/proc/self/fd/{:d}".format(fd)).get_shdr(".text")
         if text_shdr is None:
+            os.close(fd)
             err("Could not find .text of {:s}".format(sym_elf_path))
             return
         slide = text_base - text_shdr.sh_addr
         # gdb looks up the objfiles in order, so the ELF of another kernel (e.g., rebuilt and rebooted) would win.
         # gdb holds the realpath (e.g., TMPDIR via a symlink), which remove-symbol-file also needs.
         temp_dir = os.path.realpath(GEF_TEMP_DIR)
+        olds = []
         for objfile in gdb.objfiles():
             if os.path.dirname(objfile.filename or "") != temp_dir:
                 continue
             if not re.fullmatch(r"ks-apply-[\w-]+\.elf", os.path.basename(objfile.filename)):
                 continue
-            gdb.execute("remove-symbol-file {:s}".format(GefUtil.quote_gdb_argument(objfile.filename)), to_string=True)
-        cmd = "add-symbol-file {:s} -o {:#x}".format(GefUtil.quote_gdb_argument(sym_elf_path), slide)
-        self.quiet_warn("Execute `{:s}`".format(cmd))
-        # -q also hides the message of gdb ("add symbol table from file ...")
-        gdb.execute(cmd, to_string=args.quiet)
+            olds.append(objfile.filename)
+        self.quiet_warn("Execute `add-symbol-file {:s} -o {:#x}`".format(GefUtil.quote_gdb_argument(sym_elf_path), slide))
+        try:
+            # -q also hides the message of gdb ("add symbol table from file ...")
+            gdb.execute("add-symbol-file /proc/self/fd/{:d} -o {:#x}".format(fd, slide), to_string=args.quiet)
+        except gdb.error as e:
+            err("Failed to add the symbols: {:s}".format(str(e)))
+            return
+        finally:
+            os.close(fd)
+        # the old ones are removed after the new one is added, so that a failure keeps them.
+        # remove-symbol-file removes the first one of the name, which is the old one (e.g., the same ELF at another slide)
+        for filename in olds:
+            gdb.execute("remove-symbol-file {:s}".format(GefUtil.quote_gdb_argument(filename)), to_string=True)
         return
 
 
@@ -268146,7 +268446,7 @@ class KernelWalkRadixTreeCommand(KernelWalkCommand):
     parser.add_argument("address", metavar="ADDRESS", type=AddressUtil.parse_address,
                         help="the address of the struct including the radix_tree_root.")
     parser.add_argument("-o", "--rnode-offset", type=AddressUtil.parse_address,
-                        help="offsetof(the struct, rnode). it is searched if not given.")
+                        help="offsetof(the struct, rnode), which is searched if not given.")
     parser.add_argument("-m", "--max-offset", type=AddressUtil.parse_address,
                         help="the search range of offsetof(the struct, rnode). (default: ptrsize*0x20)")
     KernelWalkCommand.add_common_arguments(parser)
@@ -268186,7 +268486,13 @@ class KernelWalkRadixTreeCommand(KernelWalkCommand):
             err("Invalid address")
             return
 
-        max_offset = args.max_offset or current_arch.ptrsize * 0x20
+        max_offset = args.max_offset
+        if max_offset is None:
+            max_offset = current_arch.ptrsize * 0x20
+        # a huge one (e.g., `0-1`) would make the search run for a long time
+        if max_offset > 0x10000:
+            err("Maximum --max-offset is 0x10000")
+            return
         rt = KernelRadixTree(args.address, args.rnode_offset)
         try:
             if rt.find_rnode_offset(max_offset) is None:
@@ -268224,7 +268530,7 @@ class KernelWalkXArrayCommand(KernelWalkCommand):
     parser.add_argument("address", metavar="ADDRESS", type=AddressUtil.parse_address,
                         help="the address of the struct including the xarray.")
     parser.add_argument("-o", "--head-offset", type=AddressUtil.parse_address,
-                        help="offsetof(the struct, xa_head). it is searched if not given.")
+                        help="offsetof(the struct, xa_head), which is searched if not given.")
     parser.add_argument("-m", "--max-offset", type=AddressUtil.parse_address,
                         help="the search range of offsetof(the struct, xa_head). (default: ptrsize*0x20)")
     KernelWalkCommand.add_common_arguments(parser)
@@ -268265,7 +268571,13 @@ class KernelWalkXArrayCommand(KernelWalkCommand):
             err("Invalid address")
             return
 
-        max_offset = args.max_offset or current_arch.ptrsize * 0x20
+        max_offset = args.max_offset
+        if max_offset is None:
+            max_offset = current_arch.ptrsize * 0x20
+        # a huge one (e.g., `0-1`) would make the search run for a long time
+        if max_offset > 0x10000:
+            err("Maximum --max-offset is 0x10000")
+            return
         xa = KernelXArray(args.address, args.head_offset)
         try:
             if xa.find_head_offset(max_offset) is None:
@@ -268296,7 +268608,7 @@ class KernelWalkMapleTreeCommand(KernelWalkCommand):
     parser.add_argument("address", metavar="ADDRESS", type=AddressUtil.parse_address,
                         help="the address of the struct including the maple_tree.")
     parser.add_argument("-o", "--root-offset", type=AddressUtil.parse_address,
-                        help="offsetof(the struct, ma_root). it is searched if not given.")
+                        help="offsetof(the struct, ma_root), which is searched if not given.")
     parser.add_argument("-m", "--max-offset", type=AddressUtil.parse_address,
                         help="the search range of offsetof(the struct, ma_root). (default: ptrsize*0x40)")
     KernelWalkCommand.add_common_arguments(parser)
@@ -268336,7 +268648,13 @@ class KernelWalkMapleTreeCommand(KernelWalkCommand):
             err("Invalid address")
             return
 
-        max_offset = args.max_offset or current_arch.ptrsize * 0x40
+        max_offset = args.max_offset
+        if max_offset is None:
+            max_offset = current_arch.ptrsize * 0x40
+        # a huge one (e.g., `0-1`) would make the search run for a long time
+        if max_offset > 0x10000:
+            err("Maximum --max-offset is 0x10000")
+            return
         mt = KernelMapleTree(args.address, args.root_offset)
         try:
             if mt.find_root_offset(max_offset) is None:
@@ -281305,7 +281623,9 @@ class KernelNftablesCommand(GenericCommand, BufferingOutput):
                 text = value
             # a comment is UTF-8, which is not a u32 even if it is 4 bytes (e.g., a Japanese letter and NUL)
             if name == "comment" and text:
-                comment = ProcDumpCommand.escape_unprintable(text.decode("utf-8", "backslashreplace"), keep_tab=False)
+                # a quote and a backslash are escaped not to end the value, and a raw byte that is not UTF-8 is \xNN
+                comment = text.decode("utf-8", "surrogateescape").replace("\\", "\\\\").replace('"', '\\"')
+                comment = ProcDumpCommand.escape_unprintable(comment, keep_tab=False)
                 items.append('comment="{:s}"'.format(comment))
             elif name is not None and length == 4:
                 items.append("{:s}={:d}".format(name, u32(value)))
@@ -281709,8 +282029,9 @@ class KernelNftablesCommand(GenericCommand, BufferingOutput):
             if self.family_filter is None:
                 err("Unknown family: {:s} (choose from {:s})".format(args.family, ", ".join(self.FAMILY_NAMES)))
                 return
-        if args.handle is not None:
-            args.no_rules = False
+        if args.handle is not None and args.no_rules:
+            err("--handle shows a rule, which --no-rules hides")
+            return
         self.child_filter = bool(args.kind) or args.name is not None or args.handle is not None
         return True
 
@@ -282771,8 +283092,11 @@ class KernelRcu(KernelLayoutReader):
                 continue
             cbs_head, cbs_tail = found
             self.meta.append(("info", "{:s}: cbs_head {:#x}, cbs_tail {:#x}".format(call_func, cbs_head, cbs_tail)))
-            head = read_int_from_memory(cbs_head)
-            tail = read_int_from_memory(cbs_tail)
+            head = read_int_from_memory(cbs_head, safe=True)
+            tail = read_int_from_memory(cbs_tail, safe=True)
+            if head is None or tail is None:
+                self.incomplete.append("the callback list of {:s} is unreadable".format(call_func))
+                continue
             # rcu_tasks_kthread() moves the list to the stack (list) before it starts a GP, so the list has no GP yet
             entries = self.walk_callbacks(cbs_head, head, [tail], ["next"])
             if entries is None:
@@ -283011,7 +283335,8 @@ class KernelRcu(KernelLayoutReader):
         kslub = self.get_slub()
         cache = read_int_from_memory(sheaf + kslub.slab_sheaf_offset_kmem_cache, safe=True)
         size = read_int32_from_memory(sheaf + kslub.slab_sheaf_offset_size, safe=True)
-        if cache is None or size is None:
+        # alloc_empty_sheaf() always sets the cache
+        if cache is None or size is None or not is_valid_addr(cache):
             return None
         # a sheaf has at most sheaf_capacity objects, which is far less than this
         if size > 0x1000:
@@ -283076,7 +283401,14 @@ class KernelRcu(KernelLayoutReader):
                     self.incomplete.append("the sheaf at {:#x} is broken".format(entry["rcu_head"]))
                     continue
                 cache, objects = parsed
-                entry["sheaf_cache"] = self.kslub.get_name(cache)
+                try:
+                    name = self.kslub.get_name(cache)
+                except gdb.MemoryError:
+                    name = None
+                if name is None:
+                    self.incomplete.append("the cache {:#x} of the sheaf at {:#x} is broken".format(cache, entry["rcu_head"]))
+                    continue
+                entry["sheaf_cache"] = name
                 entry["sheaf_objects"] = objects
         return
 
@@ -283093,6 +283425,8 @@ class KernelRcuCommand(GenericCommand, BufferingOutput):
     parser.add_argument("address", metavar="ADDRESS", nargs="?", type=AddressUtil.parse_address,
                         help="show only the entries of the object (a slab object or a vmalloc area) that contains ADDRESS.")
     parser.add_argument("--cpu", type=int, help="filter by specific cpu.")
+    parser.add_argument("-m", "--max-count", metavar="N", type=lambda x: AddressUtil.parse_address(x, signed=True), default=0,
+                        help="display at most N entries of each queue (0: unlimited).")
     parser.add_argument("--meta", action="store_true", help="display offset information.")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     parser.add_argument("-q", "--quiet", action="store_true", help="enable quiet mode.")
@@ -283102,6 +283436,7 @@ class KernelRcuCommand(GenericCommand, BufferingOutput):
         "{0:s}                     # display all the queues",
         "{0:s} 0xffff888003a1c000  # display the entries of the object that contains the address",
         "{0:s} --cpu 1             # display the queues of cpu1",
+        "{0:s} -m 0x10             # display the first 16 entries of each queue",
     ]).format(_cmdline_)
 
     _aa_ = "\n".join([
@@ -283262,8 +283597,10 @@ class KernelRcuCommand(GenericCommand, BufferingOutput):
         if not self.args.quiet:
             legend = ["rcu_head", "state", "object", "cache", "callback"]
             self.out.append(GefUtil.make_legend(fmt.format(*legend, w=width, cw=cache_width)))
-        for row in rows:
+        for row in rows[:self.args.max_count or None]:
             self.out.append(fmt.format(*row, w=width, cw=cache_width).rstrip())
+        if 0 < self.args.max_count < len(rows):
+            self.out.append("... and {:d} more".format(len(rows) - self.args.max_count))
         return len(rows)
 
     @Decorator.parse_args
@@ -283276,6 +283613,12 @@ class KernelRcuCommand(GenericCommand, BufferingOutput):
     @Decorator.only_if_in_kernel_or_kpti_disabled
     def do_invoke(self, args):
         self.args = args
+        if args.cpu is not None and args.cpu < 0:
+            err("CPU number is invalid")
+            return
+        if args.max_count < 0:
+            err("--max-count must be 0 or more")
+            return
         # the version is detected at the first command, which takes a while
         self.quiet_info("Scanning memory...")
         kversion = Kernel.version()
@@ -292127,6 +292470,21 @@ class GefUtil:
         if dir is None:
             dir = GEF_TEMP_DIR
         return tempfile.mkstemp(dir=dir, prefix=real_prefix, suffix=suffix)
+
+    @staticmethod
+    def open_own_file(path):
+        """Return the fd of `path` if it is a regular file of the user, or None. Neither a link nor a FIFO is followed or
+        waited for. GEF_TEMP_DIR has no sticky bit, so another user may replace a file there after it is checked; gdb reads
+        the checked one by `/proc/self/fd/FD`, which gdb names by the realpath of the file."""
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except OSError:
+            return None
+        st = os.fstat(fd)
+        if stat.S_ISREG(st.st_mode) and st.st_uid == os.geteuid():
+            return fd
+        os.close(fd)
+        return None
 
     @staticmethod
     def rmdir(directory, verbose=False, keep_root=False):
