@@ -1355,7 +1355,7 @@ Execute until specified address easily.
 usage: xuntil [-h] [--from-wrapper] [ADDRESS]
 
 positional arguments:
-  ADDRESS         the address to stop. (default: the next instruction)
+  ADDRESS         the address at which to stop. (default: the next instruction)
 
 options:
   -h, --help      show this help message and exit
@@ -4553,7 +4553,7 @@ options:
   -h, --help            show this help message and exit
   --phys                treat LOCATION as a physical address (qemu-system, vmware and kgdb only).
   -r, --reverse         display in reverse order line by line.
-  -f, --full            display the same line without omitting.
+  -f, --full            display repeated lines without collapsing them.
   -s, --symbol          display the symbol.
   -n, --no-pager        do not use the pager.
 ```
@@ -4807,7 +4807,7 @@ options:
   -l, --max-length MAX_LENGTH
                         maximum number of characters to display. 0 means unlimited. (default: context.nb_max_string_length)
   -r, --max-read MAX_READ
-                        maximum bytes to inspect per string. 0 means unlimited. (default: 0)
+                        maximum bytes to inspect per string (up to 16 MiB). 0 means 16 MiB. (default: 0)
   -H, --hex             show in hex style.
   -n, --no-pager        do not use the pager.
   -q, --quiet           quiet mode.
@@ -4839,7 +4839,7 @@ options:
   -h, --help      show this help message and exit
   --phys          treat LOCATION as a physical address (qemu-system, vmware and kgdb only).
   -r, --reverse   display in reverse order line by line.
-  -f, --full      display the same line without omitting.
+  -f, --full      display repeated lines without collapsing them.
   -s, --symbol    display the symbol.
   -n, --no-pager  do not use the pager.
 ```
@@ -4878,7 +4878,7 @@ options:
   -h, --help            show this help message and exit
   --file-offset FILE_OFFSET
                         specifies the file offset.
-  -f, --full            display the same line without omitting.
+  -f, --full            display repeated lines without collapsing them.
   -n, --no-pager        do not use the pager.
 ```
 
@@ -4907,7 +4907,7 @@ options:
   -h, --help            show this help message and exit
   --phys1               treat LOCATION1 as a physical address.
   --phys2               treat LOCATION2 as a physical address.
-  -f, --full            display the same line without omitting.
+  -f, --full            display repeated lines without collapsing them.
   -t, --telescope-like  compare the output like telescope.
   -n, --no-pager        do not use the pager.
 ```
@@ -5287,7 +5287,7 @@ usage: patch pattern [-h] [--phys] [-c CHARSET] [-n PERIOD] [-d] [LOCATION] LENG
 
 positional arguments:
   LOCATION              the memory address to patch. (not required with -d)
-  LENGTH                the number of bytes to patch.
+  LENGTH                the number of bytes to patch (up to 16 MiB).
 
 options:
   -h, --help            show this help message and exit
@@ -5651,7 +5651,7 @@ usage: base-n-decode file [-h] [-n] FILE [START_POS] [SIZE]
 positional arguments:
   FILE            the filepath for baseN decoding.
   START_POS       the start position for baseN decoding.
-  SIZE            the size for baseN decoding.
+  SIZE            the size for baseN decoding (up to 1 MiB).
 
 options:
   -h, --help      show this help message and exit
@@ -5683,7 +5683,7 @@ usage: base-n-decode memory [-h] [-n] LOCATION SIZE
 
 positional arguments:
   LOCATION        start address for baseN decoding.
-  SIZE            the size for baseN decoding, which stops at the first NUL.
+  SIZE            the size for baseN decoding (up to 1 MiB), which stops at the first NUL.
 
 options:
   -h, --help      show this help message and exit
@@ -5770,7 +5770,7 @@ usage: base-n-encode file [-h] [-n] FILE [START_POS] [SIZE]
 positional arguments:
   FILE            the filepath for baseN encoding.
   START_POS       the start position for baseN encoding.
-  SIZE            the size for baseN encoding.
+  SIZE            the size for baseN encoding (up to 1 MiB).
 
 options:
   -h, --help      show this help message and exit
@@ -5802,7 +5802,7 @@ usage: base-n-encode memory [-h] [-n] LOCATION SIZE
 
 positional arguments:
   LOCATION        start address for baseN encoding.
-  SIZE            the size for baseN encoding.
+  SIZE            the size for baseN encoding (up to 1 MiB).
 
 options:
   -h, --help      show this help message and exit
@@ -7698,6 +7698,7 @@ heap snapshot --all
 The snapshot is saved in /tmp/gef as heap-ss-arenaN-HHMMSS-*.raw and .json,
 where N is the number of the arena (as -a takes). It can be compared by `heap snapshot-compare`.
 A thread arena with several heaps is saved as a snapshot for each heap.
+A heap over 64 MiB is not saved, since it is too large to compare.
 ```
 
 ## `heap snapshot-compare`
@@ -8121,7 +8122,7 @@ options:
   -a, --arena-addr ARENA_ADDR
                         the address or number to interpret as an arena. (default: main_arena)
   -c MAX_COUNT          maximum number of chunks to parse; use when the number of chunks is very large.
-  -f, --full            display the same line without omitting.
+  -f, --full            display repeated lines without collapsing them.
   -d, --dark-color      use the dark color if chunk is allocated.
   -s, --safe-linking-decode
                         decode safe-linking encoded pointer if tcache or fastbins.
@@ -8157,7 +8158,7 @@ usage: uclibc-ng-arena [-h] [--malloc_state MALLOC_STATE] [-n]
 options:
   -h, --help            show this help message and exit
   --malloc_state MALLOC_STATE
-                        use specific address for malloc_state.
+                        use a specific address for malloc_state.
   -n, --no-pager        do not use the pager.
 ```
 
@@ -8180,7 +8181,7 @@ usage: uclibc-ng-bins-simple [-h] [--malloc_state MALLOC_STATE] [--skip-size] [-
 options:
   -h, --help            show this help message and exit
   --malloc_state MALLOC_STATE
-                        use specific address for malloc_state.
+                        use a specific address for malloc_state.
   --skip-size           skip size information.
   -s, --safe-linking-decode
                         decode Safe-Linking fastbin links during traversal and display (default: plain links).
@@ -8210,7 +8211,7 @@ positional arguments:
 options:
   -h, --help            show this help message and exit
   --malloc_state MALLOC_STATE
-                        use specific address for malloc_state.
+                        use a specific address for malloc_state.
   -b, --as-base         use LOCATION as chunk base address (chunk_base_address = chunk_address - ptrsize * 2).
   -s, --safe-linking-decode
                         decode Safe-Linking fastbin links during traversal and display (default: plain links).
@@ -8231,7 +8232,7 @@ positional arguments:
 options:
   -h, --help            show this help message and exit
   --malloc_state MALLOC_STATE
-                        use specific address for malloc_state.
+                        use a specific address for malloc_state.
   -b, --nb-byte NB_BYTE
                         hexdump N first byte(s) from the chunk base.
   -o, --peek-offset PEEK_OFFSET
@@ -8270,7 +8271,7 @@ positional arguments:
 options:
   -h, --help            show this help message and exit
   --malloc_state MALLOC_STATE
-                        use specific address for malloc_state.
+                        use a specific address for malloc_state.
   -c MAX_COUNT          maximum number of chunks to parse; use when the number of chunks is very large.
   -t, --include-top     include the top chunk.
   -p, --save-as-png     save as png.
@@ -8312,7 +8313,7 @@ usage: uclibc-ng-heap-dump [-h] [--malloc_state MALLOC_STATE] [-n] [-v] [-s]
 options:
   -h, --help            show this help message and exit
   --malloc_state MALLOC_STATE
-                        use specific address for malloc_state.
+                        use a specific address for malloc_state.
   -n, --no-pager        do not use the pager.
   -v, --verbose         also dump empty bins and malloc_state fields.
   -s, --safe-linking-decode
@@ -8347,7 +8348,7 @@ usage: uclibc-ng-parse [-h] [--malloc_state MALLOC_STATE] [-s] [-n]
 options:
   -h, --help            show this help message and exit
   --malloc_state MALLOC_STATE
-                        use specific address for malloc_state.
+                        use a specific address for malloc_state.
   -s, --safe-linking-decode
                         decode Safe-Linking fastbin links during traversal and display (default: plain links).
   -n, --no-pager        do not use the pager.
@@ -8386,7 +8387,7 @@ usage: uclibc-ng-snapshot [-h] [--malloc_state MALLOC_STATE] [-s]
 options:
   -h, --help            show this help message and exit
   --malloc_state MALLOC_STATE
-                        use specific address for malloc_state.
+                        use a specific address for malloc_state.
   -s, --safe-linking-decode
                         decode Safe-Linking fastbin links to mark freed chunks (default: plain links).
 ```
@@ -8402,6 +8403,7 @@ uclibc-ng-snapshot -s --malloc_state 0x418b80
 
 ```text
 The snapshot can be compared by `uclibc-ng-snapshot-compare`, or by `heap snapshot-compare` with 2 files.
+A heap over 64 MiB is not saved, since it is too large to compare.
 ```
 
 ## `uclibc-ng-snapshot-compare`
@@ -8420,7 +8422,7 @@ positional arguments:
 options:
   -h, --help            show this help message and exit
   --malloc_state MALLOC_STATE
-                        use specific address for malloc_state.
+                        use a specific address for malloc_state.
   -e, --extra           display extra chunk info.
   -f, --full            display after `top` chunk.
   -s, --safe-linking-decode
@@ -8455,7 +8457,7 @@ usage: uclibc-ng-top [-h] [--malloc_state MALLOC_STATE]
 options:
   -h, --help            show this help message and exit
   --malloc_state MALLOC_STATE
-                        use specific address for malloc_state.
+                        use a specific address for malloc_state.
 ```
 
 ## `uclibc-ng-visual-heap`
@@ -8473,9 +8475,9 @@ positional arguments:
 options:
   -h, --help            show this help message and exit
   --malloc_state MALLOC_STATE
-                        use specific address for malloc_state.
+                        use a specific address for malloc_state.
   -c MAX_COUNT          maximum number of chunks to parse; use when the number of chunks is very large.
-  -f, --full            display the same line without omitting.
+  -f, --full            display repeated lines without collapsing them.
   -d, --dark-color      use the dark color if chunk is allocated.
   -s, --safe-linking-decode
                         decode Safe-Linking fastbin links during traversal and display (default: plain links).
@@ -8797,7 +8799,7 @@ usage: dlmalloc-heap-dump [-h] [-hh] [--mstate MSTATE] [-n] [-v]
 options:
   -h, --help          show this help message and exit
   -hh, --help-simple  show help without ASCII diagram.
-  --mstate MSTATE     use specific address for malloc_state (e.g. the return value of create_mspace()).
+  --mstate MSTATE     use a specific address for malloc_state (e.g. the return value of create_mspace()).
   -n, --no-pager      do not use the pager.
   -v, --verbose       display also empty bins, trim_check and release_checks.
 ```
@@ -9140,7 +9142,7 @@ usage: mesh-heap-dump [-h] [-hh] [--heap HEAP] [-a] [-n] [-v]
 options:
   -h, --help          show this help message and exit
   -hh, --help-simple  show help without ASCII diagram.
-  --heap HEAP         use specific address for ThreadLocalHeap.
+  --heap HEAP         use a specific address for ThreadLocalHeap.
   -a, --all           dump ThreadLocalHeap of all threads.
   -n, --no-pager      do not use the pager.
   -v, --verbose       display also empty lists and free objects of empty miniheaps.
@@ -9427,9 +9429,9 @@ usage: newlib-heap-dump [-h] [-hh] [--av AV | --free-list FREE_LIST] [-n] [-v]
 options:
   -h, --help            show this help message and exit
   -hh, --help-simple    show help without ASCII diagram.
-  --av AV               use specific address for __malloc_av_.
+  --av AV               use a specific address for __malloc_av_.
   --free-list FREE_LIST
-                        use specific address for __malloc_free_list (the nano malloc).
+                        use a specific address for __malloc_free_list (the nano malloc).
   -n, --no-pager        do not use the pager.
   -v, --verbose         display also empty bins.
 ```
@@ -9541,7 +9543,7 @@ usage: rpmalloc-heap-dump [-h] [-hh] [--heap HEAP] [-a] [-n] [-v]
 options:
   -h, --help          show this help message and exit
   -hh, --help-simple  show help without ASCII diagram.
-  --heap HEAP         use specific address for heap_t.
+  --heap HEAP         use a specific address for heap_t.
   -a, --all           dump heap_t of all threads.
   -n, --no-pager      do not use the pager.
   -v, --verbose       display also empty lists.
@@ -9630,7 +9632,7 @@ options:
   -h, --help            show this help message and exit
   -hh, --help-simple    show help without ASCII diagram.
   --object_space OBJECT_SPACE
-                        use specific address for object_space.
+                        use a specific address for object_space.
   -n, --no-pager        do not use the pager.
 ```
 
@@ -9752,7 +9754,7 @@ usage: sfmalloc-heap-dump [-h] [-hh] [--tlh TLH] [-a] [-n] [-v]
 options:
   -h, --help          show this help message and exit
   -hh, --help-simple  show help without ASCII diagram.
-  --tlh TLH           use specific address for l_tlh.
+  --tlh TLH           use a specific address for l_tlh.
   -a, --all           dump l_tlh of all threads.
   -n, --no-pager      do not use the pager.
   -v, --verbose       display also empty lists.
@@ -9821,7 +9823,7 @@ usage: snmalloc-heap-dump [-h] [-hh] [-a] [-l] [-r] [-n] [-v]
 options:
   -h, --help          show this help message and exit
   -hh, --help-simple  show help without ASCII diagram.
-  -a, --all           dump all thread_alloc.
+  -a, --all           dump all thread_allocs.
   -l, --laden         dump laden (large or inactive slabs).
   -r, --remote        dump remote_alloc message queue.
   -n, --no-pager      do not use the pager.
@@ -9872,10 +9874,10 @@ options:
   -h, --help            show this help message and exit
   -hh, --help-simple    show help without ASCII diagram.
   --local_heap LOCAL_HEAP
-                        use specific address for local_heap.
+                        use a specific address for local_heap.
   --global_pool GLOBAL_POOL
-                        use specific address for global_pool (implies -g).
-  -a, --all             dump all local_heap.
+                        use a specific address for global_pool (implies -g).
+  -a, --all             dump all local_heaps.
   -g, --global          dump global_pool queues.
   --global-only         dump only global_pool queues without inspecting TLS.
   -n, --no-pager        do not use the pager.
@@ -9932,7 +9934,7 @@ usage: streamflow-heap-dump [-h] [-hh] [--heap HEAP] [-a] [-n] [-v]
 options:
   -h, --help          show this help message and exit
   -hh, --help-simple  show help without ASCII diagram.
-  --heap HEAP         use specific address for local_heap.
+  --heap HEAP         use a specific address for local_heap.
   -a, --all           dump local_heap of all threads.
   -n, --no-pager      do not use the pager.
   -v, --verbose       display also empty lists.
@@ -10002,7 +10004,7 @@ usage: supermalloc-heap-dump [-h] [-hh] [--cache CACHE] [-a] [-n] [-v]
 options:
   -h, --help          show this help message and exit
   -hh, --help-simple  show help without ASCII diagram.
-  --cache CACHE       use specific address for cache_for_thread (-a is ignored).
+  --cache CACHE       use a specific address for cache_for_thread (-a is ignored).
   -a, --all           dump cache_for_thread of all threads.
   -n, --no-pager      do not use the pager.
   -v, --verbose       display also empty lists, stale lists of global_cache, and full and uncommitted folios.
@@ -10060,7 +10062,7 @@ usage: tbbmalloc-heap-dump [-h] [-hh] [--tls TLS] [-a] [-n] [-v]
 options:
   -h, --help          show this help message and exit
   -hh, --help-simple  show help without ASCII diagram.
-  --tls TLS           use specific address for TLSData.
+  --tls TLS           use a specific address for TLSData.
   -a, --all           dump TLSData of all threads.
   -n, --no-pager      do not use the pager.
   -v, --verbose       display also empty lists.
@@ -16608,12 +16610,12 @@ Generate a de Bruijn cyclic pattern.
 usage: pattern create [-h] [-c CHARSET] [-n PERIOD] [SIZE]
 
 positional arguments:
-  SIZE                  the size of pattern. (default: pattern.length, up to the maximum)
+  SIZE                  the size of the pattern (up to 16 MiB). (default: pattern.length, up to the maximum)
 
 options:
   -h, --help            show this help message and exit
   -c, --charset CHARSET
-                        the charset of pattern. (default: abc..z)
+                        the charset of the pattern. (default: abc..z)
   -n, --period PERIOD   the length of each unique subsequence. (default: target pointer size)
 ```
 
@@ -16630,12 +16632,12 @@ usage: pattern search [-h] [-c CHARSET] [-n PERIOD] [-w {1,2,4,8}] [-d] [PATTERN
 
 positional arguments:
   PATTERN               the pattern to offset search.
-  SIZE                  the size of pattern, which comes first with --detect. (default: pattern.length * 64, up to the maximum)
+  SIZE                  the size of the pattern (up to 16 MiB), which comes first with --detect. (default: pattern.length * 64, up to the maximum)
 
 options:
   -h, --help            show this help message and exit
   -c, --charset CHARSET
-                        the charset of pattern. (default: abc..z)
+                        the charset of the pattern. (default: abc..z)
   -n, --period PERIOD   the length of each unique subsequence. (default: target pointer size)
   -w, --width {1,2,4,8}
                         the integer search width in bytes. (default: target pointer size, or PERIOD if shorter)

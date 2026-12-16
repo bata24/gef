@@ -7473,6 +7473,9 @@ class GlibcHeap:
             including color and symbol information."""
 
             def get_sym(addr):
+                # a link is None if it is unreadable (e.g., at the end of the mapping), as the callers tell
+                if addr is None:
+                    raise gdb.MemoryError("Cannot access the link")
                 a = ProcessMap.lookup(addr)
                 b = Symbol.format(addr)
                 if b:
@@ -16899,7 +16902,9 @@ class QemuMonitor:
         cr0 = re.search(r"\bCR0=([0-9a-f]+)", res, re.I)
         flags = re.search(r"\bEFL=([0-9a-f]+)", res, re.I)
         vm86 = flags is not None and int(flags.group(1), 16) & (1 << 17)
-        segments["protected"] = bool(cr0 and int(cr0.group(1), 16) & 1 and not vm86)
+        # unknown without CR0, like a failed command, so the users take their defaults
+        if cr0:
+            segments["protected"] = bool(int(cr0.group(1), 16) & 1 and not vm86)
         return segments
 
     @staticmethod
@@ -42202,7 +42207,12 @@ class GlibcHeapChunksCommand(GenericCommand, BufferingOutput):
                         self.err_add_out("Corrupted: chunk size is 0")
                     break
 
-                line = str(current_chunk)
+                # the links of a free chunk may be unreadable (e.g., a page lacking in a core)
+                try:
+                    line = str(current_chunk)
+                except gdb.MemoryError:
+                    self.err_add_out("Corrupted: cannot read the chunk at {:#x}".format(current_chunk.chunk_base_address))
+                    break
 
                 # in or not in free-list (or top)
                 bins_info = arena.get_bins_info(current_chunk)
@@ -42350,6 +42360,9 @@ class GlibcHeapParseCommand(GenericCommand, BufferingOutput):
             chunk_freed_color = Config.get("theme.heap_chunk_address_freed")
             chunk_base_addr_str = Color.colorify("{:<#{:d}x}".format(chunk.chunk_base_address, width), chunk_freed_color)
             used_str = Color.colorify("{:{:d}s}".format("Freed", width), chunk_freed_color)
+            # the links are None if unreadable (e.g., at the end of the mapping), which parse_heap tells
+            if chunk.fwd is None or chunk.bck is None:
+                raise gdb.MemoryError("Cannot access the links")
             if arena.is_chunk_in_tcache(chunk) or arena.is_chunk_in_fastbins(chunk):
                 fd_str = "{:<#{:d}x}".format(chunk.get_fwd_ptr(True), width)
                 bk_str = "{:<{:d}s}".format("-", width)
@@ -42438,7 +42451,12 @@ class GlibcHeapParseCommand(GenericCommand, BufferingOutput):
                         self.err_add_out("Corrupted: chunk size is 0")
                     break
 
-                line = self.make_line(arena, current_chunk)
+                # the links of a free chunk may be unreadable (e.g., a page lacking in a core)
+                try:
+                    line = self.make_line(arena, current_chunk)
+                except gdb.MemoryError:
+                    self.err_add_out("Corrupted: cannot read the chunk at {:#x}".format(current_chunk.chunk_base_address))
+                    break
                 self.out.append(line)
 
                 # the end of a region of a non-contiguous main_arena
@@ -44514,7 +44532,7 @@ class GlibcHeapVisualHeapCommand(GenericCommand, BufferingOutput):
     parser.add_argument("-c", dest="max_count", type=lambda x: AddressUtil.parse_address(x, signed=True),
                         help="maximum number of chunks to parse; use when the number of chunks is very large.")
     parser.add_argument("-f", "--full", action="store_true",
-                        help="display the same line without omitting.")
+                        help="display repeated lines without collapsing them.")
     parser.add_argument("-d", "--dark-color", action="store_true",
                         help="use the dark color if chunk is allocated.")
     parser.add_argument("-s", "--safe-linking-decode", action="store_true",
@@ -45171,9 +45189,16 @@ class GlibcHeapSnapshotCommand(GenericCommand):
         "The snapshot is saved in {:s} as heap-ss-arenaN-HHMMSS-*.raw and .json,".format(GEF_TEMP_DIR),
         "where N is the number of the arena (as -a takes). It can be compared by `heap snapshot-compare`.",
         "A thread arena with several heaps is saved as a snapshot for each heap.",
+        "A heap over 64 MiB is not saved, since it is too large to compare.",
     ])
 
     last_dumped_filepaths = {} # arena address -> the last snapshots (of each heap), the default of heap snapshot-compare
+
+    # The comparison holds both snapshots and all the lines (about 50 times the heap), so a snapshot is up to the largest
+    # heap of a thread arena (HEAP_MAX_SIZE of 64-bit), and the metadata up to 4 times of it (about 90 bytes for each chunk
+    # of 32 bytes). They are also the limits to take a snapshot, which must be readable.
+    MAX_RAW_SIZE = 0x400_0000
+    MAX_JSON_SIZE = MAX_RAW_SIZE * 4
 
     @staticmethod
     def dump_heap(arena, heap=None):
@@ -45195,6 +45220,12 @@ class GlibcHeapSnapshotCommand(GenericCommand):
         if top is None:
             # an old heap is dumped to its end, since the next heap may be in the same mapping (e.g., full heaps)
             region_end = end
+        # a larger heap (e.g., main_arena grown by brk) could not be read as a snapshot
+        if region_end - heap_base > GlibcHeapSnapshotCommand.MAX_RAW_SIZE:
+            err("Too large heap: {:#x}-{:#x} (over {:d} MiB)".format(
+                heap_base, region_end, GlibcHeapSnapshotCommand.MAX_RAW_SIZE >> 20,
+            ))
+            return None
 
         raw = read_memory(heap_base, region_end - heap_base, safe=True)
         if raw is None:
@@ -45275,6 +45306,8 @@ class GlibcHeapSnapshotCommand(GenericCommand):
 
                 next_chunk = current_chunk.get_next_chunk()
                 if next_chunk is None:
+                    # the size was read above, but the memory may change (e.g., a thread runs in non-stop mode)
+                    stopped = "{:#x} (Corrupted: chunk.size is unreadable)".format(current_chunk.chunk_base_address)
                     break
                 # the address of the last fencepost of an old heap reaching HEAP_MAX_SIZE is the end of the heap
                 if not is_valid_addr(next_chunk.size_addr):
@@ -45309,6 +45342,13 @@ class GlibcHeapSnapshotCommand(GenericCommand):
         raw, info = ret
         if "stopped" in info:
             warn("The heap walk stopped at {:s}".format(info["stopped"]))
+        # read_snapshot refuses larger metadata (e.g., of a heap of many small chunks)
+        data = json.dumps(info)
+        if len(data) > GlibcHeapSnapshotCommand.MAX_JSON_SIZE:
+            err("Too large metadata of the chunks: {:#x} bytes (over {:d} MiB)".format(
+                len(data), GlibcHeapSnapshotCommand.MAX_JSON_SIZE >> 20,
+            ))
+            return None
 
         try:
             raw_fd, raw_filepath = GefUtil.mkstemp(
@@ -45343,14 +45383,14 @@ class GlibcHeapSnapshotCommand(GenericCommand):
             return None
         try:
             with os.fdopen(json_fd, "w") as f:
-                json.dump(info, f)
+                f.write(data)
         except OSError as e:
             os.unlink(raw_filepath)
             os.unlink(base + ".json")
             err("Failed to write {:s}.json: {!s}".format(base, e))
             return None
         except BaseException:
-            # also by Ctrl-C while writing many chunks
+            # also by Ctrl-C while writing large metadata
             os.unlink(raw_filepath)
             os.unlink(base + ".json")
             raise
@@ -45376,12 +45416,9 @@ class GlibcHeapSnapshotCommand(GenericCommand):
             err("Invalid file path: {:s}".format(json_path))
             return None
 
-        # The comparison holds both snapshots and all the lines (about 50 times the heap), so a snapshot is read up to
-        # the largest heap of a thread arena (HEAP_MAX_SIZE of 64-bit), and the metadata up to 4 times of it (about 90
-        # bytes for each chunk of 32 bytes). The path may be replaced after the check (e.g., by a FIFO, whose open waits
-        # for the writer).
-        max_size = 0x400_0000
-        max_json_size = max_size * 4
+        # The path may be replaced after the check (e.g., by a FIFO, whose open waits for the writer).
+        max_size = GlibcHeapSnapshotCommand.MAX_RAW_SIZE
+        max_json_size = GlibcHeapSnapshotCommand.MAX_JSON_SIZE
         try:
             with open(os.open(raw_path, os.O_RDONLY | os.O_NONBLOCK), "rb") as file:
                 if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
@@ -48051,7 +48088,8 @@ class GlibcHeapSnapshotCompareCommand(GenericCommand, BufferingOutput):
 
             # make line
             if self.use_current:
-                addr = ProcessMap.lookup(info1["heap_base"] + pos)
+                # not ProcessMap.lookup, whose cache keeps an Address for each line until the next stop
+                addr = Address(info1["heap_base"] + pos)
             else:
                 # the address of another process is not colored by the current memory map
                 addr = "{:#0{:d}x}".format(info1["heap_base"] + pos, addr_width)
@@ -64838,7 +64876,7 @@ class HexdumpCommand(GenericCommand, BufferingOutput):
     parser.add_argument("--phys", action="store_true",
                         help="treat LOCATION as a physical address (qemu-system, vmware and kgdb only).")
     parser.add_argument("-r", "--reverse", action="store_true", help="display in reverse order line by line.")
-    parser.add_argument("-f", "--full", action="store_true", help="display the same line without omitting.")
+    parser.add_argument("-f", "--full", action="store_true", help="display repeated lines without collapsing them.")
     parser.add_argument("-s", "--symbol", action="store_true", help="display the symbol.")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     _syntax_ = parser.format_help()
@@ -65071,7 +65109,7 @@ class XxdCommand(HexdumpCommand):
     parser.add_argument("--phys", action="store_true",
                         help="treat LOCATION as a physical address (qemu-system, vmware and kgdb only).")
     parser.add_argument("-r", "--reverse", action="store_true", help="display in reverse order line by line.")
-    parser.add_argument("-f", "--full", action="store_true", help="display the same line without omitting.")
+    parser.add_argument("-f", "--full", action="store_true", help="display repeated lines without collapsing them.")
     parser.add_argument("-s", "--symbol", action="store_true", help="display the symbol.")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     parser.set_defaults(format="byte")
@@ -66563,7 +66601,7 @@ class PatchPatternCommand(PatchCommand):
     parser.add_argument("location", metavar="LOCATION", nargs="?",
                         help="the memory address to patch. (not required with -d)")
     parser.add_argument("length", metavar="LENGTH",
-                        help="the number of bytes to patch.")
+                        help="the number of bytes to patch (up to 16 MiB).")
     _syntax_ = parser.format_help()
 
     _example_ = "\n".join([
@@ -66725,6 +66763,13 @@ class PatchNopCommand(PatchCommand):
 
         if args.byte_length is not None and args.byte_length < 0:
             err("Byte length must not be negative")
+            return
+        # the nops are made at once, and gdb lists all the instructions (e.g., a huge count takes seconds and GBs)
+        if args.byte_length is not None and args.byte_length > 0x10_0000:
+            err("Maximum byte length is 1 MiB")
+            return
+        if args.inst_count > 0x10000:
+            err("Maximum instruction count is 0x10000")
             return
 
         if args.location is None:
@@ -69847,11 +69892,11 @@ class PatternCreateCommand(GenericCommand):
     _aliases_ = ["pattc"]
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
-    parser.add_argument("-c", "--charset", help="the charset of pattern. (default: abc..z)")
+    parser.add_argument("-c", "--charset", help="the charset of the pattern. (default: abc..z)")
     parser.add_argument("-n", "--period", type=int,
                         help="the length of each unique subsequence. (default: target pointer size)")
     parser.add_argument("size", metavar="SIZE", type=AddressUtil.parse_address, nargs="?",
-                        help="the size of pattern. (default: pattern.length, up to the maximum)")
+                        help="the size of the pattern (up to 16 MiB). (default: pattern.length, up to the maximum)")
     _syntax_ = parser.format_help()
 
     @staticmethod
@@ -69897,10 +69942,13 @@ class PatternCreateCommand(GenericCommand):
             raise ValueError("Charset must contain distinct bytes and must not be empty")
         maximum = len(charset) ** period
         if truncate:
-            # the default length may not fit (e.g., the period 2 of x86_16 or a short charset)
-            length = min(length, maximum)
+            # the default length may not fit (e.g., the period 2 of x86_16 or a short charset), nor the limit below
+            length = min(length, maximum, 0x100_0000)
         if length > maximum:
             raise ValueError("Pattern length exceeds the maximum of {:d} bytes for this charset and period".format(maximum))
+        # the pattern is made at once (e.g., 4GiB below 26**8 of the 64-bit default takes minutes and GBs)
+        if length > 0x100_0000:
+            raise ValueError("Pattern length must be 16 MiB or less")
         return bytes(itertools.islice(PatternCreateCommand.de_bruijn(charset, period), length))
 
     @Decorator.parse_args
@@ -69947,7 +69995,7 @@ class PatternSearchCommand(GenericCommand):
     _aliases_ = ["patto"]
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
-    parser.add_argument("-c", "--charset", help="the charset of pattern. (default: abc..z)")
+    parser.add_argument("-c", "--charset", help="the charset of the pattern. (default: abc..z)")
     parser.add_argument("-n", "--period", type=int,
                         help="the length of each unique subsequence. (default: target pointer size)")
     parser.add_argument("-w", "--width", type=int, choices=(1, 2, 4, 8),
@@ -69955,7 +70003,7 @@ class PatternSearchCommand(GenericCommand):
     parser.add_argument("-d", "--detect", action="store_true", help="detect patterns in registers and their targets.")
     parser.add_argument("pattern", metavar="PATTERN", nargs="?", help="the pattern to offset search.")
     parser.add_argument("size", metavar="SIZE", type=AddressUtil.parse_address, nargs="?",
-                        help="the size of pattern, which comes first with --detect. "
+                        help="the size of the pattern (up to 16 MiB), which comes first with --detect. "
                              "(default: pattern.length * 64, up to the maximum)")
     _syntax_ = parser.format_help()
 
@@ -93200,21 +93248,30 @@ class XmmSetCommand(GenericCommand):
         # modify
         # `=` of some languages compares (e.g., Pascal and Ada), and others cannot parse it (e.g., Fortran)
         with ContextManager.gdb_parameter("language", "c"):
-            if kind == "x":
-                for i in range(2):
-                    v = (value >> (64 * i)) & ((1 << 64) - 1)
-                    gdb.execute(f"set {reg}.v2_int64[{i}]={v:#x}", to_string=True)
-            elif kind == "y":
-                for i in range(4):
-                    v = (value >> (64 * i)) & ((1 << 64) - 1)
-                    gdb.execute(f"set {reg}.v4_int64[{i}]={v:#x}", to_string=True)
-            elif kind == "z":
-                for i in range(8):
-                    v = (value >> (64 * i)) & ((1 << 64) - 1)
-                    gdb.execute(f"set {reg}.v8_int64[{i}]={v:#x}", to_string=True)
-            else:
-                v = value & ((1 << 64) - 1)
-                gdb.execute(f"set {reg}={v:#x}", to_string=True)
+            # each lane is written by its own command, so the old value is written back if a later one fails
+            # (e.g., a stub that refuses the upper half)
+            gdb.set_convenience_variable("_gef_xmmset_old", gdb.parse_and_eval(reg))
+            try:
+                if kind == "x":
+                    for i in range(2):
+                        v = (value >> (64 * i)) & ((1 << 64) - 1)
+                        gdb.execute(f"set {reg}.v2_int64[{i}]={v:#x}", to_string=True)
+                elif kind == "y":
+                    for i in range(4):
+                        v = (value >> (64 * i)) & ((1 << 64) - 1)
+                        gdb.execute(f"set {reg}.v4_int64[{i}]={v:#x}", to_string=True)
+                elif kind == "z":
+                    for i in range(8):
+                        v = (value >> (64 * i)) & ((1 << 64) - 1)
+                        gdb.execute(f"set {reg}.v8_int64[{i}]={v:#x}", to_string=True)
+                else:
+                    v = value & ((1 << 64) - 1)
+                    gdb.execute(f"set {reg}={v:#x}", to_string=True)
+            except BaseException: # also by Ctrl-C
+                gdb.execute(f"set {reg}=$_gef_xmmset_old", to_string=True)
+                raise
+            finally:
+                gdb.set_convenience_variable("_gef_xmmset_old", None)
         return
 
 
@@ -112193,18 +112250,21 @@ class Kernel:
         start = Ksym.get_addr("__start_BTF")
         end = Ksym.get_addr("__stop_BTF")
         if start is not None or end is not None:
-            if start is None or end is None or end <= start:
+            # wrong symbols would make a huge read, while the BTF of vmlinux is about 10 MiB even for a large config
+            if start is None or end is None or not 0 < end - start <= 0x400_0000:
                 return None
             return start, end - start
 
         # On a kernel with the RWX mapping, Ksym reads .rodata only up to kallsyms, and BTF may be after it
-        # (e.g., LoongArch v6.1). Then the whole .rodata of the layout is searched.
+        # (e.g., LoongArch v6.1). Then the whole .rodata of the layout is searched, except over KGDB, which is too slow.
         images = []
         if Ksym.kernel_img:
             images.append((Ksym.ro_base, Ksym.kernel_img))
-        layout = Kernel.layout(use_iomem=False)
-        if layout.ro_base is not None and layout.ro_size and layout.ro_size > len(Ksym.kernel_img):
-            images.append((layout.ro_base, None))
+        if not is_kgdb():
+            layout = Kernel.layout(use_iomem=False)
+            # a broken layout would make a huge read
+            if layout.ro_base is not None and len(Ksym.kernel_img) < (layout.ro_size or 0) <= 0x1000_0000:
+                images.append((layout.ro_base, None))
         endian = Endian.arrow_str()
         header_fmt = endian + "HBBIIIII"
         header_size = struct.calcsize(header_fmt)
@@ -152065,7 +152125,7 @@ class MemoryCompareCommand(GenericCommand, BufferingOutput):
     # `0-1` is not wrapped around to a huge size
     parser.add_argument("size", metavar="SIZE", type=lambda x: AddressUtil.parse_address(x, signed=True),
                         help="the size for comparison.")
-    parser.add_argument("-f", "--full", action="store_true", help="display the same line without omitting.")
+    parser.add_argument("-f", "--full", action="store_true", help="display repeated lines without collapsing them.")
     parser.add_argument("-t", "--telescope-like", action="store_true", help="compare the output like telescope.")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     _syntax_ = parser.format_help()
@@ -197463,7 +197523,7 @@ class BaseNDecodeMemoryCommand(BaseNDecodeCommand):
     parser.add_argument("location", metavar="LOCATION", type=AddressUtil.parse_address,
                         help="start address for baseN decoding.")
     parser.add_argument("size", metavar="SIZE", type=lambda x: AddressUtil.parse_address(x, signed=True),
-                        help="the size for baseN decoding, which stops at the first NUL.")
+                        help="the size for baseN decoding (up to 1 MiB), which stops at the first NUL.")
     # a negative expression is a value, not an option (e.g., `-$n`)
     parser._negative_number_matcher = re.compile(parser._negative_number_matcher.pattern + r"|-[\d$(]")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
@@ -197482,6 +197542,10 @@ class BaseNDecodeMemoryCommand(BaseNDecodeCommand):
     def do_invoke(self, args):
         if args.size < 0:
             raise gdb.GdbError("SIZE must not be negative")
+        # each of about 30 results is a few times as long as the data, and all are kept for the pager
+        # (e.g., 1 MiB takes 20 seconds and 500 MB to encode)
+        if args.size > 0x10_0000:
+            raise gdb.GdbError("Maximum read size is 1 MiB; split the range")
         # LOCATION out of the address space (e.g., -0x1000) is wrapped like hexdump
         args.location &= AddressUtil.get_vmem_end_mask()
 
@@ -197525,7 +197589,7 @@ class BaseNDecodeFileCommand(BaseNDecodeCommand):
                         type=lambda x: AddressUtil.parse_address(x, signed=True),
                         help="the start position for baseN decoding.")
     parser.add_argument("size", metavar="SIZE", nargs="?", type=lambda x: AddressUtil.parse_address(x, signed=True),
-                        help="the size for baseN decoding.")
+                        help="the size for baseN decoding (up to 1 MiB).")
     # a negative expression is a value, not an option (e.g., `-$n`)
     parser._negative_number_matcher = re.compile(parser._negative_number_matcher.pattern + r"|-[\d$(]")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
@@ -197544,6 +197608,10 @@ class BaseNDecodeFileCommand(BaseNDecodeCommand):
     def do_invoke(self, args):
         if args.start < 0 or (args.size is not None and args.size < 0):
             raise gdb.GdbError("Invalid range")
+        # each of about 30 results is a few times as long as the data, and all are kept for the pager
+        # (e.g., 1 MiB takes 20 seconds and 500 MB to encode)
+        if args.size is not None and args.size > 0x10_0000:
+            raise gdb.GdbError("Maximum read size is 1 MiB; split the range")
         # gdb completes the path with ~ left
         filename = os.path.expanduser(args.filename)
         if not os.path.exists(filename):
@@ -197571,7 +197639,10 @@ class BaseNDecodeFileCommand(BaseNDecodeCommand):
                         readable = False
                 if readable:
                     if args.size is None:
-                        value = f.read()
+                        # the rest of the file up to the limit above
+                        value = f.read(0x10_0000 + 1)
+                        if len(value) > 0x10_0000:
+                            raise gdb.GdbError("Maximum read size is 1 MiB; split the range")
                     else:
                         # read() allocates the requested size first (e.g., OverflowError at 2^63), so read by blocks
                         blocks = []
@@ -197731,7 +197802,7 @@ class BaseNEncodeMemoryCommand(BaseNEncodeCommand):
     parser.add_argument("location", metavar="LOCATION", type=AddressUtil.parse_address,
                         help="start address for baseN encoding.")
     parser.add_argument("size", metavar="SIZE", type=lambda x: AddressUtil.parse_address(x, signed=True),
-                        help="the size for baseN encoding.")
+                        help="the size for baseN encoding (up to 1 MiB).")
     # a negative expression is a value, not an option (e.g., `-$n`)
     parser._negative_number_matcher = re.compile(parser._negative_number_matcher.pattern + r"|-[\d$(]")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
@@ -197750,6 +197821,10 @@ class BaseNEncodeMemoryCommand(BaseNEncodeCommand):
     def do_invoke(self, args):
         if args.size < 0:
             raise gdb.GdbError("SIZE must not be negative")
+        # each of about 30 results is a few times as long as the data, and all are kept for the pager
+        # (e.g., 1 MiB takes 20 seconds and 500 MB to encode)
+        if args.size > 0x10_0000:
+            raise gdb.GdbError("Maximum read size is 1 MiB; split the range")
         # LOCATION out of the address space (e.g., -0x1000) is wrapped like hexdump
         args.location &= AddressUtil.get_vmem_end_mask()
 
@@ -197802,7 +197877,7 @@ class BaseNEncodeFileCommand(BaseNEncodeCommand):
                         type=lambda x: AddressUtil.parse_address(x, signed=True),
                         help="the start position for baseN encoding.")
     parser.add_argument("size", metavar="SIZE", nargs="?", type=lambda x: AddressUtil.parse_address(x, signed=True),
-                        help="the size for baseN encoding.")
+                        help="the size for baseN encoding (up to 1 MiB).")
     # a negative expression is a value, not an option (e.g., `-$n`)
     parser._negative_number_matcher = re.compile(parser._negative_number_matcher.pattern + r"|-[\d$(]")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
@@ -197821,6 +197896,10 @@ class BaseNEncodeFileCommand(BaseNEncodeCommand):
     def do_invoke(self, args):
         if args.start < 0 or (args.size is not None and args.size < 0):
             raise gdb.GdbError("Invalid range")
+        # each of about 30 results is a few times as long as the data, and all are kept for the pager
+        # (e.g., 1 MiB takes 20 seconds and 500 MB to encode)
+        if args.size is not None and args.size > 0x10_0000:
+            raise gdb.GdbError("Maximum read size is 1 MiB; split the range")
         # gdb completes the path with ~ left
         filename = os.path.expanduser(args.filename)
         if not os.path.exists(filename):
@@ -197848,7 +197927,10 @@ class BaseNEncodeFileCommand(BaseNEncodeCommand):
                         readable = False
                 if readable:
                     if args.size is None:
-                        value = f.read()
+                        # the rest of the file up to the limit above
+                        value = f.read(0x10_0000 + 1)
+                        if len(value) > 0x10_0000:
+                            raise gdb.GdbError("Maximum read size is 1 MiB; split the range")
                     else:
                         # read() allocates the requested size first (e.g., OverflowError at 2^63), so read by blocks
                         blocks = []
@@ -212989,9 +213071,14 @@ class KernelVmalloc:
 
             if is_valid_addr(vm):
                 flags = read_int_from_memory(vm + self.offset_flags, safe=True)
-            else:
+            elif vm == 0:
+                # the area of vm_map_ram() has no vm_struct, and maps RAM
                 vm = None
                 flags = 0
+            else:
+                # the unreadable `vm` may be of VM_IOREMAP
+                vm = None
+                flags = None
             areas.append(["in-use", va_start, va_end, va_size, flags, vm])
         return areas, None
 
@@ -213111,7 +213198,8 @@ class VmallocDumpCommand(GenericCommand, BufferingOutput):
         used_address_color = Config.get("theme.heap_chunk_address_used")
         freed_address_color = Config.get("theme.heap_chunk_address_freed")
         chunk_size_color = Config.get("theme.heap_chunk_size")
-        page_size = KernelAddressHeuristicFinder.consts().PAGE_SIZE
+        # PAGE_SIZE may be unknown (e.g., MIPS whose page tables are unresolved), and every page size is a multiple of 4KB
+        page_size = KernelAddressHeuristicFinder.consts().PAGE_SIZE or 0x1000
 
         for idx, (state, va_start, va_end, va_size, flags, _vm) in enumerate(areas):
             used = state == "in-use"
@@ -213138,24 +213226,31 @@ class VmallocDumpCommand(GenericCommand, BufferingOutput):
                 # The guard page, the pages of VM_SPARSE not populated yet and the unused part of vmap_block
                 # are not mapped, so read page by page up to the first unreadable one
                 end = va_start + min(self.args.hexdump_used, va_end - va_start)
-                peeked_data = b""
+                peeked_data = []
                 for addr in range(va_start, end, page_size):
                     data = read_memory(addr, min(page_size, end - addr), safe=True)
                     if data is None:
                         break
-                    peeked_data += data
+                    peeked_data.append(data)
                 if peeked_data:
-                    h = hexdump(peeked_data, 0x10, base=va_start, unit=current_arch.ptrsize)
+                    h = hexdump(b"".join(peeked_data), 0x10, base=va_start, unit=current_arch.ptrsize)
                     self.out.append(h)
+                # the last page is the guard page unless VM_NO_GUARD
+                if data is None and addr < va_end - page_size:
+                    self.out.append("Unreadable data at {:#x}".format(addr))
 
             if self.args.telescope_used and dumpable:
                 n = min(self.args.telescope_used, va_end - va_start) // current_arch.ptrsize
                 for i in range(n):
+                    # up to the first unreadable one, as hexdump does
                     try:
                         line = DereferenceCommand.pprint_dereferenced(va_start, i)
-                        self.out.append(line)
-                    except Exception:
-                        pass
+                    except gdb.MemoryError:
+                        addr = va_start + current_arch.ptrsize * i
+                        if addr < va_end - page_size:
+                            self.out.append("Unreadable data at {:#x}".format(addr))
+                        break
+                    self.out.append(line)
         return
 
     @Decorator.parse_args
@@ -213167,6 +213262,17 @@ class VmallocDumpCommand(GenericCommand, BufferingOutput):
     ))
     @Decorator.only_if_in_kernel_or_kpti_disabled
     def do_invoke(self, args):
+        if args.hexdump_used < 0:
+            self.quiet_err("Hexdump size must be >= 0")
+            return
+        if args.telescope_used < 0:
+            self.quiet_err("Telescope size must be >= 0")
+            return
+        # the same limit as `hexdump`
+        if max(args.hexdump_used, args.telescope_used) > 0x0100_0000:
+            self.quiet_err("Maximum size is 16 MiB")
+            return
+
         self.quiet_info("Scanning memory...")
         self.kvmalloc = Kernel.vmalloc()
 
@@ -213227,16 +213333,20 @@ class KtypesCommand(GenericCommand, BufferingOutput):
         # the hash of the BTF of vmlinux is shared by the modules, which follow it
         if self.btf_hash is None:
             abi = "{}-{}-{}-{}".format(current_arch.arch, current_arch.mode, current_arch.ptrsize, Endian.arrow_str())
-            self.btf_hash = hashlib.sha256(abi.encode() + self.btf_content)
+            # another bpftool may dump differently
+            bpftool = os.path.realpath(GefUtil.which("bpftool"))
+            st = os.stat(bpftool)
+            tool = "{}-{}-{}".format(bpftool, st.st_size, st.st_mtime_ns)
+            self.btf_hash = hashlib.sha256(abi.encode() + tool.encode() + self.btf_content)
         h = self.btf_hash.copy()
         if module_btf is not None:
             h.update(module_btf)
         return os.path.join(GEF_TEMP_DIR, "ktypes-" + h.hexdigest())
 
     def get_module_btfs(self):
-        """Return [BTF of the module, ...] of the modules given by -m, or None."""
+        """Return {name: BTF of the module, ...} of the modules given by -m in the order, or None."""
         if not self.args.module:
-            return []
+            return {}
 
         btf_modules = KernelAddressHeuristicFinder.get_btf_modules()
         if btf_modules is None:
@@ -213260,20 +213370,32 @@ class KtypesCommand(GenericCommand, BufferingOutput):
             btf = read_int_from_memory(btf_module + current_arch.ptrsize * 3)
             data = read_int_from_memory(btf)
             header_size = struct.calcsize(header_fmt)
-            header = struct.unpack(header_fmt, read_memory(data, header_size))
+            # the header of 32 bytes (v7.x, `pahole --btf_features=layout`) adds layout_off and layout_len
+            raw_header = read_memory(data, header_size + 8, safe=True)
+            if raw_header is None:
+                err("Failed to read the BTF of {:s}".format(name))
+                return None
+            header = struct.unpack_from(header_fmt, raw_header)
             header_len, type_off, type_len, str_off, str_len = header[3:]
             btf_size = header_len + max(type_off + type_len, str_off + str_len)
-            # the header of 32 bytes (v7.x, `pahole --btf_features=layout`) adds layout_off and layout_len
             if header_len >= header_size + 8:
-                layout_off, layout_len = struct.unpack(Endian.arrow_str() + "II", read_memory(data + header_size, 8))
+                layout_off, layout_len = struct.unpack_from(Endian.arrow_str() + "II", raw_header, header_size)
                 btf_size = max(btf_size, header_len + layout_off + layout_len)
-            module_btfs[name] = read_memory(data, btf_size)
+            # a broken header would make a huge read (the BTF of vmlinux is about 10 MiB even for a large config)
+            if header[:2] != (0xeb9f, 1) or btf_size > 0x400_0000:
+                err("The BTF of {:s} is broken".format(name))
+                return None
+            module_btfs[name] = read_memory(data, btf_size, safe=True)
+            if module_btfs[name] is None:
+                err("Failed to read the BTF of {:s}".format(name))
+                return None
 
         for name in self.args.module:
             if name not in module_btfs:
                 err("Could not find the BTF of {:s}; it may not be loaded or have no BTF".format(name))
                 return None
-        return [module_btfs[name] for name in self.args.module]
+        # the same module given twice is dumped or loaded once
+        return {name: module_btfs[name] for name in self.args.module}
 
     def build_header_file(self, module_btf=None):
         # the BTF of vmlinux is read once in a command, since the modules share it (e.g., many -m)
@@ -213325,7 +213447,7 @@ class KtypesCommand(GenericCommand, BufferingOutput):
 
     @Decorator.parse_args
     @Decorator.only_if_gdb_running
-    @Decorator.only_if_specific_gdb_mode(mode=("qemu-system", "vmware"))
+    @Decorator.only_if_specific_gdb_mode(mode=("qemu-system", "vmware", "kgdb"))
     @Decorator.only_if_specific_arch(arch=(
         "x86_32", "x86_64", "ARM32", "ARM64", "RISCV32", "RISCV64", "MIPS32", "MIPS64", "PPC32", "PPC64",
         "S390X", "LOONGARCH64", "SPARC32",
@@ -213341,23 +213463,26 @@ class KtypesCommand(GenericCommand, BufferingOutput):
 
         header_paths = []
         if module_btfs:
-            for module_btf in module_btfs:
+            for name, module_btf in module_btfs.items():
                 header_path = self.build_header_file(module_btf)
                 if header_path is None:
                     return
-                header_paths.append(header_path)
+                header_paths.append((name, header_path))
         else:
             header_path = self.build_header_file()
             if header_path is None:
                 return
-            header_paths.append(header_path)
+            header_paths.append((None, header_path))
 
         self.out = []
-        for header_path in header_paths:
+        for name, header_path in header_paths:
             fd = GefUtil.open_own_file(header_path)
             if fd is None:
                 err("{:s} was replaced by another user".format(header_path))
                 return
+            # as a comment of C, so that the output stays a header
+            if name is not None:
+                self.out.append("/* the types of vmlinux and {:s} */".format(name))
             with os.fdopen(fd) as file:
                 self.out.extend(file.read().splitlines())
         self.print_output(check_terminal_size=True)
@@ -213487,7 +213612,7 @@ class KtypesLoadCommand(KtypesCommand):
 
     @Decorator.parse_args
     @Decorator.only_if_gdb_running
-    @Decorator.only_if_specific_gdb_mode(mode=("qemu-system", "vmware"))
+    @Decorator.only_if_specific_gdb_mode(mode=("qemu-system", "vmware", "kgdb"))
     @Decorator.only_if_specific_arch(arch=(
         "x86_32", "x86_64", "ARM32", "ARM64", "RISCV32", "RISCV64", "MIPS32", "MIPS64", "PPC32", "PPC64",
         "S390X", "LOONGARCH64", "SPARC32",
@@ -213512,7 +213637,7 @@ class KtypesLoadCommand(KtypesCommand):
 
         # each module has its own object, since the modules may define the same name differently
         module_obj_paths = []
-        for module_btf in module_btfs:
+        for module_btf in module_btfs.values():
             module_header_path = self.build_header_file(module_btf)
             if module_header_path is None:
                 return
@@ -220441,7 +220566,7 @@ class SnmallocHeapDumpCommand(GenericCommand, BufferingOutput):
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("-hh", "--help-simple", action="store_true", help="show help without ASCII diagram.")
-    parser.add_argument("-a", "--all", action="store_true", help="dump all thread_alloc.")
+    parser.add_argument("-a", "--all", action="store_true", help="dump all thread_allocs.")
     parser.add_argument("-l", "--laden", action="store_true", help="dump laden (large or inactive slabs).")
     parser.add_argument("-r", "--remote", action="store_true", help="dump remote_alloc message queue.")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
@@ -224681,7 +224806,7 @@ class ScallocHeapDumpCommand(GenericCommand, BufferingOutput):
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("-hh", "--help-simple", action="store_true", help="show help without ASCII diagram.")
     parser.add_argument("--object_space", type=AddressUtil.parse_address,
-                        help="use specific address for object_space.")
+                        help="use a specific address for object_space.")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     _syntax_ = parser.format_help()
 
@@ -224978,7 +225103,12 @@ class ScallocHeapDumpCommand(GenericCommand, BufferingOutput):
         span_pool = Symbol.resolve_address("_ZN7scalloc9span_poolE")
         if span_pool is not None:
             try:
-                limit = read_int32_from_memory(span_pool + self.span_pool_offsets["limit_"])
+                limit = read_int32_from_memory(span_pool + self.span_pool_offsets["limit_"], signed=True)
+                # limit_ grows up to the number of the CPUs (and kHardLimit, 16384 by default), and a corrupted one
+                # would read billions of the backends
+                if not 0 <= limit <= 16384:
+                    self.err_add_out("Corrupted span_pool at {:#x} (limit_: {:d})".format(span_pool, limit))
+                    limit = 0
                 for slot in range(13): # kSizeClassSlots
                     backends = read_int_from_memory(span_pool + self.span_pool_offsets["spans_"] + slot * current_arch.ptrsize)
                     for i in range(limit):
@@ -225061,10 +225191,10 @@ class SsmallocHeapDumpCommand(GenericCommand, BufferingOutput):
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("-hh", "--help-simple", action="store_true", help="show help without ASCII diagram.")
     parser.add_argument("--local_heap", type=AddressUtil.parse_address,
-                        help="use specific address for local_heap.")
+                        help="use a specific address for local_heap.")
     parser.add_argument("--global_pool", type=AddressUtil.parse_address,
-                        help="use specific address for global_pool (implies -g).")
-    parser.add_argument("-a", "--all", action="store_true", help="dump all local_heap.")
+                        help="use a specific address for global_pool (implies -g).")
+    parser.add_argument("-a", "--all", action="store_true", help="dump all local_heaps.")
     parser.add_argument("-g", "--global", dest="global_pool_queue", action="store_true",
                         help="dump global_pool queues.")
     parser.add_argument("--global-only", action="store_true", help="dump only global_pool queues without inspecting TLS.")
@@ -225904,7 +226034,7 @@ class SfmallocHeapDumpCommand(GenericCommand, BufferingOutput):
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("-hh", "--help-simple", action="store_true", help="show help without ASCII diagram.")
-    parser.add_argument("--tlh", type=AddressUtil.parse_address, help="use specific address for l_tlh.")
+    parser.add_argument("--tlh", type=AddressUtil.parse_address, help="use a specific address for l_tlh.")
     parser.add_argument("-a", "--all", action="store_true", help="dump l_tlh of all threads.")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     parser.add_argument("-v", "--verbose", action="store_true", help="display also empty lists.")
@@ -226348,7 +226478,7 @@ class RpmallocHeapDumpCommand(GenericCommand, BufferingOutput):
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("-hh", "--help-simple", action="store_true", help="show help without ASCII diagram.")
-    parser.add_argument("--heap", type=AddressUtil.parse_address, help="use specific address for heap_t.")
+    parser.add_argument("--heap", type=AddressUtil.parse_address, help="use a specific address for heap_t.")
     parser.add_argument("-a", "--all", action="store_true", help="dump heap_t of all threads.")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     parser.add_argument("-v", "--verbose", action="store_true", help="display also empty lists.")
@@ -227122,7 +227252,7 @@ class TbbmallocHeapDumpCommand(GenericCommand, BufferingOutput):
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("-hh", "--help-simple", action="store_true", help="show help without ASCII diagram.")
-    parser.add_argument("--tls", type=AddressUtil.parse_address, help="use specific address for TLSData.")
+    parser.add_argument("--tls", type=AddressUtil.parse_address, help="use a specific address for TLSData.")
     parser.add_argument("-a", "--all", action="store_true", help="dump TLSData of all threads.")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     parser.add_argument("-v", "--verbose", action="store_true", help="display also empty lists.")
@@ -229376,7 +229506,7 @@ class MeshHeapDumpCommand(GenericCommand, BufferingOutput):
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("-hh", "--help-simple", action="store_true", help="show help without ASCII diagram.")
-    parser.add_argument("--heap", type=AddressUtil.parse_address, help="use specific address for ThreadLocalHeap.")
+    parser.add_argument("--heap", type=AddressUtil.parse_address, help="use a specific address for ThreadLocalHeap.")
     parser.add_argument("-a", "--all", action="store_true", help="dump ThreadLocalHeap of all threads.")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     parser.add_argument("-v", "--verbose", action="store_true",
@@ -229979,7 +230109,7 @@ class StreamflowHeapDumpCommand(GenericCommand, BufferingOutput):
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("-hh", "--help-simple", action="store_true", help="show help without ASCII diagram.")
-    parser.add_argument("--heap", type=AddressUtil.parse_address, help="use specific address for local_heap.")
+    parser.add_argument("--heap", type=AddressUtil.parse_address, help="use a specific address for local_heap.")
     parser.add_argument("-a", "--all", action="store_true", help="dump local_heap of all threads.")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     parser.add_argument("-v", "--verbose", action="store_true", help="display also empty lists.")
@@ -230652,7 +230782,7 @@ class SupermallocHeapDumpCommand(GenericCommand, BufferingOutput):
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("-hh", "--help-simple", action="store_true", help="show help without ASCII diagram.")
     parser.add_argument("--cache", type=AddressUtil.parse_address,
-                        help="use specific address for cache_for_thread (-a is ignored).")
+                        help="use a specific address for cache_for_thread (-a is ignored).")
     parser.add_argument("-a", "--all", action="store_true", help="dump cache_for_thread of all threads.")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     parser.add_argument("-v", "--verbose", action="store_true",
@@ -231389,7 +231519,7 @@ class DlmallocHeapDumpCommand(GenericCommand, BufferingOutput):
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("-hh", "--help-simple", action="store_true", help="show help without ASCII diagram.")
     parser.add_argument("--mstate", type=AddressUtil.parse_address,
-                        help="use specific address for malloc_state (e.g. the return value of create_mspace()).")
+                        help="use a specific address for malloc_state (e.g. the return value of create_mspace()).")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     parser.add_argument("-v", "--verbose", action="store_true",
                         help="display also empty bins, trim_check and release_checks.")
@@ -234832,13 +234962,14 @@ class uClibcNgHeap:
                     chunk_c, base_c, addr_c, size_c, flags,
                 )
             elif is_fastbin:
+                # an unreadable fd raises gdb.MemoryError as the size and bk, which the callers tell
+                fd = read_int_from_memory(self.address)
                 decoded_fd = ProcessMap.lookup(self.get_fwd_ptr(safe_linking))
-                fd = self.get_fwd_ptr()
                 msg = "{:s}(base={:s}, addr={:s}, size={:s}, flags={:s}, fd={:#x}(={!s}))".format(
                     chunk_c, base_c, addr_c, size_c, flags, fd, decoded_fd,
                 )
             else:
-                fd = ProcessMap.lookup(self.fd)
+                fd = ProcessMap.lookup(read_int_from_memory(self.address))
                 bk = ProcessMap.lookup(self.bk)
                 msg = "{:s}(base={:s}, addr={:s}, size={:s}, flags={:s}, fd={!s}, bk={!s})".format(
                     chunk_c, base_c, addr_c, size_c, flags, fd, bk,
@@ -237081,9 +237212,9 @@ class NewlibHeapDumpCommand(GenericCommand, BufferingOutput):
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("-hh", "--help-simple", action="store_true", help="show help without ASCII diagram.")
     group = parser.add_mutually_exclusive_group()
-    group.add_argument("--av", type=AddressUtil.parse_address, help="use specific address for __malloc_av_.")
+    group.add_argument("--av", type=AddressUtil.parse_address, help="use a specific address for __malloc_av_.")
     group.add_argument("--free-list", type=AddressUtil.parse_address,
-                       help="use specific address for __malloc_free_list (the nano malloc).")
+                       help="use a specific address for __malloc_free_list (the nano malloc).")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     parser.add_argument("-v", "--verbose", action="store_true", help="display also empty bins.")
     _syntax_ = parser.format_help()
@@ -237459,7 +237590,7 @@ class UclibcNgHeapDumpCommand(GenericCommand, BufferingOutput):
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("--malloc_state", type=AddressUtil.parse_address,
-                        help="use specific address for malloc_state.")
+                        help="use a specific address for malloc_state.")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     parser.add_argument("-v", "--verbose", action="store_true", help="also dump empty bins and malloc_state fields.")
     parser.add_argument("-s", "--safe-linking-decode", action="store_true",
@@ -238162,8 +238293,14 @@ class UclibcNgHeapDumpCommand(GenericCommand, BufferingOutput):
                 ))
 
             if n and addr - current_arch.ptrsize * 2 != n:
+                # the list ends at the bin, and an invalid link (e.g., NULL) is unreadable
                 seen = {addr - current_arch.ptrsize * 2}
-                while is_valid_addr(n) and n not in seen:
+                while n != addr - current_arch.ptrsize * 2:
+                    if n in seen:
+                        self.err_add_out("Corrupted {:s}[{:d}]: {:#x} (loop detected)".format(
+                            ["small_bins", "unsorted_bin"][i == self.UNSORTED_BIN], i, n,
+                        ))
+                        break
                     seen.add(n)
                     chunk = uClibcNgHeap.uClibcChunk(n, from_base=True)
                     try:
@@ -238192,8 +238329,14 @@ class UclibcNgHeapDumpCommand(GenericCommand, BufferingOutput):
                 ))
 
             if n and addr - current_arch.ptrsize * 2 != n:
+                # the list ends at the bin, and an invalid link (e.g., NULL) is unreadable
                 seen = {addr - current_arch.ptrsize * 2}
-                while is_valid_addr(n) and n not in seen:
+                while n != addr - current_arch.ptrsize * 2:
+                    if n in seen:
+                        self.err_add_out("Corrupted large_bins[{:d}]: {:#x} (loop detected)".format(
+                            self.NSMALLBINS + i, n,
+                        ))
+                        break
                     seen.add(n)
                     chunk = uClibcNgHeap.uClibcChunk(n, from_base=True)
                     try:
@@ -238228,6 +238371,7 @@ class UclibcNgHeapDumpCommand(GenericCommand, BufferingOutput):
     @Decorator.only_if_gdb_running
     @Decorator.exclude_specific_gdb_mode(mode=("qemu-system", "kgdb", "vmware", "wine"))
     @Decorator.exclude_specific_arch(arch=("x86_16", "ARM32M"))
+    @Decorator.require_arch_set
     def do_invoke(self, args):
         self.out = []
 
@@ -238255,11 +238399,11 @@ class UclibcNgVisualHeapCommand(UclibcNgHeapDumpCommand, BufferingOutput):
     parser.add_argument("location", metavar="LOCATION", nargs="?", type=AddressUtil.parse_address,
                         help="the address interpreted as the beginning of contiguous chunks. (default: heap base)")
     parser.add_argument("--malloc_state", type=AddressUtil.parse_address,
-                        help="use specific address for malloc_state.")
+                        help="use a specific address for malloc_state.")
     parser.add_argument("-c", dest="max_count", type=lambda x: AddressUtil.parse_address(x, signed=True),
                         help="maximum number of chunks to parse; use when the number of chunks is very large.")
     parser.add_argument("-f", "--full", action="store_true",
-                        help="display the same line without omitting.")
+                        help="display repeated lines without collapsing them.")
     parser.add_argument("-d", "--dark-color", action="store_true",
                         help="use the dark color if chunk is allocated.")
     parser.add_argument("-s", "--safe-linking-decode", action="store_true",
@@ -238447,6 +238591,7 @@ class UclibcNgVisualHeapCommand(UclibcNgHeapDumpCommand, BufferingOutput):
     @Decorator.only_if_gdb_running
     @Decorator.exclude_specific_gdb_mode(mode=("qemu-system", "kgdb", "vmware", "wine"))
     @Decorator.exclude_specific_arch(arch=("x86_16", "ARM32M"))
+    @Decorator.require_arch_set
     def do_invoke(self, args):
         if args.max_count is not None and args.max_count <= 0:
             err("Invalid maximum count")
@@ -238476,11 +238621,26 @@ class UclibcNgVisualHeapCommand(UclibcNgHeapDumpCommand, BufferingOutput):
         self.out = []
         Cache.reset_gef_caches(all=True)
         chunk = uClibcNgHeap.uClibcChunk(dump_start, from_base=True)
+        # LOCATION is readable, but its size may not be (e.g., at the end of a mapping)
+        size = read_int_from_memory(chunk.size_addr, safe=True)
         if malloc_state.heap_base <= dump_start <= malloc_state.top:
             self.generate_visual_heap(malloc_state, dump_start, args.max_count)
-        elif chunk.has_m_bit():
+        elif size is not None and size & 2:
             # an mmapped chunk is outside the heap and alone
-            chunk.data = read_memory(dump_start, chunk.size, safe=True)
+            size &= ~3
+            # A corrupted size may be beyond the mapping, which is not read (e.g., larger than the memory of GDB).
+            # The mapping may be unknown on qemu-user (see generate_visual_heap).
+            end = GlibcHeap.get_heap_mapping_end(dump_start, dump_start + size - 1)
+            msg = None
+            if size < current_arch.ptrsize * 4 or size % (current_arch.ptrsize * 2):
+                msg = "invalid chunk size"
+            elif end is not None and dump_start + size > end:
+                msg = "addr + chunk.size > sect.page_end"
+            if msg:
+                self.out.append("{} Corrupted ({})".format(Color.colorify("[!]", "bold red"), msg))
+                # only prev_size and size are shown
+                size = current_arch.ptrsize * 2
+            chunk.data = read_memory(dump_start, size, safe=True)
             if chunk.data is None:
                 err("Unreadable chunk @ {:#x}".format(dump_start))
                 return
@@ -238501,7 +238661,7 @@ class UclibcNgTopCommand(UclibcNgHeapDumpCommand):
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("--malloc_state", type=AddressUtil.parse_address,
-                        help="use specific address for malloc_state.")
+                        help="use a specific address for malloc_state.")
     _syntax_ = parser.format_help()
 
     _note_ = None
@@ -238510,6 +238670,7 @@ class UclibcNgTopCommand(UclibcNgHeapDumpCommand):
     @Decorator.only_if_gdb_running
     @Decorator.exclude_specific_gdb_mode(mode=("qemu-system", "kgdb", "vmware", "wine"))
     @Decorator.exclude_specific_arch(arch=("x86_16", "ARM32M"))
+    @Decorator.require_arch_set
     def do_invoke(self, args):
         try:
             malloc_state = self.read_malloc_state(args.malloc_state)
@@ -238527,8 +238688,13 @@ class UclibcNgTopCommand(UclibcNgHeapDumpCommand):
 
         info("malloc_state.top: {:#x}".format(malloc_state.top))
         chunk = uClibcNgHeap.uClibcChunk(malloc_state.top, from_base=True)
-        gef_print(chunk.to_str(is_top=True))
-        gef_print(chunk.str_detail(False))
+        # the top chunk may be unreadable (e.g., a corrupted top or a page lacking in a core), which read_malloc_state allows
+        try:
+            gef_print(chunk.to_str(is_top=True))
+            gef_print(chunk.str_detail(False))
+        except gdb.MemoryError:
+            err("Invalid address")
+            return
         return
 
 
@@ -238543,7 +238709,7 @@ class UclibcNgChunkCommand(UclibcNgHeapDumpCommand):
     parser.add_argument("location", metavar="LOCATION", type=AddressUtil.parse_address,
                         help="the address to interpret as a chunk.")
     parser.add_argument("--malloc_state", type=AddressUtil.parse_address,
-                        help="use specific address for malloc_state.")
+                        help="use a specific address for malloc_state.")
     parser.add_argument("-b", "--as-base", action="store_true",
                         help="use LOCATION as chunk base address (chunk_base_address = chunk_address - ptrsize * 2).")
     parser.add_argument("-s", "--safe-linking-decode", action="store_true",
@@ -238560,6 +238726,7 @@ class UclibcNgChunkCommand(UclibcNgHeapDumpCommand):
     @Decorator.only_if_gdb_running
     @Decorator.exclude_specific_gdb_mode(mode=("qemu-system", "kgdb", "vmware", "wine"))
     @Decorator.exclude_specific_arch(arch=("x86_16", "ARM32M"))
+    @Decorator.require_arch_set
     def do_invoke(self, args):
         # an mmapped chunk is in no bin, so it does not need malloc_state
         chunk = uClibcNgHeap.uClibcChunk(args.location, from_base=args.as_base)
@@ -238618,7 +238785,7 @@ class UclibcNgChunksCommand(UclibcNgHeapDumpCommand, BufferingOutput):
     parser.add_argument("location", metavar="LOCATION", nargs="?", type=AddressUtil.parse_address,
                         help="the address interpreted as the beginning of contiguous chunks. (default: heap base)")
     parser.add_argument("--malloc_state", type=AddressUtil.parse_address,
-                        help="use specific address for malloc_state.")
+                        help="use a specific address for malloc_state.")
     parser.add_argument("-b", "--nb-byte", type=lambda x: AddressUtil.parse_address(x, signed=True), default=0,
                         help="hexdump N first byte(s) from the chunk base.")
     parser.add_argument("-o", "--peek-offset", type=lambda x: AddressUtil.parse_address(x, signed=True), default=0,
@@ -238647,7 +238814,12 @@ class UclibcNgChunksCommand(UclibcNgHeapDumpCommand, BufferingOutput):
     def print_heap_chunks(self, malloc_state, dump_start):
         freelist_hint_color = Config.get("theme.heap_freelist_hint")
         for chunk in self.iter_chunks(malloc_state, dump_start):
-            line = self.chunk_to_str(malloc_state, chunk)
+            # iter_chunks reads the size, but fd and bk of a free chunk may be unreadable (e.g., a page lacking in a core)
+            try:
+                line = self.chunk_to_str(malloc_state, chunk)
+            except gdb.MemoryError:
+                self.err_add_out("Corrupted: cannot read the chunk at {:#x}".format(chunk.chunk_base_address))
+                break
             info = self.get_bins_info(malloc_state, chunk.chunk_base_address)
             if info:
                 line += Color.colorify("  <-  {:s}".format(", ".join(info)), freelist_hint_color)
@@ -238667,6 +238839,7 @@ class UclibcNgChunksCommand(UclibcNgHeapDumpCommand, BufferingOutput):
     @Decorator.only_if_gdb_running
     @Decorator.exclude_specific_gdb_mode(mode=("qemu-system", "kgdb", "vmware", "wine"))
     @Decorator.exclude_specific_arch(arch=("x86_16", "ARM32M"))
+    @Decorator.require_arch_set
     def do_invoke(self, args):
         if args.nb_byte < 0:
             err("Invalid number of bytes to peek")
@@ -238710,7 +238883,7 @@ class UclibcNgParseCommand(UclibcNgHeapDumpCommand, BufferingOutput):
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("--malloc_state", type=AddressUtil.parse_address,
-                        help="use specific address for malloc_state.")
+                        help="use a specific address for malloc_state.")
     parser.add_argument("-s", "--safe-linking-decode", action="store_true",
                         help="decode Safe-Linking fastbin links during traversal and display (default: plain links).")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
@@ -238732,7 +238905,8 @@ class UclibcNgParseCommand(UclibcNgHeapDumpCommand, BufferingOutput):
                 fd_str = "{:<#{:d}x}".format(chunk.get_fwd_ptr(self.args.safe_linking_decode), width)
                 bk_str = "{:<{:d}s}".format("-", width)
             else:
-                fd_str = "{:<#{:d}x}".format(chunk.fd, width)
+                # an unreadable fd raises gdb.MemoryError as bk, which parse_heap tells
+                fd_str = "{:<#{:d}x}".format(read_int_from_memory(chunk.address), width)
                 bk_str = "{:<#{:d}x}".format(chunk.bk, width)
         else:
             if chunk.chunk_base_address == malloc_state.top:
@@ -238773,13 +238947,19 @@ class UclibcNgParseCommand(UclibcNgHeapDumpCommand, BufferingOutput):
         self.out.append(GefUtil.make_legend(fmt.format(*legend)))
 
         for chunk in self.iter_chunks(malloc_state, dump_start):
-            self.out.append(self.make_line(malloc_state, chunk, width, prev_width))
+            # iter_chunks reads the size, but fd and bk of a free chunk may be unreadable (e.g., a page lacking in a core)
+            try:
+                self.out.append(self.make_line(malloc_state, chunk, width, prev_width))
+            except gdb.MemoryError:
+                self.err_add_out("Corrupted: cannot read the chunk at {:#x}".format(chunk.chunk_base_address))
+                break
         return
 
     @Decorator.parse_args
     @Decorator.only_if_gdb_running
     @Decorator.exclude_specific_gdb_mode(mode=("qemu-system", "kgdb", "vmware", "wine"))
     @Decorator.exclude_specific_arch(arch=("x86_16", "ARM32M"))
+    @Decorator.require_arch_set
     def do_invoke(self, args):
         try:
             malloc_state = self.read_malloc_state(args.malloc_state)
@@ -238809,7 +238989,7 @@ class UclibcNgBinsSimpleCommand(UclibcNgHeapDumpCommand):
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("--malloc_state", type=AddressUtil.parse_address,
-                        help="use specific address for malloc_state.")
+                        help="use a specific address for malloc_state.")
     parser.add_argument("--skip-size", action="store_true", help="skip size information.")
     parser.add_argument("-s", "--safe-linking-decode", action="store_true",
                         help="decode Safe-Linking fastbin links during traversal and display (default: plain links).")
@@ -238905,6 +239085,7 @@ class UclibcNgBinsSimpleCommand(UclibcNgHeapDumpCommand):
     @Decorator.only_if_gdb_running
     @Decorator.exclude_specific_gdb_mode(mode=("qemu-system", "kgdb", "vmware", "wine"))
     @Decorator.exclude_specific_arch(arch=("x86_16", "ARM32M"))
+    @Decorator.require_arch_set
     def do_invoke(self, args):
         try:
             malloc_state = self.read_malloc_state(args.malloc_state)
@@ -238929,7 +239110,7 @@ class UclibcNgArenaCommand(UclibcNgHeapDumpCommand, BufferingOutput):
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("--malloc_state", type=AddressUtil.parse_address,
-                        help="use specific address for malloc_state.")
+                        help="use a specific address for malloc_state.")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     _syntax_ = parser.format_help()
 
@@ -238999,6 +239180,7 @@ class UclibcNgArenaCommand(UclibcNgHeapDumpCommand, BufferingOutput):
     @Decorator.only_if_gdb_running
     @Decorator.exclude_specific_gdb_mode(mode=("qemu-system", "kgdb", "vmware", "wine"))
     @Decorator.exclude_specific_arch(arch=("x86_16", "ARM32M"))
+    @Decorator.require_arch_set
     def do_invoke(self, args):
         try:
             malloc_state = self.read_malloc_state(args.malloc_state)
@@ -239031,7 +239213,7 @@ class UclibcNgSnapshotCommand(UclibcNgHeapDumpCommand):
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("--malloc_state", type=AddressUtil.parse_address,
-                        help="use specific address for malloc_state.")
+                        help="use a specific address for malloc_state.")
     parser.add_argument("-s", "--safe-linking-decode", action="store_true",
                         help="decode Safe-Linking fastbin links to mark freed chunks (default: plain links).")
     _syntax_ = parser.format_help()
@@ -239043,6 +239225,7 @@ class UclibcNgSnapshotCommand(UclibcNgHeapDumpCommand):
 
     _note_ = "\n".join([
         "The snapshot can be compared by `uclibc-ng-snapshot-compare`, or by `heap snapshot-compare` with 2 files.",
+        "A heap over 64 MiB is not saved, since it is too large to compare.",
     ])
 
     def dump_heap(self, malloc_state, quiet=False):
@@ -239058,6 +239241,12 @@ class UclibcNgSnapshotCommand(UclibcNgHeapDumpCommand):
                 malloc_state.top,
             ))
             return None
+        # a larger heap could not be read as a snapshot
+        if region_end - heap_base > GlibcHeapSnapshotCommand.MAX_RAW_SIZE:
+            err("Too large heap: {:#x}-{:#x} (over {:d} MiB)".format(
+                heap_base, region_end, GlibcHeapSnapshotCommand.MAX_RAW_SIZE >> 20,
+            ))
+            return None
 
         raw = read_memory(heap_base, region_end - heap_base, safe=True)
         if raw is None:
@@ -239066,6 +239255,7 @@ class UclibcNgSnapshotCommand(UclibcNgHeapDumpCommand):
 
         self.init_bins_info(malloc_state)
         chunks = []
+        addr = heap_base
         for chunk in self.iter_chunks(malloc_state, heap_base, quiet):
             addr = chunk.chunk_base_address
             chunks.append({
@@ -239083,12 +239273,17 @@ class UclibcNgSnapshotCommand(UclibcNgHeapDumpCommand):
             "endian": Endian.endian_str(),
             "chunks": chunks,
         }
+        # The walk may end before top (iter_chunks tells why, e.g., a corrupted size or the fenceposts of a segment).
+        # The chunks after it have no state (e.g., in-use and bins), which snapshot-compare tells also for a file.
+        if addr != malloc_state.top:
+            meta["stopped"] = "{:#x} (before top)".format(addr)
         return raw, meta
 
     @Decorator.parse_args
     @Decorator.only_if_gdb_running
     @Decorator.exclude_specific_gdb_mode(mode=("qemu-system", "kgdb", "vmware", "wine"))
     @Decorator.exclude_specific_arch(arch=("x86_16", "ARM32M"))
+    @Decorator.require_arch_set
     def do_invoke(self, args):
         try:
             malloc_state = self.read_malloc_state(args.malloc_state)
@@ -239109,6 +239304,13 @@ class UclibcNgSnapshotCommand(UclibcNgHeapDumpCommand):
         if ret is None:
             return
         raw, meta = ret
+        # read_snapshot refuses larger metadata (e.g., of a heap of many small chunks)
+        data = json.dumps(meta)
+        if len(data) > GlibcHeapSnapshotCommand.MAX_JSON_SIZE:
+            err("Too large metadata of the chunks: {:#x} bytes (over {:d} MiB)".format(
+                len(data), GlibcHeapSnapshotCommand.MAX_JSON_SIZE >> 20,
+            ))
+            return
 
         try:
             raw_fd, raw_filepath = GefUtil.mkstemp(
@@ -239128,6 +239330,10 @@ class UclibcNgSnapshotCommand(UclibcNgHeapDumpCommand):
             os.unlink(raw_filepath)
             err("Failed to write {:s}: {!s}".format(raw_filepath, e))
             return
+        except BaseException:
+            # also by Ctrl-C and MemoryError
+            os.unlink(raw_filepath)
+            raise
         # GEF_TEMP_DIR has no sticky bit, so a link put by another user must not be followed.
         base, _ = os.path.splitext(raw_filepath)
         try:
@@ -239138,12 +239344,17 @@ class UclibcNgSnapshotCommand(UclibcNgHeapDumpCommand):
             return
         try:
             with os.fdopen(json_fd, "w") as f:
-                json.dump(meta, f)
+                f.write(data)
         except OSError as e:
             os.unlink(raw_filepath)
             os.unlink(base + ".json")
             err("Failed to write {:s}.json: {!s}".format(base, e))
             return
+        except BaseException:
+            # also by Ctrl-C while writing large metadata
+            os.unlink(raw_filepath)
+            os.unlink(base + ".json")
+            raise
 
         UclibcNgSnapshotCommand.last_dumped_filepath = raw_filepath
         info("Snapshot successful: {:s}".format(raw_filepath))
@@ -239159,7 +239370,7 @@ class UclibcNgSnapshotCompareCommand(UclibcNgSnapshotCommand, GlibcHeapSnapshotC
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("--malloc_state", type=AddressUtil.parse_address,
-                        help="use specific address for malloc_state.")
+                        help="use a specific address for malloc_state.")
     parser.add_argument("file_path", metavar="FILE_PATH", nargs="?",
                         help="the filepath to compare (default: last dumped file).")
     parser.add_argument("file_path2", metavar="FILE_PATH2", nargs="?", help="the filepath to compare.")
@@ -239198,6 +239409,9 @@ class UclibcNgSnapshotCompareCommand(UclibcNgSnapshotCommand, GlibcHeapSnapshotC
                 return
             if is_qemu_system() or is_kgdb() or is_vmware() or is_wine():
                 warn("This command is not supported in the current GDB mode")
+                return
+            if current_arch is None:
+                err("Unsupported architecture")
                 return
             # 2 files are compared by their own pointer size and endian, but the current memory is not of these
             if is_x86_16() or is_arm32_cortex_m():
@@ -239248,7 +239462,7 @@ class UclibcNgDumpImageCommand(UclibcNgHeapDumpCommand, GlibcHeapDumpImageComman
     parser.add_argument("location", metavar="LOCATION", nargs="?", type=AddressUtil.parse_address,
                         help="the address interpreted as the beginning of contiguous chunks. (default: heap base)")
     parser.add_argument("--malloc_state", type=AddressUtil.parse_address,
-                        help="use specific address for malloc_state.")
+                        help="use a specific address for malloc_state.")
     parser.add_argument("-c", dest="max_count", type=lambda x: AddressUtil.parse_address(x, signed=True),
                         help="maximum number of chunks to parse; use when the number of chunks is very large.")
     parser.add_argument("-t", "--include-top", action="store_true", help="include the top chunk.")
@@ -239264,6 +239478,7 @@ class UclibcNgDumpImageCommand(UclibcNgHeapDumpCommand, GlibcHeapDumpImageComman
     @Decorator.only_if_gdb_running
     @Decorator.exclude_specific_gdb_mode(mode=("qemu-system", "kgdb", "vmware", "wine"))
     @Decorator.exclude_specific_arch(arch=("x86_16", "ARM32M"))
+    @Decorator.require_arch_set
     def do_invoke(self, args):
         if not math.isfinite(args.scale) or args.scale <= 0:
             err("Invalid scale")
@@ -239356,7 +239571,7 @@ class XStringCommand(GenericCommand, BufferingOutput):
                         help="maximum number of characters to display. 0 means unlimited. "
                              "(default: context.nb_max_string_length)")
     parser.add_argument("-r", "--max-read", type=lambda x: AddressUtil.parse_address(x, signed=True), default=0,
-                        help="maximum bytes to inspect per string. 0 means unlimited. (default: %(default)s)")
+                        help="maximum bytes to inspect per string (up to 16 MiB). 0 means 16 MiB. (default: %(default)s)")
     parser.add_argument("-H", "--hex", action="store_true", help="show in hex style.")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     parser.add_argument("-q", "--quiet", action="store_true", help="quiet mode.")
@@ -239371,7 +239586,7 @@ class XStringCommand(GenericCommand, BufferingOutput):
         "{0:s} -w 4 $rdi  # like x/ws $rdi for wchar_t on Linux",
     ]).format(_cmdline_)
 
-    def dump_string(self, address, count, max_length, tohex, quiet, max_read=0, width=1, utf8=False, phys=False):
+    def dump_string(self, address, count, max_length, tohex, quiet, max_read, width=1, utf8=False, phys=False):
 
         def read(addr, size):
             if not phys:
@@ -239400,13 +239615,12 @@ class XStringCommand(GenericCommand, BufferingOutput):
             pos = -1
             read_limit_reached = False
             while True:
-                if max_read and len(s) >= max_read:
+                if len(s) >= max_read:
                     read_limit_reached = True
                     break
 
                 # read string
-                if max_read:
-                    size = min(size, max_read - len(s))
+                size = min(size, max_read - len(s))
                 start = len(s)
                 data = read(current, size)
                 if data is None:
@@ -239524,6 +239738,10 @@ class XStringCommand(GenericCommand, BufferingOutput):
         if count < 0:
             err("Count must be >= 0")
             return
+        # each string is a line kept for the pager (e.g., 1M empty ones in zeros take 40 seconds and 1 GB)
+        if count > 0x10000:
+            err("Maximum COUNT is 0x10000; split the range")
+            return
 
         if args.max_length is not None:
             max_length = args.max_length
@@ -239536,10 +239754,23 @@ class XStringCommand(GenericCommand, BufferingOutput):
         if args.max_read < 0:
             err("--max-read must be >= 0")
             return
+        # a string is kept until its end is found (e.g., GBs of an unterminated one), so it is read up to 16 MiB like hexdump
+        if args.max_read > 0x100_0000:
+            err("Maximum --max-read is 16 MiB")
+            return
+        # a character cut in the middle is shown as raw bytes (e.g., `'h\x69'` for `hi` of UTF-16)
+        if args.max_read % args.width:
+            err("--max-read must be a multiple of the width")
+            return
+        # UTF-16 and UTF-32 are decoded as they are, so UTF-8 is only for -w 1
+        if args.utf8 and args.width > 1:
+            err("-u cannot be used with -w 2 or 4")
+            return
+        max_read = args.max_read or 0x100_0000
 
         self.out = []
         self.dump_string(
-            args.address, count, max_length, args.hex, args.quiet, args.max_read, args.width, args.utf8, args.phys,
+            args.address, count, max_length, args.hex, args.quiet, max_read, args.width, args.utf8, args.phys,
         )
         self.print_output(check_terminal_size=True)
         return
@@ -239605,6 +239836,13 @@ class XColoredCommand(GenericCommand, BufferingOutput):
         fmt = args.format
         if fmt and not fmt.startswith("/"):
             fmt = "/" + fmt
+        # `x` gives all the lines at once, which are colored and kept for the pager (e.g., 500K lines of /1000000i
+        # take minutes)
+        m = re.match(r"/-?0*(\d+)", fmt)
+        # int() of Python 3.11~ rejects 4301 digits
+        if m and (len(m.group(1)) > 5 or int(m.group(1)) > 0x10000):
+            err("Maximum COUNT is 0x10000; split the range")
+            return
 
         if args.phys:
             mmu_mode = QemuMonitor.use_mmu_mode("phys")
@@ -239759,7 +239997,11 @@ class XphysAddrCommand(GenericCommand):
         dump_count = 1
 
         if m.group(1):
-            dump_count = int(m.group(1))
+            try:
+                dump_count = int(m.group(1))
+            except ValueError: # more than 4300 digits (Python 3.11~)
+                err("COUNT is too large")
+                return None
 
         for c in m.group(2):
             if c in ["x", "i"]:
@@ -239839,6 +240081,10 @@ class XphysAddrCommand(GenericCommand):
         if ret is None:
             return
         dump_size, target = ret
+        # the lines are made at once, like hexdump
+        if dump_size > 0x0100_0000:
+            err("Maximum read size is 16 MiB; split the range")
+            return
 
         # the physical read of qemu-system silently answers 0 at the secure memory, which only xsm can read
         if is_qemu_system() and (is_arm32() or is_arm64()):
@@ -239855,6 +240101,9 @@ class XphysAddrCommand(GenericCommand):
         if data is None:
             err("Memory read error")
             return
+        # e.g., `monitor mdp` of KDB stops at an unreadable line
+        if dump_type == "x" and len(data) < dump_size:
+            warn("Could not read from {:#x}".format(args.location + len(data)))
 
         # print
         if dump_type == "x":
@@ -239966,6 +240215,10 @@ class XSecureMemAddrCommand(GenericCommand):
         if ret is None:
             return
         dump_size, target_offset = ret
+        # the same limit as xp
+        if dump_size > 0x0100_0000:
+            err("Maximum read size is 16 MiB; split the range")
+            return
 
         # read up to the end of the secure memory, so that a failure is only for the privilege
         dump_size = min(dump_size, sm.sm_size - target_offset)
@@ -241742,7 +241995,8 @@ class OpteeBgetDumpCommand(GenericCommand, BufferingOutput):
                 return None, None, []
             if self.ptrsize == 8:
                 pool &= (1 << 56) - 1 # CFG_MEMTAG tags the pointer returned by realloc
-            if pool_len == 0 or not self.is_readable_virt_memory(pool):
+            # malloc_add_pool() is called a few times, so a large count is read at a wrong index or broken
+            if not 0 < pool_len <= 0x100 or not self.is_readable_virt_memory(pool):
                 continue
             if not self.is_readable_virt_memory(pool + self.ptrsize * (pool_len * 2 - 1)):
                 continue
@@ -260165,7 +260419,7 @@ class XUntilCommand(GenericCommand):
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("address", metavar="ADDRESS", nargs="?", type=AddressUtil.parse_address,
-                        help="the address to stop. (default: the next instruction)")
+                        help="the address at which to stop. (default: the next instruction)")
     parser.add_argument("--from-wrapper", action="store_true",
                         help="[FOR DEVELOPER] used internally in gef, please don't use it.")
     _syntax_ = parser.format_help()
@@ -260244,7 +260498,11 @@ class XUntilCommand(GenericCommand):
                 else:
                     disassemble = Disasm.gef_disassemble
                 # the next of a branch with the delay slot is after the slot (e.g., the return address of `jal` of MIPS)
-                insn = next(disassemble(current_arch.pc, 1))
+                insn = next(disassemble(current_arch.pc, 1), None)
+                # capstone lists nothing for an unreadable pc, while gdb raises gdb.MemoryError
+                if insn is None:
+                    err("Cannot access memory at address {:#x}".format(current_arch.pc))
+                    return
                 nb_insn = 2
                 if self.is_delayed_branch(insn):
                     nb_insn = 3
@@ -260319,6 +260577,10 @@ class XSkipCommand(GenericCommand):
         if args.count <= 0:
             err("Invalid count")
             return
+        # all the instructions are listed before the stop (e.g., a huge count in a large code takes seconds and GBs)
+        if args.count > 0x10000:
+            err("Maximum COUNT is 0x10000")
+            return
 
         try:
             # capstone reads MIPS16e and microMIPS (the PC has the ISA bit) as MIPS32, so they are read by gdb
@@ -260362,15 +260624,20 @@ class XSkipCommand(GenericCommand):
                 # `set $pc` does not advance ITSTATE (bit 10-15, 25-26), so the skipped ones in an IT block shift it
                 cpsr = get_register(current_arch.flag_register)
                 itstate = ((cpsr >> 8) & 0xfc) | ((cpsr >> 25) & 0b11)
-                gdb.execute("set $pc = {:#x}".format(pc))
-                if itstate:
-                    for _ in range(args.count):
+                new_itstate = itstate
+                for insn in insns[:-1]:
+                    if insn.mnemonic.startswith("it"):
+                        # a skipped `it` starts the block by its low byte (firstcond and mask), which is the first byte,
+                        # since Thumb-2 is little-endian also on big-endian (BE8)
+                        new_itstate = insn.opcodes[0]
+                    elif new_itstate & 0x7:
                         # ITAdvance() of the Arm ARM
-                        if itstate & 0x7:
-                            itstate = (itstate & 0xe0) | ((itstate << 1) & 0x1f)
-                        else:
-                            itstate = 0
-                    cpsr = (cpsr & ~0x0600_fc00) | ((itstate & 0xfc) << 8) | ((itstate & 0b11) << 25)
+                        new_itstate = (new_itstate & 0xe0) | ((new_itstate << 1) & 0x1f)
+                    else:
+                        new_itstate = 0
+                gdb.execute("set $pc = {:#x}".format(pc))
+                if new_itstate != itstate:
+                    cpsr = (cpsr & ~0x0600_fc00) | ((new_itstate & 0xfc) << 8) | ((new_itstate & 0b11) << 25)
                     gdb.execute("set {:s} = {:#x}".format(current_arch.flag_register, cpsr))
             else:
                 gdb.execute("set $pc = {:#x}".format(pc))
@@ -261719,8 +261986,13 @@ class CallTraceCommand(ExecUntilCommand):
             # the same bytes as above (e.g., UTF-8 of a symbol), whose colors are removed through latin-1
             msg = String.bytes2str(msg)
             msg = Color.remove_color(msg)
-            self.output_fd.write(msg.encode("latin-1"))
-            self.output_fd.flush()
+            try:
+                self.output_fd.write(msg.encode("latin-1"))
+                self.output_fd.flush()
+            except OSError as e:
+                # e.g., GEF_TEMP_DIR is full, which stops the trace, and the file is not left (see do_invoke)
+                self.output_error = e
+                raise
             return
 
         def print_insn(insn, indent):
@@ -261964,14 +262236,25 @@ class CallTraceCommand(ExecUntilCommand):
                 return
             self.output_fd = os.fdopen(fd, "wb")
 
+        self.output_error = None
         try:
             self.call_trace()
         finally:
             if not self.args.no_file_output:
-                self.output_fd.close()
+                try:
+                    self.output_fd.close()
+                except OSError as e:
+                    # e.g., the rest of the buffer after a failed write
+                    if self.output_error is None:
+                        self.output_error = e
 
         if not self.args.no_file_output:
-            info("Saved to {!r}".format(fname))
+            if self.output_error is not None:
+                # do not leave an incomplete trace
+                os.unlink(fname)
+                err("Failed to write {!r}: {!s}".format(fname, self.output_error))
+            else:
+                info("Saved to {!r}".format(fname))
         return
 
 
@@ -268905,6 +269188,10 @@ class KernelPerCpuCommand(GenericCommand, BufferingOutput):
         if args.dump < 0:
             err("Dump size must be >= 0")
             return
+        # the same limit as hexdump, for each CPU
+        if args.dump > 0x0100_0000:
+            err("Maximum dump size is 16 MiB")
+            return
 
         # each option works only in some modes
         is_symbol = args.target is not None and re.fullmatch(r"[A-Za-z_.][\w.$]*", args.target) # `$reg` is an address
@@ -268965,21 +269252,27 @@ class KernelRefsCommand(GenericCommand, BufferingOutput):
     @staticmethod
     def parse_range(text):
         """Parse `START-END` or `START+SIZE` into (start, size)."""
+        empty = False
+        # START and END may be expressions with `-` or `+` (e.g., `$pc-0x10+0x20`), so each separator is tried in turn
         for sep in ("-", "+"):
-            lhs, found, rhs = text.partition(sep)
-            if not found:
-                continue
-            start = AddressUtil.parse_address(lhs)
-            value = AddressUtil.parse_address(rhs)
-            if sep == "-":
-                size = value - start
-            else:
-                size = value
-            # argparse replaces the message of ValueError, but not of ArgumentTypeError.
-            # The first parse of Decorator.parse_args gives 0 for an expression (e.g., `$end`), so it is checked later.
-            if size <= 0 and not AddressUtil.parse_only:
-                raise argparse.ArgumentTypeError("empty range: {:s}".format(text))
-            return start, size
+            for m in re.finditer(re.escape(sep), text):
+                lhs, rhs = text[:m.start()], text[m.end():]
+                try:
+                    start = AddressUtil.parse_address(lhs)
+                    if sep == "-":
+                        size = AddressUtil.parse_address(rhs) - start
+                    else:
+                        # a negative SIZE (e.g., `0-1`) is not masked to a huge one
+                        size = AddressUtil.parse_address(rhs, signed=True)
+                except gdb.error:
+                    continue
+                # The first parse of Decorator.parse_args gives 0 for an expression (e.g., `$end`), so it is checked later
+                if size > 0 or AddressUtil.parse_only:
+                    return start, size
+                empty = True
+        # argparse replaces the message of ValueError, but not of ArgumentTypeError
+        if empty:
+            raise argparse.ArgumentTypeError("empty range: {:s}".format(text))
         raise argparse.ArgumentTypeError("invalid range: {:s}".format(text))
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
@@ -268996,7 +269289,7 @@ class KernelRefsCommand(GenericCommand, BufferingOutput):
                         help="scan this address range. (START-END or START+SIZE)")
     parser.add_argument("-M", "--kernel-writable", "--physmap", dest="physmap", action="store_true",
                         help="scan every writable kernel mapping, not .rodata. (--physmap is a legacy alias; very slow)")
-    parser.add_argument("-t", "--tolerance", type=AddressUtil.parse_address, default=0,
+    parser.add_argument("-t", "--tolerance", type=lambda x: AddressUtil.parse_address(x, signed=True), default=0,
                         help="also report the pointers into [ADDRESS, ADDRESS+TOLERANCE].")
     parser.add_argument("-l", "--limit", type=lambda x: int(x, 0), default=0x100,
                         help="stop after this many hits. 0 means unlimited. (default: %(default)s)")
@@ -284296,6 +284589,11 @@ class StackFrameCommand(GenericCommand):
         if ProcessMap.lookup(addr_lo).section != ProcessMap.lookup(addr_hi - ptrsize).section:
             warn("The older frame is on another stack (sp: {:#x}, sp of the older frame: {:#x})".format(stack_lo, stack_hi))
             return
+        # the unwinding may be broken in a large mapping (e.g., the direct map of the kernel), and each slot is a line of
+        # dereference (e.g., 8 MiB takes a minute and GBs)
+        if addr_hi - addr_lo > 0x10_0000:
+            warn("The frame is larger than 1 MiB (sp: {:#x}, sp of the older frame: {:#x})".format(stack_lo, stack_hi))
+            return
 
         # the return address is saved in the frame of the caller: the LR save word after the back chain (and CR) on PPC,
         # the register save area (r14 at +0x70) on s390x, and the frame marker (Current RP at -20) on HPPA
@@ -287646,7 +287944,7 @@ class BincompareCommand(GenericCommand, BufferingOutput):
                         help="specifies the size.")
     parser.add_argument("--file-offset", type=lambda x: AddressUtil.parse_address(x, signed=True), default=0,
                         help="specifies the file offset.")
-    parser.add_argument("-f", "--full", action="store_true", help="display the same line without omitting.")
+    parser.add_argument("-f", "--full", action="store_true", help="display repeated lines without collapsing them.")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     _syntax_ = parser.format_help()
 
