@@ -2535,7 +2535,7 @@ usage: unicorn-emulate [-h] [-f FROM_LOCATION] [-g NB_GADGET | -t TO_LOCATION | 
 options:
   -h, --help            show this help message and exit
   -f, --from-location FROM_LOCATION
-                        specifies the start address of the emulated run. (default: current_arch.pc)
+                        specify the start address of the emulated run. (default: current_arch.pc)
   -g, --nb-gadget NB_GADGET
                         the number of instructions to execute. (default mode, NB_GADGET: 10)
   -t, --to-location TO_LOCATION
@@ -2543,7 +2543,7 @@ options:
   -n, --nb-insn NB_INSN
                         the number of instructions from `FROM_LOCATION`.
   -i, --only-insns      show only instructions (no registers, memories, etc).
-  -v, --verbose         displays the register values for each executed instruction.
+  -v, --verbose         display the register values for each executed instruction.
   -S, --add-sse         initialize and display the SIMD registers (XMM of x86, D of ARM32, and Q of ARM64).
   -A, --avoid-avx-neon-opt-func
                         patch the GOT to replace the AVX/EVEX/NEON/SVE versions with the plain ones (e.g., __XXX_avx2 -> __XXX_sse2), as Unicorn does not support them.
@@ -2586,7 +2586,7 @@ usage: unicorn-emulate-script [-h] [-f FROM_LOCATION] [-g NB_GADGET | -t TO_LOCA
 options:
   -h, --help            show this help message and exit
   -f, --from-location FROM_LOCATION
-                        specifies the start address of the emulated run. (default: current_arch.pc)
+                        specify the start address of the emulated run. (default: current_arch.pc)
   -g, --nb-gadget NB_GADGET
                         the number of instructions to execute. (default mode, NB_GADGET: 10)
   -t, --to-location TO_LOCATION
@@ -2596,7 +2596,7 @@ options:
   -i, --only-insns      show only instructions (no registers, memories, etc).
   -s, --skip-emulation, --save
                         do not run, just save the script.
-  -v, --verbose         displays the register values for each executed instruction.
+  -v, --verbose         display the register values for each executed instruction.
   -S, --add-sse         initialize and display the SIMD registers (XMM of x86, D of ARM32, and Q of ARM64).
   -A, --avoid-avx-neon-opt-func
                         patch the GOT to replace the AVX/EVEX/NEON/SVE versions with the plain ones (e.g., __XXX_avx2 -> __XXX_sse2), as Unicorn does not support them.
@@ -4095,7 +4095,7 @@ usage: find-syscall [-h] [-b NB_INSNS_BEFORE] [-s MAX_REGION_SIZE] [-n] [SECTION
 positional arguments:
   SECTION_OR_START_ADDR
                         section name or starting address of search range.
-  SIZE                  search range size. valid only when a start address is specified.
+  SIZE                  search range size. Valid only when a start address is specified.
 
 options:
   -h, --help            show this help message and exit
@@ -4194,13 +4194,13 @@ positional arguments:
   PATTERN               search target value. "double-escaped string" or 0xXXXXXXXX style.
   SECTION_OR_START_ADDR
                         section name or starting address of search range.
-  SIZE                  search range size. valid only when a start address is specified.
+  SIZE                  search range size. Valid only when a start address is specified.
 
 options:
   -h, --help            show this help message and exit
   --hex                 interpret PATTERN as hex. Invalid characters are ignored.
   --hex-regex           interpret PATTERN as hex with REGEX-style. space is ignored.
-  -d, --disable-utf16   disable utf16 search if PATTERN is ascii string.
+  -d, --disable-utf16   disable UTF-16 search if PATTERN is an ASCII string.
   -b, --big             interpret PATTERN as big endian if PATTERN is 0xXXXXXXXX style.
   -a, --aligned ALIGNED
                         alignment unit. (default: 1)
@@ -4227,8 +4227,8 @@ search-pattern "\\x41\\x42\\x43\\x44"      # double-escaped string is also valid
 search-pattern --hex "41 42 43 44"         # another valid format
 search-pattern --hex-regex "4[0-9]424344"  # hex regex search
 search-pattern 0x44434241                  # search for 0x44434241 (='ABCD') from whole memory
-search-pattern 0x555555554000 stack        # search for 0x555555554000 (6byte) from stack
-search-pattern 0x0000555555554000 stack    # search for 0x0000555555554000 (8byte) from stack
+search-pattern 0x555555554000 stack        # search for 0x555555554000 (6-byte value) from stack
+search-pattern 0x0000555555554000 stack    # search for 0x0000555555554000 (8-byte value) from stack
 search-pattern AAAA binary                 # 'binary' means the area of the executable itself (usermode only)
 search-pattern AAAA 0x400000-0x404000      # search for 'AAAA' from specific range
 search-pattern AAAA 0x400000 0x4000        # another valid format
@@ -6275,7 +6275,7 @@ usage: morse-decode memory [-h] LOCATION SIZE
 
 positional arguments:
   LOCATION    start address for morse code decoding.
-  SIZE        the size for morse code decoding, which stops at the first NUL.
+  SIZE        the size for morse code decoding (up to 16 MiB), which stops at the first NUL.
 
 options:
   -h, --help  show this help message and exit
@@ -6482,7 +6482,7 @@ positional arguments:
   FILE                 the file to XOR.
   KEY                  the XOR key as hexadecimal bytes.
   START_POS            the start position to XOR. (default: 0)
-  SIZE                 the size to XOR. (default: until EOF, or up to 0x10000 for display)
+  SIZE                 the size to XOR (up to 16 MiB for display). (default: until EOF, or up to 0x10000 for display)
 
 options:
   -h, --help           show this help message and exit
@@ -6509,7 +6509,7 @@ usage: xor memory [-h] [--patch] [-n] LOCATION SIZE KEY
 
 positional arguments:
   LOCATION        the address of data to XOR.
-  SIZE            the size of data to XOR.
+  SIZE            the size of data to XOR (up to 16 MiB).
   KEY             the XOR key as hexadecimal bytes.
 
 options:
@@ -6687,7 +6687,7 @@ usage: filetype-memory [-h] ADDRESS [END_ADDRESS]
 
 positional arguments:
   ADDRESS      target address.
-  END_ADDRESS  target end address. (default: the end of section of ADDRESS, up to 16 MB)
+  END_ADDRESS  target end address, up to 16 MiB from ADDRESS. (default: the end of section of ADDRESS, up to 16 MiB)
 
 options:
   -h, --help   show this help message and exit
@@ -6769,7 +6769,7 @@ usage: lsix memory [-h] [-b] LOCATION [SIZE]
 
 positional arguments:
   LOCATION              start address of the image.
-  SIZE                  the size of the image. it can be omitted for BMP, JPG and PNG.
+  SIZE                  the size of the image (up to 16 MiB). It can be omitted for BMP, JPG and PNG.
 
 options:
   -h, --help            show this help message and exit
@@ -6912,7 +6912,7 @@ usage: vdump [-h] [-d] [-w WIDTH] [-c {r,g,b}] [-n] [-A] [-Ab AUTO_INCREMENT_BEG
 
 positional arguments:
   LOCATION              start address to dump.
-  SIZE                  the size to dump; if omitted, calculated from the end of the area.
+  SIZE                  the size to dump (up to 16 MiB); if omitted, calculated from the end of the area.
 
 options:
   -h, --help            show this help message and exit
@@ -8514,7 +8514,7 @@ options:
 
 ## `partition-alloc-dump`
 
-PartitionAlloc free-list viewer for Chromium v160.
+PartitionAlloc free-list viewer for Chromium v150 ~ v160.
 
 ### Syntax
 
@@ -10194,7 +10194,7 @@ usage: tlsf-heap-dump [-h] [-hh] [--pool POOL] [-n] [-v]
 options:
   -h, --help          show this help message and exit
   -hh, --help-simple  show help without ASCII diagram.
-  --pool POOL         the address of memory pool.
+  --pool POOL         the address of a memory pool.
   -n, --no-pager      do not use the pager.
   -v, --verbose       display also empty slots.
 ```
@@ -14560,8 +14560,8 @@ positional arguments:
 options:
   -h, --help            show this help message and exit
   -o NEXT_OFFSET        offset of the next (or prev) pointer in the target structure.
-  -A DUMP_BYTES_AFTER   dump bytes after linked list location.
-  -B DUMP_BYTES_BEFORE  dump bytes before linked list location.
+  -A DUMP_BYTES_AFTER   dump bytes after linked list location (up to 16 MiB).
+  -B DUMP_BYTES_BEFORE  dump bytes before linked list location (up to 16 MiB).
   -C, --container-of CONTAINER_OF
                         also displays each entry minus this offset, like container_of().
   -n, --no-pager        do not use the pager.
@@ -16344,7 +16344,7 @@ usage: convert memory [-h] [-n] [-v] LOCATION SIZE
 
 positional arguments:
   LOCATION        start address to convert.
-  SIZE            the size to convert.
+  SIZE            the size to convert (up to 1 MiB).
 
 options:
   -h, --help      show this help message and exit

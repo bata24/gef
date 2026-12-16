@@ -5947,7 +5947,7 @@ class GlibcHeap:
                 pass
 
         # plan 1 (directly)
-        main_arena = Symbol.resolve_address("main_arena")
+        main_arena = GlibcHeap.resolve_variable("main_arena")
         if main_arena is not None:
             return main_arena
 
@@ -6262,7 +6262,7 @@ class GlibcHeap:
         def TCACHE_FILL_COUNT():
             # GLIBC_TUNABLES (glibc.malloc.tcache_count) sets mp_.tcache_count, and 2.42+ counts the chunks with it.
             if get_libc_version() >= (2, 26):
-                mp = Symbol.resolve_address("mp_")
+                mp = GlibcHeap.resolve_variable("mp_")
                 if mp is None:
                     mp = GlibcHeap.search_for_mp_()
                 if mp is not None:
@@ -7233,6 +7233,16 @@ class GlibcHeap:
             return None
         return address
 
+    @staticmethod
+    def resolve_variable(name):
+        """Resolve a static variable of malloc.c (e.g., main_arena, mp_), except the one of the same name in the program."""
+        # `::` skips a local of the current frame, but takes a global of the program first (even in a frame of libc),
+        # so look it up in malloc.c first. Without the DWARF of libc, `::` takes the symbol of libc.
+        address = Symbol.resolve_address("'malloc.c'::{:s}".format(name))
+        if address is None:
+            address = Symbol.resolve_address("::{:s}".format(name))
+        return address
+
     class GlibcChunk:
         """Glibc chunk class."""
 
@@ -7854,7 +7864,7 @@ class GlibcHeap:
 GH = GlibcHeap # noqa: V107
 
 
-@Cache.cache_this_session(until_new_objfile=True)
+@Cache.cache_this_session(per_inferior=True, until_new_objfile=True)
 def get_libc_version_and_source(use_system):
     """Detect the glibc version, using configuration, process maps, or system fallback.
     Return the version as a tuple and where it is resolved from, or None and the paths mapped if it is not found."""
@@ -17162,10 +17172,11 @@ class SystemManagementMemory:
                 continue
             candidates.append((rank[kind], end - base, base, label))
 
-        if not candidates and regions:
+        if not candidates:
             # The flat view names an alias by its target (e.g., `pc.ram @00000000000a0000`), so the ABSEG of SeaBIOS
             # is found only as an enabled window (e.g., `alias smram-low @pc.ram`) of the `smram` container,
             # which is under `memory-region: smram` with TCG, or under `mem-container-smram` with KVM.
+            # QEMU before 2.9 has no flat view (`info mtree -f`), and the windows are found there too.
             try:
                 res = gdb.execute("monitor info mtree", to_string=True)
             except gdb.error:
@@ -17230,7 +17241,8 @@ class SystemManagementMemory:
     def get_smm_status():
         """Return details about the current CPU's SMM state.
         QEMU's explicit `SMM=` marker is authoritative.  Older builds without
-        that marker fall back to checking whether the physical instruction address lies in SMRAM.
+        that marker fall back to checking whether the physical instruction address lies in SMRAM, which tells only
+        that it is in SMM, since SMM may run code outside SMRAM (e.g., before SMBASE is relocated).
         """
         smram = SystemManagementMemory.get_smram_map()
         monitor_state, monitor_token = SystemManagementMemory.get_smm_monitor_state()
@@ -17254,7 +17266,7 @@ class SystemManagementMemory:
             state = monitor_state
             source = "qemu-monitor"
         elif pc_in_smram is not None:
-            state = pc_in_smram
+            state = pc_in_smram or None
             source = "pc-range"
         else:
             state = None
@@ -19974,8 +19986,9 @@ class ProcessMap:
                 # (NONCONTIGUOUS_BIT). Only the DWARF of libc tells it here, since the other ways use these maps
                 sbrk_base = None
                 try:
-                    if int(gdb.parse_and_eval("main_arena.flags")) & 2 == 0:
-                        sbrk_base = int(gdb.parse_and_eval("mp_.sbrk_base"))
+                    # in malloc.c, since `::` takes a global of the same name in the program first (e.g., `mp_`)
+                    if int(gdb.parse_and_eval("'malloc.c'::main_arena.flags")) & 2 == 0:
+                        sbrk_base = int(gdb.parse_and_eval("'malloc.c'::mp_.sbrk_base"))
                 except gdb.error:
                     pass
 
@@ -31807,7 +31820,7 @@ class FindSyscallCommand(GenericCommand, BufferingOutput):
     parser.add_argument("section", metavar="SECTION_OR_START_ADDR", nargs="?",
                         help="section name or starting address of search range.")
     parser.add_argument("size", metavar="SIZE", nargs="?",
-                        help="search range size. valid only when a start address is specified.")
+                        help="search range size. Valid only when a start address is specified.")
     parser.add_argument("-b", "--nb-insns-before", type=lambda x: AddressUtil.parse_address(x, signed=True), default=0,
                         help="the number of previous instructions when printing syscall instruction.")
     parser.add_argument("-s", "--max-region-size", type=lambda x: AddressUtil.parse_address(x, signed=True),
@@ -32112,7 +32125,7 @@ class SearchPatternCommand(GenericCommand):
     group1.add_argument("--hex-regex", action="store_true",
                        help="interpret PATTERN as hex with REGEX-style. space is ignored.")
     parser.add_argument("-d", "--disable-utf16", action="store_true",
-                        help="disable utf16 search if PATTERN is ascii string.")
+                        help="disable UTF-16 search if PATTERN is an ASCII string.")
     parser.add_argument("-b", "--big", action="store_true",
                         help="interpret PATTERN as big endian if PATTERN is 0xXXXXXXXX style.")
     parser.add_argument("-a", "--aligned", type=lambda x: AddressUtil.parse_address(x, signed=True), default=1,
@@ -32143,7 +32156,7 @@ class SearchPatternCommand(GenericCommand):
     parser.add_argument("section", metavar="SECTION_OR_START_ADDR", nargs="?",
                         help="section name or starting address of search range.")
     parser.add_argument("size", metavar="SIZE", nargs="?",
-                        help="search range size. valid only when a start address is specified.")
+                        help="search range size. Valid only when a start address is specified.")
     _syntax_ = parser.format_help()
 
     _example_ = "\n".join([
@@ -32152,8 +32165,8 @@ class SearchPatternCommand(GenericCommand):
         '{0:s} --hex "41 42 43 44"         # another valid format',
         '{0:s} --hex-regex "4[0-9]424344"  # hex regex search',
         "{0:s} 0x44434241                  # search for 0x44434241 (='ABCD') from whole memory",
-        "{0:s} 0x555555554000 stack        # search for 0x555555554000 (6byte) from stack",
-        "{0:s} 0x0000555555554000 stack    # search for 0x0000555555554000 (8byte) from stack",
+        "{0:s} 0x555555554000 stack        # search for 0x555555554000 (6-byte value) from stack",
+        "{0:s} 0x0000555555554000 stack    # search for 0x0000555555554000 (8-byte value) from stack",
         "{0:s} AAAA binary                 # 'binary' means the area of the executable itself (usermode only)",
         "{0:s} AAAA 0x400000-0x404000      # search for 'AAAA' from specific range",
         "{0:s} AAAA 0x400000 0x4000        # another valid format",
@@ -32218,7 +32231,7 @@ class SearchPatternCommand(GenericCommand):
         return mem
 
     def find_matches(self, pattern, mem, pos, base, locations):
-        # A rejected match must not consume the overlapping candidates, so the search restarts after it.
+        # The matches may overlap (e.g., `AAA` in `AAAA` at +0 and +1), so the search restarts after the start of each one.
         # For hex regex, a match must start at an even position since 2 characters make a byte.
         if self.args.hex_regex:
             # lowering the pattern changes the meaning of \D, \W, \S and \B
@@ -32228,21 +32241,20 @@ class SearchPatternCommand(GenericCommand):
             regex = re.compile(pattern)
             unit = 1
         while pos <= len(mem):
-            for match in regex.finditer(mem, pos):
-                # a zero-width match at the end is out of the memory (e.g., `(?<=41)` after the last byte)
-                if match.start() == len(mem):
-                    return
-                if match.start() % unit:
-                    pos = match.start() + 1
-                    break
-                start_addr = base + match.start() // unit
-                acceptable_addr = self.get_acceptable_addr(start_addr, locations)
-                if start_addr < acceptable_addr:
-                    pos = (acceptable_addr - base) * unit
-                    break
-                yield match
-            else:
-                break
+            match = regex.search(mem, pos)
+            if match is None:
+                return
+            pos = match.start() + 1
+            # a zero-width match has no data (e.g., `(?=41)`, and `(?<=41)` after the last byte)
+            if match.start() % unit or match.start() == match.end():
+                continue
+            start_addr = base + match.start() // unit
+            acceptable_addr = self.get_acceptable_addr(start_addr, locations)
+            if start_addr < acceptable_addr:
+                pos = (acceptable_addr - base) * unit
+                continue
+            yield match
+        return
 
     def search_pattern_by_address(self, pattern, start_address, end_address, overrun_end=None):
         """Search for a pattern within a range defined by arguments, and yield (address, data) of each match.
@@ -32282,7 +32294,8 @@ class SearchPatternCommand(GenericCommand):
         # only the last match is kept for --interval, since a pattern may match too many times (e.g., `\\x00`)
         locations = []
         old_mem = b""
-        last_end = start_address
+        # the lowest address of the next match, which may overlap the last one
+        next_start = start_address
         skipped = False
         reader = lambda addr, size: self.read_data(addr, size, read_end)
         chunks = GefUtil.iter_readable_chunks(
@@ -32326,15 +32339,14 @@ class SearchPatternCommand(GenericCommand):
                 tmp_mem = old_mem[-ofs:] + mem[:ofs]
                 # the previous chunk may be shorter than ofs (e.g., the first page of a range)
                 tmp_base = chunk_addr - len(old_mem[-ofs:])
-                pos = max(last_end - tmp_base, 0)
-                m = next(self.find_matches(pattern, tmp_mem, pos, tmp_base, locations), None)
-                # a match from the end of the range is not of the range (see overrun)
-                if m and tmp_base + m.start() < end_address:
+                pos = max(next_start - tmp_base, 0)
+                for m in self.find_matches(pattern, tmp_mem, pos, tmp_base, locations):
                     r = m.start()
-                    last_end = tmp_base + m.end()
-                else:
-                    r = -1
-                if r >= 0:
+                    # a match from the end of the range is not of the range (see overrun)
+                    if tmp_base + r >= end_address:
+                        break
+                    next_start = tmp_base + r + 1
+
                     # read dump data
                     data = (old_mem[-ofs:] + mem[:ofs + 0x10])[r:][:0x10]
 
@@ -32352,13 +32364,13 @@ class SearchPatternCommand(GenericCommand):
             if self.args.hex_regex:
                 pos = 0
             else:
-                pos = max(last_end - chunk_addr, 0)
+                pos = max(next_start - chunk_addr, 0)
             for match in self.find_matches(pattern, mem, pos, chunk_addr, locations):
                 if self.args.hex_regex:
                     start_pos = match.start() // 2
                 else:
                     start_pos = match.start()
-                    last_end = chunk_addr + match.end()
+                    next_start = chunk_addr + start_pos + 1
                 start = chunk_addr + start_pos
                 if start >= end_address:
                     break
@@ -32513,8 +32525,6 @@ class SearchPatternCommand(GenericCommand):
                 if "NON-IDEMPOTENT" in entry.flags:
                     continue
                 if not is_valid_addr(entry.vstart):
-                    continue
-                if is_x86() and not entry.accessed:
                     continue
                 # user or kernel memory filter
                 # use the page table flags since the address cannot tell it (e.g., s390x and 32-bit VMSPLIT_3G)
@@ -32713,7 +32723,8 @@ class SearchPatternCommand(GenericCommand):
         if args.section and args.size:
             # the case `find AAAA 0x400000 0x4000`
             try:
-                start = AddressUtil.parse_address(args.section)
+                # a physical address may be wider than a virtual one (e.g., PAE)
+                start = AddressUtil.parse_address(args.section, phys=args.phys)
                 # SIZE may be the whole space of 32-bit (0x100000000), and a negative one is rejected below
                 end = start + AddressUtil.parse_address(args.size, signed=True)
             except (gdb.error, ValueError):
@@ -33417,10 +33428,7 @@ class PtrDemangleCommand(GenericCommand):
         if phdr is None:
             return None
 
-        if elf.e_type == Elf.ET_DYN:
-            load_bias = base
-        else:
-            load_bias = 0
+        load_bias = elf.get_load_bias()
         start = align_to_ptrsize(load_bias + phdr.p_vaddr)
         end = align_to_ptrsize(load_bias + phdr.p_vaddr + phdr.p_memsz)
         if start + current_arch.ptrsize > end:
@@ -33459,13 +33467,14 @@ class PtrDemangleCommand(GenericCommand):
         # MIPS places the GOT after .data, outside of RELRO, so the whole writable segment is read.
         # The segment may start unaligned (e.g., .tdata of MIPS n32).
         got_entries = set()
+        load_bias = elf.get_load_bias()
         for phdr in elf.phdrs:
             if phdr.p_type != Elf.Phdr.PT_LOAD:
                 continue
             if not phdr.p_flags & Elf.Phdr.PF_W:
                 continue
-            segment_start = align_to_ptrsize(libc_base + phdr.p_vaddr)
-            segment_end = libc_base + phdr.p_vaddr + phdr.p_filesz
+            segment_start = align_to_ptrsize(load_bias + phdr.p_vaddr)
+            segment_end = load_bias + phdr.p_vaddr + phdr.p_filesz
             data = read_memory(segment_start, (segment_end - segment_start) // ptrsize * ptrsize, safe=True)
             if data is not None:
                 got_entries.update(slice_unpack(data, ptrsize))
@@ -33611,7 +33620,7 @@ class PtrDemangleCommand(GenericCommand):
         return None
 
     @staticmethod
-    @Cache.cache_this_session(until_new_objfile=True)
+    @Cache.cache_this_session(per_inferior=True, until_new_objfile=True)
     def get_cookie_symbols():
         """Return the pointer guard symbols that gdb is able to resolve.
         gdb keeps no cache for a symbol it failed to find, so it rescans every symtab on
@@ -33627,7 +33636,7 @@ class PtrDemangleCommand(GenericCommand):
         return symbols
 
     @staticmethod
-    @Cache.cache_until_next
+    @Cache.cache_until_next(per_inferior=True)
     def get_cookie(force_heuristic=False, libc_version=None):
         """Return the cookie of PTR_MANGLE and where it is read from, or None.
         libc_version is the glibc version taken instead of the detected one."""
@@ -33742,10 +33751,15 @@ class PtrDemangleCommand(GenericCommand):
             err("Please specify it with the following command: `gef config libc.assume_version (2,39)`")
         else:
             err("Failed to get the cookie of PTR_MANGLE")
-            # e.g., the host has glibc 2.44, which moves the cookie, and a static binary has the older one
-            if is_libc_version_of_host():
-                err("The libc version is taken from the host, which may differ from the one of a static binary")
-                err("Please specify it with the following command: `gef config libc.assume_version (2,39)`")
+        return
+
+    @staticmethod
+    def warn_host_version():
+        # e.g., the host has glibc 2.44, which moves the cookie and changes the formula except on x86, and a static binary
+        # has the older one, so this is told also before a result that looks fine
+        if is_libc_version_of_host():
+            warn("The libc version is taken from the host, which may differ from the one of a static binary")
+            warn("Please specify it with the following command: `gef config libc.assume_version (2,39)`")
         return
 
     @Decorator.parse_args
@@ -33783,6 +33797,7 @@ class PtrDemangleCommand(GenericCommand):
         if not PtrDemangleCommand.is_formula_known():
             PtrDemangleCommand.print_cookie_error()
             return
+        PtrDemangleCommand.warn_host_version()
         # e.g., MIPS and RISC-V define PTR_MANGLE as `(void) (var)` before glibc 2.44
         if current_arch.decode_cookie(0, 1) == 0:
             err("On this architecture, pointers are not mangled")
@@ -33856,6 +33871,7 @@ class PtrMangleCommand(GenericCommand):
         if not PtrDemangleCommand.is_formula_known():
             PtrDemangleCommand.print_cookie_error()
             return
+        PtrDemangleCommand.warn_host_version()
         # e.g., MIPS and RISC-V define PTR_MANGLE as `(void) (var)` before glibc 2.44
         if current_arch.encode_cookie(0, 1) == 0:
             err("On this architecture, pointers are not mangled")
@@ -33992,6 +34008,7 @@ class SearchMangledPtrCommand(GenericCommand):
         if not PtrDemangleCommand.is_formula_known():
             PtrDemangleCommand.print_cookie_error()
             return
+        PtrDemangleCommand.warn_host_version()
         if current_arch.decode_cookie(0, 1) == 0:
             err("On this architecture, pointers are not mangled")
             return
@@ -36799,6 +36816,9 @@ class UnicornEmulator:
 
         # safety cap for `-t`/`-n` runs that would otherwise loop forever
         MAX_INSNS = 100000
+        # and for the rounds of a rep string instruction, which runs as an instruction (e.g., memcpy of glibc uses
+        # `rep movsb`). 1M rounds take about 10 seconds and 500 MB to record the memory changes
+        MAX_REP_ROUNDS = 0x10_0000
 
         def __init__(self, kwargs):
             """Initialize Unicorn state from the current inferior context."""
@@ -36885,6 +36905,7 @@ class UnicornEmulator:
             self.changed_mem = {}
             self.synthetic_pages = set()
             self.zeroed_pages = set() # set by emulate_madvise(): the cleared pages, which are not in changed_mem
+            self.overcommit_offset = 0 # set by emulate_overcommit_memory(): the file offset of the fake fd
             self.protected_pages = {} # set by emulate_mprotect(): {page: prot} made readable and writable
             self.end_mark = None      # set by run(): the end address without any mapping, which is mapped when fetched
             self.mem_write_callback = kwargs.get("mem_write_callback")
@@ -37906,7 +37927,7 @@ class UnicornEmulator:
             a1 = self.emu.reg_read(self.regs[entry.arg_regs[0]])
             a2 = self.emu.reg_read(self.regs[entry.arg_regs[1]])
             # the kernel rounds the length up to the page size (see below), but not the address
-            if a2 == 0 or (a1 & 0xfff) != 0:
+            if a2 == 0 or (a1 & (self.page_size - 1)) != 0:
                 return False
             # Only the touched pages are mapped (e.g., a mmapped chunk of try-free), so unmap them one by one.
             for page in range(a1 & self.page_mask, a1 + a2, self.page_size):
@@ -37936,7 +37957,7 @@ class UnicornEmulator:
             if a4 != 1: # MREMAP_MAYMOVE only, as mremap_chunk of glibc
                 return False
             # the kernel rounds the lengths up to the page size, but not the address
-            if a2 == 0 or a3 == 0 or (a1 & 0xfff) != 0:
+            if a2 == 0 or a3 == 0 or (a1 & (self.page_size - 1)) != 0:
                 return False
             if a3 > 0x1000_0000: # the same heuristic value as mmap
                 return False
@@ -38056,7 +38077,7 @@ class UnicornEmulator:
             a1 = self.emu.reg_read(self.regs[entry.arg_regs[0]])
             a2 = self.emu.reg_read(self.regs[entry.arg_regs[1]])
             a3 = self.emu.reg_read(self.regs[entry.arg_regs[2]])
-            if a2 == 0 or (a1 & 0xfff) != 0:
+            if a2 == 0 or (a1 & (self.page_size - 1)) != 0:
                 return False
             # grow_heap of glibc makes the next pages of the heap reserved with PROT_NONE readable and writable.
             # PROT_MTE (0x20) is added if memory tagging is enabled on ARM64.
@@ -38090,24 +38111,43 @@ class UnicornEmulator:
             a1 = self.emu.reg_read(self.regs[entry.arg_regs[0]])
             a2 = self.emu.reg_read(self.regs[entry.arg_regs[1]])
             a3 = self.emu.reg_read(self.regs[entry.arg_regs[2]])
-            if (a1 & 0xfff) != 0:
+            if (a1 & (self.page_size - 1)) != 0:
                 return False
             # The values are the same on the arches of unicorn (asm-generic and MIPS).
-            # MADV_HUGEPAGE (14) and MADV_NOHUGEPAGE (15) change nothing visible, and MADV_DONTNEED (4) and
-            # MADV_FREE (8) free the pages of a private anonymous mapping (e.g., shrink_heap), which are read as zero.
-            if a3 in (4, 8):
-                for page in range(a1, a1 + a2, self.page_size):
-                    try:
-                        if page in self.mapped:
-                            self.emu.mem_write(page, b"\x00" * self.page_size)
-                        else:
-                            self.emu.mem_map(page, self.page_size, Permission.ALL)
-                    except Exception:
-                        return False
-                    self.mapped.add(page)
-                    self.zeroed_pages.add(page)
-            elif a3 not in (14, 15):
+            # MADV_HUGEPAGE (14) and MADV_NOHUGEPAGE (15) change nothing visible. MADV_DONTNEED (4) frees the pages of
+            # a private anonymous mapping (e.g., shrink_heap), which are read as zero, while a shared mapping keeps the data
+            # and a private file mapping reads the file again. MADV_FREE (8) is only for a private anonymous mapping, and
+            # frees the pages lazily, which are read as before until the kernel reclaims them.
+            if a3 not in (4, 8, 14, 15):
                 return False
+            cleared = []
+            for page in range(a1, a1 + a2, self.page_size):
+                section = ProcessMap.process_lookup_address(page)
+                # Linux fails for an unmapped page (ENOMEM). The maps lack the pages made by the emulation (e.g., mmap),
+                # and some modes lack the maps (e.g., qemu-system)
+                if section is None and page not in self.mapped and not is_valid_addr(page):
+                    return False
+                if a3 in (14, 15):
+                    continue
+                if section is not None and section.shared:
+                    if a3 == 4:
+                        continue
+                    return False
+                # the data of the file is unknown
+                if section is not None and section.path.startswith("/"):
+                    return False
+                if a3 == 4:
+                    cleared.append(page)
+            for page in cleared:
+                try:
+                    if page in self.mapped:
+                        self.emu.mem_write(page, b"\x00" * self.page_size)
+                    else:
+                        self.emu.mem_map(page, self.page_size, Permission.ALL)
+                except Exception:
+                    return False
+                self.mapped.add(page)
+                self.zeroed_pages.add(page)
 
             self.emu.reg_write(self.regs[entry.ret_regs[0]], 0)
             if not self.kwargs["quiet"]:
@@ -38135,15 +38175,25 @@ class UnicornEmulator:
                         return False
                 if self.emu.mem_read(ptr, len(path)) != path:
                     return False
+                self.overcommit_offset = 0
                 ret = fd
                 args_str = '"{:s}", ...'.format(path[:-1].decode())
             elif entry.name == "read" and a1 == fd:
                 buf = self.emu.reg_read(self.regs[entry.arg_regs[1]])
-                if not self.map_page(buf, emu_address=True):
-                    return False
-                self.emu.mem_write(buf, b"0")
-                ret = 1
-                args_str = "{:#x}, {:#x}, ...".format(a1, buf)
+                count = self.emu.reg_read(self.regs[entry.arg_regs[2]])
+                # the value and a newline are read up to the count only at the offset 0, which is followed by EOF
+                # (e.g., the 1 byte of check_may_shrink_heap)
+                data = b""
+                if self.overcommit_offset == 0:
+                    data = b"0\n"[:count]
+                if data:
+                    for page in range(buf & self.page_mask, buf + len(data), self.page_size):
+                        if not self.map_page(page, emu_address=True):
+                            return False
+                    self.emu.mem_write(buf, data)
+                    self.overcommit_offset += len(data)
+                ret = len(data)
+                args_str = "{:#x}, {:#x}, {:#x}".format(a1, buf, count)
             elif entry.name == "close" and a1 == fd:
                 ret = 0
                 args_str = "{:#x}".format(a1)
@@ -38844,10 +38894,12 @@ class UnicornEmulator:
             itstate = 0
             if is_arm32():
                 itstate = self.get_arm32_itstate()
-            # Unicorn stops at each round of rep, so a string instruction with it runs to the end as an instruction
+            # Unicorn stops at each round of rep, so a string instruction with it runs to the end as an instruction,
+            # but up to MAX_REP_ROUNDS rounds (e.g., a huge rcx), where it stops at the instruction. The count has
+            # the last round, which only finds that the count register is 0
             count = 1
             if (is_x86_32() or is_x86_64()) and re.match(r"rep(?:n?[ez])? (?:movs|stos|lods|cmps|scas)", mnemonic):
-                count = 0
+                count = self.MAX_REP_ROUNDS + 1
             try:
                 self.emu.emu_start(start, end, count=count)
             except self.unicorn.UcError as e:
@@ -38865,6 +38917,8 @@ class UnicornEmulator:
                 # Ctrl-C in a hook only stops Unicorn (see guard_hook and unraisable_hook)
                 if self.interrupted:
                     raise KeyboardInterrupt
+            if count > 1 and self.emu.reg_read(self.pc_reg) == start:
+                return "rep limit reached ({:#x} rounds)".format(self.MAX_REP_ROUNDS)
             if is_x86():
                 self.zero_ymm_upper(mnemonic, op_str)
             if itstate & 0xf == 0x8:
@@ -39020,10 +39074,10 @@ class UnicornEmulator:
             itstate = 0
             if is_arm32():
                 itstate = self.get_arm32_itstate()
-            # rep of a string instruction (see step_one)
+            # rep of a string instruction, up to MAX_REP_ROUNDS rounds (see step_one)
             count = 1
             if (is_x86_32() or is_x86_64()) and re.match(r"rep(?:n?[ez])? (?:movs|stos|lods|cmps|scas)", insn.mnemonic.lower()):
-                count = 0
+                count = self.MAX_REP_ROUNDS + 1
             try:
                 self.emu.emu_start(start, end, count=count)
             except self.unicorn.UcError as e:
@@ -39034,6 +39088,10 @@ class UnicornEmulator:
                 # Ctrl-C in a hook only stops Unicorn (see guard_hook and unraisable_hook)
                 if self.interrupted:
                     raise KeyboardInterrupt
+            if count > 1 and self.emu.reg_read(self.pc_reg) == start:
+                # it is not a fault, while last_fault has a page mapped on demand
+                self.last_fault = None
+                return "rep limit reached ({:#x} rounds)".format(self.MAX_REP_ROUNDS)
             if is_x86():
                 self.zero_ymm_upper(insn.mnemonic.lower(), ", ".join(insn.operands).lower())
             if itstate & 0xf == 0x8:
@@ -39084,7 +39142,7 @@ class UnicornEmulateCommand(GenericCommand):
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("-f", "--from-location", type=AddressUtil.parse_address,
-                        help="specifies the start address of the emulated run. (default: current_arch.pc)")
+                        help="specify the start address of the emulated run. (default: current_arch.pc)")
     group = parser.add_mutually_exclusive_group()
     group.add_argument("-g", "--nb-gadget", type=lambda x: AddressUtil.parse_address(x, signed=True),
                         help="the number of instructions to execute. (default mode, NB_GADGET: 10)")
@@ -39095,7 +39153,7 @@ class UnicornEmulateCommand(GenericCommand):
     parser.add_argument("-i", "--only-insns", action="store_true",
                         help="show only instructions (no registers, memories, etc).")
     parser.add_argument("-v", "--verbose", action="store_true",
-                        help="displays the register values for each executed instruction.")
+                        help="display the register values for each executed instruction.")
     parser.add_argument("-S", "--add-sse", action="store_true",
                         help="initialize and display the SIMD registers (XMM of x86, D of ARM32, and Q of ARM64).")
     parser.add_argument("-A", "--avoid-avx-neon-opt-func", action="store_true",
@@ -39195,6 +39253,10 @@ class UnicornEmulateCommand(GenericCommand):
 
         # start_insn
         start_insn = UnicornEmulateCommand.get_start_address(args.from_location)
+        # without -f (e.g., a running thread of non-stop mode)
+        if start_insn is None:
+            err("Could not get $pc")
+            return
         # unicorn runs MIPS16e from an odd address, but the instructions are decoded and stepped as MIPS32
         if is_mips() and start_insn & 1:
             err("MIPS16e and microMIPS are not supported")
@@ -39217,6 +39279,14 @@ class UnicornEmulateCommand(GenericCommand):
             end_insn = args.to_location
         if is_arm32() and end_insn:
             end_insn &= ~1
+        # the run stops there before the first instruction (bit 0 of the start is the Thumb mode of ARM32).
+        # A lower address is valid, which is reached by a branch (e.g., a loop)
+        start = start_insn
+        if is_arm32():
+            start &= ~1
+        if args.to_location is not None and end_insn == start:
+            err("TO_LOCATION must differ from the start address")
+            return
 
         # kwargs
         kwargs = {
@@ -39299,7 +39369,7 @@ class UnicornEmulateScriptCommand(GenericCommand):
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("-f", "--from-location", type=AddressUtil.parse_address,
-                        help="specifies the start address of the emulated run. (default: current_arch.pc)")
+                        help="specify the start address of the emulated run. (default: current_arch.pc)")
     group = parser.add_mutually_exclusive_group()
     group.add_argument("-g", "--nb-gadget", type=lambda x: AddressUtil.parse_address(x, signed=True),
                         help="the number of instructions to execute. (default mode, NB_GADGET: 10)")
@@ -39312,7 +39382,7 @@ class UnicornEmulateScriptCommand(GenericCommand):
     parser.add_argument("-s", "--skip-emulation", "--save", action="store_true",
                         help="do not run, just save the script.")
     parser.add_argument("-v", "--verbose", action="store_true",
-                        help="displays the register values for each executed instruction.")
+                        help="display the register values for each executed instruction.")
     parser.add_argument("-S", "--add-sse", action="store_true",
                         help="initialize and display the SIMD registers (XMM of x86, D of ARM32, and Q of ARM64).")
     parser.add_argument("-A", "--avoid-avx-neon-opt-func", action="store_true",
@@ -40281,10 +40351,17 @@ class UnicornEmulateScriptCommand(GenericCommand):
         content += "                before = count\n"
         content += "                emu.emu_start(pc, region_end, count=limit - count)\n"
         if is_x86_32() or is_x86_64():
-            content += "                # unicorn counts the rounds of rep, so it may stop in the middle of them\n"
+            content += "                # unicorn counts the rounds of rep, so it may stop in the middle of them.\n"
+            content += "                # The rest runs up to the rounds of unicorn-emulate (and the last check of the count)\n"
             content += "                pc = emu.reg_read(pc_reg)\n"
             content += "                if pc == last_insn[0] and is_rep(emu, pc, last_insn[1]):\n"
-            content += "                    emu.emu_start(pc, pc + last_insn[1])\n"
+            content += "                    emu.emu_start(pc, pc + last_insn[1], count={:d})\n".format(
+                UnicornEmulator.Emulator.MAX_REP_ROUNDS + 1,
+            )
+            content += "                    if emu.reg_read(pc_reg) == pc:\n"
+            content += "                        raise EmulationStop('Rep limit reached ({:#x} rounds)')\n".format(
+                UnicornEmulator.Emulator.MAX_REP_ROUNDS,
+            )
         content += "                if count == before:\n"
         content += "                    raise EmulationStop('Emulation stopped before executing an instruction')\n"
         content += "        else:\n"
@@ -40409,6 +40486,10 @@ class UnicornEmulateScriptCommand(GenericCommand):
 
         # start_insn
         start_insn = UnicornEmulateCommand.get_start_address(args.from_location)
+        # without -f (e.g., a running thread of non-stop mode)
+        if start_insn is None:
+            err("Could not get $pc")
+            return
         # unicorn runs MIPS16e from an odd address, but the instructions are decoded and stepped as MIPS32
         if is_mips() and start_insn & 1:
             err("MIPS16e and microMIPS are not supported")
@@ -40431,6 +40512,14 @@ class UnicornEmulateScriptCommand(GenericCommand):
             end_insn = args.to_location
         if is_arm32() and end_insn:
             end_insn &= ~1
+        # the run stops there before the first instruction (bit 0 of the start is the Thumb mode of ARM32).
+        # A lower address is valid, which is reached by a branch (e.g., a loop)
+        start = start_insn
+        if is_arm32():
+            start &= ~1
+        if args.to_location is not None and end_insn == start:
+            err("TO_LOCATION must differ from the start address")
+            return
 
         # kwargs
         dt = GefUtil.now_str()
@@ -40924,6 +41013,10 @@ class FutureCallsCommand(GenericCommand, BufferingOutput):
         self.debug_events = []
         # ARM32: bit 0 selects Thumb (e.g., the mode gdb decodes ADDRESS in), which sets the cpsr T bit below
         start_address = UnicornEmulateCommand.get_start_address(self.args.address)
+        # without ADDRESS (e.g., a running thread of non-stop mode)
+        if start_address is None:
+            err("Could not get $pc")
+            return
         # unicorn runs MIPS16e from an odd address, but the instructions are decoded and stepped as MIPS32
         if is_mips() and start_address & 1:
             err("MIPS16e and microMIPS are not supported")
@@ -41988,7 +42081,7 @@ class GlibcHeapArenaCommand(GenericCommand, BufferingOutput):
     def parse_mp(self):
         """Parse and append a formatted representation of the malloc_par (mp_) structure
         to the output list."""
-        mp = Symbol.resolve_address("mp_")
+        mp = GlibcHeap.resolve_variable("mp_")
         if mp is None:
             mp = GlibcHeap.search_for_mp_()
             if mp is None:
@@ -42101,11 +42194,20 @@ class GlibcHeapArenaCommand(GenericCommand, BufferingOutput):
             err("No valid arena")
             return
 
-        # dump
+        # dump, where the others are still shown if a part is unreadable (e.g., a partial core file)
         self.out = []
-        self.parse_arena(arena)
-        self.parse_mp()
-        self.parse_heap_info(arena)
+        try:
+            self.parse_arena(arena)
+        except gdb.MemoryError as e:
+            self.err_add_out("Cannot read the arena: {!s}".format(e))
+        try:
+            self.parse_mp()
+        except gdb.MemoryError as e:
+            self.err_add_out("Cannot read mp_: {!s}".format(e))
+        try:
+            self.parse_heap_info(arena)
+        except gdb.MemoryError as e:
+            self.err_add_out("Cannot read heap_info: {!s}".format(e))
 
         # colorize
         if not Color.disable_color():
@@ -45619,14 +45721,17 @@ class GlibcHeapSnapshotCommand(GenericCommand):
             err("Invalid file path: {:s}".format(json_name))
             return None
 
-        # The path may be replaced after the check (e.g., by a FIFO, whose open waits for the writer).
+        # The path may be replaced after the check (e.g., by a FIFO, whose open waits for the writer), and GEF_TEMP_DIR has
+        # no sticky bit, so another user may replace a snapshot there. Only a regular file of the user is read, where
+        # a link made by the user is resolved before the open, which does not follow a link.
         max_size = GlibcHeapSnapshotCommand.MAX_RAW_SIZE
         max_json_size = GlibcHeapSnapshotCommand.MAX_JSON_SIZE
+        fd = GefUtil.open_own_file(os.path.realpath(raw_path))
+        if fd is None:
+            err("Not a regular file of the user: {:s}".format(raw_name))
+            return None
         try:
-            with open(os.open(raw_path, os.O_RDONLY | os.O_NONBLOCK), "rb") as file:
-                if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
-                    err("Invalid file path: {:s}".format(raw_name))
-                    return None
+            with os.fdopen(fd, "rb") as file:
                 raw = file.read(max_size + 1)
         except OSError as e:
             err("Cannot read snapshot {:s}: {:s}".format(raw_name, str(e)))
@@ -45637,11 +45742,12 @@ class GlibcHeapSnapshotCommand(GenericCommand):
         if len(raw) > max_size:
             err("Too large snapshot: {:s} (over {:d} MiB)".format(raw_name, max_size >> 20))
             return None
+        fd = GefUtil.open_own_file(os.path.realpath(json_path))
+        if fd is None:
+            err("Not a regular file of the user: {:s}".format(json_name))
+            return None
         try:
-            with open(os.open(json_path, os.O_RDONLY | os.O_NONBLOCK), "rb") as file:
-                if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
-                    err("Invalid file path: {:s}".format(json_name))
-                    return None
+            with os.fdopen(fd, "rb") as file:
                 data = file.read(max_json_size + 1)
                 if len(data) > max_json_size:
                     err("Too large snapshot: {:s} (over {:d} MiB)".format(json_name, max_json_size >> 20))
@@ -47015,7 +47121,7 @@ class GlibcHeapTimelineCommand(GenericCommand):
             heap_max_size = 2 * 4 * 1024 * 1024 * 8
         # 2.35-2.41 use hp_pagesize * 4 instead if glibc.malloc.hugetlb sets hp_pagesize.
         if get_libc_version() >= (2, 35) and get_libc_version() < (2, 42):
-            mp = Symbol.resolve_address("mp_")
+            mp = GlibcHeap.resolve_variable("mp_")
             if mp is None:
                 mp = GlibcHeap.search_for_mp_()
             if mp is not None:
@@ -47416,7 +47522,7 @@ class GlibcHeapTimelineCommand(GenericCommand):
                     if section.size > 0x100000:
                         ranges = [(main_arena.addr, main_arena.addr + main_arena.sizeof)]
                         # mp_ is also in .data (e.g., a static binary with large .data)
-                        mp = Symbol.resolve_address("mp_")
+                        mp = GlibcHeap.resolve_variable("mp_")
                         if mp is None:
                             mp = GlibcHeap.search_for_mp_()
                         if mp is not None:
@@ -69955,7 +70061,7 @@ class XorMemoryCommand(GenericCommand, BufferingOutput):
     parser.add_argument("location", metavar="LOCATION", type=AddressUtil.parse_address,
                         help="the address of data to XOR.")
     parser.add_argument("size", metavar="SIZE", type=lambda x: AddressUtil.parse_address(x, signed=True),
-                        help="the size of data to XOR.")
+                        help="the size of data to XOR (up to 16 MiB).")
     parser.add_argument("key", metavar="KEY", type=String.parse_hex_string,
                         help="the XOR key as hexadecimal bytes.")
     parser.add_argument("--patch", action="store_true",
@@ -69977,6 +70083,10 @@ class XorMemoryCommand(GenericCommand, BufferingOutput):
     def do_invoke(self, args):
         if args.size <= 0:
             err("Invalid size")
+            return
+        # the data and the result are kept at once, like hexdump
+        if args.size > 0x0100_0000:
+            err("Maximum read size is 16 MiB; split the range")
             return
         if not args.key:
             err("Empty key")
@@ -70029,7 +70139,7 @@ class XorFileCommand(GenericCommand, BufferingOutput):
                         type=lambda x: AddressUtil.parse_address(x, signed=True),
                         help="the start position to XOR. (default: %(default)s)")
     parser.add_argument("size", metavar="SIZE", nargs="?", type=lambda x: AddressUtil.parse_address(x, signed=True),
-                        help="the size to XOR. (default: until EOF, or up to 0x10000 for display)")
+                        help="the size to XOR (up to 16 MiB for display). (default: until EOF, or up to 0x10000 for display)")
     parser.add_argument("-o", "--output", metavar="OUTPUT", help="save the result to a new file.")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     _syntax_ = parser.format_help()
@@ -70072,6 +70182,10 @@ class XorFileCommand(GenericCommand, BufferingOutput):
             return
         if args.start < 0 or (args.size is not None and args.size < 0):
             err("Start position and size must be >= 0")
+            return
+        # the display keeps the whole data (see below), but -o writes the blocks one by one
+        if args.output is None and args.size is not None and args.size > 0x0100_0000:
+            err("Maximum SIZE to display is 16 MiB; split the range, or save the whole by -o")
             return
         args.filename = os.path.expanduser(args.filename)
         # a missing or unreadable file is reported by open()
@@ -73883,17 +73997,21 @@ class DynamicCommand(GenericCommand, BufferingOutput):
         elif is_x86_64():
             DT_PTR_TAGS += self.ARCH_SPECIFIC_DT_PTR_TAGS["x86-64"]
 
-        # an unmapped d_ptr is relative to the load base, if the result is mapped
+        # an unmapped d_ptr is relative to the load bias, if the result is mapped
         pointers = {}
         if dynamic.section:
-            load_base = ProcessMap.get_section_load_base_address(dynamic.section)
+            # the first PT_LOAD of ET_DYN may not start from 0 (e.g., -Ttext-segment), so the load base is not the bias
+            load_bias = ProcessMap.get_section_load_base_address(dynamic.section)
+            elf = Elf.get_elf(load_bias)
+            if elf is not None and elf.is_valid():
+                load_bias = elf.get_load_bias()
             for _, tag, val in entries:
                 if tag not in DT_PTR_TAGS or val == 0:
                     continue
                 if is_valid_addr(val):
                     pointers[val] = val
-                elif is_valid_addr(load_base + val):
-                    pointers[val] = load_base + val
+                elif is_valid_addr(load_bias + val):
+                    pointers[val] = load_bias + val
         strtab = None
         for _, tag, val in entries:
             if tag == 5: # DT_STRTAB
@@ -75002,7 +75120,7 @@ class DestructorDumpCommand(GenericCommand):
 
             fini = shdr.sh_addr
             if fini < codebase:
-                fini += codebase
+                fini += self.load_bias
             gef_print(self.remote_filepath or self.local_filepath)
             gef_print("    -> {:s}".format(self.format_func(fini)))
         return
@@ -75065,7 +75183,7 @@ class DestructorDumpCommand(GenericCommand):
 
             fini_array = shdr.sh_addr
             if fini_array < codebase:
-                fini_array += codebase
+                fini_array += self.load_bias
             entries = []
             vend = AddressUtil.get_vmem_end() - 1
             for i in range(shdr.sh_size // current_arch.ptrsize):
@@ -75084,7 +75202,7 @@ class DestructorDumpCommand(GenericCommand):
             for addr, func in entries:
                 # PIE before ld.so relocates it (e.g., at `starti`) has the values relative to the base
                 if self.elf.is_pie() and func < codebase:
-                    formatted = "{:#x} (={:s})".format(func, self.format_func(func + codebase))
+                    formatted = "{:#x} (={:s})".format(func, self.format_func(func + self.load_bias))
                 else:
                     formatted = self.format_func(func)
                 gef_print("    -> {:s}: {:s}".format(self.C(addr), formatted))
@@ -75101,7 +75219,7 @@ class DestructorDumpCommand(GenericCommand):
 
         dtors = shdr.sh_addr
         if dtors < codebase:
-            dtors += codebase
+            dtors += self.load_bias
         entries = []
         for i in range(1, shdr.sh_size // current_arch.ptrsize):
             addr = dtors + current_arch.ptrsize * i
@@ -75164,6 +75282,13 @@ class DestructorDumpCommand(GenericCommand):
                 return
             if codebase is None:
                 warn("Could not find codebase")
+            # the sections of ET_DYN are relative to the load bias, which is not codebase if the first PT_LOAD does not
+            # start from 0 (e.g., -Ttext-segment)
+            self.load_bias = codebase
+            if codebase is not None:
+                mem_elf = Elf.get_elf(codebase)
+                if mem_elf is not None and mem_elf.is_valid():
+                    self.load_bias = mem_elf.get_load_bias()
             # the file replaced after it is mapped (e.g., rebuilt while debugging) has other sections, like codebase
             if codebase is not None and args.file is None and not is_remote_debug() and not is_core_file():
                 section = ProcessMap.process_lookup_address(codebase)
@@ -91356,10 +91481,13 @@ class CodeBaseCommand(GenericCommand):
                 self.quiet_err("Failed to load an ELF")
                 return
             # the first PT_LOAD of ET_DYN may not start from 0 (e.g., -Ttext-segment)
-            load_bias = code_base
             mem_elf = Elf.get_elf(code_base)
             if mem_elf is not None and mem_elf.is_valid():
                 load_bias = mem_elf.get_load_bias()
+            else:
+                # the header may be unreadable (e.g., a partial core file), so the file tells the first PT_LOAD
+                load_vaddrs = [x.p_vaddr for x in elf.phdrs if x.p_type == Elf.Phdr.PT_LOAD]
+                load_bias = code_base - (min(load_vaddrs, default=0) & get_pagesize_mask_high())
             self.define_section_variable(elf, load_bias, ".text")
             self.define_section_variable(elf, load_bias, ".rodata")
             self.define_section_variable(elf, load_bias, ".data")
@@ -91391,8 +91519,8 @@ class HeapBaseCommand(GenericCommand):
         if not is_x86():
             return None
         try:
-            # symbol and type are defined
-            return AddressUtil.parse_address("mp_->sbrk_base")
+            # symbol and type are defined in malloc.c (`::` takes a global `mp_` of the program first)
+            return AddressUtil.parse_address("'malloc.c'::mp_->sbrk_base")
         except gdb.error:
             return None
 
@@ -91421,7 +91549,7 @@ class HeapBaseCommand(GenericCommand):
 
         # top is in the latest mmapped region, which may be merged with the adjacent ones,
         # while mp_.sbrk_base is the start of the first one
-        mp = Symbol.resolve_address("mp_")
+        mp = GlibcHeap.resolve_variable("mp_")
         if mp is not None:
             return int(GlibcHeap.MallocPar(mp).sbrk_base)
         heap_base = HeapBaseCommand.heap_base_from_mp() # mp_ is just before main_arena in a static binary
@@ -96770,7 +96898,7 @@ class ConvertMemoryCommand(ConvertCommand):
                         help="start address to convert.")
     # a negative expression is not masked to a huge size (e.g., `0-1`)
     parser.add_argument("size", metavar="SIZE", type=lambda x: AddressUtil.parse_address(x, signed=True),
-                        help="the size to convert.")
+                        help="the size to convert (up to 1 MiB).")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     parser.add_argument("-v", "--verbose", action="store_true", help="enable verbose mode for SIZE up to 0x1000.")
     _syntax_ = parser.format_help()
@@ -96788,6 +96916,10 @@ class ConvertMemoryCommand(ConvertCommand):
     def do_invoke(self, args):
         if args.size <= 0:
             raise gdb.GdbError("Invalid size")
+        # each of the results is a few times as long as the data, and all are kept for the pager
+        # (e.g., 4 MiB takes 600 MB to convert), like base-n
+        if args.size > 0x10_0000:
+            raise gdb.GdbError("Maximum read size is 1 MiB; split the range")
         # -v prints 256 lines of the whole bytes for each of XOR and ADD (11MB for 0x1000 bytes)
         if args.verbose and args.size > 0x1000:
             raise gdb.GdbError("SIZE must be 0x1000 or less with -v")
@@ -147582,7 +147714,10 @@ class KernelPciDeviceCommand(GenericCommand, BufferingOutput):
             if line not in label_list:
                 label_list.append(line)
 
-        if label_list == []:
+        if label_list == [] and not QemuMonitor.get_physical_memory_ranges():
+            # QEMU before 2.9 has no flat view
+            label_list.append("      -> `monitor info mtree -f` is not available")
+        elif label_list == []:
             label_list.append("      -> No results found from `monitor info mtree -f`")
         return label_list
 
@@ -198737,7 +198872,7 @@ class MorseDecodeMemoryCommand(MorseDecodeCommand):
     parser.add_argument("location", metavar="LOCATION", type=AddressUtil.parse_address,
                         help="start address for morse code decoding.")
     parser.add_argument("size", metavar="SIZE", type=lambda x: AddressUtil.parse_address(x, signed=True),
-                        help="the size for morse code decoding, which stops at the first NUL.")
+                        help="the size for morse code decoding (up to 16 MiB), which stops at the first NUL.")
     _syntax_ = parser.format_help()
 
     _example_ = "\n".join([
@@ -198753,6 +198888,9 @@ class MorseDecodeMemoryCommand(MorseDecodeCommand):
     def do_invoke(self, args):
         if args.size < 0:
             raise gdb.GdbError("SIZE must not be negative")
+        # the code is read at once before the NUL is found, and the text is about a quarter of it
+        if args.size > 0x0100_0000:
+            raise gdb.GdbError("Maximum read size is 16 MiB; split the range")
         # LOCATION out of the address space (e.g., -0x1000) is wrapped like hexdump
         args.location &= AddressUtil.get_vmem_end_mask()
 
@@ -219248,7 +219386,7 @@ class TlsfHeapDumpCommand(GenericCommand, BufferingOutput):
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("-hh", "--help-simple", action="store_true", help="show help without ASCII diagram.")
-    parser.add_argument("--pool", type=AddressUtil.parse_address, help="the address of memory pool.")
+    parser.add_argument("--pool", type=AddressUtil.parse_address, help="the address of a memory pool.")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     parser.add_argument("-v", "--verbose", action="store_true", help="display also empty slots.")
     _syntax_ = parser.format_help()
@@ -219351,6 +219489,9 @@ class TlsfHeapDumpCommand(GenericCommand, BufferingOutput):
                     except gdb.MemoryError:
                         continue
                     if parsed.errors:
+                        continue
+                    # zeros after a stray signature also agree, so the pool needs a free chunk or the area (v2.4~)
+                    if parsed.fl_bitmap == 0 and not parsed.area_head:
                         continue
                     pools.append(pool)
         return pools
@@ -219557,8 +219698,9 @@ class TlsfHeapDumpCommand(GenericCommand, BufferingOutput):
                 self.err_add_out("Cannot read pool at {:#x}".format(pool_addr))
                 continue
             if pool is None:
-                err("Failed to parse pool (only TLSF v2.x by M. Masmano is supported)")
-                return
+                # the other pools are still shown
+                self.err_add_out("Failed to parse pool at {:#x} (only TLSF v2.x by M. Masmano is supported)".format(pool_addr))
+                continue
 
             self.initialize(pool.block_align)
             self.dump_pool(pool)
@@ -220997,10 +221139,12 @@ class MimallocHeapDumpCommand(GenericCommand, BufferingOutput):
                 break
             seen.add(current)
 
-            # check wrong value
-            if current != 0 and not is_valid_addr(current):
-                self.out.append(Color.colorify(" -> {:#x} (corrupted) ".format(current), corrupted_msg_color))
-                break
+            # check wrong value, whose first byte may be readable but the link is not (e.g., the end of a map)
+            if current != 0:
+                next_block = read_int_from_memory(current, safe=True)
+                if next_block is None:
+                    self.out.append(Color.colorify(" -> {:#x} (corrupted) ".format(current), corrupted_msg_color))
+                    break
 
             # ok
             self.out.append(" -> {:s}".format(Color.colorify_hex(current, freed_address_color)))
@@ -221009,14 +221153,16 @@ class MimallocHeapDumpCommand(GenericCommand, BufferingOutput):
             if current == 0:
                 break
 
-            # dump
-            if self.args.dump_chunk:
-                data = read_memory(current, bs)
-                out = hexdump(data, show_symbol=False, base=current, unit=current_arch.ptrsize)
-                self.out.append(out)
+            # dump (a block over 16 MiB, e.g., of a corrupted block_size, is told by dump_page)
+            if self.args.dump_chunk and bs <= 0x100_0000:
+                data = read_memory(current, bs, safe=True)
+                if data is None:
+                    self.out.append(Color.colorify("Cannot read the block at {:#x}".format(current), corrupted_msg_color))
+                else:
+                    out = hexdump(data, show_symbol=False, base=current, unit=current_arch.ptrsize)
+                    self.out.append(out)
 
             # get next
-            next_block = read_int_from_memory(current)
             if encoded is None:
                 plain = next_block == 0 or next_block == head or \
                     (is_valid_addr(next_block) and abs(next_block - current) < bs * capacity and
@@ -221089,6 +221235,8 @@ class MimallocHeapDumpCommand(GenericCommand, BufferingOutput):
                     mi_page, bs_str, cap_str, used_str,
                 ),
             ))
+        if self.args.dump_chunk and bs > 0x100_0000:
+            self.out.append("The blocks are not dumped, since block_size is over 16 MiB")
 
         # freelist
         freelist_addr = mi_page + self.offset_free
@@ -221113,9 +221261,8 @@ class MimallocHeapDumpCommand(GenericCommand, BufferingOutput):
     def read_page_link(self, mi_page, offset):
         if offset is None:
             return 0
-        if not is_valid_addr(mi_page + offset):
-            return 0
-        return read_int_from_memory(mi_page + offset)
+        # an unreadable link (e.g., the end of a map) ends the chain
+        return read_int_from_memory(mi_page + offset, safe=True) or 0
 
     def is_page_of_owner(self, mi_page, page_owner, heap):
         if mi_page == 0 or not is_valid_addr(mi_page):
@@ -221159,7 +221306,11 @@ class MimallocHeapDumpCommand(GenericCommand, BufferingOutput):
                 self.out.append("Invalid mi_page_t @{:#x}".format(current))
                 break
             if current not in seen:
-                self.dump_page(current)
+                # the other pages are still shown
+                try:
+                    self.dump_page(current)
+                except gdb.MemoryError:
+                    self.err_add_out("Cannot read mi_page_t at {:#x}".format(current))
                 seen.add(current)
             next_page = self.read_page_link(current, self.offset_page_next)
             if next_page == 0:
@@ -221218,9 +221369,8 @@ class MimallocHeapDumpCommand(GenericCommand, BufferingOutput):
             self.out.append("mi_theap_t: {:#x}".format(theap))
             self.dump_page_owner(theap, mi_heap)
             seen.add(theap)
-            if not is_valid_addr(theap + self.offset_theap_hnext):
-                break
-            theap = read_int_from_memory(theap + self.offset_theap_hnext)
+            # an unreadable link (e.g., the end of a map) gives None, which ends the loop
+            theap = read_int_from_memory(theap + self.offset_theap_hnext, safe=True)
 
         if not seen:
             self.out.append("No pages")
@@ -221257,10 +221407,13 @@ class MimallocHeapDumpCommand(GenericCommand, BufferingOutput):
         while is_valid_addr(mi_heap) and mi_heap not in seen:
             self.out.append("mi_heap_t: {:#x}".format(mi_heap))
             seen.add(mi_heap)
-            self.dump_heap(mi_heap)
-            if not is_valid_addr(mi_heap + self.offset_heap_next):
-                break
-            mi_heap = read_int_from_memory(mi_heap + self.offset_heap_next)
+            # the other heaps are still shown
+            try:
+                self.dump_heap(mi_heap)
+            except gdb.MemoryError:
+                self.err_add_out("Cannot read mi_heap_t at {:#x}".format(mi_heap))
+            # an unreadable link (e.g., the end of a map) gives None, which ends the loop
+            mi_heap = read_int_from_memory(mi_heap + self.offset_heap_next, safe=True)
 
         self.print_output()
         return
@@ -224051,7 +224204,7 @@ class V8Command(GenericCommand):
 
 @register_command
 class PartitionAllocDumpCommand(GenericCommand, BufferingOutput):
-    """PartitionAlloc free-list viewer for Chromium v160."""
+    """PartitionAlloc free-list viewer for Chromium v150 ~ v160."""
 
     _cmdline_ = "partition-alloc-dump"
     _category_ = "05-c. Heap - Chromium/V8"
@@ -224229,9 +224382,7 @@ class PartitionAllocDumpCommand(GenericCommand, BufferingOutput):
         image_end = max(p.page_end for p in image_maps)
         elf = Elf.get_elf(image_start)
         if elf is not None and elf.is_valid():
-            load_bias = 0
-            if elf.e_type == Elf.ET_DYN:
-                load_bias = image_start
+            load_bias = elf.get_load_bias()
             for phdr in elf.phdrs:
                 if phdr.p_type == Elf.Phdr.PT_LOAD and phdr.p_flags & Elf.Phdr.PF_W:
                     image_end = max(image_end, align_to_pagesize(load_bias + phdr.p_vaddr + phdr.p_memsz))
@@ -224452,15 +224603,20 @@ class PartitionAllocDumpCommand(GenericCommand, BufferingOutput):
                     Root = collections.namedtuple("Root", ["name", "address"])
                     roots.append(Root("malloc_root_", root_addr))
                     break
-        # maybe no symbols, try heuristic
-        if len(roots) == 0:
+        # maybe no symbols, or only some of them (e.g., the others are local), try heuristic for the target root
+        if not any(r.name == self.args.target_buffer_root + "_root_" for r in roots):
             self.info_add_out("Use heuristic search")
             candidates = self.get_roots_heuristic()
             if candidates is None:
-                self.err_add_out("Could not find any roots; specify the address of the root pointer with -r")
+                if not roots:
+                    self.err_add_out("Could not find any roots; specify the address of the root pointer with -r")
             elif len(candidates) == 1:
-                roots = candidates[0]
-                for r in roots:
+                # the roots found by the symbols are kept
+                names = [r.name for r in roots]
+                for r in candidates[0]:
+                    if r.name in names:
+                        continue
+                    roots.append(r)
                     self.info_add_out("Found: {:s}: {:#x}".format(r.name, r.address))
             else:
                 self.err_add_out("Candidates for root are found in multiple locations; specify one of them with -r")
@@ -225291,7 +225447,13 @@ class PartitionAllocDumpCommand(GenericCommand, BufferingOutput):
         if root.with_thread_cache:
             chunk_size_color = Config.get("theme.heap_chunk_size")
             freed_address_color = Config.get("theme.heap_chunk_address_freed")
-            for thread_cache in self.get_thread_caches(root) or []:
+            # the ThreadCaches are found apart from the root, so an unreadable registry does not lose the root
+            try:
+                thread_caches = self.get_thread_caches(root) or []
+            except gdb.MemoryError as e:
+                self.err_add_out("Cannot read the ThreadCache registry: {!s}".format(e))
+                thread_caches = []
+            for thread_cache in thread_caches:
                 self.out.append(titlify("ThreadCache buckets_ @ {:#x} (thread_id: {:d})".format(
                     thread_cache.buckets_addr, thread_cache.thread_id_,
                 )))
@@ -225609,7 +225771,11 @@ class PartitionAllocDumpCommand(GenericCommand, BufferingOutput):
                 self.err_add_out("Parse error {:s} @{:#x}: {!s}".format(r.name, r.address, e))
                 continue
 
-            self.dump_root(root)
+            # the roots and the messages already appended are still shown
+            try:
+                self.dump_root(root)
+            except gdb.MemoryError as e:
+                self.err_add_out("Cannot read {:s} @{:#x}: {!s}".format(r.name, root.addr, e))
 
         self.print_output()
         return
@@ -238749,9 +238915,7 @@ class UclibcNgHeapDumpCommand(GenericCommand, BufferingOutput):
         loads = [phdr for phdr in elf.phdrs if phdr.p_type == Elf.Phdr.PT_LOAD]
         if not loads:
             return None
-        load_bias = 0
-        if elf.e_type == Elf.ET_DYN:
-            load_bias = load_base
+        load_bias = elf.get_load_bias()
         ptrsize = current_arch.ptrsize
         nfast = 10
         if ptrsize == 8:
@@ -242578,10 +242742,13 @@ class OpteeShmListCommand(GenericCommand, BufferingOutput):
             # check size + page_offset
             if not size or page_offset >= 0x1000 or (size + page_offset) % 0x1000:
                 return None
-            # check refc
+            # check refc (unsigned int). A node released by cookie stays in the list with 0 after the last mobj_put(),
+            # which sets release_frees
             if is_valid_rw_addr(refc):
                 return None
-            if refc == 0 or refc >= 0x100:
+            if refc >= 0x1_0000:
+                return None
+            if refc == 0 and "release_frees" not in state:
                 return None
             # check mm
             if mm and not is_valid_rw_addr(mm): # mm == 0 is ok
@@ -246024,6 +246191,8 @@ class SmmStatusCommand(GenericCommand, BufferingOutput):
             else:
                 position = "outside "
             reason = "physical PC is {:s}the detected SMRAM range; QEMU exposes no SMM marker".format(position)
+            if not status["pc_in_smram"]:
+                reason += " (SMM may run outside SMRAM)"
         else:
             reason = "neither a QEMU SMM marker nor a usable physical PC/SMRAM pair is available"
         lines.append("  rationale: {:s}".format(reason))
@@ -259356,11 +259525,14 @@ class HighMemDumpCommand(GenericCommand, BufferingOutput):
             if symbol is not None and symbol.type.strip_typedefs().code == gdb.TYPE_CODE_ARRAY:
                 _, last = symbol.type.strip_typedefs().range()
                 nr_cpus = last + 1
+        consts = KernelAddressHeuristicFinder.consts()
         if begin is None or end is None or nr_cpus is None:
             self.info_add_out("The mappings of kmap_local_page() and kmap_atomic() are not shown (no FIX_KMAP_BEGIN or NR_CPUS "
                               "in the debug information)")
+        elif consts is None:
+            # e.g., no Linux banner, which FIXADDR_TOP and the PTE format depend on
+            self.info_add_out("The mappings of kmap_local_page() and kmap_atomic() are not shown (unknown kernel version)")
         else:
-            consts = KernelAddressHeuristicFinder.consts()
             fixaddr_top = consts.FIXADDR_TOP
             # FIXADDR_TOP of ARM32 is a page below the end of the fixmap
             if is_arm32():
@@ -259406,7 +259578,7 @@ class HighMemDumpCommand(GenericCommand, BufferingOutput):
             offset_pteval = GefUtil.offsetof("task_struct", "kmap_ctrl.pteval")
             pte_size = GefUtil.type_size("pte_t")
             ktask = Kernel.task()
-            if offset_idx is not None and pte_size is not None and ktask.initialize(threads=True):
+            if None not in (offset_idx, offset_pteval, pte_size) and ktask.initialize(threads=True):
                 running = {task for _, task, _ in KernelTask.get_current_tasks()}
                 entries = []
                 for task, pid, comm in ktask.get_task_entries(threads=True):
@@ -260185,9 +260357,7 @@ class QemuMemoryRegionDumpCommand(GenericCommand, BufferingOutput):
                         continue
                     if not phdr.p_flags & Elf.Phdr.PF_W:
                         continue
-                    end = phdr.p_vaddr + phdr.p_memsz
-                    if elf.is_pie():
-                        end += codebase
+                    end = elf.get_load_bias() + phdr.p_vaddr + phdr.p_memsz
                     bss_end = max(bss_end or 0, align_to_pagesize(end))
         if is_core_file():
             # the maps of a core file are all r-- and have no anonymous regions if the core file cannot be read,
@@ -262097,8 +262267,9 @@ class ExecUntilIndirectBranchCommand(ExecUntilCommand):
             operand = re.sub(r"<[^>]*>", "", X86.get_mnemonic_operands(insn, operands)[1]).strip()
             if "[" in operand or operand.startswith("*") or re.search(r"\b(?:cs|ds|es|fs|gs|ss):", operand, re.I):
                 return True
-            # also the 16-bit ones, which general_registers lacks (e.g., `jmp ax` of x86_32 with the operand-size prefix)
-            return bool(re.fullmatch(r"[er]?(?:[abcd]x|[sd]i|[sb]p)|r(?:[89]|1[0-5])[dw]?", operand.lstrip("%")))
+            # also the 16-bit ones, which general_registers lacks (e.g., `jmp ax` of x86_32 with the operand-size prefix),
+            # and r16-r31 of APX (e.g., `call r16` with the REX2 prefix)
+            return bool(re.fullmatch(r"[er]?(?:[abcd]x|[sd]i|[sb]p)|r(?:[89]|[12]\d|3[01])[dw]?", operand.lstrip("%")))
         return False
 
     @Decorator.parse_args
@@ -262679,8 +262850,10 @@ class ExecUntilUserCodeCommand(ExecUntilCommand):
     @Decorator.require_arch_set
     def do_invoke(self, args):
         if is_qemu_system() or is_vmware():
-            # is_in_kernel() also takes the unsupported architectures as the user space
-            if not is_in_kernel():
+            # is_in_kernel() also takes the unsupported architectures as the user space, and is false also for the ones
+            # that can run until the user space (e.g., M-mode of RISC-V and EL3 of ARM), so the stop condition is checked.
+            # It does not use the instruction in these modes
+            if self.is_target_insn(None):
                 warn("Run in kernel context")
                 return
             self.exec_next()
@@ -269490,9 +269663,9 @@ class KernelWalkListCommand(KernelWalkCommand):
     parser.add_argument("-o", dest="next_offset", type=AddressUtil.parse_address, default=0,
                         help="offset of the next (or prev) pointer in the target structure.")
     parser.add_argument("-A", dest="dump_bytes_after", type=lambda x: AddressUtil.parse_address(x, signed=True),
-                        default=0, help="dump bytes after linked list location.")
+                        default=0, help="dump bytes after linked list location (up to 16 MiB).")
     parser.add_argument("-B", dest="dump_bytes_before", type=lambda x: AddressUtil.parse_address(x, signed=True),
-                        default=0, help="dump bytes before linked list location.")
+                        default=0, help="dump bytes before linked list location (up to 16 MiB).")
     parser.add_argument("address", metavar="ADDRESS", type=AddressUtil.parse_address,
                         help="start address to walk.")
     KernelWalkCommand.add_common_arguments(parser)
@@ -269574,6 +269747,10 @@ class KernelWalkListCommand(KernelWalkCommand):
     def do_invoke(self, args):
         if args.dump_bytes_before < 0 or args.dump_bytes_after < 0:
             err("Dump size must be >= 0")
+            return
+        # the same limit as hexdump, for each node
+        if args.dump_bytes_before > 0x0100_0000 or args.dump_bytes_after > 0x0100_0000:
+            err("Maximum dump size is 16 MiB")
             return
         self.out = []
         self.quiet_info_add_out("head address: {:#x}".format(args.address))
@@ -274373,9 +274550,10 @@ class KernelIoUring(KernelTaskFileScanner):
         return {"ubuf": ubuf, "len": length, "nr_bvecs": nr_bvecs}
 
     def get_registered_buffers(self, ctx):
-        """Return (the number of the registered buffers, the table, [(index, io_mapped_ubuf, io_rsrc_node), ...]).
-        The number is None without the layout."""
+        """Return (the number of the registered buffers, the table, [(index, io_mapped_ubuf, io_rsrc_node), ...],
+        [(first index, last index), ...] of the unreadable slots). The number is None without the layout."""
         buffers = []
+        unreadable = []
         total = None
         source = None
         resources = self.resource_nodes(ctx, "buf_table")
@@ -274385,9 +274563,18 @@ class KernelIoUring(KernelTaskFileScanner):
             for index, node in enumerate(nodes):
                 if node:
                     buffer = self.eval_unsigned("struct io_rsrc_node", node, "buf")
+                    # the adjacent ones are merged, since the table has up to 1 << 16 slots
+                    if buffer is None and unreadable and unreadable[-1][1] == index - 1:
+                        unreadable[-1] = (unreadable[-1][0], index)
+                    elif buffer is None:
+                        unreadable.append((index, index))
                 else:
                     buffer = 0
                 buffers.append((index, buffer or 0, node))
+            # the table may end at an unreadable page
+            count = min(total, self.MAX_RESOURCES)
+            if len(nodes) < count:
+                unreadable.append((len(nodes), count - 1))
         else:
             total = self.eval_unsigned("struct io_ring_ctx", ctx, "nr_user_bufs")
             base = self.eval_unsigned("struct io_ring_ctx", ctx, "user_bufs")
@@ -274400,8 +274587,11 @@ class KernelIoUring(KernelTaskFileScanner):
                 count = min(total, self.MAX_RESOURCES)
                 if pointer_array:
                     # the table is read at once
-                    for index, buffer in enumerate(self.read_words(base, count * current_arch.ptrsize) or []):
+                    slots = self.read_words(base, count * current_arch.ptrsize) or []
+                    for index, buffer in enumerate(slots):
                         buffers.append((index, buffer, None))
+                    if len(slots) < count:
+                        unreadable.append((len(slots), count - 1))
                 else:
                     for index in range(count):
                         if element_size is not None:
@@ -274410,7 +274600,7 @@ class KernelIoUring(KernelTaskFileScanner):
                             buffer = 0
                         buffers.append((index, buffer, None))
 
-        return total, source, buffers
+        return total, source, buffers, unreadable
 
     def get_provided_buffers(self, ctx):
         """Return (the table, [(bgid, io_buffer_list or the first io_buffer, the number of the buffers, buf_ring), ...]).
@@ -274868,7 +275058,7 @@ class KernelIoUringCommand(GenericCommand, BufferingOutput):
         )
 
     def dump_registered_buffers(self, ctx):
-        total, source, buffers = self.kio.get_registered_buffers(ctx)
+        total, source, buffers, unreadable = self.kio.get_registered_buffers(ctx)
         if total is None:
             self.out.append("  registered bufs  : unavailable (layout information is required)")
             return
@@ -274888,6 +275078,12 @@ class KernelIoUringCommand(GenericCommand, BufferingOutput):
             else:
                 suffix = ""
             self.out.append("    [{:<4d}] {:s}{:s}".format(index, self.buffer_description(buffer), suffix))
+        # an unreadable slot is not shown as an empty one
+        for first, last in unreadable:
+            if first == last:
+                self.warn_add_out("Could not read the registered buffer [{:d}]".format(first))
+            else:
+                self.warn_add_out("Could not read the registered buffers [{:d}-{:d}]".format(first, last))
         if total > self.kio.MAX_RESOURCES:
             self.warn_add_out("Registered buffer table truncated at {:d} entries".format(self.kio.MAX_RESOURCES))
         return
@@ -275142,6 +275338,9 @@ class KernelIoUringCommand(GenericCommand, BufferingOutput):
         if args.fd is not None and args.fd < 0:
             err("FD must not be negative")
             return
+        if args.type != "auto" and args.address is None:
+            err("--type requires ADDRESS")
+            return
         self.quiet_info("Scanning memory...")
         # -f is given only with -p
         if args.address is not None and args.pid is not None:
@@ -275222,6 +275421,7 @@ class KernelIoUringCommand(GenericCommand, BufferingOutput):
 class KernelUserfaultfd(KernelTaskFileScanner):
     """Resolve the userfaultfd contexts of the open files, and read their waiters and registered ranges."""
 
+    MAX_ITEMS = 0x10000
     # struct uffd_msg is a fixed uapi ABI (0x20 bytes); pagefault flags/address live in its union.
     UFFD_MSG_SIZE = 0x20
     # threads wait on faults, and the registered ranges are VMAs
@@ -275373,22 +275573,27 @@ class KernelUserfaultfd(KernelTaskFileScanner):
         return offset
 
     def collect_waiters(self, ctx, offset_head):
-        """Return the pending (unread) and fault (read but unresolved) waiters of `ctx`, and the KernelListHead of each
-        wait queue whose walk stopped halfway."""
+        """Return the pending (unread) and fault (read but unresolved) waiters of `ctx`, the KernelListHead of each
+        wait queue whose walk stopped halfway, and that of each wait queue with more than MAX_ITEMS waiters."""
         offset_fault = self.offsetof_head("fault_wqh")
         if offset_fault is None:
             # wait_queue_head_t is spinlock_t lock + struct list_head head, so head ends the struct
             offset_fault = offset_head * 2 + current_arch.ptrsize * 2
         waiters = []
         broken = []
+        truncated = []
         for offset in (offset_head, offset_fault):
             lh = KernelListHead(ctx + offset)
-            nodes = list(lh.iter_entries())
+            # many threads may wait on the faults, and the rest is not read
+            nodes = list(itertools.islice(lh.iter_entries(), self.MAX_ITEMS + 1))
+            if len(nodes) > self.MAX_ITEMS:
+                truncated.append(lh)
+                nodes = nodes[:self.MAX_ITEMS]
             waiters.append([self.read_waiter(node) for node in nodes if self.waiter_ctx(node) == ctx])
             if lh.broken:
                 broken.append(lh)
         pending, fault = waiters
-        return pending, fault, broken
+        return pending, fault, broken, truncated
 
     def registered_ranges(self, ctx, mm):
         """Return the VMAs of `mm` whose vm_userfaultfd_ctx points to `ctx`."""
@@ -275622,11 +275827,14 @@ class KernelUserfaultfdCommand(GenericCommand, BufferingOutput):
         if offset_head is None:
             faults = None
         else:
-            pending, fault, broken = self.kuffd.collect_waiters(ctx, offset_head)
+            pending, fault, broken, truncated = self.kuffd.collect_waiters(ctx, offset_head)
             # the waiters after the broken link are unknown
             for lh in broken:
                 fmt = "The wait queue at {:#x} is broken at {:#x} ({:s}), so the faults may be missing"
                 self.warn_add_out(fmt.format(lh.address, lh.broken_at, lh.broken_reason))
+            for lh in truncated:
+                fmt = "The wait queue at {:#x} has more than {:d} waiters, so the rest is not shown"
+                self.warn_add_out(fmt.format(lh.address, self.kuffd.MAX_ITEMS))
             for waiter in pending:
                 waiter["state"] = "unread"
             for waiter in fault:
@@ -275664,7 +275872,11 @@ class KernelUserfaultfdCommand(GenericCommand, BufferingOutput):
                 waiters = []
             else:
                 title = "registered range: {:#018x}-{:#018x} / {:s}".format(start, end, mode)
-                waiters = [waiter for waiter in faults or [] if start <= (waiter["address"] or -1) < end]
+                waiters = []
+                for waiter in faults or []:
+                    # 0 is a valid fault address (e.g., vm.mmap_min_addr=0)
+                    if waiter["address"] is not None and start <= waiter["address"] < end:
+                        waiters.append(waiter)
             sections.append((title, waiters))
         # a fault outside every listed VMA (or any fault, when the VMAs cannot be read) is still shown
         listed = [id(waiter) for _, waiters in sections for waiter in waiters]
@@ -275695,7 +275907,9 @@ class KernelUserfaultfdCommand(GenericCommand, BufferingOutput):
                     names, _ = GefUtil.flags_to_names(waiter["flags"], self.PAGEFAULT_FLAGS)
                     flags_text = "|".join(names) or "-"
                 task_text, pid_text, comm_text = self.task_columns(waiter["task"])
-                address_text = "{:#018x}".format(waiter["address"] or 0)
+                address_text = "?"
+                if waiter["address"] is not None:
+                    address_text = "{:#018x}".format(waiter["address"])
                 self.out.append(fmt.format(waiter["state"], task_text, pid_text, comm_text, address_text, flags_text))
         return
 
@@ -275771,6 +275985,9 @@ class KernelUserfaultfdCommand(GenericCommand, BufferingOutput):
         # the owners of ADDRESS are not resolved, so they cannot be selected by pid
         if args.address is not None and args.pid is not None:
             err("ADDRESS and --pid cannot be used together")
+            return
+        if args.type != "auto" and args.address is None:
+            err("--type requires ADDRESS")
             return
 
         self.quiet_info("Scanning memory...")
@@ -276844,6 +277061,9 @@ class KernelEpitemCommand(GenericCommand, BufferingOutput):
     ))
     @Decorator.only_if_in_kernel_or_kpti_disabled
     def do_invoke(self, args):
+        if args.type != "auto" and args.address is None:
+            err("--type requires ADDRESS")
+            return
         self.quiet_info("Scanning memory...")
         if args.address is not None and (args.pid is not None or args.task_filter or args.filter):
             warn("-p, -T and -f are ignored with ADDRESS")
@@ -281962,7 +282182,8 @@ class KernelPacket(KernelLayoutReader):
         are allocated with get_order(tp_block_size), and filled with the frames of tp_frame_size (a multiple of
         TPACKET_ALIGNMENT). tp_frame_nr is frames_per_block * tp_block_nr."""
         PAGE_SIZE = KernelAddressHeuristicFinder.consts().PAGE_SIZE
-        if ring is None:
+        # e.g., the TLB refill handler of MIPS is not parsed, and then the layout of the rings is not inferred
+        if ring is None or PAGE_SIZE is None:
             return False
         if ring["pg_vec"] % current_arch.ptrsize:
             return False
@@ -282361,10 +282582,11 @@ class KernelPacket(KernelLayoutReader):
         return info
 
     def read_netlink(self, sk):
-        """Return the protocol, portid, dst_portid, dst_group, ngroups and groups of netlink_sock `sk`."""
+        """Return the protocol, portid, dst_portid, dst_group, ngroups, groups and the number of the unreadable words
+        of groups of netlink_sock `sk`."""
         ptrsize = current_arch.ptrsize
         layout = self.netlink_layout
-        info = {"protocol": None, "groups": None}
+        info = {"protocol": None, "groups": None, "unread_groups": 0}
         for key in ["portid", "dst_portid", "dst_group", "ngroups"]:
             info[key] = read_int32_from_memory(sk + layout[key], safe=True)
         if layout["protocol"] is not None:
@@ -282376,7 +282598,9 @@ class KernelPacket(KernelLayoutReader):
         groups = read_int_from_memory(sk + layout["groups"], safe=True)
         if groups and info["ngroups"]:
             count = min((info["ngroups"] + ptrsize * 8 - 1) // (ptrsize * 8), 0x40)
-            info["groups"] = self.read_words(groups, count * ptrsize)
+            # the end may not be readable (e.g., a partial snapshot), and the rest is shown as "?"
+            info["groups"] = self.read_words(groups, count * ptrsize) or []
+            info["unread_groups"] = count - len(info["groups"])
         return info
 
 
@@ -282503,9 +282727,12 @@ class KernelPacketCommand(GenericCommand, BufferingOutput):
                 head = "?"
                 if ring["active_block"] is not None:
                     head = "blk {:d}".format(ring["active_block"])
+            block_size = "?"
+            if PAGE_SIZE is not None:
+                block_size = "{:#x}".format(ring["pg_vec_pages"] * PAGE_SIZE)
             self.out.append(fmt.format(
                 name, "{:#018x}".format(ring["pg_vec"]), str(ring["pg_vec_len"]),
-                "{:#x}".format(ring["pg_vec_pages"] * PAGE_SIZE), str(ring["pg_vec_order"]),
+                block_size, str(ring["pg_vec_order"]),
                 "{:#x}".format(ring["frame_size"]), str(ring["frame_max"] + 1), str(ring["frames_per_block"]),
                 head,
             ))
@@ -282540,7 +282767,8 @@ class KernelPacketCommand(GenericCommand, BufferingOutput):
                 protocol = self.kpacket.NETLINK_PROTOCOLS.get(info["protocol"], str(info["protocol"]))
             groups = "-"
             if info["groups"] is not None:
-                groups = "{:s} ({:d})".format(",".join("{:#x}".format(x) for x in info["groups"]), info["ngroups"])
+                words = ["{:#x}".format(x) for x in info["groups"]] + ["?"] * info["unread_groups"]
+                groups = "{:s} ({:d})".format(",".join(words), info["ngroups"])
             self.out.append(fmt.format(
                 "{:#018x}".format(entry["sock"]), str(entry["pid"] or 0), str(entry["fd"]), entry["comm"] or "?",
                 protocol, str(info["portid"]), str(info["dst_portid"]), str(info["dst_group"]), groups,
@@ -288080,7 +288308,11 @@ class LsixCommand(GenericCommand):
         is_sixel_terminal = os.isatty(1)
         if not is_sixel_terminal:
             warn("The output is not a terminal, so the image is not shown")
-        elif os.isatty(0):
+        elif not os.isatty(0):
+            # the answer of the terminal cannot be read (e.g., `gdb < /dev/null`)
+            is_sixel_terminal = False
+            warn("The input is not a terminal, so the terminal is not asked for sixel and the image is not shown")
+        else:
             import select
             import termios
 
@@ -288173,7 +288405,7 @@ class LsixMemoryCommand(LsixCommand):
     parser.add_argument("location", metavar="LOCATION", type=AddressUtil.parse_address,
                         help="start address of the image.")
     parser.add_argument("size", metavar="SIZE", nargs="?", type=lambda x: AddressUtil.parse_address(x, signed=True),
-                        help="the size of the image. it can be omitted for BMP, JPG and PNG.")
+                        help="the size of the image (up to 16 MiB). It can be omitted for BMP, JPG and PNG.")
     parser.add_argument("-b", "--decode-barcode", action="store_true", help="decode barcode if found.")
     _syntax_ = parser.format_help()
 
@@ -288202,6 +288434,9 @@ class LsixMemoryCommand(LsixCommand):
                 pos += 1
                 if marker == b"\xd9": # EOI
                     return pos - start_address
+                # TEM and RSTn are standalone markers without the length (Table B.1 of ITU-T T.81)
+                if marker == b"\x01" or b"\xd0" <= marker <= b"\xd7":
+                    continue
                 length_data = read_memory(pos, 2, safe=True)
                 if length_data is None:
                     return None
@@ -288278,6 +288513,10 @@ class LsixMemoryCommand(LsixCommand):
     def do_invoke(self, args):
         if args.size is not None and args.size <= 0:
             err("SIZE must be positive")
+            return
+        # the same limit as the detected sizes, since the image is read at once
+        if args.size is not None and args.size > self.MAX_FILE_SIZE:
+            err("Maximum SIZE is 16 MiB")
             return
         if not is_valid_addr(args.location):
             err("Memory read error")
@@ -288508,7 +288747,7 @@ class VisualDumpCommand(GenericCommand):
     parser.add_argument("location", metavar="LOCATION", type=AddressUtil.parse_address,
                         help="start address to dump.")
     parser.add_argument("size", metavar="SIZE", nargs="?", type=lambda x: AddressUtil.parse_address(x, signed=True),
-                        help="the size to dump; if omitted, calculated from the end of the area.")
+                        help="the size to dump (up to 16 MiB); if omitted, calculated from the end of the area.")
     parser.add_argument("-d", "--disable-autoscale", action="store_true",
                         help="disable autoscaling to fit the terminal.")
     parser.add_argument("-w", "--width", type=lambda x: AddressUtil.parse_address(x, signed=True),
@@ -288595,7 +288834,8 @@ class VisualDumpCommand(GenericCommand):
             loc = ProcessMap.lookup(args.location)
             # the section is None without vmmap (e.g., qemu-system, KGDB and a core file without mappings)
             if loc.valid and loc.section:
-                size = loc.section.page_end - args.location
+                # up to the limit below, like the default of filetype-memory
+                size = min(loc.section.page_end - args.location, 0x0100_0000)
             else:
                 err("The size could not be calculated")
                 return
@@ -288604,6 +288844,10 @@ class VisualDumpCommand(GenericCommand):
 
         if size <= 0:
             err("SIZE must be positive")
+            return
+        # the data is read at once, like hexdump
+        if args.size is not None and args.size > 0x0100_0000:
+            err("Maximum read size is 16 MiB; split the range")
             return
         if args.width is not None and args.width <= 0:
             err("--width must be positive")
@@ -288678,7 +288922,8 @@ class FiletypeMemoryCommand(GenericCommand):
     parser.add_argument("address", metavar="ADDRESS", type=AddressUtil.parse_address,
                         help="target address.")
     parser.add_argument("end_address", metavar="END_ADDRESS", nargs="?", type=AddressUtil.parse_address,
-                        help="target end address. (default: the end of section of ADDRESS, up to 16 MB)")
+                        help="target end address, up to 16 MiB from ADDRESS. "
+                             "(default: the end of section of ADDRESS, up to 16 MiB)")
     _syntax_ = parser.format_help()
 
     # `file` reads the first and last 7 MB (the bytes parameter of file 5.46), and magika the first and last 4 KB
@@ -288734,6 +288979,10 @@ class FiletypeMemoryCommand(GenericCommand):
                 size = args.end_address - args.address
                 if size <= 0:
                     err("END_ADDRESS must be greater than ADDRESS")
+                    return
+                # the same limit as the default, since the range is read at once and saved to a file
+                if size > self.MAX_READ_SIZE:
+                    err("Maximum read size is 16 MiB; split the range")
                     return
             else:
                 section = ProcessMap.lookup(args.address).section
