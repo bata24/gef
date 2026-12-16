@@ -2817,9 +2817,9 @@ positional arguments:
 
 options:
   -h, --help            show this help message and exit
-  -c, --force-ceccomp   force using ceccomp.
+  -c, --force-ceccomp   use only ceccomp.
   -s, --force-seccomp-tools
-                        force using seccomp-tools.
+                        use only seccomp-tools.
 ```
 
 ### Notes
@@ -4282,7 +4282,7 @@ strings 0x00007ffffffde000 0x00007ffffffff000             # exact specification
 strings 0x00007ffffffde000                                # guess the search end location
 strings -m 10 0x00007ffffffde000 0x00007ffffffff000       # filter by length
 strings -d 1 0x00007ffffffde000 0x00007ffffffff000        # if an address is found, it will be followed up
-strings -f "GLIBC" 0x00007ffffffde000 0x00007ffffffff000  # filter by keywords (-f, -e). need double-escape
+strings -f "GLIBC" 0x00007ffffffde000 0x00007ffffffff000  # filter by REGEXP (-f, -e); double each backslash
 ```
 
 ## `value-scan`
@@ -6659,7 +6659,7 @@ but a mapping that is wholly unreadable or I/O is skipped without the file.
 
 ## `binwalk-memory`
 
-Scan memory by binwalk.
+Scan memory with binwalk.
 
 ### Syntax
 
@@ -6678,7 +6678,7 @@ options:
 
 ## `filetype-memory`
 
-Scan memory by file and magika.
+Scan memory with file and magika.
 
 ### Syntax
 
@@ -6712,7 +6712,7 @@ options:
                         exclude character in hex.
   -a, --ascii-gradation
                         use ASCII characters for the heatmap.
-  -t, --topn TOPN       outputs the top N numbers. (default: 16)
+  -t, --topn TOPN       show the top N frequent bytes. (default: 16)
   -n, --no-pager        do not use the pager.
 ```
 
@@ -11525,14 +11525,15 @@ Resolve kernel symbols from kallsyms table.
 ### Syntax
 
 ```text
-usage: ksymaddr-remote [-h] [-t TYPE] [-e] [-r] [-s] [-V FILE | -M FILE] [-I] [-C] [-n] [-v] [-q] [KEYWORD ...]
+usage: ksymaddr-remote [-h] [-t TYPE] [--case-sensitive] [-e] [-r] [-s] [-V FILE | -M FILE] [-I] [-C] [-n] [-v] [-q] [KEYWORD ...]
 
 positional arguments:
   KEYWORD               filter by a substring of the line (address, type or symbol name), or by name with -e.
 
 options:
   -h, --help            show this help message and exit
-  -t, --type TYPE       filter by symbol type (case-insensitive).
+  -t, --type TYPE       filter by symbol type (case-insensitive unless --case-sensitive).
+  --case-sensitive      filter by symbol type case-sensitively (e.g., `T` is global text, and `t` is local text).
   -e, --exact           use exact match.
   -r, --rescan          do not use cache.
   -s, --smart           filter out __pfx_*, __ksymtab_*, etc.
@@ -11705,10 +11706,10 @@ Dump the credentials of each task.
 ### Syntax
 
 ```text
-usage: kcred [-h] [-hh] [-T TASK_FILTER] [-c CRED_FILTER] [-f FILTER] [-s] [-v] [-t] [-u] [--init-task INIT_TASK] [--meta] [-n] [-q] [PID]
+usage: kcred [-h] [-hh] [-T TASK_FILTER] [-c CRED_FILTER] [-f FILTER] [-s | -v] [-t] [-u] [--init-task INIT_TASK] [--meta] [-n] [-q] [PID]
 
 positional arguments:
-  PID                   the pid of the task to display.
+  PID                   the pid of the task to display (decimal, or hex with 0x).
 
 options:
   -h, --help            show this help message and exit
@@ -16208,7 +16209,7 @@ options:
   -h, --help            show this help message and exit
   -d, --depth DEPTH     depth of reference, up to 100. (default: 1)
   -r, --max-range MAX_RANGE
-                        allowable offset range for each reference after the first, a multiple of the pointer size (requires -d 2 or more). (default: 0)
+                        allowable offset range for each reference after the first, a multiple of the pointer size up to 0x1000 (requires -d 2 or more). (default: 0)
   -n, --no-pager        do not use the pager.
   -q, --quiet           enable quiet mode.
 ```

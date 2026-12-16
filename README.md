@@ -1312,9 +1312,9 @@ For the supported architectures, see [docs/QEMU-USER-SUPPORTED-ARCH.md](docs/QEM
 <details>
 <summary><code>binwalk-memory</code>, <code>filetype-memory</code>, <code>lsix</code>, <code>peek-pageframe</code>, <code>peek-pageflags</code>, <code>vdump</code>, <code>freq-analysis</code>, <code>stack-recover</code></summary>
 
-- `binwalk-memory`: scans memory by `binwalk`.
+- `binwalk-memory`: scans memory with `binwalk`.
     - ![](images/binwalk-memory.png)
-- `filetype-memory`: scans memory by `file` and `magika`.
+- `filetype-memory`: scans memory with `file` and `magika`.
     - ![](images/filetype-memory.png)
 - `lsix`: shows images in the terminal by `imagemagick`.
     - ![](images/lsix.png)

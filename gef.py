@@ -40269,6 +40269,12 @@ class UnicornEmulateScriptCommand(GenericCommand):
 
         # kwargs
         dt = GefUtil.now_str()
+        try:
+            dloc = tempfile.mkdtemp(dir=GEF_TEMP_DIR, prefix="unicorn-emulate-{:s}-".format(dt)) # memory dump directory
+        except OSError as e:
+            # e.g., GEF_TEMP_DIR is full
+            err("Failed to create a temporary directory: {!s}".format(e))
+            return
         kwargs = {
             "start_insn": start_insn,
             "end_insn": end_insn,
@@ -40279,7 +40285,7 @@ class UnicornEmulateScriptCommand(GenericCommand):
             "only_insns": args.only_insns,
             "skip_emulation": args.skip_emulation,
             "dt": dt, # datetime
-            "dloc": tempfile.mkdtemp(dir=GEF_TEMP_DIR, prefix="unicorn-emulate-{:s}-".format(dt)), # memory dump directory
+            "dloc": dloc,
             "patch_got": args.avoid_avx_neon_opt_func,
             "emulate_mmap": args.emulate_mmap,
             "region_size_threshold": args.region_size_threshold,
@@ -41076,7 +41082,12 @@ class AngrCommand(GenericCommand):
         """Generate, save, and optionally execute an angr analysis script, displaying the results."""
         # make script
         dt = GefUtil.now_str()
-        dloc = tempfile.mkdtemp(dir=GEF_TEMP_DIR, prefix="angr-{:s}-".format(dt)) # memory dump directory
+        try:
+            dloc = tempfile.mkdtemp(dir=GEF_TEMP_DIR, prefix="angr-{:s}-".format(dt)) # memory dump directory
+        except OSError as e:
+            # e.g., GEF_TEMP_DIR is full
+            err("Failed to create a temporary directory: {!s}".format(e))
+            return
         saved = False
         try:
             content = self.make_angr_script(dloc)
@@ -42013,7 +42024,7 @@ class GlibcHeapChunksCommand(GenericCommand, BufferingOutput):
                         help="the address interpreted as the beginning of contiguous chunks. (default: arena.heap_base)")
     parser.add_argument("-a", "--arena-addr", type=AddressUtil.parse_address,
                         help="the address or number to interpret as an arena. (default: the arena of LOCATION or main_arena)")
-    parser.add_argument("-b", "--nb-byte", type=AddressUtil.parse_address,
+    parser.add_argument("-b", "--nb-byte", type=lambda x: AddressUtil.parse_address(x, signed=True),
                         help="temporarily override `heap_chunks.peek_nb_byte`.")
     parser.add_argument("-o", "--peek-offset", type=lambda x: AddressUtil.parse_address(x, signed=True),
                         help="temporarily override `heap_chunks.peek_offset`.")
@@ -42129,8 +42140,9 @@ class GlibcHeapChunksCommand(GenericCommand, BufferingOutput):
                 next_chunk = current_chunk.get_next_chunk()
                 if next_chunk is None:
                     break
-                # the address of the last fencepost of an old heap reaching HEAP_MAX_SIZE is the end of the heap
-                if not is_valid_addr(next_chunk.size_addr):
+                # the address of the last fencepost of an old heap reaching HEAP_MAX_SIZE is the end of the heap.
+                # The size of a misaligned chunk (e.g., a fake one) may cross the end of the mapping
+                if read_int_from_memory(next_chunk.size_addr, safe=True) is None:
                     self.err_add_out("Corrupted: next_chunk_address is invalid")
                     break
                 current_chunk = next_chunk
@@ -42149,6 +42161,10 @@ class GlibcHeapChunksCommand(GenericCommand, BufferingOutput):
             peek_nb = Config.get("heap_chunks.peek_nb_byte")
         if peek_nb < 0:
             err("Invalid number of bytes to peek")
+            return
+        # it is read and dumped for each chunk
+        if peek_nb > 0x10_0000:
+            err("Maximum number of bytes to peek is 1 MiB")
             return
 
         # ARM64 ignores the top byte (TBI), where glibc puts the tag of MTE (e.g., glibc.mem.tagging)
@@ -42170,7 +42186,8 @@ class GlibcHeapChunksCommand(GenericCommand, BufferingOutput):
             err("Heap is not initialized")
             return
 
-        if args.location is not None and not is_valid_addr(args.location):
+        # the header of the first chunk may cross the end of the mapping
+        if args.location is not None and read_memory(args.location, current_arch.ptrsize * 2, safe=True) is None:
             err("Invalid heap start: {:#x}".format(args.location))
             return
 
@@ -43260,8 +43277,9 @@ class GlibcHeapFastbinsYCommand(GenericCommand, GlibcHeapBinsDump, BufferingOutp
         else:
             arenas = [arena]
 
-        # with --all, the other arenas are shown even if one is not initialized (e.g., main_arena)
-        arenas = [a for a in arenas if a.heap_base is not None and is_valid_addr(a.heap_base)]
+        # with --all, the other arenas are shown even if one is not initialized (e.g., main_arena).
+        # system_mem is 0 until the first malloc, even if [heap] exists (e.g., sbrk by the program)
+        arenas = [a for a in arenas if a.heap_base is not None and is_valid_addr(a.heap_base) and a.system_mem != 0]
         if not arenas:
             err("Heap is not initialized")
             return
@@ -45175,11 +45193,16 @@ class GlibcHeapSnapshotCommand(GenericCommand):
         if "stopped" in info:
             warn("The heap walk stopped at {:s}".format(info["stopped"]))
 
-        raw_fd, raw_filepath = GefUtil.mkstemp(
-            prefix="heap-ss-{:s}".format(arena_name),
-            dt=datetime.datetime.now().strftime("%H%M%S"),
-            suffix=".raw",
-        )
+        try:
+            raw_fd, raw_filepath = GefUtil.mkstemp(
+                prefix="heap-ss-{:s}".format(arena_name),
+                dt=datetime.datetime.now().strftime("%H%M%S"),
+                suffix=".raw",
+            )
+        except OSError as e:
+            # e.g., GEF_TEMP_DIR is full
+            err("Failed to create the snapshot: {!s}".format(e))
+            return None
         try:
             with os.fdopen(raw_fd, "wb") as f:
                 f.write(raw)
@@ -48573,7 +48596,12 @@ class RopperCommand(GenericCommand):
                         name_limit -= len("ropper-{:s}-XXXXXXXX-".format(GefUtil.now_str()))
                         while len(os.fsencode(name)) > name_limit:
                             name = name[:-1]
-                        fd, remote_copy = GefUtil.mkstemp(prefix="ropper", suffix="-" + name)
+                        try:
+                            fd, remote_copy = GefUtil.mkstemp(prefix="ropper", suffix="-" + name)
+                        except OSError as e:
+                            # e.g., GEF_TEMP_DIR is full
+                            err("Failed to create a temporary file: {!s}".format(e))
+                            return
                         os.close(fd)
                         try:
                             gdb.execute("remote get {:s} {:s}".format(
@@ -48675,16 +48703,22 @@ class RpCommand(GenericCommand, BufferingOutput):
             aops += "--thumb "
         # path may be in the remote, so rp-lin reads the local copy of data.
         # rp-lin may fail or be interrupted, so its output is moved to output_path only when it succeeds.
-        with ContextManager.temporary_file(data, prefix="rp", suffix="-" + name) as input_path:
-            with ContextManager.temporary_file(b"", prefix="rp", suffix=".txt") as tmp_output_path:
-                cmd = "{:s} --file={:s} --rop={:d} {:s}--unique > {:s}".format(
-                    shlex.quote(rp), shlex.quote(input_path), ropN, aops, shlex.quote(tmp_output_path),
-                )
-                gef_print(titlify(cmd))
-                if GefUtil.os_system(cmd):
-                    err("rp-lin failed")
-                    return None
-                os.replace(tmp_output_path, output_path)
+        with contextlib.ExitStack() as stack:
+            try:
+                input_path = stack.enter_context(ContextManager.temporary_file(data, prefix="rp", suffix="-" + name))
+                tmp_output_path = stack.enter_context(ContextManager.temporary_file(b"", prefix="rp", suffix=".txt"))
+            except OSError as e:
+                # e.g., GEF_TEMP_DIR is full
+                err("Failed to create a temporary file: {!s}".format(e))
+                return None
+            cmd = "{:s} --file={:s} --rop={:d} {:s}--unique > {:s}".format(
+                shlex.quote(rp), shlex.quote(input_path), ropN, aops, shlex.quote(tmp_output_path),
+            )
+            gef_print(titlify(cmd))
+            if GefUtil.os_system(cmd):
+                err("rp-lin failed")
+                return None
+            os.replace(tmp_output_path, output_path)
         return output_path
 
     def apply_filter(self, rp_output_path, base_address, text_range):
@@ -58485,13 +58519,22 @@ class UnwindInfoCommand(GenericCommand):
                 data, _ = GefUtil.read_mapped_file(section)
                 if not data:
                     continue
-                filepath = stack.enter_context(ContextManager.temporary_file(data, prefix=self._cmdline_, suffix=".elf"))
+                try:
+                    filepath = stack.enter_context(ContextManager.temporary_file(data, prefix=self._cmdline_, suffix=".elf"))
+                except OSError as e:
+                    # e.g., GEF_TEMP_DIR is full
+                    warn("Failed to create a temporary file: {!s}".format(e))
+                    continue
             elif isinstance(filepath, tuple):
                 _, remote_path = filepath
                 data = Path.read_remote_file(remote_path)
                 if not data:
                     continue
-                filepath = stack.enter_context(ContextManager.temporary_file(data, prefix=self._cmdline_, suffix=".elf"))
+                try:
+                    filepath = stack.enter_context(ContextManager.temporary_file(data, prefix=self._cmdline_, suffix=".elf"))
+                except OSError as e:
+                    warn("Failed to create a temporary file: {!s}".format(e))
+                    continue
             if not filepath or filepath in seen or not os.access(filepath, os.R_OK):
                 continue
             seen.add(filepath)
@@ -58563,10 +58606,14 @@ class UnwindInfoCommand(GenericCommand):
                             image.extend(bytes(end - len(image)))
                         image[phdr.p_offset:end] = segment
                     if image:
-                        filepath = stack.enter_context(
-                            ContextManager.temporary_file(bytes(image), prefix=self._cmdline_, suffix=".elf"),
-                        )
-                        elf = Elf.get_elf(filepath)
+                        try:
+                            filepath = stack.enter_context(
+                                ContextManager.temporary_file(bytes(image), prefix=self._cmdline_, suffix=".elf"),
+                            )
+                        except OSError as e:
+                            warn("Failed to create a temporary file: {!s}".format(e))
+                        else:
+                            elf = Elf.get_elf(filepath)
         if elf is None:
             if mapped_path.startswith("/"):
                 err("Could not read the ELF file of {:s}".format(section.path))
@@ -72817,6 +72864,37 @@ class LinkMapCommand(GenericCommand, BufferingOutput):
                 current_arch.ptrsize, link_map_ptr, link_map,
             ))
         return link_map
+
+    @staticmethod
+    def get_load_base(pattern):
+        """Return the load base of the first object of the main namespace whose file name matches the regex entirely,
+        or None (e.g., before ld.so sets up link_map). Unlike the maps, link_map has neither the objects of another
+        namespace (dlmopen) nor a file mapped only to be read (e.g., another libc.so.6 at a lower address)."""
+        try:
+            link_map = LinkMapCommand.get_link_map(silent=True)
+        except gdb.error:
+            return None
+        if link_map is None:
+            return None
+        current = link_map.value
+        seen = set()
+        while current:
+            if current in seen:
+                break
+            seen.add(current)
+            name_ptr = read_int_from_memory(current + current_arch.ptrsize * 1, safe=True)
+            dynamic = read_int_from_memory(current + current_arch.ptrsize * 2, safe=True)
+            if name_ptr is None or dynamic is None:
+                break
+            name = read_cstring_from_memory(name_ptr, max_length=0x1000, safe=True, allow_non_ascii=True)
+            if name and re.fullmatch(pattern, os.path.basename(name)):
+                # l_ld is the runtime address of _DYNAMIC, while l_addr is not the base if the first PT_LOAD is not at 0
+                section = ProcessMap.lookup_file_section(dynamic)
+                if section is None:
+                    break
+                return ProcessMap.get_section_load_base_address(section)
+            current = read_int_from_memory(current + current_arch.ptrsize * 3, safe=True)
+        return None
 
     @Decorator.parse_args
     @Decorator.only_if_gdb_running
@@ -91033,6 +91111,12 @@ class LibcBaseCommand(GenericCommand):
             r"libuClibc-[\d.]+\.so", r"libc\.so\.0", # uClibc
             r"libc\.so", r"ld-musl-[-\w]+\.so\.1", # musl (Alpine maps only ld-musl, which libc.musl links to), and bionic
         ])
+        # dlmopen maps the libc again for another namespace (e.g., at a lower address by mmap), and the program may also
+        # map a file of the name to read it, so the libc of the main namespace is taken first
+        libc_base = LinkMapCommand.get_load_base(libc_targets)
+        if libc_base is not None:
+            return libc_base
+
         libc_base = ProcessMap.get_section_base_address_by_basename(libc_targets)
         if libc_base is None:
             # a libc of another name (e.g., libc6_2.39-0ubuntu8_amd64.so given by LD_PRELOAD) has its soname
@@ -91263,6 +91347,11 @@ class LdBaseCommand(GenericCommand):
             r"ld(64)?-uClibc(-[\d.]+\.so|\.so\.\d+)", # uClibc
             r"ld-musl-[-\w]+\.so\.1", # musl
         ])
+        # the auxv may be unavailable (e.g., when gdbserver fails to send it)
+        ld_base = LinkMapCommand.get_load_base(ld_targets)
+        if ld_base is not None:
+            return ld_base
+
         ld_base = ProcessMap.get_section_base_address_by_basename(ld_targets)
         if ld_base is None and auxv and not auxv.get("AT_BASE"):
             # the loader run directly (e.g., `ld.so.1 ./a.out`) is the executable, so AT_BASE is 0.
@@ -92393,8 +92482,8 @@ class SeccompCommand(GenericCommand):
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
     group = parser.add_mutually_exclusive_group(required=False)
-    group.add_argument("-c", "--force-ceccomp", action="store_true", help="force using ceccomp.")
-    group.add_argument("-s", "--force-seccomp-tools", action="store_true", help="force using seccomp-tools.")
+    group.add_argument("-c", "--force-ceccomp", action="store_true", help="use only ceccomp.")
+    group.add_argument("-s", "--force-seccomp-tools", action="store_true", help="use only seccomp-tools.")
     parser.add_argument("argv", nargs=argparse.REMAINDER, help="arguments for a new target process (after --).")
     _syntax_ = parser.format_help()
 
@@ -92454,8 +92543,8 @@ class SeccompCommand(GenericCommand):
             filters = []
             while True:
                 # The index 0 is the oldest filter, and the one after the newest is ENOENT (get_nth_filter in kernel/seccomp.c).
-                # It is EACCES without CAP_SYS_ADMIN or if gdb itself has a filter (e.g., in docker),
-                # and EINVAL without filters or CONFIG_CHECKPOINT_RESTORE.
+                # It is EACCES without CAP_SYS_ADMIN (of the initial user namespace) or if gdb itself has a filter
+                # (e.g., in docker), and EINVAL without filters or CONFIG_CHECKPOINT_RESTORE.
                 count = libc.ptrace(PTRACE_SECCOMP_GET_FILTER, lwpid, ctypes.c_void_p(len(filters)), None)
                 if count < 0:
                     error = ctypes.get_errno()
@@ -92489,7 +92578,11 @@ class SeccompCommand(GenericCommand):
                 return
 
             # Seccomp_filters is shown since 5.9, and Seccomp is 2 (SECCOMP_MODE_FILTER) since 3.8
-            status = open("/proc/{:d}/task/{:d}/status".format(pid, lwpid), errors="backslashreplace").read()
+            try:
+                status = open("/proc/{:d}/task/{:d}/status".format(pid, lwpid), errors="backslashreplace").read()
+            except (FileNotFoundError, ProcessLookupError):
+                # e.g., the thread has exited after the failure, whose status is gone or no longer read (ESRCH)
+                raise gdb.GdbError("The current thread has terminated") from None
             r = re.search(r"^Seccomp_filters:\s+(\d+)$", status, re.MULTILINE)
             if r:
                 nfilters = r.group(1)
@@ -92497,12 +92590,21 @@ class SeccompCommand(GenericCommand):
                 nfilters = "some"
             else:
                 nfilters = "0"
-            if nfilters != "0":
-                # EACCES with CAP_SYS_ADMIN (bit 21 of CapEff) means a filter of gdb itself (seccomp_get_filter)
+            # SECCOMP_MODE_STRICT, which has no filter
+            if re.search(r"^Seccomp:\s+1$", status, re.MULTILINE):
+                warn("LWP {:d} is in the strict mode (read, write, exit and sigreturn only); the new process may differ".format(
+                    lwpid,
+                ))
+            elif nfilters != "0":
                 own_status = open("/proc/self/status", errors="backslashreplace").read()
                 cap = re.search(r"^CapEff:\s+([0-9a-f]+)$", own_status, re.MULTILINE)
                 if error == errno.EACCES and cap and (int(cap.group(1), 16) & (1 << 21)):
-                    reason = "gdb itself has a filter (e.g., in docker), which prevents reading them"
+                    # EACCES with CAP_SYS_ADMIN (bit 21 of CapEff) means a filter of gdb itself, or the capability only in
+                    # the user namespace of gdb (e.g., `unshare -Ur`), while seccomp_get_filter checks the initial one
+                    if re.search(r"^Seccomp:\s+2$", own_status, re.MULTILINE):
+                        reason = "gdb itself has a filter (e.g., in docker), which prevents reading them"
+                    else:
+                        reason = "reading them needs CAP_SYS_ADMIN in the initial user namespace"
                 elif error == errno.EACCES:
                     reason = "reading them needs CAP_SYS_ADMIN"
                 elif error == errno.EINVAL:
@@ -134331,16 +134433,18 @@ class KernelCredCommand(GenericCommand, BufferingOutput):
     _category_ = "06-f. Qemu-system/KGDB Cooperation - Linux Task"
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
-    parser.add_argument("pid", metavar="PID", nargs="?", type=lambda x: int(x, 0), help="the pid of the task to display.")
+    parser.add_argument("pid", metavar="PID", nargs="?", type=lambda x: int(x, 0),
+                        help="the pid of the task to display (decimal, or hex with 0x).")
     parser.add_argument("-hh", "--help-simple", action="store_true", help="show help without ASCII diagram.")
     parser.add_argument("-T", "--task-filter", action="append", type=AddressUtil.parse_address, default=[],
                         help="task address filter.")
     parser.add_argument("-c", "--cred-filter", action="append", type=AddressUtil.parse_address, default=[],
                         help="cred address filter.")
     parser.add_argument("-f", "--filter", action="append", type=re.compile, default=[], help="comm string REGEXP filter.")
-    parser.add_argument("-s", "--shared", action="store_true",
-                        help="list the tasks that share the same cred, instead of dumping each cred.")
-    parser.add_argument("-v", "--verbose", action="store_true", help="dump each cred in detail even if no task is specified.")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("-s", "--shared", action="store_true",
+                       help="list the tasks that share the same cred, instead of dumping each cred.")
+    group.add_argument("-v", "--verbose", action="store_true", help="dump each cred in detail even if no task is specified.")
     parser.add_argument("-t", "--print-thread", action="store_true", help="display by thread (LWP), not by process.")
     parser.add_argument("-u", "--user-process-only", action="store_true", help="display user-land process (+ thread) only.")
     parser.add_argument("--init-task", type=AddressUtil.parse_address, help="specifies the address of init_task.")
@@ -136151,6 +136255,10 @@ class KmemTaskCommand(GenericCommand, BufferingOutput):
             if ret is None:
                 return
             dump_size, target = ret
+        # each page is walked and read, and the lines are kept until the end, like hexdump
+        if dump_size > 0x0100_0000:
+            err("Maximum read size is 16 MiB; split the range")
+            return
 
         # KGDB walks only the pages of the dump, since it is slow. -t walks all, since it follows the pointers anywhere.
         addresses = ()
@@ -136462,6 +136570,10 @@ class KernelLoadCommand(GenericCommand):
         args.path = os.path.expanduser(args.path)
         if not os.path.exists(args.path):
             err("Invalid path")
+            return
+        # e.g., a FIFO, whose open waits for the writer, and a device
+        if not os.path.isfile(args.path):
+            err("Not a regular file: {:s}".format(args.path))
             return
 
         elf = Elf.get_elf(args.path)
@@ -137215,6 +137327,10 @@ class KernelModuleLoadCommand(GenericCommand):
         args.path = os.path.expanduser(args.path)
         if not os.path.exists(args.path):
             err("Could not find {:s}".format(args.path))
+            return
+        # e.g., a FIFO, whose open waits for the writer, and a device
+        if not os.path.isfile(args.path):
+            err("Not a regular file: {:s}".format(args.path))
             return
         # e.g., a compressed module (.ko.zst and .ko.xz), which GDB cannot read even with --force
         elf = Elf.get_elf(args.path)
@@ -141501,7 +141617,8 @@ class KernelPathCommand(GenericCommand, BufferingOutput):
                 return []
             return self.kmount.find_mounts_for_dentry(address, task_root)
         except (gdb.MemoryError, OverflowError, RuntimeError):
-            return []
+            # unlike no mount, the mounts are unknown
+            return None
 
     def dump(self, targets, root):
         kpath = self.kpath
@@ -141519,8 +141636,11 @@ class KernelPathCommand(GenericCommand, BufferingOutput):
             )
         return
 
-    def dump_without_mount(self, dentry):
+    def dump_without_mount(self, dentry, mount_unknown=False):
         path_info = self.kpath.get_dentry_path_info(dentry)
+        # the path through the mount that the failed search may have found is partial
+        if mount_unknown and path_info.status == "no-mount":
+            path_info = path_info._replace(status="unreadable")
         path = ProcDumpCommand.escape_unprintable(self.kpath.decorate_path(path_info, dentry) or "???", keep_tab=False)
         if self.kpath.is_unlinked(dentry):
             path += " (deleted)"
@@ -141608,7 +141728,10 @@ class KernelPathCommand(GenericCommand, BufferingOutput):
                 targets = [address]
             else:
                 targets = self.resolve_targets(address, kind, root)
-            if not targets:
+            if targets is None:
+                self.quiet_warn("Failed to search the mounts holding the dentry {:#x}".format(address))
+                self.dump_without_mount(address, mount_unknown=True)
+            elif not targets:
                 if kind == "dentry":
                     if not self.task_ready:
                         self.quiet_warn("Could not walk the tasks, so no mount was searched (see --meta)")
@@ -145574,6 +145697,10 @@ class KernelWorkqueueCommand(GenericCommand, BufferingOutput):
         if args.size <= 0:
             err("--size must be positive")
             return
+        # each word of the range is read as a work_struct
+        if args.size > 0x10_0000:
+            err("Maximum size is 1 MiB; split the range")
+            return
         if args.object is not None:
             if not is_valid_addr(args.object):
                 err("Unreadable address: {:#x}".format(args.object))
@@ -146795,13 +146922,15 @@ class KernelSearchCodePtrCommand(GenericCommand, BufferingOutput):
 
     # each reference is a recursive call, so the depth must be far less than the recursion limit of Python
     MAX_DEPTH = 100
+    # each word in the range is followed at each depth, so the range is up to a page
+    MAX_RANGE = 0x1000
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("-d", "--depth", type=int, default=1,
                         help="depth of reference, up to {:d}. (default: %(default)s)".format(MAX_DEPTH))
     parser.add_argument("-r", "--max-range", type=lambda x: AddressUtil.parse_address(x, signed=True), default=0,
                         help="allowable offset range for each reference after the first, a multiple of the pointer size "
-                        "(requires -d 2 or more). (default: %(default)s)")
+                        "up to {:#x} (requires -d 2 or more). (default: %(default)s)".format(MAX_RANGE))
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     parser.add_argument("-q", "--quiet", action="store_true", help="enable quiet mode.")
     _syntax_ = parser.format_help()
@@ -146825,6 +146954,13 @@ class KernelSearchCodePtrCommand(GenericCommand, BufferingOutput):
         i = bisect.bisect_right(self.map_starts, addr) - 1
         return 0 <= i and addr < self.map_ends[i]
 
+    def is_text_addr(self, addr):
+        # the text of vmlinux, or of a module (e.g., a function of a driver in its file_operations)
+        if self.klayout.text_base <= addr < self.klayout.text_end:
+            return True
+        i = bisect.bisect_right(self.module_text_starts, addr) - 1
+        return 0 <= i and addr < self.module_text_ends[i]
+
     def read_descriptor_entry(self, addr):
         # PPC64 ELFv1 calls a function through its descriptor {entry, TOC, environment (0)} in .opd,
         # and all the descriptors of the kernel have the same TOC
@@ -146836,7 +146972,7 @@ class KernelSearchCodePtrCommand(GenericCommand, BufferingOutput):
         entry, toc, environment = slice_unpack(data, 8)
         if toc != self.toc or environment != 0:
             return None
-        if not (self.klayout.text_base <= entry < self.klayout.text_end):
+        if not self.is_text_addr(entry):
             return None
         return entry
 
@@ -146844,7 +146980,7 @@ class KernelSearchCodePtrCommand(GenericCommand, BufferingOutput):
         if depth == 0:
             # a function pointer of PPC64 ELFv1 points to the descriptor, whose first word is the entry
             entry = self.read_descriptor_entry(addr)
-            if entry is None and not (self.klayout.text_base <= addr < self.klayout.text_end):
+            if entry is None and not self.is_text_addr(addr):
                 return False
 
             # backtrack
@@ -146908,6 +147044,8 @@ class KernelSearchCodePtrCommand(GenericCommand, BufferingOutput):
         # an invalid argument fails the command (e.g., in a script), like an argument that argparse rejects
         if args.max_range < 0 or args.max_range % current_arch.ptrsize:
             raise gdb.GdbError("The range must be a non-negative multiple of the pointer size")
+        if args.max_range > self.MAX_RANGE:
+            raise gdb.GdbError("The range must be up to {:#x}".format(self.MAX_RANGE))
 
         if not 1 <= args.depth <= self.MAX_DEPTH:
             raise gdb.GdbError("The depth must be between 1 and {:d}".format(self.MAX_DEPTH))
@@ -146958,6 +147096,11 @@ class KernelSearchCodePtrCommand(GenericCommand, BufferingOutput):
                         continue
                     self.map_starts.append(vstart)
                     self.map_ends.append(entry.vend)
+
+                # the module text, which is out of the kernel layout (an unresolvable one is not searched)
+                module_text = sorted((start, end) for start, end, _, _ in Kernel.modules().get_text_ranges())
+                self.module_text_starts = [start for start, _ in module_text]
+                self.module_text_ends = [end for _, end in module_text]
 
                 # PPC64 ELFv1 (the entry of a function is `.foo`) calls a function through its descriptor
                 self.toc = None
@@ -148618,7 +148761,7 @@ class StringsCommand(GenericCommand, BufferingOutput):
         "{0:s} 0x00007ffffffde000                                # guess the search end location",
         "{0:s} -m 10 0x00007ffffffde000 0x00007ffffffff000       # filter by length",
         "{0:s} -d 1 0x00007ffffffde000 0x00007ffffffff000        # if an address is found, it will be followed up",
-        '{0:s} -f "GLIBC" 0x00007ffffffde000 0x00007ffffffff000  # filter by keywords (-f, -e). need double-escape',
+        '{0:s} -f "GLIBC" 0x00007ffffffde000 0x00007ffffffff000  # filter by REGEXP (-f, -e); double each backslash',
     ]).format(_cmdline_)
 
     def strings(self, data, len_threshold):
@@ -148690,19 +148833,29 @@ class StringsCommand(GenericCommand, BufferingOutput):
                 continue
 
             data = bytearray(data)
-            if location + search_range < range_end:
-                # the string at the end of a block is searched from its start with the next block, unless the whole
-                # block is in a string
-                size = len(data.rstrip(b"\t\n\r" + bytes(range(0x20, 0x7f)))) or len(data)
+            size = len(data.rstrip(b"\t\n\r" + bytes(range(0x20, 0x7f))))
+            if size and location + search_range < range_end:
+                # the string at the end of a block is searched from its start with the next block
                 queue[index + 1] = (location + size, range_end - location - size, depth)
                 data = data[:size]
             else:
-                try:
-                    # read extra
-                    while data and (data[-1] in range(0x20, 0x7f) or data[-1] in b"\t\n\r"):
-                        data += read_memory(location + len(data), 1)
-                except gdb.MemoryError:
-                    pass
+                # read extra, also for a block in a string, whose rest is searched again with the next block, where the
+                # string from the lower start is kept. It reads by pages (by 0x40 bytes over a slow line like MemoryCache),
+                # and up to a block more, since a run without NUL may be huge (e.g., a padding of GBs)
+                if is_kgdb() or is_over_serial():
+                    step = 0x40
+                else:
+                    step = get_pagesize()
+                extra_end = location + len(data) + 0x100_0000
+                while data and (data[-1] in range(0x20, 0x7f) or data[-1] in b"\t\n\r"):
+                    current = location + len(data)
+                    if current >= extra_end:
+                        break
+                    extra = read_memory(current, min(step - current % step, extra_end - current), safe=True)
+                    if extra is None:
+                        break
+                    printable = re.match(b"[\t\n\r\x20-\x7E]*", extra).group(0)
+                    data += extra[:len(printable) + 1]
 
             # search for string
             for offset, cstr in self.strings(data, self.args.minlen):
@@ -148770,6 +148923,10 @@ class StringsCommand(GenericCommand, BufferingOutput):
             return
         if args.range <= 0:
             err("Invalid range")
+            return
+        # a string has at least a character before NUL
+        if args.minlen <= 0:
+            err("Invalid minlen")
             return
         if args.region_size_threshold < 0:
             err("Region size threshold must not be negative")
@@ -209605,9 +209762,10 @@ class KernelPageCacheCommand(GenericCommand, BufferingOutput):
 
     def dump_text(self):
         if self.text:
-            # gdb.write() refuses NUL (e.g., of a binary file), so it is shown escaped like the invalid bytes
-            text = self.text.decode("utf-8", errors="backslashreplace").replace("\0", "\\x00")
-            self.out.extend(text.splitlines())
+            # gdb.write() refuses NUL (e.g., of a binary file), and ESC controls the terminal,
+            # so they are shown escaped like the invalid bytes
+            text = self.text.decode("utf-8", errors="backslashreplace")
+            self.out.extend(ProcDumpCommand.escape_unprintable(line) for line in text.splitlines())
             self.text.clear()
         return
 
@@ -209633,11 +209791,16 @@ class KernelPageCacheCommand(GenericCommand, BufferingOutput):
         seen = set()
         cursor = copied = 0
         for index, page in entries:
-            page = KernelPage.get_head_page(page)
-            if page is None or page in seen:
+            # an unreadable struct page is skipped, not to lose the other pages and the output file
+            try:
+                page = KernelPage.get_head_page(page)
+                if page is None or page in seen:
+                    continue
+                seen.add(page)
+                info = self.get_page_info(index, page)
+            except gdb.MemoryError:
+                self.warn_add_out("Unreadable page: {:#x}".format(page))
                 continue
-            seen.add(page)
-            info = self.get_page_info(index, page)
             if info is None:
                 continue
             if "error" in info:
@@ -215183,7 +215346,10 @@ class KsymaddrRemoteCommand(GenericCommand, BufferingOutput):
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("keyword", metavar="KEYWORD", nargs="*",
                         help="filter by a substring of the line (address, type or symbol name), or by name with -e.")
-    parser.add_argument("-t", "--type", action="append", default=[], help="filter by symbol type (case-insensitive).")
+    parser.add_argument("-t", "--type", action="append", default=[],
+                        help="filter by symbol type (case-insensitive unless --case-sensitive).")
+    parser.add_argument("--case-sensitive", action="store_true",
+                        help="filter by symbol type case-sensitively (e.g., `T` is global text, and `t` is local text).")
     parser.add_argument("-e", "--exact", action="store_true", help="use exact match.")
     parser.add_argument("-r", "--rescan", action="store_true", help="do not use cache.")
     parser.add_argument("-s", "--smart", action="store_true", help="filter out __pfx_*, __ksymtab_*, etc.")
@@ -215218,7 +215384,9 @@ class KsymaddrRemoteCommand(GenericCommand, BufferingOutput):
         else:
             fmt = "{:#018x} {:s} {:s}"
 
-        if types:
+        if types and self.args.case_sensitive:
+            kallsyms = [entry for entry in kallsyms if entry[2] in types]
+        elif types:
             types = [t.lower() for t in types]
             kallsyms = [entry for entry in kallsyms if entry[2].lower() in types]
 
@@ -215277,9 +215445,17 @@ class KsymaddrRemoteCommand(GenericCommand, BufferingOutput):
         if cfg_file_name is not None:
             info("path: {:s}".format(cfg_file_name))
             if os.path.exists(cfg_file_name):
-                gef_print(titlify("content (hexlified)"))
+                # a broken file (e.g., edited by hand) is scanned again by the next command, so it is only told here
                 config = configparser.ConfigParser()
-                config.read(cfg_file_name)
+                try:
+                    config.read(cfg_file_name)
+                except configparser.Error as e:
+                    err("Broken cached config: {}".format(e))
+                    return
+                if "parameters" not in config:
+                    err("Broken cached config: no [parameters] section")
+                    return
+                gef_print(titlify("content (hexlified)"))
                 for param_name in config["parameters"]:
                     param_value = config["parameters"][param_name]
                     try:
@@ -215305,7 +215481,18 @@ class KsymaddrRemoteCommand(GenericCommand, BufferingOutput):
     ))
     def do_invoke(self, args):
         if args.print_saved_config:
+            # the others are for the search, which -C does not do
+            if args.keyword or args.type or args.exact or args.rescan or args.smart or args.case_sensitive:
+                err("-C cannot be used with KEYWORD, -t, -e, -r, -s or --case-sensitive")
+                return
+            if args.vmlinux_file or args.system_map or args.ignore_loaded_vmlinux:
+                err("-C cannot be used with -V, -M or -I")
+                return
             self.print_saved_config()
+            return
+
+        if args.case_sensitive and not args.type:
+            err("--case-sensitive needs -t")
             return
 
         # only the memory is scanned; a file says `Parse from file`, and the parsed result is returned as it is
@@ -215415,10 +215602,10 @@ class VmlinuxToElfApplyCommand(GenericCommand):
             # dump sparse
             text_end = klayout.text_end
             unmapped_size = klayout.ro_base - text_end
-            if unmapped_size:
+            if unmapped_size > 0:
                 gef_print("Non-mapping area:     {:#x} - {:#x} (ZERO fill)".format(text_end, klayout.ro_base))
-                with open(dumped_mem_file, "ab") as output:
-                    output.write(b"\0" * unmapped_size)
+                # extended as a sparse file, not to make the zeros in the memory (the gap may be large)
+                os.truncate(dumped_mem_file, os.path.getsize(dumped_mem_file) + unmapped_size)
 
             # dump rodata
             start = klayout.ro_base
@@ -215493,7 +215680,11 @@ class VmlinuxToElfApplyCommand(GenericCommand):
                     if objcopy is None:
                         objcopy = GefUtil.which(Config.get("gef.objcopy_command"))
                     subprocess.check_output([objcopy, "--strip-all", tmp_vmlinux_file])
-                    commands = []
+                    # The arguments are limited by ARG_MAX (with the environment), and the names of Rust and C++ may be long,
+                    # so a batch is limited by the bytes as well as the count
+                    arg_max = os.sysconf("SC_ARG_MAX") // 2
+                    batches = [[]]
+                    batch_size = 0
                     for address, name, symbol_type in kallsyms:
                         if address < klayout.text_base:
                             continue
@@ -215505,12 +215696,17 @@ class VmlinuxToElfApplyCommand(GenericCommand):
                             binding = "local"
                         else:
                             binding = "global"
-                        commands.extend(("--add-symbol", "{:s}=.kernel:{:#x},{:s},{:s}".format(
-                            name, address - klayout.text_base, binding, kind,
-                        )))
-                    for batch in slicer(commands, 20000):
-                        subprocess.check_output([objcopy] + list(batch) + [tmp_vmlinux_file])
-                except (FileNotFoundError, subprocess.CalledProcessError) as exception:
+                        arg = "{:s}=.kernel:{:#x},{:s},{:s}".format(name, address - klayout.text_base, binding, kind)
+                        # "--add-symbol", the value and their pointers in argv
+                        size = len("--add-symbol") + len(arg.encode()) + 2 + 16
+                        if len(batches[-1]) >= 20000 or batch_size + size > arg_max:
+                            batches.append([])
+                            batch_size = 0
+                        batches[-1].extend(("--add-symbol", arg))
+                        batch_size += size
+                    for batch in batches:
+                        subprocess.check_output([objcopy] + batch + [tmp_vmlinux_file])
+                except (OSError, subprocess.CalledProcessError) as exception:
                     err("Failed to embed symbols: {:s}".format(str(exception)))
                     return None
             os.replace(tmp_vmlinux_file, symboled_vmlinux_file)
@@ -221924,7 +222120,8 @@ class V8DumpSpaceCommand(GenericCommand, BufferingOutput):
                         help="the space name to dump: old_space, new_space, ro_space, trusted_space, lo_space, "
                              "new_lo_space, code_space or all. o, n, r, t, l, nl, c and a are abbreviated forms. "
                              "(default: all)")
-    parser.add_argument("-m", "--max-count", type=AddressUtil.parse_address, default=0,
+    # signed, since `0-1` would be a huge unsigned count, which is never reached
+    parser.add_argument("-m", "--max-count", type=lambda x: AddressUtil.parse_address(x, signed=True), default=0,
                         help="max count for each space.")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     parser.add_argument("-v", "--verbose", action="store_true",
@@ -222404,9 +222601,14 @@ class V8DumpSpaceCommand(GenericCommand, BufferingOutput):
 
             # check if it is a map
             if not self.is_map(map_raw, cage_base):
-                if count == 0 and map_raw == 0 and not any(read_memory(addr, limit - addr)):
-                    self.info_add_out("Empty allocation area")
-                    return
+                if count == 0 and map_raw == 0:
+                    # a space may be large (e.g., trusted_space of hundreds of MiB), so it is read by 1 MiB
+                    for chunk_addr in range(addr, limit, 0x10_0000):
+                        if any(read_memory(chunk_addr, min(0x10_0000, limit - chunk_addr))):
+                            break
+                    else:
+                        self.info_add_out("Empty allocation area")
+                        return
                 if addr % 0x40000 == 0:
                     object_start = V8Command.get_object_start(addr)
                     if addr < object_start < limit:
@@ -222489,6 +222691,10 @@ class V8DumpSpaceCommand(GenericCommand, BufferingOutput):
     @Decorator.exclude_specific_gdb_mode(mode=("qemu-system", "kgdb", "vmware", "wine", "core", "rr"))
     @Decorator.only_if_specific_arch(arch=("x86_64",))
     def do_invoke(self, args):
+        if args.max_count < 0:
+            err("--max-count must be 0 or more")
+            return
+
         if Symbol.resolve_address("_v8_internal_Print_Object") is None:
             err("Could not find _v8_internal_Print_Object")
             return
@@ -238170,7 +238376,7 @@ class UclibcNgChunksCommand(UclibcNgHeapDumpCommand, BufferingOutput):
                         help="the address interpreted as the beginning of contiguous chunks. (default: heap base)")
     parser.add_argument("--malloc_state", type=AddressUtil.parse_address,
                         help="use specific address for malloc_state.")
-    parser.add_argument("-b", "--nb-byte", type=AddressUtil.parse_address, default=0,
+    parser.add_argument("-b", "--nb-byte", type=lambda x: AddressUtil.parse_address(x, signed=True), default=0,
                         help="hexdump N first byte(s) from the chunk base.")
     parser.add_argument("-o", "--peek-offset", type=lambda x: AddressUtil.parse_address(x, signed=True), default=0,
                         help="the offset to start dumping from when using --nb-byte.")
@@ -238221,6 +238427,10 @@ class UclibcNgChunksCommand(UclibcNgHeapDumpCommand, BufferingOutput):
     def do_invoke(self, args):
         if args.nb_byte < 0:
             err("Invalid number of bytes to peek")
+            return
+        # it is read and dumped for each chunk
+        if args.nb_byte > 0x10_0000:
+            err("Maximum number of bytes to peek is 1 MiB")
             return
 
         try:
@@ -238657,11 +238867,16 @@ class UclibcNgSnapshotCommand(UclibcNgHeapDumpCommand):
             return
         raw, meta = ret
 
-        raw_fd, raw_filepath = GefUtil.mkstemp(
-            prefix="uclibc-ng-heap-ss",
-            dt=datetime.datetime.now().strftime("%H%M%S"),
-            suffix=".raw",
-        )
+        try:
+            raw_fd, raw_filepath = GefUtil.mkstemp(
+                prefix="uclibc-ng-heap-ss",
+                dt=datetime.datetime.now().strftime("%H%M%S"),
+                suffix=".raw",
+            )
+        except OSError as e:
+            # e.g., GEF_TEMP_DIR is full
+            err("Failed to create the snapshot: {!s}".format(e))
+            return
         try:
             with os.fdopen(raw_fd, "wb") as f:
                 f.write(raw)
@@ -238907,10 +239122,11 @@ class XStringCommand(GenericCommand, BufferingOutput):
                         help="the size of a character. 2 and 4 are UTF-16 and UTF-32 in the target endianness. "
                              "(default: %(default)s)")
     parser.add_argument("-u", "--utf8", action="store_true", help="decode the string as UTF-8.")
-    parser.add_argument("-l", "--max-length", type=AddressUtil.parse_address,
+    # signed, since `0-1` would be a huge unsigned limit, which is never reached
+    parser.add_argument("-l", "--max-length", type=lambda x: AddressUtil.parse_address(x, signed=True),
                         help="maximum number of characters to display. 0 means unlimited. "
                              "(default: context.nb_max_string_length)")
-    parser.add_argument("-r", "--max-read", type=AddressUtil.parse_address, default=0,
+    parser.add_argument("-r", "--max-read", type=lambda x: AddressUtil.parse_address(x, signed=True), default=0,
                         help="maximum bytes to inspect per string. 0 means unlimited. (default: %(default)s)")
     parser.add_argument("-H", "--hex", action="store_true", help="show in hex style.")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
@@ -239985,9 +240201,17 @@ class OpteeBreakTaAddrCommand(GenericCommand):
             if not os.path.exists(args.ta_file):
                 err("Could not find TA")
                 return
-            # e.g., a directory or a file without the permission
+            # e.g., a FIFO, whose open waits for the writer, or a device, whose read may not end
+            if not os.path.isfile(args.ta_file):
+                err("Not a regular file: {:s}".format(args.ta_file))
+                return
+            # e.g., a file without the permission
             try:
-                with open(args.ta_file, "rb") as f:
+                # the path may be replaced after the check
+                with open(os.open(args.ta_file, os.O_RDONLY | os.O_NONBLOCK), "rb") as f:
+                    if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+                        err("Not a regular file: {:s}".format(args.ta_file))
+                        return
                     contents = f.read()
             except OSError as e:
                 err("Could not read TA: {!s}".format(e))
@@ -258386,6 +258610,10 @@ class QemuDeviceInfoCommand(GenericCommand, BufferingOutput):
     def get_qemu_binary_path(self, pid, qemu_binary):
         if qemu_binary:
             self.info_add_out("qemu path: {:s}".format(qemu_binary))
+            # nm waits at a FIFO for the writer (a missing file is told by nm)
+            if os.path.exists(qemu_binary) and not os.path.isfile(qemu_binary):
+                self.warn_add_out("QEMU binary symbol information is unavailable: not a regular file")
+                return None
             return qemu_binary
         if pid is None:
             self.warn_add_out("QEMU binary symbol information is unavailable without a local QEMU PID")
@@ -261465,7 +261693,12 @@ class CallTraceCommand(ExecUntilCommand):
     @Decorator.require_arch_set
     def do_invoke(self, args):
         if not self.args.no_file_output:
-            fd, fname = GefUtil.mkstemp(prefix="call-trace", suffix=".log")
+            try:
+                fd, fname = GefUtil.mkstemp(prefix="call-trace", suffix=".log")
+            except OSError as e:
+                # e.g., GEF_TEMP_DIR is full
+                err("Failed to create a temporary file: {!s}".format(e))
+                return
             self.output_fd = os.fdopen(fd, "wb")
 
         try:
@@ -286195,9 +286428,20 @@ class BytearrayCommand(GenericCommand):
 
         if args.dump:
             # GEF_TEMP_DIR has no sticky bit, so a fixed name or a link put by another user must not be used.
-            tmp_fd, arrayfile = GefUtil.mkstemp(prefix="bytearray", suffix=".txt")
-            with os.fdopen(tmp_fd, "w") as f:
-                f.write(outt)
+            try:
+                tmp_fd, arrayfile = GefUtil.mkstemp(prefix="bytearray", suffix=".txt")
+            except OSError as e:
+                # e.g., GEF_TEMP_DIR is full
+                err("Failed to create a temporary file: {!s}".format(e))
+                return
+            try:
+                with os.fdopen(tmp_fd, "w") as f:
+                    f.write(outt)
+            except OSError as e:
+                # do not leave an incomplete table
+                os.unlink(arrayfile)
+                err("Failed to write {:s}: {!s}".format(arrayfile, e))
+                return
             info("Done, wrote the table to file {:s}".format(arrayfile))
             base, _ = os.path.splitext(arrayfile)
             binfilename = base + ".bin"
@@ -286206,8 +286450,13 @@ class BytearrayCommand(GenericCommand):
             except OSError as e:
                 err("Failed to create {:s}: {!s}".format(binfilename, e))
                 return
-            with os.fdopen(bin_fd, "wb") as f:
-                f.write(outb)
+            try:
+                with os.fdopen(bin_fd, "wb") as f:
+                    f.write(outb)
+            except OSError as e:
+                os.unlink(binfilename)
+                err("Failed to write {:s}: {!s}".format(binfilename, e))
+                return
             info("Binary output ({:d} bytes) saved in {:s}".format(len(outb), binfilename))
         return
 
@@ -286529,8 +286778,8 @@ class FrequencyAnalysisCommand(GenericCommand, BufferingOutput):
                         help="exclude character in hex.")
     parser.add_argument("-a", "--ascii-gradation", action="store_true",
                         help="use ASCII characters for the heatmap.")
-    parser.add_argument("-t", "--topn", type=AddressUtil.parse_address, default=16,
-                        help="outputs the top N numbers. (default: %(default)s)")
+    parser.add_argument("-t", "--topn", type=lambda x: AddressUtil.parse_address(x, signed=True), default=16,
+                        help="show the top N frequent bytes. (default: %(default)s)")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     _syntax_ = parser.format_help()
 
@@ -286548,7 +286797,7 @@ class FrequencyAnalysisCommand(GenericCommand, BufferingOutput):
             h[b] += 1
         return
 
-    def print_heatmap(self, h):
+    def print_heatmap(self, h, total):
         if self.args.ascii_gradation:
             GRAD = ".:-=+*$#%@"
         else:
@@ -286576,7 +286825,11 @@ class FrequencyAnalysisCommand(GenericCommand, BufferingOutput):
                 line.append(ch * 1)
             self.out.append(" ".join(line))
 
-        self.out.append(f"Total bytes: {sum(h)}  Max bin count: {vmax}")
+        # the excluded bytes are not in the histogram
+        if self.args.exclude:
+            self.out.append(f"Total bytes: {total}  Excluded bytes: {total - sum(h)}  Max bin count: {vmax}")
+        else:
+            self.out.append(f"Total bytes: {total}  Max bin count: {vmax}")
         self.out.append("")
         return
 
@@ -286644,7 +286897,7 @@ class FrequencyAnalysisCommand(GenericCommand, BufferingOutput):
             self.hist256(hist, data)
 
         self.out = []
-        self.print_heatmap(hist)
+        self.print_heatmap(hist, size)
         if args.topn:
             self.print_top_n(hist, args.topn)
 
@@ -286822,7 +287075,7 @@ class VisualDumpCommand(GenericCommand):
 
 @register_command
 class FiletypeMemoryCommand(GenericCommand):
-    """Scan memory by file and magika."""
+    """Scan memory with file and magika."""
 
     _cmdline_ = "filetype-memory"
     _category_ = "03-g. Memory - Investigation"
@@ -286844,7 +287097,13 @@ class FiletypeMemoryCommand(GenericCommand):
             return
 
         dumpfile_name = "filetype_{:#x}-{:#x}.dat".format(start_address, end_address)
-        with ContextManager.temporary_file(data, prefix=dumpfile_name[:-4], suffix=".dat") as filepath:
+        with contextlib.ExitStack() as stack:
+            try:
+                filepath = stack.enter_context(ContextManager.temporary_file(data, prefix=dumpfile_name[:-4], suffix=".dat"))
+            except OSError as e:
+                # e.g., GEF_TEMP_DIR is full
+                err("Failed to create a temporary file: {!s}".format(e))
+                return
             try:
                 gef_print(titlify("file {!r}".format(filepath)))
                 file_command = GefUtil.which("file")
@@ -286895,7 +287154,7 @@ class FiletypeMemoryCommand(GenericCommand):
 
 @register_command
 class BinwalkMemoryCommand(GenericCommand):
-    """Scan memory by binwalk."""
+    """Scan memory with binwalk."""
 
     _cmdline_ = "binwalk-memory"
     _category_ = "03-g. Memory - Investigation"
@@ -286964,37 +287223,52 @@ class BinwalkMemoryCommand(GenericCommand):
                 prefix = dumpfile_name[:-4]
                 while len(os.fsencode(prefix)) > name_limit:
                     prefix = prefix[:-1]
-                with ContextManager.temporary_file(data, prefix=prefix, suffix=".raw") as filepath:
+                with contextlib.ExitStack() as stack:
+                    try:
+                        filepath = stack.enter_context(ContextManager.temporary_file(data, prefix=prefix, suffix=".raw"))
+                    except OSError as e:
+                        # e.g., GEF_TEMP_DIR is full
+                        raise gdb.GdbError("Failed to create a temporary file: {!s}".format(e)) from None
                     if binwalk_command is None:
                         binwalk.scan(filepath, signature=True, base=start)
                     else:
                         # v3 has no -O/--base of v2, so add the start to the offsets in the log
-                        with ContextManager.temporary_file(b"", prefix="binwalk-log", suffix=".json") as log_path:
-                            cmd = "{:s} -q -l {:s} {:s}".format(
-                                shlex.quote(binwalk_command), shlex.quote(log_path), shlex.quote(filepath),
+                        try:
+                            log_path = stack.enter_context(
+                                ContextManager.temporary_file(b"", prefix="binwalk-log", suffix=".json"),
                             )
-                            # v3.1.0 sometimes exits before receiving the result from its worker thread, leaving the log empty
-                            for _ in range(3):
-                                # Ctrl+C is consumed by os.system, so it is judged by the execution result like vdump
-                                e = GefUtil.os_system(cmd)
-                                if os.WIFSIGNALED(e) or os.WEXITSTATUS(e) == 128 + signal.SIGINT:
-                                    return
-                                # e.g., the command of v2, whose -l is --length
-                                if os.WEXITSTATUS(e) != 0:
-                                    err("Failed to execute {:s}".format(cmd))
-                                    err("Without the module for Python, the command of binwalk v3 is needed")
-                                    return
-                                if os.path.getsize(log_path) > 0:
-                                    break
-                            with open(log_path, "r") as f:
-                                log_data = f.read()
+                        except OSError as e:
+                            raise gdb.GdbError("Failed to create a temporary file: {!s}".format(e)) from None
+                        cmd = "{:s} -q -l {:s} {:s}".format(
+                            shlex.quote(binwalk_command), shlex.quote(log_path), shlex.quote(filepath),
+                        )
+                        # v3.1.0 sometimes exits before receiving the result from its worker thread, leaving the log empty
+                        for _ in range(3):
+                            # Ctrl+C is consumed by os.system, so it is judged by the execution result like vdump
+                            e = GefUtil.os_system(cmd)
+                            if os.WIFSIGNALED(e) or os.WEXITSTATUS(e) == 128 + signal.SIGINT:
+                                return
+                            # e.g., the command of v2, whose -l is --length
+                            if os.WEXITSTATUS(e) != 0:
+                                err("Failed to execute {:s}".format(cmd))
+                                err("Without the module for Python, the command of binwalk v3 is needed")
+                                return
+                            if os.path.getsize(log_path) > 0:
+                                break
+                        with open(log_path, "r") as f:
+                            log_data = f.read()
                         if not log_data:
                             warn("No result from binwalk; skipped")
                             continue
-                        for result in json.loads(log_data)[0]["Analysis"]["file_map"]:
-                            # the display of v3 also joins the words of a description that has newlines
-                            description = " ".join(result["description"].split())
-                            gef_print("{:#x}  {:s}".format(start + result["offset"], description))
+                        try:
+                            for result in json.loads(log_data)[0]["Analysis"]["file_map"]:
+                                # the display of v3 also joins the words of a description that has newlines
+                                description = " ".join(result["description"].split())
+                                gef_print("{:#x}  {:s}".format(start + result["offset"], description))
+                        except (ValueError, LookupError, TypeError, AttributeError) as e:
+                            # e.g., a broken log, or the log of another version
+                            err("Unexpected result from binwalk: {!r}".format(e))
+                            return
             else:
                 gef_print(dumpfile_name)
 
@@ -287027,7 +287301,7 @@ class BincompareCommand(GenericCommand, BufferingOutput):
                         help="specifies the memory address.")
     parser.add_argument("size", metavar="SIZE", nargs="?", type=lambda x: AddressUtil.parse_address(x, signed=True),
                         help="specifies the size.")
-    parser.add_argument("--file-offset", type=AddressUtil.parse_address, default=0,
+    parser.add_argument("--file-offset", type=lambda x: AddressUtil.parse_address(x, signed=True), default=0,
                         help="specifies the file offset.")
     parser.add_argument("-f", "--full", action="store_true", help="display the same line without omitting.")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
