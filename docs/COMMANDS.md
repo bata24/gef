@@ -4748,7 +4748,8 @@ SPARC64 passes &sf->info and SPARC32 passes &sf->regs to the 3rd argument of a S
 not ucontext_t, so show the frame by sigreturn instead.
 On QEMU-user of SH4 on a 64-bit host, give the 3rd argument of a SA_SIGINFO handler + 8, since uc_stack and
 the later fields are 8 bytes behind in its frame, where uc_flags and uc_link are not shown correctly.
-QEMU-user of Nios II has gregs of 8 bytes each in the frame of a signal handler, so show it by sigreturn instead.
+QEMU-user of Nios II on a 64-bit host has gregs of 8 bytes each in the frame of a signal handler, so show it by
+sigreturn instead.
 ```
 
 ## `xc`
@@ -8498,6 +8499,14 @@ options:
   -s, --safe-linking-decode
                         decode Safe-Linking fastbin links during traversal and display (default: plain links).
   -n, --no-pager        do not use the pager.
+```
+
+### Notes
+
+```text
+Each line shows the address, the offset from the chunk, the offset from the heap base and the data.
+Only the first 2 lines of the top chunk and the first 16 MiB of another chunk are shown,
+and `...` follows if it continues.
 ```
 
 # 05-c. Heap - Chromium/V8
@@ -15895,6 +15904,7 @@ With -f of a TA, the executable user mapping that has the UUID of the TA (in .ta
 so the entries of ldelf and other TAs are skipped.
 Otherwise, exactly two executable user mappings are required; the higher one is selected as the TA.
 Use --ta-base when ldelf is absent or shared libraries add mappings. Offsets are relative to this mapping.
+With both -f and --ta-base, the mapping at the base must also have the UUID of the TA.
 After two unsuccessful selections, execution stops and the internal breakpoint is deleted.
 The internal breakpoint is deleted after arming the target once; --persistent keeps tracking TA entries.
 It is neither shown by `info breakpoints` nor deleted by `delete`, so use -r to delete it.
