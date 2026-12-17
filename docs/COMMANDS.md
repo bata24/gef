@@ -455,7 +455,7 @@ Set a breakpoint at a relative offset from the codebase.
 usage: break-rva [-h] OFFSET [OFFSET ...]
 
 positional arguments:
-  OFFSET      the offset in bytes from the codebase. the words are evaluated as one expression.
+  OFFSET      the non-negative offset in bytes from the codebase. The words are evaluated as one expression.
 
 options:
   -h, --help  show this help message and exit
@@ -594,7 +594,7 @@ Use FILE:LINE for a line number.
 
 ## `regdump-break`
 
-Set a breakpoint which dumps registers silently and continues, if hit.
+Set a breakpoint that dumps registers silently and continues when hit.
 
 ### Syntax
 
@@ -805,7 +805,7 @@ On other targets, COUNT is passed to GDB's `stepi` command.
 
 ## `time`
 
-Measure the time of the GDB command.
+Measure how long a GDB command takes.
 
 ### Syntax
 
@@ -818,6 +818,12 @@ positional arguments:
 
 options:
   -h, --help  show this help message and exit
+```
+
+### Notes
+
+```text
+CPU is the CPU time of GDB itself, not of the debuggee.
 ```
 
 ## `timeout`
@@ -851,7 +857,7 @@ timeout 0.5 exec-until call  # abort the command after 0.5 seconds
 If the command finishes earlier, nothing happens.
 While the command runs the inferior, it is stopped by `interrupt`; otherwise, KeyboardInterrupt is raised,
 and the child processes of GDB (e.g., `shell`) get SIGINT as by Ctrl+C.
-Only when qemu-user or pin, the signal of `continue-for-qemu-user` is sent instead of `interrupt`.
+For qemu-user or Pin, the signal of `continue-for-qemu-user` is sent instead of `interrupt`.
 A command that resumes the inferior again (e.g., user-defined `c; c`) is interrupted at each resume.
 ```
 
@@ -1297,7 +1303,7 @@ interrupt-after -q 3   # same as above, but do not show the countdown
 
 ```text
 If the inferior stops earlier (e.g., breakpoint, Ctrl+C), the interrupt is canceled.
-Only when qemu-user or pin, the signal of `continue-for-qemu-user` is sent instead of `interrupt`.
+For qemu-user or Pin, the signal of `continue-for-qemu-user` is sent instead of `interrupt`.
 ```
 
 ## `strings-continue`
@@ -2187,6 +2193,7 @@ hijack-fd 2 localhost:8000  # determined as the socket by the presence of `:`.
 ### Notes
 
 ```text
+OLD_FD loses FD_CLOEXEC, as with dup2().
 `socketcall` is not supported; on i386, s390x and m68k with Linux < 4.3, SPARC32 with Linux < 4.4,
 or old qemu-user, the socket redirection fails with ENOSYS.
 IPv6 socket destinations accept `::1:PORT` and `[::1]:PORT`.
@@ -3181,14 +3188,15 @@ Display the program's argv array.
 ### Syntax
 
 ```text
-usage: argv [-h] [-v] [-i] [-n] [ARRAY]
+usage: argv [-h] [-v] [-m N] [-i] [-n] [ARRAY]
 
 positional arguments:
   ARRAY                 address of the argv array.
 
 options:
   -h, --help            show this help message and exit
-  -v, --verbose         print all elements. (default: outputs up to 100)
+  -v, --verbose         print all elements. (default: up to 100 elements)
+  -m, --max-count N     print at most N elements, also with -v.
   -i, --increase-limit  truncate at the page size instead of 128 characters.
   -n, --no-pager        do not use the pager.
 ```
@@ -3234,19 +3242,20 @@ Guesses use default integer argument locations; function ABI and argument types 
 
 ## `envp`
 
-Display the current envp from __environ, the envp arrays managed by libc, and the initial envp.
+Display the current envp from __environ (or the initial envp if it is unavailable), and the one libc allocated last.
 
 ### Syntax
 
 ```text
-usage: envp [-h] [-v] [-i] [-n] [ARRAY]
+usage: envp [-h] [-v] [-m N] [-i] [-n] [ARRAY]
 
 positional arguments:
   ARRAY                 address of the envp array.
 
 options:
   -h, --help            show this help message and exit
-  -v, --verbose         print all elements. (default: outputs up to 100)
+  -v, --verbose         print all elements. (default: up to 100 elements)
+  -m, --max-count N     print at most N elements, also with -v.
   -i, --increase-limit  truncate at the page size instead of 128 characters.
   -n, --no-pager        do not use the pager.
 ```
@@ -3559,13 +3568,14 @@ Dump chains from _IO_list_all.
 ### Syntax
 
 ```text
-usage: fpchain [-h] [address]
+usage: fpchain [-h] [-m N] [address]
 
 positional arguments:
-  address     the _IO_list_all (ofl_head of musl) address to parse.
+  address            the _IO_list_all (ofl_head of musl) address to parse.
 
 options:
-  -h, --help  show this help message and exit
+  -h, --help         show this help message and exit
+  -m, --max-count N  display at most N entries (0: unlimited).
 ```
 
 ### Examples
@@ -5639,6 +5649,7 @@ command:
 
 ```text
 For integer bases other than base1, each leading zero symbol represents one zero byte.
+base1 loses the leading zero bytes (e.g., `0001` and `01` in hex have the same symbols).
 base3, base4 and base8 use `123`, `1234` and `abcdefgh`, not the digits from 0.
 ```
 
@@ -5672,6 +5683,7 @@ base-n-decode file /tmp/data.bin 0x10 0x20
 
 ```text
 For integer bases other than base1, each leading zero symbol represents one zero byte.
+base1 loses the leading zero bytes (e.g., `0001` and `01` in hex have the same symbols).
 base3, base4 and base8 use `123`, `1234` and `abcdefgh`, not the digits from 0.
 ```
 
@@ -5703,6 +5715,7 @@ base-n-decode memory $rsp 0x20
 
 ```text
 For integer bases other than base1, each leading zero symbol represents one zero byte.
+base1 loses the leading zero bytes (e.g., `0001` and `01` in hex have the same symbols).
 base3, base4 and base8 use `123`, `1234` and `abcdefgh`, not the digits from 0.
 ```
 
@@ -5735,6 +5748,7 @@ base-n-decode value --hex "51 55 46 42"
 
 ```text
 For integer bases other than base1, each leading zero symbol represents one zero byte.
+base1 loses the leading zero bytes (e.g., `0001` and `01` in hex have the same symbols).
 base3, base4 and base8 use `123`, `1234` and `abcdefgh`, not the digits from 0.
 ```
 
@@ -5758,6 +5772,7 @@ command:
 
 ```text
 For integer bases other than base1, each leading zero symbol represents one zero byte.
+base1 loses the leading zero bytes (e.g., `0001` and `01` in hex have the same symbols).
 base3, base4 and base8 use `123`, `1234` and `abcdefgh`, not the digits from 0.
 ```
 
@@ -5791,6 +5806,7 @@ base-n-encode file /tmp/data.bin 0x10 0x20
 
 ```text
 For integer bases other than base1, each leading zero symbol represents one zero byte.
+base1 loses the leading zero bytes (e.g., `0001` and `01` in hex have the same symbols).
 base3, base4 and base8 use `123`, `1234` and `abcdefgh`, not the digits from 0.
 ```
 
@@ -5822,6 +5838,7 @@ base-n-encode memory $rsp 0x20
 
 ```text
 For integer bases other than base1, each leading zero symbol represents one zero byte.
+base1 loses the leading zero bytes (e.g., `0001` and `01` in hex have the same symbols).
 base3, base4 and base8 use `123`, `1234` and `abcdefgh`, not the digits from 0.
 ```
 
@@ -5854,6 +5871,7 @@ base-n-encode value --hex "41 42 43 44"
 
 ```text
 For integer bases other than base1, each leading zero symbol represents one zero byte.
+base1 loses the leading zero bytes (e.g., `0001` and `01` in hex have the same symbols).
 base3, base4 and base8 use `123`, `1234` and `abcdefgh`, not the digits from 0.
 ```
 
@@ -6246,7 +6264,7 @@ is-mem-zero $rsp 0x100
 
 ## `morse-decode`
 
-The base command to decode morse code.
+The base command to decode Morse code.
 
 ### Syntax
 
@@ -6269,7 +6287,7 @@ A slash (e.g., `.- / -...`) also separates words, and line breaks are kept.
 
 ## `morse-decode memory`
 
-Decode morse code from memory values.
+Decode Morse code from memory values.
 
 ### Syntax
 
@@ -6277,8 +6295,8 @@ Decode morse code from memory values.
 usage: morse-decode memory [-h] LOCATION SIZE
 
 positional arguments:
-  LOCATION    start address for morse code decoding.
-  SIZE        the size for morse code decoding (up to 16 MiB), which stops at the first NUL.
+  LOCATION    start address for Morse code decoding.
+  SIZE        the size for Morse code decoding (up to 16 MiB), which stops at the first NUL.
 
 options:
   -h, --help  show this help message and exit
@@ -6299,7 +6317,7 @@ A slash (e.g., `.- / -...`) also separates words, and line breaks are kept.
 
 ## `morse-decode value`
 
-Decode morse code from specified values.
+Decode Morse code from specified values.
 
 ### Syntax
 
@@ -6307,7 +6325,7 @@ Decode morse code from specified values.
 usage: morse-decode value [-h] VALUE
 
 positional arguments:
-  VALUE       the string for morse code decoding.
+  VALUE       the string for Morse code decoding.
 
 options:
   -h, --help  show this help message and exit
@@ -6328,7 +6346,7 @@ A slash (e.g., `.- / -...`) also separates words, and line breaks are kept.
 
 ## `morse-encode`
 
-The base command to encode morse code.
+The base command to encode Morse code.
 
 ### Syntax
 
@@ -6346,11 +6364,12 @@ command:
 
 ```text
 Uses one space between letters and three spaces between words, and keeps line breaks.
+A character without a code (e.g., `!`) is kept as is, and morse-decode shows it in brackets.
 ```
 
 ## `morse-encode memory`
 
-Encode memory values to morse code.
+Encode memory values to Morse code.
 
 ### Syntax
 
@@ -6358,8 +6377,8 @@ Encode memory values to morse code.
 usage: morse-encode memory [-h] LOCATION SIZE
 
 positional arguments:
-  LOCATION    start address for morse code encoding.
-  SIZE        the size for morse code encoding (up to 1 MiB), which stops at the first NUL.
+  LOCATION    start address for Morse code encoding.
+  SIZE        the size for Morse code encoding (up to 1 MiB), which stops at the first NUL.
 
 options:
   -h, --help  show this help message and exit
@@ -6375,11 +6394,12 @@ morse-encode memory $rsp 0x20
 
 ```text
 Uses one space between letters and three spaces between words, and keeps line breaks.
+A character without a code (e.g., `!`) is kept as is, and morse-decode shows it in brackets.
 ```
 
 ## `morse-encode value`
 
-Encode specified values to morse code.
+Encode specified values to Morse code.
 
 ### Syntax
 
@@ -6387,7 +6407,7 @@ Encode specified values to morse code.
 usage: morse-encode value [-h] VALUE
 
 positional arguments:
-  VALUE       the string for morse code encoding.
+  VALUE       the string for Morse code encoding.
 
 options:
   -h, --help  show this help message and exit
@@ -6403,6 +6423,7 @@ morse-encode value AAAA
 
 ```text
 Uses one space between letters and three spaces between words, and keeps line breaks.
+A character without a code (e.g., `!`) is kept as is, and morse-decode shows it in brackets.
 ```
 
 ## `seq-length`
@@ -13520,7 +13541,7 @@ positional arguments:
 options:
   -h, --help            show this help message and exit
   -V, --version VERSION
-                        use specific kernel version. (default: detected kernel version)
+                        use a specific kernel version. (default: detected kernel version)
   -n, --no-pager        do not use the pager.
   -q, --quiet           enable quiet mode.
 ```
@@ -13796,7 +13817,7 @@ options:
 ### Notes
 
 ```text
-Simplified pcidev structure:
+Simplified pci_dev structure:
 
 +----------------+   +-pci_bus--------+
 | pci_root_buses |-->| node.next      |-->...
@@ -14304,7 +14325,7 @@ Simplified sysctl_table structure:
 
 ## `ktimer`
 
-Dump the timer.
+Dump the classic timers and the hrtimers.
 
 ### Syntax
 
@@ -14326,21 +14347,21 @@ options:
 ```text
 Simplified timer structure (per-cpu):
 
-+-timer_bases[0]-----+    +-timer_list--+    +-timer_list--+
-| ...                |    | entry       |    | entry       |
-| vectors[0]         |--->|   next      |--->|   next      |--->...
-| ...                |    |   pprev     |    |   pprev     |
-| vectors[511or575]  |    | expires     |    | expires     |
-| ...                |    | function    |    | function    |
-+-timer_bases[1]-----+    | ...         |    | ...         |
-| ...                |    +-------------+    +-------------+
-| vectors[0]         |
-| ...                |
-| vectors[511or575]  |
-| ...                |
-+-timer_bases[2]-----+ <-- v6.9~
-| ...                |
-+--------------------+
++-timer_bases[0]------+    +-timer_list--+    +-timer_list--+
+| ...                 |    | entry       |    | entry       |
+| vectors[0]          |--->|   next      |--->|   next      |--->...
+| ...                 |    |   pprev     |    |   pprev     |
+| vectors[511 or 575] |    | expires     |    | expires     |
+| ...                 |    | function    |    | function    |
++-timer_bases[1]------+    | ...         |    | ...         |
+| ...                 |    +-------------+    +-------------+
+| vectors[0]          |
+| ...                 |
+| vectors[511 or 575] |
+| ...                 |
++-timer_bases[2]------+ <-- v6.9~
+| ...                 |
++---------------------+
 
 Simplified hrtimer structure (per-cpu):
 
@@ -15558,7 +15579,7 @@ options:
 ```gdb
 kmalloc-allocated-by       # simple output
 kmalloc-allocated-by -dt   # useful output
-kmalloc-allocated-by -p 99 # select the `sleep` of pid 99 if there are some
+kmalloc-allocated-by -p 99 # select the `sleep` of pid 99 if there are multiple `sleep` processes
 ```
 
 ### Notes

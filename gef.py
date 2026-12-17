@@ -8235,15 +8235,16 @@ class String:
             a = a.encode("utf-8")
 
         lines = []
-        # a line break is kept (split() would take it as a space between letters)
-        for line in a.split(b"\n"):
+        # a line break (LF, CRLF or CR) is kept (split() would take it as a space between letters)
+        for line in a.splitlines(keepends=True):
+            body = line.rstrip(b"\r\n")
             words = []
             # a slash is also used between words (e.g., ".- / -...")
-            for word in re.split(rb" */ *|   ", line):
+            for word in re.split(rb" */ *|   ", body):
                 # an unknown code is bracketed to keep the boundaries
                 words.append(b"".join(String.MORSE_CODE_DICT.get(elem, b"[" + elem + b"]") for elem in word.split()))
-            lines.append(b" ".join(words))
-        return b"\n".join(lines)
+            lines.append(b" ".join(words) + line[len(body):])
+        return b"".join(lines)
 
     @staticmethod
     def morse_encode(a):
@@ -8255,13 +8256,14 @@ class String:
         MORSE_CODE_REVERSE_DICT = {v: k for k, v in String.MORSE_CODE_DICT.items()}
 
         lines = []
-        # a line break is kept, so that morse_decode() restores it
-        for line in a.split(b"\n"):
+        # a line break (LF, CRLF or CR) is kept, so that morse_decode() restores it
+        for line in a.splitlines(keepends=True):
+            body = line.rstrip(b"\r\n")
             words = []
-            for word in line.split(b" "):
+            for word in body.split(b" "):
                 words.append(b" ".join(MORSE_CODE_REVERSE_DICT.get(bytes([elem]).upper(), bytes([elem])) for elem in word))
-            lines.append(b"   ".join(words))
-        return b"\n".join(lines)
+            lines.append(b"   ".join(words) + line[len(body):])
+        return b"".join(lines)
 
     @staticmethod
     def is_hex(pattern):
@@ -22633,9 +22635,9 @@ class GefThemeCommand(GenericCommand, BufferingOutput):
         self.add_setting("heap_chunk_used", "bright_black", "Color of in-use heap chunks")
         self.add_setting("heap_chunk_freed", "yellow", "Color of freed heap chunks")
         self.add_setting("heap_chunk_size", "bold magenta", "Color of heap chunk sizes")
-        self.add_setting("heap_chunk_flag_prev_inuse", "bold red", "Color of the prev_in_use heap chunk flag")
-        self.add_setting("heap_chunk_flag_non_main_arena", "bold yellow", "Color of the non_main_arena heap chunk flag")
-        self.add_setting("heap_chunk_flag_is_mmapped", "bold blue", "Color of the is_mmapped heap chunk flag")
+        self.add_setting("heap_chunk_flag_prev_inuse", "bold red", "Color of the PREV_INUSE heap chunk flag")
+        self.add_setting("heap_chunk_flag_non_main_arena", "bold yellow", "Color of the NON_MAIN_ARENA heap chunk flag")
+        self.add_setting("heap_chunk_flag_is_mmapped", "bold blue", "Color of the IS_MMAPPED heap chunk flag")
         self.add_setting("heap_freelist_hint", "bold blue", "Color of heap freelist hints")
         self.add_setting("heap_page_address", "bold", "Color of heap page addresses")
         self.add_setting("heap_management_address", "bright_blue", "Color of heap management addresses")
@@ -25711,7 +25713,7 @@ class BreakRelativeVirtualAddressCommand(GenericCommand):
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("offset", metavar="OFFSET", nargs="+",
-                        help="the offset in bytes from the codebase. the words are evaluated as one expression.")
+                        help="the non-negative offset in bytes from the codebase. The words are evaluated as one expression.")
     # a negative expression is a value, not an option (e.g., `brva 0x1000 -$n`)
     parser._negative_number_matcher = re.compile(parser._negative_number_matcher.pattern + r"|-[\d$(]")
     _syntax_ = parser.format_help()
@@ -27011,7 +27013,9 @@ class ArgvCommand(GenericCommand, BufferingOutput):
     _category_ = "02-d. Process Information - Trivial Information"
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
-    parser.add_argument("-v", "--verbose", action="store_true", help="print all elements. (default: outputs up to 100)")
+    parser.add_argument("-v", "--verbose", action="store_true", help="print all elements. (default: up to 100 elements)")
+    parser.add_argument("-m", "--max-count", metavar="N", type=lambda x: AddressUtil.parse_address(x, signed=True),
+                        help="print at most N elements, also with -v.")
     parser.add_argument("-i", "--increase-limit", action="store_true",
                         help="truncate at the page size instead of 128 characters.")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
@@ -27063,7 +27067,7 @@ class ArgvCommand(GenericCommand, BufferingOutput):
                 break
             if addr == 0:
                 break
-            if not self.args.verbose and i >= 100:
+            if self.max_count is not None and i >= self.max_count:
                 self.out.append("...")
                 break
 
@@ -27105,7 +27109,7 @@ class ArgvCommand(GenericCommand, BufferingOutput):
         else:
             split_lines = []
         for i, elem in enumerate(split_lines):
-            if not self.args.verbose and i >= 100:
+            if self.max_count is not None and i >= self.max_count:
                 self.out.append("...")
                 break
 
@@ -27188,6 +27192,12 @@ class ArgvCommand(GenericCommand, BufferingOutput):
     @Decorator.exclude_specific_arch(arch=("x86_16", "ARM32M"))
     @Decorator.require_arch_set
     def do_invoke(self, args):
+        if args.max_count is not None and args.max_count <= 0:
+            raise gdb.GdbError("Invalid maximum count")
+        self.max_count = args.max_count
+        if self.max_count is None and not args.verbose:
+            self.max_count = 100
+
         self.out = []
         if args.array is not None:
             # the given array fails, unlike the ones found
@@ -27219,13 +27229,15 @@ class ArgvCommand(GenericCommand, BufferingOutput):
 
 @register_command
 class EnvpCommand(ArgvCommand):
-    """Display the current envp from __environ, the envp arrays managed by libc, and the initial envp."""
+    """Display the current envp from __environ (or the initial envp if it is unavailable), and the one libc allocated last."""
 
     _cmdline_ = "envp"
     _category_ = "02-d. Process Information - Trivial Information"
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
-    parser.add_argument("-v", "--verbose", action="store_true", help="print all elements. (default: outputs up to 100)")
+    parser.add_argument("-v", "--verbose", action="store_true", help="print all elements. (default: up to 100 elements)")
+    parser.add_argument("-m", "--max-count", metavar="N", type=lambda x: AddressUtil.parse_address(x, signed=True),
+                        help="print at most N elements, also with -v.")
     parser.add_argument("-i", "--increase-limit", action="store_true",
                         help="truncate at the page size instead of 128 characters.")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
@@ -27250,7 +27262,7 @@ class EnvpCommand(ArgvCommand):
         else:
             split_lines = []
         for i, elem in enumerate(split_lines):
-            if not self.args.verbose and i >= 100:
+            if self.max_count is not None and i >= self.max_count:
                 self.out.append("...")
                 break
             elem = self.quote_string(elem, max_size)
@@ -27366,6 +27378,12 @@ class EnvpCommand(ArgvCommand):
     @Decorator.exclude_specific_arch(arch=("x86_16", "ARM32M"))
     @Decorator.require_arch_set
     def do_invoke(self, args):
+        if args.max_count is not None and args.max_count <= 0:
+            raise gdb.GdbError("Invalid maximum count")
+        self.max_count = args.max_count
+        if self.max_count is None and not args.verbose:
+            self.max_count = 100
+
         self.out = []
         if args.array is not None:
             # the given array fails, unlike the ones found
@@ -28790,7 +28808,8 @@ class IouringDumpCommand(GenericCommand, BufferingOutput):
         return found, skipped
 
     def get_iouring_fds(self):
-        if is_remote_debug():
+        # Pin and SDE run the debuggee in their process of this host
+        if is_remote_debug() and not is_pin():
             return []
         pid = Pid.get_pid()
         if not pid:
@@ -29025,7 +29044,12 @@ class PidCommand(GenericCommand):
             if pid in (1, 42000) and not found and all(thread.ptid[1] != pid for thread in gdb.selected_inferior().threads()):
                 pid = None
             if pid:
-                gef_print("Remote PID: {:d}".format(pid))
+                msg = "Remote PID: {:d}".format(pid)
+                # gdbserver out of the PID namespace of the process (e.g., a container) reads its NSpid
+                nspid = Pid.get_nspid(pid, remote=True)
+                if len(nspid) > 1:
+                    msg += " (NSpid: {:s})".format(" : ".join(str(x) for x in nspid))
+                gef_print(msg)
                 return
 
         err("Failed to get pid")
@@ -29079,6 +29103,11 @@ class TidCommand(GenericCommand):
                     break
             else:
                 nspid = []
+        elif is_remote_debug():
+            # gdbserver out of the PID namespace of the process reports the TID of its own namespace
+            pid = Pid.get_pid(remote=True)
+            if pid:
+                nspid = Pid.get_nspid(pid, tid, remote=True)
         if len(nspid) > 1:
             gef_print("TID: {:d} (NSpid: {:s})".format(tid, " : ".join(str(x) for x in nspid)))
         else:
@@ -30847,6 +30876,7 @@ class HijackFdCommand(GenericCommand):
     ]).format(_cmdline_)
 
     _note_ = "\n".join([
+        "OLD_FD loses FD_CLOEXEC, as with dup2().",
         "`socketcall` is not supported; on i386, s390x and m68k with Linux < 4.3, SPARC32 with Linux < 4.4,",
         "or old qemu-user, the socket redirection fails with ENOSYS.",
         "IPv6 socket destinations accept `::1:PORT` and `[::1]:PORT`.",
@@ -60913,10 +60943,12 @@ class RegisterDumpBreakBreakpoint(gdb.Breakpoint):
             else:
                 out.append("{:s}={:#x}".format(r, v))
 
-        if not out:
-            warn("No requested registers could be read: {:s}".format(", ".join(self.regs)))
-            return False
         # once, since they are not checked if set before running
+        if not out:
+            if not self.warned:
+                warn("No requested registers could be read: {:s}".format(", ".join(self.regs)))
+                self.warned = True
+            return False
         if skipped and not self.warned:
             warn("Some requested registers could not be read: {:s}".format(", ".join(skipped)))
             self.warned = True
@@ -60939,7 +60971,7 @@ class RegisterDumpBreakBreakpoint(gdb.Breakpoint):
 
 @register_command
 class RegisterDumpBreakCommand(GenericCommand):
-    """Set a breakpoint which dumps registers silently and continues, if hit."""
+    """Set a breakpoint that dumps registers silently and continues when hit."""
 
     _cmdline_ = "regdump-break"
     _category_ = "01-b. Debugging Support - Breakpoint"
@@ -75696,6 +75728,8 @@ class FpChainCommand(GenericCommand):
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("address", nargs="?", type=AddressUtil.parse_address,
                         help="the _IO_list_all (ofl_head of musl) address to parse.")
+    parser.add_argument("-m", "--max-count", metavar="N", type=lambda x: AddressUtil.parse_address(x, signed=True), default=0,
+                        help="display at most N entries (0: unlimited).")
     _syntax_ = parser.format_help()
 
     _example_ = "\n".join([
@@ -75708,11 +75742,17 @@ class FpChainCommand(GenericCommand):
     @Decorator.exclude_specific_gdb_mode(mode=("qemu-system", "kgdb", "vmware", "wine"))
     @Decorator.exclude_specific_arch(arch=("x86_16", "ARM32M"))
     def do_invoke(self, args):
+        if args.max_count < 0:
+            err("--max-count must be 0 or more")
+            return
+
         # identify_libc also tells uClibc-ng, bionic and a static libc other than glibc, which have FILE of other layouts
         libc = GefUtil.identify_libc()
         if libc is not None and libc not in ["glibc", "musl"]:
             err("Unsupported libc: {:s}".format(libc))
             return
+        if libc is None:
+            info("The libc is unknown, so the layout of glibc is assumed")
 
         # musl links the FILEs opened by fopen() from ofl_head (src/stdio/ofl.c), apart from stdin, stdout and stderr
         if libc == "musl":
@@ -75771,6 +75811,9 @@ class FpChainCommand(GenericCommand):
             # a broken chain (e.g., an overwritten _chain) ends at an invalid address
             if not is_valid_addr(current):
                 warn("Invalid FILE address: {:#x}".format(current))
+                break
+            if i == args.max_count:
+                gef_print("...")
                 break
 
             i += 1
@@ -99213,8 +99256,9 @@ class KernelAddressHeuristicFinderUtil:
                     bases[ops[0]] = hi20 << 12
                 continue
             w = None
-            if follow_index and mnemonic == "add" and len(ops) == 3 and ops[1] in bases and ops[2] not in bases:
-                bases[ops[0]] = bases[ops[1]]
+            # the base may be either operand (`add a3, a3, a0` of set_cpu_online() v7.2.7 with CFI)
+            if follow_index and mnemonic == "add" and len(ops) == 3 and (ops[1] in bases) != (ops[2] in bases):
+                bases[ops[0]] = bases.get(ops[1], bases.get(ops[2]))
                 continue
             got = None
             if got_text_base is not None and mnemonic == "ld" and len(ops) == 2:
@@ -105465,8 +105509,11 @@ class KernelAddressHeuristicFinder:
                     # (`lui s1, 0xc16dc; addi s1, s1, -1712` for cpu_mitigations, then `addi a0, s1, 8`), so try such
                     # addresses before the ones built directly.
                     direct = list(KernelAddressHeuristicFinderUtil.riscv_auipc_use(res, include_lui=is_riscv32()))
+                    # set_cpu_online() of v7.2.7 with CFI adds the word index and then the offset of the bitmap to the anchor
+                    # (`add a3, a3, a0` and `addi a3, a3, 64`), before the offset of __num_online_cpus (`addi a0, a0, 8`)
                     followed = KernelAddressHeuristicFinderUtil.riscv_auipc_gen(
                         res, True, True, 0, False, False, word_only=True, follow_addi=True, include_lui=is_riscv32(),
+                        follow_index=True,
                     )
                     g = itertools.chain(
                         [x for x in followed if x not in direct],
@@ -111604,8 +111651,17 @@ class KernelAddressHeuristicFinder:
                     # the old GDB (e.g., 9.2 and 12.1) prints the link register of RISC-V
                     # 0xffffffff800c76ec <run_timer_softirq+10>: jal ra,0xffffffff800c7678 <run_timer_base>
                     m = re.search(r"\b(?:bl|jal|call)\s+(?:ra,\s*)?(0x\w+)", res)
+                    callee = None
                     if m:
                         callee = int(m.group(1), 16)
+                    elif is_riscv():
+                        # a kernel without the linker relaxation (e.g., v7.2.7 with ftrace) calls by `auipc` and `jalr`
+                        # 0xffffffff800e5182 <run_timer_softirq+18>: auipc ra,0x0
+                        # 0xffffffff800e5186 <run_timer_softirq+22>: jalr  -146(ra)
+                        callee = next(KernelAddressHeuristicFinderUtil.riscv_auipc_gen(
+                            res, False, True, 0, False, False, load_mnemonic="jalr",
+                        ), None)
+                    if callee:
                         res += "\n" + KernelAddressHeuristicFinderUtil.disassemble_until_next_symbol(callee, count)
                 if is_x86_64():
                     g = itertools.chain(
@@ -112070,9 +112126,12 @@ class KernelAddressHeuristicFinder:
                     # Newer x86_64 compilers keep the structure in memory instead, and then the
                     # only candidates are rip-relative operands.
                     # 0xffffffff9cedbb5c <hrtimer_run_queues+92>: mov rax,QWORD PTR [rip+0xe57795] # 0xffffffff9dd332f8
+                    # v3.0 reads `hres_active` by the absolute address, which is near the back-pointers of `clock_base[]`
+                    # 0xffffffff8105b2a0 <hrtimer_run_queues>: mov edx,DWORD PTR ds:0xffffffff81c29b50 <-- hrtimer_bases+0x10
                     if is_x86_64():
                         g2 = itertools.chain(
                             g2,
+                            KernelAddressHeuristicFinderUtil.x86_ds_absolute(res),
                             KernelAddressHeuristicFinderUtil.x64_byte_ptr_rip_base(res),
                             KernelAddressHeuristicFinderUtil.x64_dword_ptr_rip_base(res),
                             KernelAddressHeuristicFinderUtil.x64_qword_ptr_rip_base(res),
@@ -118968,7 +119027,7 @@ class KernelFileSystem:
     def parse_super_block(self, fst, super_block, skip_mount_path=False):
         """Return the FsEntry of `super_block` of the file_system_type `fst`. mount is the first entry of s_mounts,
         and parsed_mount is the mount whose mount point is resolved; both are "-" if the super_block has no mount.
-        `skip_mount_path` skips resolving the mount point."""
+        `skip_mount_path` skips resolving the mount point, which is "skipped"."""
         # name
         name = self.get_fst_name(fst)
 
@@ -118984,16 +119043,19 @@ class KernelFileSystem:
             # an empty list_head (~v6.17) comes back to the head, and NULL ends the chain (v6.18~), which is valid on s390x
             if s_mounts and s_mounts != head:
                 mount = self.get_mount(s_mounts)
+        elif skip_mount_path:
+            # the mounts are looked up in the mount tree before v3.3
+            mount = "skipped"
         else:
             mount = next(self.iter_sb_mounts(super_block), "-")
 
         # mount points
         if mount == "-":
-            # e.g., before v3.3 with `skip_mount_path` or without a mount in the tree, in fill_super() before
-            # vfs_create_mount(), or after fsconfig(FSCONFIG_CMD_CREATE) before fsmount()
+            # e.g., without a mount in the tree before v3.3, in fill_super() before vfs_create_mount(),
+            # or after fsconfig(FSCONFIG_CMD_CREATE) before fsmount()
             parsed_mount, mount_point = "-", "-"
         elif skip_mount_path:
-            parsed_mount, mount_point = "-", "???"
+            parsed_mount, mount_point = "skipped", "skipped"
         else:
             ret = self.get_mount_point(super_block)
             if ret is None:
@@ -119007,7 +119069,7 @@ class KernelFileSystem:
         mount_devname = None
         if isinstance(parsed_mount, int):
             mount_devname = self.get_dev_name(parsed_mount)
-        elif mount != "-":
+        elif isinstance(mount, int):
             mount_devname = self.kpath.get_super_block_info(super_block).devname
         # A block device fs renames the super_block after the device (e.g., "vda1"), while the others keep the name
         # of the type, even on a device (e.g., jffs2 on an MTD device).
@@ -133349,7 +133411,7 @@ class KernelTask:
         # a task that has released itself (e.g., a non-leader thread until do_task_dead()) has no sighand,
         # and 0 is valid on s390x
         if sighand == 0:
-            return {"libc": None, "actions": [], "broken": None}
+            return None
         actions = []
         broken = None
         for index in range(KernelSighand.get_nsig()):
@@ -134970,6 +135032,10 @@ class KernelTaskCommand(GenericCommand, BufferingOutput):
         info = self.ktask.get_sighands(task)
         for message in Kernel.mm().pop_warnings():
             self.warn_add_out(message)
+        if info is None:
+            self.out.append(titlify("signal handlers of `{:s}`".format(comm_string)))
+            self.info_add_out("No sighand (e.g., an exiting thread)")
+            return
         libc = info["libc"]
         nsig = KernelSighand.get_nsig()
         if nsig == 128:
@@ -134977,9 +135043,9 @@ class KernelTaskCommand(GenericCommand, BufferingOutput):
         else:
             libc_names = LinuxSignal.get_libc_names(libc)
         if libc:
-            self.out.append(titlify("sighandlers of `{:s}` ({:s})".format(comm_string, libc)))
+            self.out.append(titlify("signal handlers of `{:s}` ({:s})".format(comm_string, libc)))
         else:
-            self.out.append(titlify("sighandlers of `{:s}`".format(comm_string)))
+            self.out.append(titlify("signal handlers of `{:s}`".format(comm_string)))
         flags_list = [LinuxSignal.format_flags(action["flags"], self.ktask.sa_flags_extra) for action in info["actions"]]
         # SA_RESTORER and the flags only the kernel sees can make the flags wider than the legend
         flags_width = max([42] + [len(flags) for flags in flags_list])
@@ -135100,7 +135166,7 @@ class KernelTaskCommand(GenericCommand, BufferingOutput):
         if is_user and self.args.print_fd:
             members.append((self.ktask.offset_files, "file descriptors"))
         if is_user and self.args.print_sighand:
-            members.append((self.ktask.offset_sighand, "sighandlers"))
+            members.append((self.ktask.offset_sighand, "signal handlers"))
         if is_user and self.args.print_namespace:
             members.append((self.ktask.offset_nsproxy, "namespace"))
         shared = {}
@@ -135122,7 +135188,7 @@ class KernelTaskCommand(GenericCommand, BufferingOutput):
         if is_user and self.args.print_fd and "file descriptors" not in shared:
             additional = True
             self.dump_files(task, comm_string)
-        if is_user and self.args.print_sighand and "sighandlers" not in shared:
+        if is_user and self.args.print_sighand and "signal handlers" not in shared:
             additional = True
             self.dump_sighands(task, comm_string)
         if is_user and self.args.print_namespace and "namespace" not in shared:
@@ -136906,6 +136972,9 @@ class KernelKeyringCommand(GenericCommand, BufferingOutput):
     ))
     @Decorator.only_if_in_kernel_or_kpti_disabled
     def do_invoke(self, args):
+        if args.pid is not None and args.pid < 0:
+            err("PID must not be negative")
+            return
         self.quiet_info("Scanning memory...")
         if not 0 <= args.max_depth <= self.MAX_DEPTH or args.max_keys <= 0:
             err("--max-depth must be between 0 and {:d}, and --max-keys must be positive".format(self.MAX_DEPTH))
@@ -137247,7 +137316,10 @@ class KernelSchedCommand(GenericCommand, BufferingOutput):
         if args.target is not None:
             found = self.resolve_target(entries, current_map)
             if found is None:
-                err("No task matched `{:s}`".format(args.target))
+                if args.user_process_only:
+                    err("No user task matched `{:s}` (-u excludes kernel threads)".format(args.target))
+                else:
+                    err("No task matched `{:s}`".format(args.target))
                 return
             task, pid, comm = found
             self.dump_one(task, pid, comm, current_map)
@@ -141204,11 +141276,14 @@ class KernelOperationsCommand(GenericCommand, BufferingOutput):
         "ucsi_operations",
         "vm_operations_struct",
     ]
+    # the last version of the tables
+    supported_until = (7, 3, 4)
+
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("name", metavar="STRUCT_NAME", choices=types, help="the structure name.")
     parser.add_argument("address", metavar="ADDRESS", nargs="?", type=AddressUtil.parse_address,
                         help="the address interpreted as ops.")
-    parser.add_argument("-V", "--version", help="use specific kernel version. (default: detected kernel version)")
+    parser.add_argument("-V", "--version", help="use a specific kernel version. (default: detected kernel version)")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     parser.add_argument("-q", "--quiet", action="store_true", help="enable quiet mode.")
     _syntax_ = parser.format_help()
@@ -141224,7 +141299,7 @@ class KernelOperationsCommand(GenericCommand, BufferingOutput):
         "Without debug information, CONFIG_RANDSTRUCT=n is required for the structures it reorders",
         "(file_operations, proc_ns_operations, proc_ops, tty_operations, and those of function pointers only).",
         "",
-        "Currently it supports from 3.0 to 7.3.4.",
+        "Currently it supports from 3.0 to {:d}.{:d}.{:d}.".format(*supported_until),
         "",
         "Supported structures:",
         "  " + ",\n  ".join(", ".join(t_grp) for t_grp in slicer(types, 4)),
@@ -142356,6 +142431,8 @@ class KernelOperationsCommand(GenericCommand, BufferingOutput):
             else:
                 err("Invalid kernel version: {!r} (expected MAJOR.MINOR[.PATCH])".format(args.version))
                 return
+            if (major, minor, patch) > self.supported_until:
+                warn("{:s} is newer than the supported versions, so the latest layout is used".format(args.version))
             kversion = KernelVersion(None, args.version, major, minor, patch)
         else:
             self.quiet_info("Scanning memory...")
@@ -143014,6 +143091,12 @@ class KernelPathCommand(GenericCommand, BufferingOutput):
         if not args.meta and args.address is None:
             err("ADDRESS is needed")
             return
+        if args.pid is not None and args.pid < 0:
+            err("PID must not be negative")
+            return
+        if args.task is not None and not is_valid_addr(args.task):
+            err("Invalid task_struct address: {:#x}".format(args.task))
+            return
         pathname = isinstance(args.address, str)
         if pathname and args.type != "auto":
             err("--type cannot be used with a pathname")
@@ -143270,6 +143353,9 @@ class KernelVfsCommand(GenericCommand, BufferingOutput):
         if fd_mode:
             if args.pid is None or args.fd is None:
                 err("--pid and --fd must be used together")
+                return
+            if args.pid < 0 or args.fd < 0:
+                err("PID and FD must not be negative")
                 return
             if args.address is not None:
                 err("ADDRESS cannot be used with --pid/--fd")
@@ -144302,6 +144388,12 @@ class KernelMountCommand(GenericCommand, BufferingOutput):
     ))
     @Decorator.only_if_in_kernel_or_kpti_disabled
     def do_invoke(self, args):
+        if args.pid is not None and args.pid < 0:
+            err("PID must not be negative")
+            return
+        if args.task is not None and not is_valid_addr(args.task):
+            err("Invalid task_struct address: {:#x}".format(args.task))
+            return
         self.quiet_info("Scanning memory...")
 
         ret = self.initialize()
@@ -145868,7 +145960,7 @@ class KernelTimer:
 
 @register_command
 class KernelTimerCommand(GenericCommand, BufferingOutput):
-    """Dump the timer."""
+    """Dump the classic timers and the hrtimers."""
 
     _cmdline_ = "ktimer"
     _category_ = "06-g. Qemu-system/KGDB Cooperation - Linux Advanced"
@@ -145886,21 +145978,21 @@ class KernelTimerCommand(GenericCommand, BufferingOutput):
     _aa_ = "\n".join([
         "Simplified timer structure (per-cpu):",
         "",
-        "+-timer_bases[0]-----+    +-timer_list--+    +-timer_list--+",
-        "| ...                |    | entry       |    | entry       |",
-        "| vectors[0]         |--->|   next      |--->|   next      |--->...",
-        "| ...                |    |   pprev     |    |   pprev     |",
-        "| vectors[511or575]  |    | expires     |    | expires     |",
-        "| ...                |    | function    |    | function    |",
-        "+-timer_bases[1]-----+    | ...         |    | ...         |",
-        "| ...                |    +-------------+    +-------------+",
-        "| vectors[0]         |",
-        "| ...                |",
-        "| vectors[511or575]  |",
-        "| ...                |",
-        "+-timer_bases[2]-----+ <-- v6.9~",
-        "| ...                |",
-        "+--------------------+",
+        "+-timer_bases[0]------+    +-timer_list--+    +-timer_list--+",
+        "| ...                 |    | entry       |    | entry       |",
+        "| vectors[0]          |--->|   next      |--->|   next      |--->...",
+        "| ...                 |    |   pprev     |    |   pprev     |",
+        "| vectors[511 or 575] |    | expires     |    | expires     |",
+        "| ...                 |    | function    |    | function    |",
+        "+-timer_bases[1]------+    | ...         |    | ...         |",
+        "| ...                 |    +-------------+    +-------------+",
+        "| vectors[0]          |",
+        "| ...                 |",
+        "| vectors[511 or 575] |",
+        "| ...                 |",
+        "+-timer_bases[2]------+ <-- v6.9~",
+        "| ...                 |",
+        "+---------------------+",
         "",
         "Simplified hrtimer structure (per-cpu):",
         "",
@@ -146103,6 +146195,11 @@ class KernelTimerCommand(GenericCommand, BufferingOutput):
             self.dump_timer()
         if self.ktimer.hrtimer_initialized:
             self.dump_hrtimer()
+        # the reason is shown before the table
+        if not args.hr_only and not self.ktimer.classic_timer_initialized:
+            self.warn_add_out("Incomplete: the classic timers are not resolved")
+        if not args.classic_only and not self.ktimer.hrtimer_initialized:
+            self.warn_add_out("Incomplete: the hrtimers are not resolved")
         for reason in self.ktimer.incomplete:
             self.warn_add_out("Incomplete: {:s}".format(reason))
         self.print_output(check_terminal_size=True)
@@ -148083,7 +148180,7 @@ class KernelPciDeviceCommand(GenericCommand, BufferingOutput):
     _syntax_ = parser.format_help()
 
     _note_ = "\n".join([
-        "Simplified pcidev structure:",
+        "Simplified pci_dev structure:",
         "",
         "+----------------+   +-pci_bus--------+",
         "| pci_root_buses |-->| node.next      |-->...",
@@ -198724,6 +198821,7 @@ class BaseNDecodeCommand(GenericCommand, BufferingOutput):
 
     _note_ = "\n".join([
         "For integer bases other than base1, each leading zero symbol represents one zero byte.",
+        "base1 loses the leading zero bytes (e.g., `0001` and `01` in hex have the same symbols).",
         "base3, base4 and base8 use `123`, `1234` and `abcdefgh`, not the digits from 0.",
     ])
 
@@ -199003,6 +199101,7 @@ class BaseNEncodeCommand(GenericCommand, BufferingOutput):
 
     _note_ = "\n".join([
         "For integer bases other than base1, each leading zero symbol represents one zero byte.",
+        "base1 loses the leading zero bytes (e.g., `0001` and `01` in hex have the same symbols).",
         "base3, base4 and base8 use `123`, `1234` and `abcdefgh`, not the digits from 0.",
     ])
 
@@ -199293,7 +199392,7 @@ class BaseNEncodeValueCommand(BaseNEncodeCommand):
 
 @register_command
 class MorseDecodeCommand(GenericCommand):
-    """The base command to decode morse code."""
+    """The base command to decode Morse code."""
 
     _cmdline_ = "morse-decode"
     _category_ = "03-e. Memory - Calculation"
@@ -199326,16 +199425,16 @@ class MorseDecodeCommand(GenericCommand):
 
 @register_command
 class MorseDecodeMemoryCommand(MorseDecodeCommand):
-    """Decode morse code from memory values."""
+    """Decode Morse code from memory values."""
 
     _cmdline_ = "morse-decode memory"
     _category_ = "03-e. Memory - Calculation"
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("location", metavar="LOCATION", type=AddressUtil.parse_address,
-                        help="start address for morse code decoding.")
+                        help="start address for Morse code decoding.")
     parser.add_argument("size", metavar="SIZE", type=lambda x: AddressUtil.parse_address(x, signed=True),
-                        help="the size for morse code decoding (up to 16 MiB), which stops at the first NUL.")
+                        help="the size for Morse code decoding (up to 16 MiB), which stops at the first NUL.")
     _syntax_ = parser.format_help()
 
     _example_ = "\n".join([
@@ -199376,13 +199475,13 @@ class MorseDecodeMemoryCommand(MorseDecodeCommand):
 
 @register_command
 class MorseDecodeValueCommand(MorseDecodeCommand):
-    """Decode morse code from specified values."""
+    """Decode Morse code from specified values."""
 
     _cmdline_ = "morse-decode value"
     _category_ = "03-e. Memory - Calculation"
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
-    parser.add_argument("value", metavar="VALUE", help="the string for morse code decoding.")
+    parser.add_argument("value", metavar="VALUE", help="the string for Morse code decoding.")
     _syntax_ = parser.format_help()
 
     _example_ = "\n".join([
@@ -199404,7 +199503,7 @@ class MorseDecodeValueCommand(MorseDecodeCommand):
 
 @register_command
 class MorseEncodeCommand(GenericCommand):
-    """The base command to encode morse code."""
+    """The base command to encode Morse code."""
 
     _cmdline_ = "morse-encode"
     _category_ = "03-e. Memory - Calculation"
@@ -199420,6 +199519,7 @@ class MorseEncodeCommand(GenericCommand):
 
     _note_ = "\n".join([
         "Uses one space between letters and three spaces between words, and keeps line breaks.",
+        "A character without a code (e.g., `!`) is kept as is, and morse-decode shows it in brackets.",
     ])
 
     def __init__(self, *args, **kwargs):
@@ -199436,16 +199536,16 @@ class MorseEncodeCommand(GenericCommand):
 
 @register_command
 class MorseEncodeMemoryCommand(MorseEncodeCommand):
-    """Encode memory values to morse code."""
+    """Encode memory values to Morse code."""
 
     _cmdline_ = "morse-encode memory"
     _category_ = "03-e. Memory - Calculation"
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("location", metavar="LOCATION", type=AddressUtil.parse_address,
-                        help="start address for morse code encoding.")
+                        help="start address for Morse code encoding.")
     parser.add_argument("size", metavar="SIZE", type=lambda x: AddressUtil.parse_address(x, signed=True),
-                        help="the size for morse code encoding (up to 1 MiB), which stops at the first NUL.")
+                        help="the size for Morse code encoding (up to 1 MiB), which stops at the first NUL.")
     _syntax_ = parser.format_help()
 
     _example_ = "\n".join([
@@ -199486,13 +199586,13 @@ class MorseEncodeMemoryCommand(MorseEncodeCommand):
 
 @register_command
 class MorseEncodeValueCommand(MorseEncodeCommand):
-    """Encode specified values to morse code."""
+    """Encode specified values to Morse code."""
 
     _cmdline_ = "morse-encode value"
     _category_ = "03-e. Memory - Calculation"
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
-    parser.add_argument("value", metavar="VALUE", help="the string for morse code encoding.")
+    parser.add_argument("value", metavar="VALUE", help="the string for Morse code encoding.")
     _syntax_ = parser.format_help()
 
     _example_ = "\n".join([
@@ -200045,7 +200145,7 @@ class MultiLineCommand(GenericCommand):
 
 @register_command
 class TimeCommand(GenericCommand):
-    """Measure the time of the GDB command."""
+    """Measure how long a GDB command takes."""
 
     _cmdline_ = "time"
     _category_ = "01-c. Debugging Support - Basic Command Extension"
@@ -200054,6 +200154,10 @@ class TimeCommand(GenericCommand):
     parser.add_argument("cmd", metavar="GDB_CMD", help="gdb command.")
     parser.add_argument("arg", metavar="ARG", nargs="*", help="arguments of gdb command.")
     _syntax_ = parser.format_help()
+
+    _note_ = "\n".join([
+        "CPU is the CPU time of GDB itself, not of the debuggee.",
+    ])
 
     def __init__(self):
         super().__init__(complete="use_user_complete")
@@ -200120,7 +200224,7 @@ class TimeoutCommand(GenericCommand):
         "If the command finishes earlier, nothing happens.",
         "While the command runs the inferior, it is stopped by `interrupt`; otherwise, KeyboardInterrupt is raised,",
         "and the child processes of GDB (e.g., `shell`) get SIGINT as by Ctrl+C.",
-        "Only when qemu-user or pin, the signal of `continue-for-qemu-user` is sent instead of `interrupt`.",
+        "For qemu-user or Pin, the signal of `continue-for-qemu-user` is sent instead of `interrupt`.",
         "A command that resumes the inferior again (e.g., user-defined `c; c`) is interrupted at each resume.",
     ])
 
@@ -211645,6 +211749,9 @@ class KernelSocketCommand(GenericCommand, BufferingOutput):
     ))
     @Decorator.only_if_in_kernel_or_kpti_disabled
     def do_invoke(self, args):
+        if args.fd is not None and args.fd < 0:
+            err("FD must not be negative")
+            return
         self.out = []
         if args.dump:
             args.list_skb = True  # dumping data only makes sense together with the skb listing
@@ -262519,7 +262626,7 @@ class InterruptAfterCommand(GenericCommand):
 
     _note_ = "\n".join([
         "If the inferior stops earlier (e.g., breakpoint, Ctrl+C), the interrupt is canceled.",
-        "Only when qemu-user or pin, the signal of `continue-for-qemu-user` is sent instead of `interrupt`.",
+        "For qemu-user or Pin, the signal of `continue-for-qemu-user` is sent instead of `interrupt`.",
     ])
 
     # GDB API is not thread-safe, so the countdown thread posts the following to the main thread.
@@ -265843,7 +265950,7 @@ class KmallocAllocatedByCommand(GenericCommand):
     _example_ = "\n".join([
         "{0:s}       # simple output",
         "{0:s} -dt   # useful output",
-        "{0:s} -p 99 # select the `sleep` of pid 99 if there are some",
+        "{0:s} -p 99 # select the `sleep` of pid 99 if there are multiple `sleep` processes",
     ]).format(_cmdline_)
 
     _note_ = "\n".join([
@@ -267387,7 +267494,7 @@ class KmallocAllocatedByCommand(GenericCommand):
                 yield ("close(fd)", "close", [fd])
 
             yield "socket AF_INET/UDP -> connect -> getsockname -> getpeername -> close"
-            yield ("fd = socket(AF_INET, SOCK_DGRAM , 0)", "socket", [2, 2, 0])
+            yield ("fd = socket(AF_INET, SOCK_DGRAM, 0)", "socket", [2, 2, 0])
             if u2i(ret_history[-1]) >= 0:
                 fd = ret_history[-1]
                 import socket
@@ -267630,6 +267737,9 @@ class KmallocAllocatedByCommand(GenericCommand):
     @Decorator.only_if_kvm_disabled
     @Decorator.only_if_smp_disabled
     def do_invoke(self, args):
+        if args.pid is not None and args.pid < 0:
+            err("PID must not be negative")
+            return
         # the breakpoint on the user-land of `sleep`, which another task may run now, must be a hardware one
         if not hasattr(gdb, "BP_HARDWARE_BREAKPOINT"): # gdb 11+
             err("Hardware breakpoint requires gdb 11 or later")
@@ -276174,6 +276284,9 @@ class KernelIoUringCommand(GenericCommand, BufferingOutput):
         if args.fd is not None and args.fd < 0:
             err("FD must not be negative")
             return
+        if args.pid is not None and args.pid < 0:
+            err("PID must not be negative")
+            return
         if args.type != "auto" and args.address is None:
             err("--type requires ADDRESS")
             return
@@ -276818,6 +276931,9 @@ class KernelUserfaultfdCommand(GenericCommand, BufferingOutput):
     ))
     @Decorator.only_if_in_kernel_or_kpti_disabled
     def do_invoke(self, args):
+        if args.pid is not None and args.pid < 0:
+            err("PID must not be negative")
+            return
         # the owners of ADDRESS are not resolved, so they cannot be selected by pid
         if args.address is not None and args.pid is not None:
             err("ADDRESS and --pid cannot be used together")
@@ -277900,6 +278016,9 @@ class KernelEpitemCommand(GenericCommand, BufferingOutput):
         if args.type != "auto" and args.address is None:
             err("--type requires ADDRESS")
             return
+        if args.pid is not None and args.pid < 0:
+            err("PID must not be negative")
+            return
         self.quiet_info("Scanning memory...")
         if args.address is not None and (args.pid is not None or args.task_filter or args.filter):
             warn("-p, -T and -f are ignored with ADDRESS")
@@ -278547,6 +278666,11 @@ class KernelKvmCommand(GenericCommand, BufferingOutput):
     @Decorator.only_if_specific_arch(arch=("x86_32", "x86_64"))
     @Decorator.only_if_in_kernel_or_kpti_disabled
     def do_invoke(self, args):
+        if args.pid is not None and args.pid < 0:
+            err("PID must not be negative")
+            return
+        if args.meta and args.walk:
+            warn("--walk is ignored with --meta")
         self.quiet_info("Scanning memory...")
         self.kkvm = Kernel.kvm()
         if not self.kkvm.initialize():
@@ -281639,6 +281763,9 @@ class KernelBinderCommand(GenericCommand, BufferingOutput):
     @Decorator.only_if_specific_arch(arch=("x86_32", "x86_64", "ARM32", "ARM64", "RISCV32", "RISCV64"))
     @Decorator.only_if_in_kernel_or_kpti_disabled
     def do_invoke(self, args):
+        if args.pid is not None and args.pid < 0:
+            err("PID must not be negative")
+            return
         self.args = args
         self.quiet_info("Scanning memory...")
         self.kbinder = Kernel.binder()
@@ -282922,6 +283049,9 @@ class KernelLocksCommand(GenericCommand, BufferingOutput):
     ))
     @Decorator.only_if_in_kernel_or_kpti_disabled
     def do_invoke(self, args):
+        if args.pid is not None and args.pid < 0:
+            err("PID must not be negative")
+            return
         self.args = args
         self.locks = {}
         width = max(11, AddressUtil.get_format_address_width())
@@ -283649,6 +283779,9 @@ class KernelPacketCommand(GenericCommand, BufferingOutput):
     ))
     @Decorator.only_if_in_kernel_or_kpti_disabled
     def do_invoke(self, args):
+        if args.pid is not None and args.pid < 0:
+            err("PID must not be negative")
+            return
         self.args = args
         self.quiet_info("Scanning memory...")
         self.kpacket = Kernel.packet()
