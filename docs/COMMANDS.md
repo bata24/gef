@@ -1421,7 +1421,7 @@ asm -i code.asm
 Available architectures and modes:
  - ARM        ARM / THUMB
  - ARM64      ARM
- - MIPS       32 / 64
+ - MIPS       32 / 64 / n32
  - PPC        32 / 64
  - SPARC      32 / 32PLUS / 64
  - X86        16 / 32 / 64
@@ -1514,7 +1514,7 @@ ARGS:
 Available architectures and modes:
  - ARM        ARM / THUMB
  - ARM64      ARM
- - MIPS       32 / 64
+ - MIPS       32 / 64 / n32
  - PPC        32 / 64
  - SPARC      32 / 32PLUS / 64
  - X86        16 / 32 / 64
@@ -1591,7 +1591,7 @@ dasm -i code.hex
 Available architectures and modes:
  - ARM        ARM / THUMB
  - ARM64      ARM
- - MIPS       32 / 64
+ - MIPS       32 / 64 / n32
  - PPC        32 / 64
  - SPARC      32 / 32PLUS / 64
  - X86        16 / 32 / 64
@@ -14609,7 +14609,7 @@ ADDRESS is the starting node or head; the first displayed entry is the pointer
 read from ADDRESS+OFFSET, not ADDRESS itself. NULL and a returning sentinel head
 are therefore also shown as the final entry.
 In the kernel (qemu-system, KGDB and VMware), the end of hlist_nulls (an odd value) and LIST_POISON1/2
-of list_del() also stop the walk.
+of list_del() also stop the walk, except for a list in the user space.
 ```
 
 ## `kwalk maple`

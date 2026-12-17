@@ -11398,15 +11398,16 @@ class X86_64(X86):
     def get_ith_parameter(self, i, in_func=True, sp=None):
         function_parameters = self.function_parameters
         home_slots = 0
-        # PE of Wine uses the Windows x64 ABI (the stack arguments are above the home area of 4 registers);
-        # winedbg reports PE as a shared library, and the module at pc is the caller or the callee
+        # PE of Wine uses the Windows x64 ABI (the stack arguments are above the home area of 4 registers), and the
+        # module at pc is the caller or the callee. Its header is read from the memory, since winedbg before 2020 does
+        # not report the modules to gdb, and the file may be only in a container
         if is_wine():
-            path = gdb.solib_name(current_arch.pc)
-            if path and os.path.isfile(path):
-                with open(path, "rb") as f:
-                    if f.read(2) == b"MZ":
-                        function_parameters = self.function_parameters_windows
-                        home_slots = len(function_parameters)
+            section = ProcessMap.process_lookup_address(current_arch.pc)
+            if section is not None and section.path:
+                load_base = ProcessMap.get_section_load_base_address(section)
+                if read_memory(load_base, 2, safe=True) == b"MZ":
+                    function_parameters = self.function_parameters_windows
+                    home_slots = len(function_parameters)
         if i < len(function_parameters):
             reg = function_parameters[i]
             # x32 passes a 64-bit integer in one register, unlike its 32-bit pointer
@@ -40926,14 +40927,18 @@ class FutureCallsCommand(GenericCommand, BufferingOutput):
 
             if current_arch.is_call(insn):
                 next_pc = insn.address + max(1, len(insn.opcodes))
-                # a call of MIPS returns after its delay slot
-                if current_arch.has_delay_slot:
+                # a call of MIPS returns after its delay slot, except for a compact one of R6 (e.g., `balc` and `jialc`),
+                # and `.hb` (hazard barrier) does not change it
+                delay_slot = current_arch.has_delay_slot
+                if is_mips() and insn.mnemonic.replace(".hb", "").endswith("c"):
+                    delay_slot = False
+                if delay_slot:
                     next_pc += len(insn.opcodes)
                 next_pc = AddressUtil.normalize_address(next_pc)
                 # the delay slot of MIPS may set an argument or a register that the caller keeps (e.g., `jal f; li a0, 6`
                 # and `jal f; addiu s1, s1, -1`), so the registers are read after it, where the call has been taken
                 stepped = None
-                if current_arch.has_delay_slot:
+                if delay_slot:
                     stepped = self.step(tracer, parent, insn)
                 regs = {}
                 for reg, uc_reg in tracer.regs.items():
@@ -40949,13 +40954,10 @@ class FutureCallsCommand(GenericCommand, BufferingOutput):
                     # PE of Wine uses the Windows x64 ABI by the module of the caller (see X86_64.get_ith_parameter)
                     is_pe = False
                     if is_wine() and is_x86_64():
-                        path = gdb.solib_name(insn.address)
-                        if path and os.path.isfile(path):
-                            try:
-                                with open(path, "rb") as f:
-                                    is_pe = f.read(2) == b"MZ"
-                            except OSError:
-                                pass # e.g., removed after the check, and then it is taken as ELF
+                        section = ProcessMap.process_lookup_address(insn.address)
+                        if section is not None and section.path:
+                            load_base = ProcessMap.get_section_load_base_address(section)
+                            is_pe = read_memory(load_base, 2, safe=True) == b"MZ"
                     home_slots = 0
                     if is_x86_32():
                         args = []
@@ -41623,11 +41625,17 @@ class StubBreakpoint(gdb.Breakpoint):
         # the caller. It is not deferred until the next continue, which steps over the address with the call not skipped.
         others = []
         later = []
+        tested = []
         for bp in gdb.breakpoints() or []:
             # gdb tests the condition of a breakpoint made after this stub at the caller, after the `return` below
             if bp.condition and bp.number > self.number:
                 if stops_at(bp, pc, test_condition=False):
                     later.append(str(bp.number))
+            # gdb has tested the condition of one made before this stub, and testing it again repeats its side effects
+            # (e.g., `$n++` and a function call)
+            elif bp.condition:
+                if stops_at(bp, pc, test_condition=False):
+                    tested.append(str(bp.number))
             elif stops_at(bp, pc):
                 others.append(str(bp.number))
 
@@ -41668,6 +41676,9 @@ class StubBreakpoint(gdb.Breakpoint):
         if later:
             msg = "Breakpoint {:s} at the same address tests the condition at the caller, since it is made after the stub"
             info(msg.format(", ".join(later)))
+        if tested:
+            msg = "Breakpoint {:s} at the same address stops at the caller if the condition was true, since the call is skipped"
+            info(msg.format(", ".join(tested)))
 
         # gdb steps over the breakpoints where it resumes, so stop for them at the caller (e.g., `b *ADDR` after the call)
         pc = get_register("$pc")
@@ -41800,7 +41811,7 @@ class CapstoneDisassembleCommand(GenericCommand):
     valid_arch_modes = {
         "ARM" : ["ARM", "THUMB"],
         "ARM64" : ["ARM"],
-        "MIPS" : ["32", "64"],
+        "MIPS" : ["32", "64", "n32"],
         "PPC" : ["32", "64"],
         "SPARC" : ["32", "32PLUS", "64"],
         "X86" : ["16", "32", "64"],
@@ -41903,7 +41914,8 @@ class CapstoneDisassembleCommand(GenericCommand):
                     return
         if "mode" in kwargs:
             arch = kwargs.get("arch", current_arch.arch)
-            kwargs["mode"] = kwargs["mode"].upper()
+            # the mode of MIPS n32 is in lowercase, as the one of current_arch
+            kwargs["mode"] = kwargs["mode"].upper().replace("N32", "n32")
             # the modes added by the user (e.g., `mode=ARM+V8`) are passed to capstone as is
             if arch in self.valid_arch_modes and kwargs["mode"].split("+")[0] not in self.valid_arch_modes[arch]:
                 err("Unsupported mode: {:s}".format(kwargs["mode"]))
@@ -49577,7 +49589,7 @@ class AssembleCommand(GenericCommand):
     valid_arch_modes = {
         "ARM" : ["ARM", "THUMB"],
         "ARM64" : ["ARM"],
-        "MIPS" : ["32", "64"],
+        "MIPS" : ["32", "64", "n32"],
         "PPC" : ["32", "64"],
         "SPARC" : ["32", "32PLUS", "64"],
         "X86" : ["16", "32", "64"],
@@ -49626,7 +49638,8 @@ class AssembleCommand(GenericCommand):
         else:
             arch_s = "X86"
         if args.mode is not None:
-            mode_s = args.mode.upper()
+            # the mode of MIPS n32 is in lowercase, as the one of current_arch
+            mode_s = args.mode.upper().replace("N32", "n32")
         elif current_arch is not None and current_arch.arch == arch_s:
             mode_s = current_arch.mode
         elif arch_s == "X86":
@@ -49776,7 +49789,8 @@ class DisassembleCommand(GenericCommand):
         else:
             arch_s = "X86"
         if args.mode is not None:
-            mode_s = args.mode.upper()
+            # the mode of MIPS n32 is in lowercase, as the one of current_arch
+            mode_s = args.mode.upper().replace("N32", "n32")
         elif current_arch is not None and current_arch.arch == arch_s:
             mode_s = current_arch.mode
         elif arch_s == "X86":
@@ -53475,7 +53489,8 @@ class KernelChecksecCommand(GenericCommand):
     @staticmethod
     def find_file_system(name):
         """Return whether a filesystem of the type `name` that `kfilesystems` lists has a super_block (is mounted),
-        or None if it lists nothing. It is False if kfilesystems shows only an error.
+        or None if it lists nothing. It is False if kfilesystems shows only an error, and it is decided by the entries
+        before an unreadable one, which kfilesystems shows.
         A type that is only registered is listed without a super_block, so it does not count."""
         if Kernel.version() is None:
             # kfilesystems shows only the error
@@ -53489,6 +53504,9 @@ class KernelChecksecCommand(GenericCommand):
                 if kind != "entry":
                     continue
                 found = bool(found) or (value.name == name and value.super_block is not None)
+        except gdb.MemoryError:
+            # kfilesystems shows the entries before it
+            return bool(found)
         except gdb.error:
             # kfilesystems stops with the error, and shows only the error
             return False
@@ -66293,9 +66311,9 @@ class PatchCommand(GenericCommand):
             return 1
         if self.args.phys:
             return 0
-        # $pc has it also without the symbol (e.g., stripped)
+        # $pc has it also without the symbol (e.g., stripped), and it may be unreadable (e.g., a partial core file)
         pc = current_arch.pc
-        if addr == pc & ~1:
+        if pc is not None and addr == pc & ~1:
             return pc & 1
         # Their symbols have the ISA bit (so the even start of a function is of the previous symbol), and gdb decodes
         # them by it also at an even address
@@ -66338,10 +66356,12 @@ class PatchCommand(GenericCommand):
         big_endian = Endian.is_big_endian()
         mode = getattr(self.args, "mode", None)
         if is_arm32() or is_arm32_cortex_m():
+            pc = current_arch.pc
             if mode is None:
                 if is_arm32_cortex_m() or addr & 1:
                     mode = "thumb"
-                elif not self.args.phys and addr == (current_arch.pc & ~1):
+                # $pc may be unreadable (e.g., a partial core file), and then --mode is needed
+                elif not self.args.phys and pc is not None and addr == (pc & ~1):
                     if current_arch.is_thumb():
                         mode = "thumb"
                     else:
@@ -67177,6 +67197,11 @@ class PatchPatternCommand(PatchCommand):
                 err("LOCATION is required without -d")
                 return
 
+        # an architecture of a width that GEF does not support (e.g., `set architecture avr`) has no default
+        if args.period is None and not AddressUtil.is_supported_width():
+            err("Specify the period (-n) on this architecture")
+            return
+
         # evaluated after the checks, so that a refused command does not change the state (e.g., `$n++`)
         try:
             if not args.dry_run:
@@ -67255,8 +67280,15 @@ class PatchNopCommand(PatchCommand):
                     code += b"\xaf\xf3\x00\x80" # nop.w
                     continue
             elif is_riscv():
-                # a 2-byte instruction means the C extension, so use c.nop for the 2-byte remainder
-                if size % nop_op_len == 2:
+                # a 2-byte instruction means the C extension, so use c.nop for the 2-byte remainder. The length of -b
+                # (its mnemonic is None) does not tell it, so the CPU must have it (e.g., not RV64I only), which the ISA
+                # letters of AT_HWCAP tell in a process
+                rvc = True
+                if mnemonic is None:
+                    hwcap = (Auxv.get_auxiliary_values() or {}).get("AT_HWCAP")
+                    if hwcap is not None and (hwcap & (1 << 2)) == 0: # COMPAT_HWCAP_ISA_C
+                        rvc = False
+                if size % nop_op_len == 2 and rvc:
                     code += insn * (size // nop_op_len) + b"\x01\x00" # c.nop
                     continue
             elif is_xtensa():
@@ -67324,6 +67356,10 @@ class PatchNopCommand(PatchCommand):
                 err("--phys requires LOCATION")
                 return
             location = current_arch.pc
+            # e.g., a partial core file or an old gdbstub
+            if location is None:
+                err("Could not read $pc; specify LOCATION")
+                return
         else:
             # evaluated after the checks, so that a refused command does not change the state (e.g., `$n++`)
             try:
@@ -67442,6 +67478,10 @@ class PatchInfloopCommand(PatchCommand):
                 err("--phys requires LOCATION")
                 return
             location = current_arch.pc
+            # e.g., a partial core file or an old gdbstub
+            if location is None:
+                err("Could not read $pc; specify LOCATION")
+                return
         else:
             # evaluated after the checks, so that a refused command does not change the state (e.g., `$n++`)
             try:
@@ -67512,6 +67552,10 @@ class PatchTrapCommand(PatchCommand):
                 err("--phys requires LOCATION")
                 return
             location = current_arch.pc
+            # e.g., a partial core file or an old gdbstub
+            if location is None:
+                err("Could not read $pc; specify LOCATION")
+                return
         else:
             # evaluated after the checks, so that a refused command does not change the state (e.g., `$n++`)
             try:
@@ -67765,6 +67809,10 @@ class PatchRetCommand(PatchCommand):
                 err("--phys requires LOCATION")
                 return
             location = current_arch.pc
+            # e.g., a partial core file or an old gdbstub
+            if location is None:
+                err("Could not read $pc; specify LOCATION")
+                return
         else:
             # evaluated after the checks, so that a refused command does not change the state (e.g., `$n++`)
             try:
@@ -67851,6 +67899,10 @@ class PatchSyscallCommand(PatchCommand):
                 err("--phys requires LOCATION")
                 return
             location = current_arch.pc
+            # e.g., a partial core file or an old gdbstub
+            if location is None:
+                err("Could not read $pc; specify LOCATION")
+                return
         else:
             # evaluated after the checks, so that a refused command does not change the state (e.g., `$n++`)
             try:
@@ -68180,6 +68232,11 @@ class PatchRangeReplaceCommand(PatchCommand):
                 chunk_size = get_pagesize()
             for area_start, area_end in areas:
                 for addr, data in GefUtil.iter_readable_chunks(area_start, area_end, chunk_size, reader):
+                    # an unreadable page may be readable up to a point (e.g., a device smaller than a page in qemu-system),
+                    # and its first byte tells it without the search of the readable part
+                    if data is None and reader(addr, 1) is not None:
+                        page_end = min(align(addr + 1, get_pagesize()), area_end)
+                        data = GefUtil.read_readable_part(addr, page_end - addr, reader)
                     if data is None:
                         continue
                     if current < addr:
@@ -68713,10 +68770,19 @@ class DereferenceCommand(GenericCommand):
 
             try:
                 if not blacklisted:
+                    # the filters, the frame split, the recursion and the line use one value, since the memory may change
+                    # between the reads (e.g., MMIO and another process), and the line takes it from the same cache
+                    addrs, error = AddressUtil.recursive_dereference(current_address, phys=self.args.phys)
+                    if len(addrs) > 1:
+                        v = addrs[1]
+                    elif error:
+                        v = current_address # the slot points to itself (e.g., an empty list_head)
+                    else:
+                        raise gdb.MemoryError("Cannot access memory at address {:#x}".format(current_address))
+
                     # valid address filtering
                     # (a value in the blacklist must not be read even to check it, like the register info)
                     if self.args.is_addr:
-                        v = self.read_int_from_memory(current_address)
                         if AddressUtil.is_in_dereference_blacklist(v):
                             continue
                         if not is_valid_addr(v):
@@ -68724,25 +68790,21 @@ class DereferenceCommand(GenericCommand):
 
                     # invalid address filtering
                     if self.args.is_not_addr:
-                        v = self.read_int_from_memory(current_address)
                         if not AddressUtil.is_in_dereference_blacklist(v) and is_valid_addr(v):
                             continue
 
                     # zero filtering
                     if self.args.is_zero:
-                        v = self.read_int_from_memory(current_address)
                         if v != 0:
                             continue
 
                     # non-zero filtering
                     if self.args.is_not_zero:
-                        v = self.read_int_from_memory(current_address)
                         if v == 0:
                             continue
 
                     # mask hits filtering
                     if self.args.mask_hits is not None:
-                        v = self.read_int_from_memory(current_address)
                         hit = False
                         for m in self.args.mask_hits:
                             masked = v & m[0]
@@ -68754,7 +68816,6 @@ class DereferenceCommand(GenericCommand):
 
                     # mask no-hits filtering
                     if self.args.no_mask_hits is not None:
-                        v = self.read_int_from_memory(current_address)
                         hit = False
                         for m in self.args.no_mask_hits:
                             masked = v & m[0]
@@ -68766,7 +68827,6 @@ class DereferenceCommand(GenericCommand):
 
                     # permission filtering
                     if self.args.perm is not None:
-                        v = self.read_int_from_memory(current_address)
                         pm = ProcessMap.lookup(v)
                         if pm.section is None:
                             continue
@@ -68776,7 +68836,6 @@ class DereferenceCommand(GenericCommand):
                     # uniq filtering after the others, which omits the value of the line just before like `*` of hexdump.
                     # The line with a tag or the registers pointing to it is not omitted, so that they are shown.
                     if self.args.uniq:
-                        v = self.read_int_from_memory(current_address)
                         omittable = not self.tags_dict.get(idx) and not regs_info
                         if v == last_value:
                             if not self.args.reverse:
@@ -68827,7 +68886,6 @@ class DereferenceCommand(GenericCommand):
                 # -q does not show retaddr[N] in the line, so compare the value with the frames
                 frame_split = False
                 if self.args.frame_split and not blacklisted:
-                    v = self.read_int_from_memory(current_address)
                     frame_split = DereferenceCommand.get_retaddr_index(v) is not None
 
                 # add line
@@ -68838,10 +68896,6 @@ class DereferenceCommand(GenericCommand):
                 line_index = len(out) - 1
                 if frame_split and step > 0:
                     out.append(titlify(""))
-
-                # the value for the recursion, which may fail to be read again (e.g., MMIO and another process)
-                if self.args.depth - 1 > 0 and not blacklisted:
-                    v = self.read_int_from_memory(current_address)
 
             except (RuntimeError, gdb.MemoryError):
                 # e.g., nop DWORD PTR [rax+rax*1+0x0]
@@ -68855,7 +68909,6 @@ class DereferenceCommand(GenericCommand):
                     args = self.args # backup
                     tags_dict = self.tags_dict
                     max_tag_width = self.max_tag_width
-                    reader = self.read_int_from_memory
                     # the nested command is not from tty, which resets repeat_count
                     repeat_count = self.repeat_count
                     flags = ""
@@ -68871,7 +68924,6 @@ class DereferenceCommand(GenericCommand):
                     self.args = args # revert
                     self.tags_dict = tags_dict
                     self.max_tag_width = max_tag_width
-                    self.read_int_from_memory = reader
                     self.repeat_count = repeat_count
                     # the nested lines belong to the line, so that -r keeps them below it
                     for line in ret.splitlines():
@@ -68885,14 +68937,6 @@ class DereferenceCommand(GenericCommand):
     @Decorator.only_if_gdb_running
     @Decorator.require_arch_set
     def do_invoke(self, args):
-
-        def read_int_from_physmem(addr):
-            mem = read_physmem(addr, current_arch.ptrsize)
-            # read_physmem returns None instead of raising an error
-            if mem is None or len(mem) != current_arch.ptrsize:
-                raise gdb.MemoryError("Cannot access memory at address {:#x}".format(addr))
-            return GefUtil.get_unpack()(mem)
-
         slab_contains = args.slab_contains or args.slab_contains_unaligned
         if slab_contains or args.phys:
             if not (is_qemu_system() or is_kgdb() or is_vmware()):
@@ -68945,12 +68989,6 @@ class DereferenceCommand(GenericCommand):
                     return
                 self.tags_dict[tag_idx] = tag
                 self.max_tag_width = max(self.max_tag_width, String.display_width(tag))
-
-        # read memory function
-        if args.phys:
-            self.read_int_from_memory = read_int_from_physmem
-        else:
-            self.read_int_from_memory = read_int_from_memory
 
         # start address
         if args.location is not None:
@@ -70545,6 +70583,10 @@ class PatternCreateCommand(GenericCommand):
         else:
             size = args.size
         if args.period is None:
+            # an architecture of a width that GEF does not support (e.g., `set architecture avr`) has no default
+            if not AddressUtil.is_supported_width():
+                err("Specify the period (-n) on this architecture")
+                return
             period = AddressUtil.get_memory_alignment()
         else:
             period = args.period
@@ -70668,6 +70710,11 @@ class PatternSearchCommand(GenericCommand):
             size = Config.get("pattern.length") * 64
         else:
             size = args.size
+        # an architecture of a width that GEF does not support (e.g., `set architecture avr`) has no default of them
+        if not AddressUtil.is_supported_width():
+            if args.period is None or args.width is None:
+                err("Specify the period (-n) and the width (-w) on this architecture")
+                return
         if args.period is None:
             period = AddressUtil.get_memory_alignment()
         else:
@@ -73417,10 +73464,10 @@ class Ret2dlHintCommand(GenericCommand):
         s += "If they are zero, you have to resolve them from DT_DEBUG entry of _DYNAMIC.\n"
         s += "\n"
         s += "  +-_DYNAMIC @ itself--------+     +---->+-r_debug----------+\n"
-        s += "  | QWORD tag                |     |     | QWORD r_version  |\n"
+        s += "  | QWORD tag                |     |     | DWORD r_version  |\n"
         s += "  | QWORD value              |     |     | QWORD r_map      |<-- HERE\n"
         s += "  +--------------------------+     |     | QWORD r_brk      |\n"
-        s += "  | ...                      |     |     | QWORD r_state    |\n"
+        s += "  | ...                      |     |     | DWORD r_state    |\n"
         s += "  +--------------------------+     |     | QWORD r_ldbase   |\n"
         s += "  | QWORD tag(0x15:DT_DEBUG) |     |     +------------------+\n"
         s += "  | QWORD value              |-----+\n"
@@ -75674,6 +75721,10 @@ class FpChainCommand(GenericCommand):
             gef_print("[{:d}] -> {:s}".format(i, Symbol.format(current, show_address=True)))
             # the end of the chain, even if the address 0 is mapped (e.g., the gateway page of qemu-hppa)
             if current == 0:
+                break
+            # a broken chain (e.g., an overwritten _chain) ends at an invalid address
+            if not is_valid_addr(current):
+                warn("Invalid FILE address: {:#x}".format(current))
                 break
 
             i += 1
@@ -128188,7 +128239,8 @@ class KernelSysctl:
                 bitmap = read_int_from_memory(bitmap)
             if not bitmap:
                 return "-"
-            nbits = data.maxlen
+            # the largest one is ip_local_reserved_ports of 65536 bits, and a broken maxlen must not read a huge one
+            nbits = min(data.maxlen, 0x10000)
             word_bits = current_arch.ptrsize * 8
             raw = read_memory(bitmap, (nbits + word_bits - 1) // word_bits * current_arch.ptrsize)
             words = slice_unpack(raw, current_arch.ptrsize)
@@ -138365,10 +138417,8 @@ class KernelModuleLoadCommand(GenericCommand):
         note = elf.read_shdr(".note.gnu.build-id")
         note_addr = runtime_sections.get(".note.gnu.build-id")
         if note and note_addr:
-            if is_valid_addr(note_addr + len(note) - 1):
-                loaded_note = read_memory(note_addr, len(note))
-            else:
-                loaded_note = None
+            # the note may be unreadable as a whole (e.g., a module unloaded during the check), and then kallsyms is used
+            loaded_note = read_memory(note_addr, len(note), safe=True)
             if loaded_note == note:
                 return mismatches, "build-id"
             if loaded_note is not None:
@@ -140418,13 +140468,18 @@ class KernelCharDevice:
 
         chrdev_addrs = []
         chrdev_seen = set()
+        chrdev_size = align_to_ptrsize(current_arch.ptrsize + 4 * 3 + 64) + current_arch.ptrsize
         for i in range(255):
             chrdevs_i = chrdevs + i * current_arch.ptrsize
             # the following buckets in the same array are not read either, to warn only once
             if not is_valid_addr(chrdevs_i):
                 self.meta.append(("warn", "Incomplete chrdevs: unreadable chrdevs[{:d}] at {:#x}".format(i, chrdevs_i)))
                 return chrdev_addrs
-            addr = read_int_from_memory(chrdevs_i)
+            addr = read_int_from_memory(chrdevs_i, safe=True)
+            if addr is None:
+                # the slot may cross the end of the mapping
+                self.meta.append(("warn", "Incomplete chrdevs: unreadable chrdevs[{:d}] at {:#x}".format(i, chrdevs_i)))
+                return chrdev_addrs
             while addr:
                 if addr in chrdev_seen:
                     self.meta.append(("warn", "Incomplete chrdevs: cycle or duplicate at {:#x}".format(addr)))
@@ -140432,7 +140487,8 @@ class KernelCharDevice:
                 if len(chrdev_seen) >= 0x10000:
                     self.meta.append(("warn", "Incomplete chrdevs: traversal limit reached at {:#x}".format(addr)))
                     return chrdev_addrs
-                if not is_valid_addr(addr):
+                # the whole struct, which merge_devices() reads, may cross the end of a mapping
+                if read_memory(addr, chrdev_size, safe=True) is None:
                     msg = "Incomplete chrdevs: unreadable char_device_struct at {:#x} (bucket {:d})".format(addr, i)
                     self.meta.append(("warn", msg))
                     break
@@ -140566,8 +140622,11 @@ class KernelCharDevice:
             off_name = 0
         registered_ranges = sorted((m["major"] << 20 | m["minor"], m["count"]) for m in regions)
         for cdev, major, minor, range_ in cdev_addrs:
-            kobj_name = read_int_from_memory(cdev + off_name)
-            name_string = read_cstring_from_memory(kobj_name, max_length=0x40) or "<None>"
+            # a broken or freed cdev does not lose the others
+            kobj_name = read_int_from_memory(cdev + off_name, safe=True)
+            name_string = "<None>"
+            if kobj_name:
+                name_string = read_cstring_from_memory(kobj_name, max_length=0x40) or "<None>"
 
             entry = merged.get((major, minor))
             # kobj_map() also accepts another cdev of the same dev and range, which is shown as another row.
@@ -140678,7 +140737,14 @@ class KernelCharDevice:
             else:
                 # the for loop finished without a break
                 offset_ops = offset_list - current_arch.ptrsize
-                checked = [self.is_file_operations(read_int_from_memory(cdev + offset_ops)) for cdev in cdevs]
+                checked = []
+                for cdev in cdevs:
+                    ops = read_int_from_memory(cdev + offset_ops, safe=True)
+                    # an unreadable one (e.g., a broken or freed cdev) cannot be decided
+                    if ops is None:
+                        checked.append(None)
+                    else:
+                        checked.append(self.is_file_operations(ops))
                 if False not in checked and True in checked:
                     self.meta.append(("info", "offsetof(cdev, ops): {:#x}".format(offset_ops)))
                     return offset_ops
@@ -140697,8 +140763,11 @@ class KernelCharDevice:
         if off_count is None:
             off_count = off_dev + 4
         for cdev, major, minor, range_ in cdev_addrs:
-            dev = read_int32_from_memory(cdev + off_dev)
-            count = read_int32_from_memory(cdev + off_count)
+            dev = read_int32_from_memory(cdev + off_dev, safe=True)
+            count = read_int32_from_memory(cdev + off_count, safe=True)
+            if dev is None or count is None:
+                self.meta.append(("warn", "cdev {:#x} is unreadable".format(cdev)))
+                continue
             if (dev, count) != (major << 20 | minor, range_):
                 dev_major, dev_minor = KernelDevice.split_devt(dev)
                 fmt = "cdev {:#x} ({:d}:{:d}, count {:d}) differs from cdev_map ({:d}:{:d}, range {:d})"
@@ -140707,7 +140776,8 @@ class KernelCharDevice:
 
     def resolve_ops_and_parents(self, merged, off_ops):
         """Add "ops" and "parent_name" of the cdev to each entry of `merged`.
-        "ops" is None if `off_ops` is None, and "parent_name" is None if the cdev has no named parent."""
+        "ops" is None if `off_ops` is None or it is unreadable, and "parent_name" is None if the cdev has no named
+        or readable parent."""
         off_parent = GefUtil.offsetof("cdev", "kobj.parent")
         if off_parent is None:
             off_parent = current_arch.ptrsize * 3
@@ -140720,12 +140790,13 @@ class KernelCharDevice:
             if off_ops is None:
                 m["ops"] = None
             else:
-                m["ops"] = read_int_from_memory(m["cdev"] + off_ops)
+                # a broken or freed cdev does not lose the others
+                m["ops"] = read_int_from_memory(m["cdev"] + off_ops, safe=True)
 
             # add parent info: cdev_device_add() makes the struct device the parent, so this is the name of the device
-            parent = read_int_from_memory(m["cdev"] + off_parent)
+            parent = read_int_from_memory(m["cdev"] + off_parent, safe=True)
             if parent and is_valid_addr(parent):
-                name = read_int_from_memory(parent)
+                name = read_int_from_memory(parent, safe=True)
                 if name:
                     m["parent_name"] = read_cstring_from_memory(name, max_length=0x40) or None
         return
@@ -140733,7 +140804,7 @@ class KernelCharDevice:
     def get_device_nodes(self, regions, cdev_addrs, off_ops):
         """Return [(device, name, class_name, major, minor, region_name, cdev, ops, misc_fops), ...] of the device nodes
         (struct device with devt) except for the block devices, or None if devices_kset is unavailable.
-        cdev is None if `cdev_addrs` is None, and ops is None if cdev or `off_ops` is None.
+        cdev is None if `cdev_addrs` is None, and ops is None if cdev or `off_ops` is None or it is unreadable.
         region_name is ??? if `regions` is None (chrdevs is not resolved).
         misc_fops is the fops of struct miscdevice for a misc device, or None.
 
@@ -140821,7 +140892,8 @@ class KernelCharDevice:
             elif cdev is None or off_ops is None:
                 ops = None
             else:
-                ops = read_int_from_memory(cdev + off_ops)
+                # a broken or freed cdev does not lose the others
+                ops = read_int_from_memory(cdev + off_ops, safe=True)
             nodes.append((device, name, class_name, major, minor, region_name, cdev, ops, misc_fops.get(devt)))
         return nodes
 
@@ -141154,6 +141226,9 @@ class KernelOperationsCommand(GenericCommand, BufferingOutput):
                 out.append((typ, name))
             return out
 
+        # mmap_capabilities is only without CONFIG_MMU (e.g., uClinux), which has kobjsize() of mm/nommu.c
+        nommu = Ksym.get_addr("kobjsize") is not None
+
         file_operations = [
             # type       name                                       minver     maxver
             ["ptr",      "owner",                                   None,      None],
@@ -141194,6 +141269,7 @@ class KernelOperationsCommand(GenericCommand, BufferingOutput):
             ["func_ptr", "setlease",                                None,      None],
             ["func_ptr", "fallocate",                               None,      None],
             ["func_ptr", "show_fdinfo",                             "3.8.0",   None],
+            ["func_ptr", "mmap_capabilities",                       "4.0.0",   None,      nommu],
             ["func_ptr", "copy_file_range",                         "4.5.0",   None],
             ["func_ptr", "clone_file_range",                        "4.5.0",   "4.20.0"],
             ["func_ptr", "dedupe_file_range",                       "4.5.0",   "4.20.0"],
@@ -142624,7 +142700,13 @@ class KernelFileSystemsCommand(GenericCommand, BufferingOutput):
         return True
 
     def parse_file_systems(self):
-        results = list(self.kfs.parse_file_systems(self.args.skip_mount_path))
+        # a broken or freed super_block may stop the walk, but the entries before it are shown
+        results = []
+        try:
+            for result in self.kfs.parse_file_systems(self.args.skip_mount_path):
+                results.append(result)
+        except gdb.MemoryError as e:
+            results.append(("warn", "Stopped at unreadable memory: {!s}".format(e)))
         # a long devname (e.g., "/dev/mmcblk0 (guessed)") widens the column, but a longer one (e.g., the source of NFS)
         # shifts the following columns only in its row
         entries = [value for kind, value in results if kind == "entry" and value.super_block is not None]
@@ -210759,7 +210841,12 @@ class KernelPipeCommand(GenericCommand, BufferingOutput):
                 related_files.append("{:#x} ({:s})".format(file, fds))
             self.out.append("inode: {:#x} (related struct file: {:s})".format(inode, ", ".join(related_files)))
 
-            pipe = self.kpipe.get_pipe(inode)
+            # a broken or freed pipe does not lose the others
+            try:
+                pipe = self.kpipe.get_pipe(inode)
+            except gdb.MemoryError as e:
+                self.err_add_out("Failed to read the pipe: {!s}".format(e))
+                continue
             self.out.append("  pipe_inode_info: {:#x}".format(pipe["pipe_inode_info"]))
             self.out.append("    pipe_buffer: {:#x}".format(pipe["bufs"]))
             if self.kpipe.ring_buffer:
@@ -212041,31 +212128,38 @@ class KernelBpfCommand(GenericCommand, BufferingOutput):
         # init
         ret = self.kbpf.initialize()
         progs = maps = links = None
-        links_unreadable = False
+        progs_unreadable = maps_unreadable = links_unreadable = False
         if ret:
-            try:
-                # the progs are also needed to show the progs of the links
-                if args.meta or not args.only_maps:
+            # each idr is shown without the others, and the progs are also needed to show the progs of the links
+            if args.meta or not args.only_maps:
+                try:
                     progs = self.kbpf.get_progs()
-                else:
-                    progs = []
-                if args.meta or not (args.only_progs or args.only_links):
+                except gdb.MemoryError:
+                    progs_unreadable = True
+            else:
+                progs = []
+            if args.meta or not (args.only_progs or args.only_links):
+                try:
                     maps = self.kbpf.get_maps()
-                else:
-                    maps = []
-            except gdb.MemoryError:
-                pass
-            # the progs and the maps are shown without the links
-            if maps is not None and (args.meta or not (args.only_progs or args.only_maps)):
+                except gdb.MemoryError:
+                    maps_unreadable = True
+            else:
+                maps = []
+            if args.meta or not (args.only_progs or args.only_maps):
                 try:
                     links = self.kbpf.get_links()
                 except gdb.MemoryError:
                     links_unreadable = True
         if args.meta or not ret:
             meta = self.kbpf.meta[:]
-            if maps is not None:
+            if progs is not None:
                 meta.append(("info", "Num of progs: {:d}".format(len(progs))))
+            elif progs_unreadable:
+                meta.append(("err", "Failed to read the progs of prog_idr"))
+            if maps is not None:
                 meta.append(("info", "Num of maps: {:d}".format(len(maps))))
+            elif maps_unreadable:
+                meta.append(("err", "Failed to read the maps of map_idr"))
             if links is not None:
                 meta.append(("info", "Num of links: {:d}".format(len(links))))
             elif links_unreadable:
@@ -212074,9 +212168,6 @@ class KernelBpfCommand(GenericCommand, BufferingOutput):
                 func(line)
         if not ret:
             self.quiet_err("Failed to initialize")
-            return
-        if maps is None:
-            self.quiet_err("Not found")
             return
         if args.only_links and links is None:
             # link_idr is introduced from 5.8
@@ -212093,12 +212184,19 @@ class KernelBpfCommand(GenericCommand, BufferingOutput):
 
         # dump
         self.out = []
-        if not (args.only_maps or args.only_links):
+        if progs is not None and not (args.only_maps or args.only_links):
             self.dump_bpf_progs(progs)
-        if not (args.only_progs or args.only_links):
+        elif progs_unreadable and not (args.only_maps or args.only_links):
+            self.out.append(titlify("prog_idr"))
+            self.err_add_out("Failed to read the progs of prog_idr")
+        if maps is not None and not (args.only_progs or args.only_links):
             self.dump_bpf_maps(maps)
+        elif maps_unreadable and not (args.only_progs or args.only_links):
+            self.out.append(titlify("map_idr"))
+            self.err_add_out("Failed to read the maps of map_idr")
         if links is not None and not (args.only_progs or args.only_maps):
-            self.dump_bpf_links(links, progs)
+            # the progs of the links are unknown without prog_idr
+            self.dump_bpf_links(links, progs or [])
         elif links_unreadable and not (args.only_progs or args.only_maps):
             self.out.append(titlify("link_idr"))
             self.err_add_out("Failed to read the links of link_idr")
@@ -238411,6 +238509,9 @@ class ObmallocHeapDumpCommand(GenericCommand, BufferingOutput):
     def find_arenas(self, candidates, pools, pool_size):
         """Return the address of arenas, the arena objects and ARENA_SIZE, or (None, [], None).
         The arena object at the arenaindex of each used pool contains the pool."""
+        # the pools may be lost when they are read again (e.g., in non-stop), and then no pool tells the arenas
+        if not pools:
+            return None, [], None
         size = self.ptrsize * 5 + 8
         tried = set()
         for value in candidates:
@@ -245888,8 +245989,10 @@ class VBARCommand(GenericCommand, BufferingOutput):
             vbar_phys = None
             if regname.startswith("$HVBAR"):
                 force_secure = None
-                # Hyp mode has its own translation regime, whose MMU is off until a hypervisor enables it
-                if (get_register("$cpsr") & 0x1f) != 0x1a:
+                # Hyp mode has its own translation regime, whose MMU is off until a hypervisor enables it.
+                # $cpsr may be unreadable (e.g., an old gdbstub), and then it is not taken as Hyp mode
+                cpsr = get_register("$cpsr")
+                if cpsr is None or (cpsr & 0x1f) != 0x1a:
                     if sctlr is None or sctlr & 1:
                         self.err_add_out("Could not translate {:#x} (stop in Hyp mode)".format(vbar))
                         continue
@@ -245986,7 +246089,11 @@ class VBARCommand(GenericCommand, BufferingOutput):
         vbars = self.get_vbar_arm64()
         max_width = max(len(x[2]) for x in self.A64_VECTOR_NAMES)
 
-        base_EL = (get_register("$cpsr") >> 2) & 0b11
+        # $cpsr may be unreadable (e.g., an old gdbstub), and then exception_level() tells it for each VBAR
+        cpsr = get_register("$cpsr")
+        base_EL = None
+        if cpsr is not None:
+            base_EL = (cpsr >> 2) & 0b11
 
         for regname, vbar in vbars:
             title = regname
@@ -246048,6 +246155,9 @@ class VBARCommand(GenericCommand, BufferingOutput):
                             pos = 0
                             while pos < sz:
                                 insn = get_insn(vbar + ofs + pos)
+                                # an undecodable word (e.g., a new instruction for an old capstone)
+                                if insn is None:
+                                    insn = Instruction(vbar + ofs + pos, "(bad)", "", read_memory(vbar + ofs + pos, 4))
                                 insn_str = insn.colored_text(4)
                                 if pos == 0:
                                     s = Color.colorify(s.ljust(max_width), "bold")
@@ -246059,6 +246169,9 @@ class VBARCommand(GenericCommand, BufferingOutput):
                         else:
                             # compact
                             insn = get_insn(vbar + ofs)
+                            # an undecodable word (e.g., a new instruction for an old capstone)
+                            if insn is None:
+                                insn = Instruction(vbar + ofs, "(bad)", "", read_memory(vbar + ofs, 4))
                             insn_str = insn.colored_text(4)
                             s = Color.colorify(s.ljust(max_width), "bold")
                             self.out.append("[{:+#06x}] {:s}: {:s}".format(ofs, s, insn_str))
@@ -246084,6 +246197,13 @@ class VBARCommand(GenericCommand, BufferingOutput):
         id_pfr1 = read_int32_from_memory(0xe000_ed44, safe=True)
         if id_pfr1 is None or (id_pfr1 >> 4) & 0xf == 0:
             vector_names[vector_names.index((0x1c, "SecureFault"))] = (0x1c, "Reserved")
+        # ARMv6-M and ARMv8-M Baseline (CPUID.Architecture is 0xc, e.g., Cortex-M0 and M23) have neither the faults
+        # of the Main Extension nor DebugMonitor, and these vectors are reserved
+        cpuid = read_int32_from_memory(0xe000_ed00, safe=True)
+        if cpuid is not None and (cpuid >> 16) & 0xf == 0xc:
+            for i, (ofs, _) in enumerate(vector_names):
+                if ofs in (0x10, 0x14, 0x18, 0x1c, 0x30):
+                    vector_names[i] = (ofs, "Reserved")
         if ictr is not None:
             for i in range(((ictr & 0xf) + 1) * 32):
                 vector_names.append((0x40 + i * 4, "IRQ #{:d}".format(i)))
@@ -246254,6 +246374,10 @@ class BitInfo:
 
     def make_out(self, regval, split=False):
         self.out = []
+        # the register may be unavailable (e.g., missing in the monitor of an old QEMU)
+        if regval is None:
+            self.out.append("{:s} = <unavailable>".format(Color.colorify(self.name, "bold red")))
+            return self.out
         self.print_value(regval, split)
         self.print_description()
         self.print_bitinfo(regval)
@@ -246327,13 +246451,14 @@ class QemuRegistersCommand(GenericCommand, BufferingOutput):
         cr4 = get_register("cr4", use_monitor=True)
         efer = get_register("efer", use_monitor=True)
         long_mode = efer is not None and bool(efer & (1 << 10))
+        # CR4 may be unavailable (e.g., missing in the monitor of an old QEMU), and then it is taken as 0
         if long_mode:
             base_bits = range(12, 52)
-            if cr4 & (1 << 12):
+            if cr4 is not None and cr4 & (1 << 12):
                 base_desc = "Base of PML5 table"
             else:
                 base_desc = "Base of PML4 table"
-        elif cr4 & (1 << 5):
+        elif cr4 is not None and cr4 & (1 << 5):
             base_bits = range(5, 32)
             base_desc = "Base of page-directory-pointer table (32-byte aligned)"
         else:
@@ -256580,7 +256705,12 @@ class SwitchELCommand(GenericCommand):
         """Switch the AArch64 exception level by rewriting $cpsr, returning whether the CPU is at target_el.
         Refuse AArch32 execution state and unimplemented ELs, and check that the target accepted the new $cpsr.
         """
-        cpsr = get_register("$cpsr") & 0xffff_ffff
+        # e.g., an old or partial gdbstub
+        cpsr = get_register("$cpsr")
+        if cpsr is None:
+            error("Could not read $cpsr")
+            return False
+        cpsr &= 0xffff_ffff
         if cpsr & 0x10:
             error("Switching EL requires AArch64 execution state")
             return False
@@ -256618,7 +256748,11 @@ class SwitchELCommand(GenericCommand):
         except gdb.error:
             error("Maybe unsupported to change to EL{:d}".format(target_el))
             return False
-        actual_cpsr = int(gdb.parse_and_eval("$cpsr")) & 0xffff_ffff
+        actual_cpsr = get_register("$cpsr")
+        if actual_cpsr is None:
+            error("Could not read $cpsr after switching to EL{:d}".format(target_el))
+            return False
+        actual_cpsr &= 0xffff_ffff
         if actual_cpsr & 0x1f != cpsr & 0x1f:
             error("Could not switch to EL{:d}; $cpsr = {:#x}".format(target_el, actual_cpsr))
             return False
@@ -256630,7 +256764,11 @@ class SwitchELCommand(GenericCommand):
     @Decorator.only_if_specific_arch(arch=("ARM64",))
     def do_invoke(self, args):
         # current EL
-        CPSR = get_register("$cpsr") & 0xffff_ffff
+        CPSR = get_register("$cpsr")
+        if CPSR is None:
+            err("Could not read $cpsr") # e.g., an old or partial gdbstub
+            return
+        CPSR &= 0xffff_ffff
         if CPSR & 0x10:
             err("switch-el requires AArch64 execution state")
             return
@@ -256649,8 +256787,8 @@ class SwitchELCommand(GenericCommand):
         else:
             info("Already at EL{:d}".format(args.target_el))
 
-        # reprint CPSR
-        CPSR = int(gdb.parse_and_eval("$cpsr")) & 0xffff_ffff
+        # reprint CPSR, which has been read
+        CPSR = get_register("$cpsr") & 0xffff_ffff
         CurrentEL = (CPSR >> 2) & 0b11
         info("$cpsr = {:#x} (EL{:d})".format(CPSR, CurrentEL))
         return
@@ -270296,7 +270434,7 @@ class KernelWalkListCommand(KernelWalkCommand):
         "read from ADDRESS+OFFSET, not ADDRESS itself. NULL and a returning sentinel head",
         "are therefore also shown as the final entry.",
         "In the kernel (qemu-system, KGDB and VMware), the end of hlist_nulls (an odd value) and LIST_POISON1/2",
-        "of list_del() also stop the walk.",
+        "of list_del() also stop the walk, except for a list in the user space.",
     ])
 
     def __init__(self):
@@ -270305,8 +270443,14 @@ class KernelWalkListCommand(KernelWalkCommand):
 
     def walk_link_list(self, head, offset):
         indent = " " * 12
-        # the ends of the kernel lists may be valid pointers of a list in userland (e.g., an odd one of a packed struct)
-        is_kernel_list = is_qemu_system() or is_kgdb() or is_vmware()
+        # the ends of the kernel lists may be valid pointers of a list in userland (e.g., an odd one of a packed struct),
+        # also of a process where qemu-system, KGDB or VMware stops. The address tells it where the kernel shares the
+        # address space with the user, but not where they have separate ones (e.g., s390x and m68k)
+        is_kernel_list = False
+        if is_qemu_system() or is_kgdb() or is_vmware():
+            is_kernel_list = True
+            if is_x86() or is_arm32() or is_arm64() or is_riscv() or is_mips() or is_ppc() or is_loongarch64() or is_sparc32():
+                is_kernel_list = KernelAddressHeuristicFinderUtil.is_kernel_space(head)
         current = head
         seen = {current}
         idx = 1
@@ -271576,6 +271720,9 @@ class KernelLsm:
         # a module may register hooks too
         consts = KernelAddressHeuristicFinder.consts()
         if consts is None or not consts.MODULES_VADDR:
+            return False
+        # the end may be unknown with the start (e.g., FIXADDR_START of MIPS64, and VMALLOC_END of x86_32)
+        if consts.MODULES_END is None:
             return False
         return consts.MODULES_VADDR <= addr < consts.MODULES_END
 
@@ -279317,7 +279464,10 @@ class KernelCgroup(KernelLayoutReader):
     def find_pids_limit(self, css):
         """Return the offset of pids_cgroup->limit, which is PIDS_MAX (PID_MAX_LIMIT + 1) in the root."""
         page_size = KernelAddressHeuristicFinder.consts().PAGE_SIZE
-        pids_max = [4 * 1024 * 1024 + 1, 0x8000 + 1, page_size * 8 + 1]
+        pids_max = [4 * 1024 * 1024 + 1, 0x8000 + 1]
+        # PID_MAX_LIMIT is PAGE_SIZE * 8 with CONFIG_BASE_SMALL=y, and the page size may be unknown (e.g., MIPS XPA)
+        if page_size is not None:
+            pids_max.append(page_size * 8 + 1)
         data = read_memory(css, 0x300, safe=True)
         if data is None:
             return None
@@ -279533,9 +279683,14 @@ class KernelCgroup(KernelLayoutReader):
         root = self.root_css("memory")
         if not root:
             return None
+        # page_counter counts the pages (v3.19~), so its values are not converted to bytes without the page size
+        # (e.g., the TLB refill handler of MIPS is not parsed)
+        page_size = KernelAddressHeuristicFinder.consts().PAGE_SIZE
+        if page_size is None and Kernel.version() >= "3.19":
+            return None
         page_counter_max = (1 << (ptrsize * 8 - 1)) - 1
-        if is_64bit():
-            page_counter_max //= KernelAddressHeuristicFinder.consts().PAGE_SIZE
+        if is_64bit() and page_size is not None:
+            page_counter_max //= page_size
         layout = None
         for counter, usage, limit in [("memory", "usage", "max"), ("memory", "count", "limit"), ("res", "usage", "limit")]:
             offsets = [GefUtil.offsetof("mem_cgroup", counter + "." + member) for member in [usage, limit]]
@@ -279609,7 +279764,11 @@ class KernelCgroup(KernelLayoutReader):
                 return None
             offsets = [limit - 8, limit]
         unlimited = read_int64_from_memory(root + offsets[1], safe=True)
-        if unlimited not in [4 * 1024 * 1024 + 1, 0x8000 + 1, page_size * 8 + 1]:
+        pids_max = [4 * 1024 * 1024 + 1, 0x8000 + 1]
+        # PID_MAX_LIMIT is PAGE_SIZE * 8 with CONFIG_BASE_SMALL=y (see find_pids_limit)
+        if page_size is not None:
+            pids_max.append(page_size * 8 + 1)
+        if unlimited not in pids_max:
             return None
         return {"counter": offsets[0], "limit": offsets[1], "unlimited": unlimited}
 
@@ -289907,17 +290066,15 @@ class BincompareCommand(GenericCommand, BufferingOutput):
             return
 
         # memory_data
-        # the readable part from the start is compared, e.g., the file crosses the end of the mapping
+        # the readable part from the start is compared, e.g., the file crosses the end of the mapping, or the readable
+        # memory ends within a page (e.g., a device smaller than a page in qemu-system)
         reader = functools.partial(read_memory, safe=True)
-        chunks = []
-        for _, data in GefUtil.iter_readable_chunks(args.address, args.address + size, size, reader):
-            if data is None:
-                break
-            chunks.append(data)
-        if not chunks:
+        memory_data = reader(args.address, size)
+        if memory_data is None:
+            memory_data = GefUtil.read_readable_part(args.address, size, reader)
+        if not memory_data:
             err("Cannot reach memory {:#x}".format(args.address))
             return
-        memory_data = b"".join(chunks)
 
         self.out = []
         self.compare(file_data, memory_data, size)
@@ -293050,7 +293207,12 @@ class ContextManager:
         """Temporarily switch the AArch64 exception level and restore $cpsr on exit, yielding whether it succeeded.
         Report the switch and the restoration to info when given.
         """
-        cpsr = get_register("$cpsr") & 0xffff_ffff
+        cpsr = get_register("$cpsr")
+        if cpsr is None:
+            error("Could not read $cpsr") # e.g., an old or partial gdbstub
+            yield False
+            return
+        cpsr &= 0xffff_ffff
         try:
             switched = SwitchELCommand.switch_el(target_el, error=error)
             if switched and info and (cpsr >> 2) & 0b11 != target_el:
