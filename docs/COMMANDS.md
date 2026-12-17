@@ -2675,12 +2675,12 @@ View / modify the follow-fork-mode and detach-on-fork settings of GDB.
 usage: follow [-h] [-d {on,off}] [{child,parent}]
 
 positional arguments:
-  {child,parent}        set gdb follow settings.
+  {child,parent}        set the follow-fork-mode setting of GDB.
 
 options:
   -h, --help            show this help message and exit
   -d, --detach-on-fork {on,off}
-                        set gdb detach-on-fork settings (off keeps the other process as a stopped inferior).
+                        set the detach-on-fork setting of GDB (off keeps the other process as a stopped inferior).
 ```
 
 ## `format-string-helper`
@@ -3763,7 +3763,7 @@ View / modify the ASLR setting of GDB.
 usage: aslr [-h] [{on,off}]
 
 positional arguments:
-  {on,off}    set gdb aslr settings.
+  {on,off}    set the ASLR setting of GDB.
 
 options:
   -h, --help  show this help message and exit
@@ -3873,7 +3873,7 @@ usage: mte-tags [-h] ADDRESS [COUNT]
 
 positional arguments:
   ADDRESS     the start address to display the MTE tag.
-  COUNT       repeat count for MTE tag displaying (every 16 bytes).
+  COUNT       the number of MTE tags to display (one per 16 bytes).
 
 options:
   -h, --help  show this help message and exit
@@ -3932,12 +3932,19 @@ options:
   -h, --help            show this help message and exit
   -f, --force-heuristic
                         do not use symbols to detect PTR_MANGLE.
-  -v, --verbose         shows the section currently being searched.
+  -v, --verbose         show the section currently being searched.
   -s, --start START     start address of the search.
   -l, --length LENGTH   length of the search.
   -m, --max-results, --limit MAX_RESULTS
                         stop after this many matches (0: unlimited).
   -x, --exec-or-stack   show only the values decoded into executable regions or stacks.
+```
+
+### Notes
+
+```text
+The results are not exhaustive. A value that is itself a valid address, or a small integer (within a page of
+0 or -1), is skipped, since a plain pointer or integer often decodes into a region by chance (especially on 32-bit).
 ```
 
 ## `sighands`
@@ -6856,7 +6863,7 @@ options:
   -t, --to-addr TO_ADDR
                         end of range (exclusive).
   -i, --ignore-non-present
-                        ignores pages which are not present in the output.
+                        ignore non-present pages in the output.
   -n, --no-pager        do not use the pager.
 ```
 
@@ -10293,7 +10300,7 @@ options:
   --heap HEAP         dump only the specified zend_mm_heap (e.g. alloc_globals.mm_heap, or *(zend_mm_heap**)((char*)_tsrm_ls_cache+alloc_globals_offset) on ZTS).
   -n, --no-pager      do not use the pager.
   -v, --verbose       also dump empty bins and the page runs of each chunk.
-  --meta              display offset information.
+  --meta              display offset information (taken from a found heap, since it depends on the PHP version).
 ```
 
 ### Examples
@@ -10859,7 +10866,7 @@ positional arguments:
 
 options:
   -h, --help     show this help message and exit
-  -l, --list     show the supported register names.
+  -l, --list     show the register names of this architecture, and whether the instruction to read it is found.
 ```
 
 ### Examples
@@ -16608,6 +16615,7 @@ constgrep -r /path/to/sysroot/usr/include '__NR_'
 ```text
 The regex is of Python `re`, not of grep (e.g., `O_(RDONLY|WRONLY)$`, not `O_\(RDONLY\|WRONLY\)$`).
 Enclose GREP_PATTERN in double quotes, and put a backslash before each backslash and double quote (e.g., "AT_\\w+").
+A file over 64 MiB is skipped, since it is not a header.
 ```
 
 # 07-c. Misc - Generation
@@ -16752,7 +16760,7 @@ On big-endian targets, use -f asm -b 8 to preserve the original byte order.
 
 ## `ret2dl-hint`
 
-Hint for return-to-dl-resolve.
+Hint for return-to-dl-resolve of the dynamic loader of glibc.
 
 ### Syntax
 

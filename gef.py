@@ -34052,7 +34052,7 @@ class SearchMangledPtrCommand(GenericCommand):
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("-f", "--force-heuristic", action="store_true", help="do not use symbols to detect PTR_MANGLE.")
     parser.add_argument("-v", "--verbose", action="store_true",
-                        help="shows the section currently being searched.")
+                        help="show the section currently being searched.")
     parser.add_argument("-s", "--start", type=AddressUtil.parse_address, help="start address of the search.")
     parser.add_argument("-l", "--length", type=lambda x: AddressUtil.parse_address(x, signed=True),
                         help="length of the search.")
@@ -34062,6 +34062,11 @@ class SearchMangledPtrCommand(GenericCommand):
     parser.add_argument("-x", "--exec-or-stack", action="store_true",
                         help="show only the values decoded into executable regions or stacks.")
     _syntax_ = parser.format_help()
+
+    _note_ = "\n".join([
+        "The results are not exhaustive. A value that is itself a valid address, or a small integer (within a page of",
+        "0 or -1), is skipped, since a plain pointer or integer often decodes into a region by chance (especially on 32-bit).",
+    ])
 
     def print_section(self, section, start, end):
         title = "In "
@@ -35505,7 +35510,8 @@ class ReadSystemRegisterForKgdbCommand(GenericCommand):
     parser = argparse.ArgumentParser(prog=_cmdline_)
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument("reg_name", metavar="REGISTER_NAME", nargs="?", help="register name to read a value.")
-    group.add_argument("-l", "--list", action="store_true", help="show the supported register names.")
+    group.add_argument("-l", "--list", action="store_true",
+                       help="show the register names of this architecture, and whether the instruction to read it is found.")
     _syntax_ = parser.format_help()
 
     _example_ = "\n".join([
@@ -35908,14 +35914,24 @@ class ReadSystemRegisterForKgdbCommand(GenericCommand):
     @Decorator.only_if_specific_gdb_mode(mode=("kgdb",))
     @Decorator.only_if_specific_arch(arch=("x86_32", "x86_64", "ARM32", "ARM64", "RISCV32", "RISCV64"))
     def do_invoke(self, args):
+        dic = ReadSystemRegisterForKgdbCommand.get_register_dict()
         if args.list:
-            for reg in ReadSystemRegisterForKgdbCommand.get_supported_regs():
-                gef_print(reg)
+            # the instruction is searched in the functions by the symbols, which may be missing or freed (.init.text)
+            for reg in dic:
+                if ReadSystemRegisterForKgdbCommand.get_stub_address(reg) is None:
+                    gef_print("{:s} (not found in {:s})".format(reg, ", ".join(dic[reg]["sym"])))
+                else:
+                    gef_print(reg)
             return
 
-        ret = ReadSystemRegisterForKgdbCommand.get_stub_address(args.reg_name)
+        reg_name = args.reg_name.lstrip("$")
+        d = dic.get(reg_name.lower()) or dic.get(reg_name.upper())
+        if d is None:
+            err("Unsupported register on this architecture")
+            return
+        ret = ReadSystemRegisterForKgdbCommand.get_stub_address(reg_name)
         if ret is None:
-            err("Unsupported register")
+            err("Could not find the instruction to read {:s} in {:s}".format(reg_name, ", ".join(d["sym"])))
             return
 
         ret = self.execute_stub(*ret)
@@ -36847,7 +36863,11 @@ class ReadSystemRegisterForQemuArmCommand(GenericCommand):
             # QEMU defines MRRC of PMCCNTR since 10.1, even for PMUv3 (e.g., -cpu max of 7.1 to 10.0)
             if wide and cp_info is not None:
                 return self.mrc_execute(reg_name, wide=False)
-            err("Undefined register or not accessible from the current mode")
+            cpsr = get_register(current_arch.flag_register)
+            if cpsr is not None and (cpsr & 0b11111) == 0b10000:
+                err("Undefined register or not accessible from USR mode")
+            else:
+                err("Undefined register or not accessible from the current mode")
             return None
         value = ret["reg"][current_arch.return_register]
         if wide:
@@ -36869,10 +36889,14 @@ class ReadSystemRegisterForQemuArmCommand(GenericCommand):
             reg_name = reg_name[1:]
 
         ret = self.mrc_execute(reg_name)
-        if ret is not None:
-            # the spelling of the table (e.g., DBGDSCRint)
-            names = {name.upper(): name for name in self.get_register_names()}
-            gef_print("{:s} = {:#x}".format(names.get(reg_name, reg_name), ret))
+        if ret is None:
+            # a newer QEMU gives some of them as the registers of gdb, which it reads in any mode
+            if get_register("$" + reg_name) is not None:
+                info("gdb has ${:s}; try `p ${:s}`".format(reg_name, reg_name))
+            return
+        # the spelling of the table (e.g., DBGDSCRint)
+        names = {name.upper(): name for name in self.get_register_names()}
+        gef_print("{:s} = {:#x}".format(names.get(reg_name, reg_name), ret))
         return
 
 
@@ -41157,10 +41181,13 @@ class FutureCallsCommand(GenericCommand, BufferingOutput):
             warn("This command is not supported on this architecture")
             return
         if self.args.depth is not None and self.args.depth < 0:
-            err("Invalid argument")
+            err("--depth must be 0 or more")
             return
-        if self.args.nb_insn <= 0 or self.args.nb_node <= 0:
-            err("Invalid argument")
+        if self.args.nb_insn <= 0:
+            err("--nb-insn must be positive")
+            return
+        if self.args.nb_node <= 0:
+            err("--nb-node must be positive")
             return
 
         # mmap/munmap/mremap/brk/mprotect/madvise of a process are emulated, and brk(0) runs in it only when brk is emulated
@@ -41941,9 +41968,12 @@ class CapstoneDisassembleCommand(GenericCommand):
                         return
                 elif key == "code":
                     try:
-                        bytes.fromhex(value)
+                        code = bytes.fromhex(value)
                     except ValueError:
                         err("Invalid code")
+                        return
+                    if not code:
+                        err("No code")
                         return
                 kwargs[key] = value
             else:
@@ -69151,7 +69181,7 @@ class ASLRCommand(GenericCommand):
     parser = argparse.ArgumentParser(prog=_cmdline_)
     modes = ["on", "off"]
     parser.add_argument("command", nargs="?", default=None, choices=modes, metavar="{on,off}",
-                        help="set gdb aslr settings.")
+                        help="set the ASLR setting of GDB.")
     _syntax_ = parser.format_help()
 
     def __init__(self):
@@ -69249,9 +69279,9 @@ class FollowCommand(GenericCommand):
     parser = argparse.ArgumentParser(prog=_cmdline_)
     modes = ["child", "parent"]
     parser.add_argument("command", nargs="?", default=None, choices=modes,
-                        metavar="{child,parent}", help="set gdb follow settings.")
+                        metavar="{child,parent}", help="set the follow-fork-mode setting of GDB.")
     parser.add_argument("-d", "--detach-on-fork", choices=["on", "off"],
-                        help="set gdb detach-on-fork settings (off keeps the other process as a stopped inferior).")
+                        help="set the detach-on-fork setting of GDB (off keeps the other process as a stopped inferior).")
     _syntax_ = parser.format_help()
 
     def __init__(self):
@@ -73518,7 +73548,7 @@ class SropHintCommand(GenericCommand):
 
 @register_command
 class Ret2dlHintCommand(GenericCommand):
-    """Hint for return-to-dl-resolve."""
+    """Hint for return-to-dl-resolve of the dynamic loader of glibc."""
 
     _cmdline_ = "ret2dl-hint"
     _category_ = "07-d. Misc - Show Example"
@@ -201146,7 +201176,11 @@ class ConstGrepCommand(GenericCommand):
     _note_ = "\n".join([
         r"The regex is of Python `re`, not of grep (e.g., `O_(RDONLY|WRONLY)$`, not `O_\(RDONLY\|WRONLY\)$`).",
         r'Enclose GREP_PATTERN in double quotes, and put a backslash before each backslash and double quote (e.g., "AT_\\w+").',
+        "A file over 64 MiB is skipped, since it is not a header.",
     ])
+
+    # the largest headers are a few MB (e.g., IntrinsicImpl.inc of LLVM)
+    MAX_FILE_SIZE = 0x400_0000
 
     def read_normalize(self, path):
         if not os.path.isfile(path):
@@ -201155,7 +201189,12 @@ class ConstGrepCommand(GenericCommand):
             # the path may be replaced after the check (e.g., by a FIFO, whose open waits for the writer), so the file
             # opened is checked
             with open(os.open(path, os.O_RDONLY | os.O_NONBLOCK), "rb") as f:
-                if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+                st = os.fstat(f.fileno())
+                if not stat.S_ISREG(st.st_mode):
+                    return None
+                # a file in the tree may be a large log or a sparse image, which would be read whole below
+                if st.st_size > self.MAX_FILE_SIZE:
+                    warn("Skipped {:s} ({:#x} bytes)".format(String.repr_os_path(path)[1:-1], st.st_size))
                     return None
                 # a binary file (e.g., vmlinux or a pack of .git in a source tree) is not a header, and may be too large
                 if b"\0" in f.read(0x1000):
@@ -212164,6 +212203,11 @@ class KernelBpfCommand(GenericCommand, BufferingOutput):
         self.out.append("Not JITed; {:s} runs insnsi[{:d}] at {:#x}".format(
             Symbol.format(prog["bpf_func"], missing="NO_SYMBOL", show_address=True, nocolor=True), count, insnsi,
         ))
+        # a program has up to 1M instructions (BPF_COMPLEXITY_LIMIT_INSNS), which the verifier may patch into some more,
+        # so 2M (16 MiB) is a broken len
+        if count * 8 > 0x100_0000:
+            self.err_add_out("Too many instructions (the len may be broken)")
+            return
         data = read_memory(insnsi, count * 8, safe=True)
         if data is None:
             self.err_add_out("Memory read error")
@@ -212241,9 +212285,13 @@ class KernelBpfCommand(GenericCommand, BufferingOutput):
             if self.args.verbose:
                 if union_array is not None and map_type == 2: # ARRAY
                     # each element occupies round_up(value_size, 8) bytes
-                    count = (align(val_size, 8) * max_ents + current_arch.ptrsize - 1) // current_arch.ptrsize
+                    size = align(val_size, 8) * max_ents
+                    # only the first 16 MiB, like the data of heap chunk (also for broken sizes)
+                    count = (min(size, 0x100_0000) + current_arch.ptrsize - 1) // current_arch.ptrsize
                     res = gdb.execute("dereference -n {:#x} {:#x}".format(union_array, count), to_string=True)
                     self.out.append(res.rstrip())
+                    if size > 0x100_0000:
+                        self.out.append("... (only the first 16 MiB of {:#x} bytes)".format(size))
         return
 
     def dump_bpf_links(self, links, progs):
@@ -238013,7 +238061,8 @@ class ZendHeapDumpCommand(GenericCommand, BufferingOutput):
                              "*(zend_mm_heap**)((char*)_tsrm_ls_cache+alloc_globals_offset) on ZTS).")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     parser.add_argument("-v", "--verbose", action="store_true", help="also dump empty bins and the page runs of each chunk.")
-    parser.add_argument("--meta", action="store_true", help="display offset information.")
+    parser.add_argument("--meta", action="store_true",
+                        help="display offset information (taken from a found heap, since it depends on the PHP version).")
     _syntax_ = parser.format_help()
 
     _example_ = "\n".join([
@@ -239172,7 +239221,7 @@ class NewlibHeapDumpCommand(GenericCommand, BufferingOutput):
         bins = [(addr + ptrsize * 2 * i, words[i * 2 + 2], words[i * 2 + 3]) for i in range(1, self.NAV - 1)]
         return {"address": addr, "binblocks": words[1], "top": words[2], "bins": bins}
 
-    def read_free_list(self, head):
+    def read_free_list(self, head, limit=None):
         """
         typedef struct malloc_chunk {
             long size;
@@ -239197,6 +239246,9 @@ class NewlibHeapDumpCommand(GenericCommand, BufferingOutput):
             size, next_chunk = slice_unpack(data, ptrsize)
             if size < minchunk or size % ptrsize or size >= 0x80000000:
                 return chunks, "{:#x} (corrupted)".format(cur)
+            # the search stops a chain at the end of the heap, which is_heap_start rejects anyway
+            if limit is not None and cur + size > limit:
+                return chunks, "{:#x} (out of the heap)".format(cur)
             chunks.append((cur, size))
             seen.add(cur)
             cur = next_chunk
@@ -239333,7 +239385,7 @@ class NewlibHeapDumpCommand(GenericCommand, BufferingOutput):
                     # they have the same value while the first free chunk is at sbrk_start, and the walk proves little
                     if found and head == sbrk_start:
                         continue
-                    chunks, error = self.read_free_list(head)
+                    chunks, error = self.read_free_list(head, limit=sbrk_start + self.HEAP_LIMIT)
                     if error is None and self.is_heap_start(sbrk_start, chunks):
                         if head != sbrk_start:
                             return start + ptrsize * j, start + ptrsize * k, False
@@ -245917,7 +245969,7 @@ class MteTagsCommand(GenericCommand):
     parser.add_argument("address", metavar="ADDRESS", type=AddressUtil.parse_address,
                         help="the start address to display the MTE tag.")
     parser.add_argument("count", metavar="COUNT", nargs="?", type=lambda x: AddressUtil.parse_address(x, signed=True),
-                        default=1, help="repeat count for MTE tag displaying (every 16 bytes).")
+                        default=1, help="the number of MTE tags to display (one per 16 bytes).")
     _syntax_ = parser.format_help()
 
     @Decorator.parse_args
@@ -286250,7 +286302,7 @@ class PeekPageFrameCommand(GenericCommand, BufferingOutput):
     parser.add_argument("-f", "--from-addr", type=AddressUtil.parse_address, help="start of range.")
     parser.add_argument("-t", "--to-addr", type=AddressUtil.parse_address, help="end of range (exclusive).")
     parser.add_argument("-i", "--ignore-non-present", action="store_true",
-                        help="ignores pages which are not present in the output.")
+                        help="ignore non-present pages in the output.")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     _syntax_ = parser.format_help()
 
@@ -286346,8 +286398,9 @@ class PeekPageFrameCommand(GenericCommand, BufferingOutput):
             zeroed = True
         if not zeroed:
             return
-        self.warn_add_out("Pages are present or swapped but the PFN or swap entry field is zeroed out")
-        self.warn_add_out("Since kernel 4.0 only users with the CAP_SYS_ADMIN capability can get PFNs")
+        # PFN 0 itself is valid, so it is only the likely cause
+        self.warn_add_out("Pages are present or swapped but the PFN or swap entry field is 0, which may be zeroed out")
+        self.warn_add_out("Since kernel 4.0, only users with the CAP_SYS_ADMIN capability can get PFNs")
         self.warn_add_out("In kernel versions 4.2+ the PFN field is zeroed if the user does not have CAP_SYS_ADMIN")
         self.warn_add_out("Newer kernels (and their stable branches) zero the swap entry field in the same way")
         self.warn_add_out("Consider running gdb as root/sudo or adding the CAP_SYS_ADMIN capability to gdb via setcap")
