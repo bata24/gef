@@ -7271,10 +7271,11 @@ List heap arenas.
 ### Syntax
 
 ```text
-usage: heap arenas [-h]
+usage: heap arenas [-h] [-n]
 
 options:
-  -h, --help  show this help message and exit
+  -h, --help      show this help message and exit
+  -n, --no-pager  do not use the pager.
 ```
 
 ## `heap bins`
@@ -7425,7 +7426,7 @@ Simply display information on the bins of an arena.
 ### Syntax
 
 ```text
-usage: heap bins-simple [-h] [-a ARENA_ADDR | --all] [-s] [-v]
+usage: heap bins-simple [-h] [-a ARENA_ADDR | --all] [-s] [-v] [-n]
 
 options:
   -h, --help            show this help message and exit
@@ -7434,6 +7435,7 @@ options:
   -s, --skip-size       skip size information.
   -v, --verbose         display empty bins.
   --all                 dump all arenas.
+  -n, --no-pager        do not use the pager.
 ```
 
 ### Examples
@@ -7470,7 +7472,7 @@ positional arguments:
 
 options:
   -h, --help     show this help message and exit
-  -b, --as-base  use LOCATION as chunk base address (chunk_base_address = chunk_address - ptrsize * 2).
+  -b, --as-base  use LOCATION as chunk base address (chunk_address = LOCATION + ptrsize * 2).
 ```
 
 ### Examples
@@ -7498,7 +7500,7 @@ options:
   -h, --help            show this help message and exit
   -a, --arena-addr ARENA_ADDR
                         the address or number to interpret as an arena. (default: the arena of LOCATION or main_arena)
-  -b, --as-base         use LOCATION as chunk base address (chunk_base_address = chunk_address - ptrsize * 2).
+  -b, --as-base         use LOCATION as chunk base address (chunk_address = LOCATION + ptrsize * 2).
 ```
 
 ## `heap chunks`
@@ -8214,7 +8216,7 @@ Simply display information on the bins for uClibc-ng.
 ### Syntax
 
 ```text
-usage: uclibc-ng-bins-simple [-h] [--malloc_state MALLOC_STATE] [--skip-size] [-s] [-v]
+usage: uclibc-ng-bins-simple [-h] [--malloc_state MALLOC_STATE] [--skip-size] [-s] [-v] [-n]
 
 options:
   -h, --help            show this help message and exit
@@ -8224,6 +8226,7 @@ options:
   -s, --safe-linking-decode
                         decode Safe-Linking fastbin links during traversal and display (default: plain links).
   -v, --verbose         display empty bins.
+  -n, --no-pager        do not use the pager.
 ```
 
 ### Examples
@@ -8250,7 +8253,7 @@ options:
   -h, --help            show this help message and exit
   --malloc_state MALLOC_STATE
                         use a specific address for malloc_state.
-  -b, --as-base         use LOCATION as chunk base address (chunk_base_address = chunk_address - ptrsize * 2).
+  -b, --as-base         use LOCATION as chunk base address (chunk_address = LOCATION + ptrsize * 2).
   -s, --safe-linking-decode
                         decode Safe-Linking fastbin links during traversal and display (default: plain links).
 ```
@@ -8782,7 +8785,7 @@ bmalloc (the old WebKit allocator, before it was replaced by mimalloc) heap view
 ### Syntax
 
 ```text
-usage: bmalloc-heap-dump [-h] [-hh] [-c CACHE] [-a] [-l] [-n] [-v] [--meta]
+usage: bmalloc-heap-dump [-h] [-hh] [-c CACHE | -a] [-l] [-n] [-v] [--meta]
 
 options:
   -h, --help          show this help message and exit
@@ -9122,7 +9125,7 @@ libpas (the WebKit allocator, a.k.a. bmalloc/fastMalloc since 2.38) heap viewer.
 ### Syntax
 
 ```text
-usage: libpas-heap-dump [-h] [-hh] [-c CACHE] [-a] [-l] [-n] [-v] [--meta]
+usage: libpas-heap-dump [-h] [-hh] [-c CACHE | -a] [-l] [-n] [-v] [--meta]
 
 options:
   -h, --help          show this help message and exit
@@ -9183,7 +9186,7 @@ Mesh (as of November 2026) heap free-list viewer.
 ### Syntax
 
 ```text
-usage: mesh-heap-dump [-h] [-hh] [--heap HEAP] [-a] [-n] [-v]
+usage: mesh-heap-dump [-h] [-hh] [--heap HEAP | -a] [-n] [-v]
 
 options:
   -h, --help          show this help message and exit
@@ -9586,7 +9589,7 @@ rpmalloc heap free-list viewer.
 ### Syntax
 
 ```text
-usage: rpmalloc-heap-dump [-h] [-hh] [--heap HEAP] [-a] [-n] [-v]
+usage: rpmalloc-heap-dump [-h] [-hh] [--heap HEAP | -a] [-n] [-v]
 
 options:
   -h, --help          show this help message and exit
@@ -9797,7 +9800,7 @@ SFMalloc heap free-list viewer (x64 only).
 ### Syntax
 
 ```text
-usage: sfmalloc-heap-dump [-h] [-hh] [--tlh TLH] [-a] [-n] [-v]
+usage: sfmalloc-heap-dump [-h] [-hh] [--tlh TLH | -a] [-n] [-v]
 
 options:
   -h, --help          show this help message and exit
@@ -9916,7 +9919,7 @@ SSMalloc heap free-list viewer (x64 only).
 ### Syntax
 
 ```text
-usage: ssmalloc-heap-dump [-h] [-hh] [--local_heap LOCAL_HEAP] [--global_pool GLOBAL_POOL] [-a] [-g] [--global-only] [-n] [-v]
+usage: ssmalloc-heap-dump [-h] [-hh] [--local_heap LOCAL_HEAP | -a | --global-only] [--global_pool GLOBAL_POOL] [-g] [-n] [-v]
 
 options:
   -h, --help            show this help message and exit
@@ -9977,7 +9980,7 @@ StreamFlow heap free-list viewer (x64/x86/PPC64 only).
 ### Syntax
 
 ```text
-usage: streamflow-heap-dump [-h] [-hh] [--heap HEAP] [-a] [-n] [-v]
+usage: streamflow-heap-dump [-h] [-hh] [--heap HEAP | -a] [-n] [-v]
 
 options:
   -h, --help          show this help message and exit
@@ -10047,12 +10050,12 @@ SuperMalloc heap free-list viewer (x64 only).
 ### Syntax
 
 ```text
-usage: supermalloc-heap-dump [-h] [-hh] [--cache CACHE] [-a] [-n] [-v]
+usage: supermalloc-heap-dump [-h] [-hh] [--cache CACHE | -a] [-n] [-v]
 
 options:
   -h, --help          show this help message and exit
   -hh, --help-simple  show help without ASCII diagram.
-  --cache CACHE       use a specific address for cache_for_thread (-a is ignored).
+  --cache CACHE       use a specific address for cache_for_thread.
   -a, --all           dump cache_for_thread of all threads.
   -n, --no-pager      do not use the pager.
   -v, --verbose       display also empty lists, stale lists of global_cache, and full and uncommitted folios.
@@ -10105,7 +10108,7 @@ oneTBB scalable allocator (tbbmalloc) free-list viewer.
 ### Syntax
 
 ```text
-usage: tbbmalloc-heap-dump [-h] [-hh] [--tls TLS] [-a] [-n] [-v]
+usage: tbbmalloc-heap-dump [-h] [-hh] [--tls TLS | -a] [-n] [-v]
 
 options:
   -h, --help          show this help message and exit
@@ -10804,7 +10807,7 @@ Read or write MSR value.
 usage: msr [-h] [-q] [MSR_NAME|MSR_CONST] [MSR_VALUE]
 
 positional arguments:
-  MSR_NAME|MSR_CONST  the MSR name or constant to know the value.
+  MSR_NAME|MSR_CONST  the MSR name or constant to read or write.
   MSR_VALUE           the MSR value to update.
 
 options:
@@ -14596,7 +14599,7 @@ Walk the linked list.
 ### Syntax
 
 ```text
-usage: kwalk list [-h] [-o NEXT_OFFSET] [-A DUMP_BYTES_AFTER] [-B DUMP_BYTES_BEFORE] [-C CONTAINER_OF] [-n] [-q] ADDRESS
+usage: kwalk list [-h] [-o NEXT_OFFSET] [-A DUMP_BYTES_AFTER] [-B DUMP_BYTES_BEFORE] [-m N] [-C CONTAINER_OF] [-n] [-q] ADDRESS
 
 positional arguments:
   ADDRESS               start address to walk.
@@ -14606,6 +14609,7 @@ options:
   -o NEXT_OFFSET        offset of the next (or prev) pointer in the target structure.
   -A DUMP_BYTES_AFTER   dump bytes after linked list location (up to 16 MiB).
   -B DUMP_BYTES_BEFORE  dump bytes before linked list location (up to 16 MiB).
+  -m, --max-count N     display at most N entries (0: unlimited).
   -C, --container-of CONTAINER_OF
                         also displays each entry minus this offset, like container_of().
   -n, --no-pager        do not use the pager.
@@ -14720,7 +14724,7 @@ Dump the nodes of the red-black tree.
 ### Syntax
 
 ```text
-usage: kwalk rbtree [-h] [-r] [-s] [-C CONTAINER_OF] [-n] [-q] ADDRESS
+usage: kwalk rbtree [-h] [-r] [-s] [-m N] [-C CONTAINER_OF] [-n] [-q] ADDRESS
 
 positional arguments:
   ADDRESS               the address of the struct rb_root (or rb_root_cached).
@@ -14729,6 +14733,7 @@ options:
   -h, --help            show this help message and exit
   -r, --rb-node         treat ADDRESS as a struct rb_node instead of a struct rb_root.
   -s, --sorted          dump in the order of the key (in-order, as rb_first() and rb_next()).
+  -m, --max-count N     display at most N entries (0: unlimited).
   -C, --container-of CONTAINER_OF
                         also displays each entry minus this offset, like container_of().
   -n, --no-pager        do not use the pager.
@@ -15571,7 +15576,7 @@ options:
   -t, --backtrace      display backtrace.
   -d, --dump-chunk     dump the first 0x40 bytes of each chunk.
   -p, --pid PID        select the `sleep` process of this pid.
-  --meta               display offset information.
+  --meta               display offset information before tracing.
 ```
 
 ### Examples
@@ -15611,7 +15616,7 @@ options:
   -d, --dump-chunk      dump the first 0x40 bytes of each chunk.
   -p, --enable-page-allocator-trace
                         in addition to kmalloc and kfree, it also monitors the page allocator.
-  --meta                display offset information.
+  --meta                display offset information before tracing.
 ```
 
 ### Examples
@@ -16102,7 +16107,7 @@ positional arguments:
 options:
   -h, --help            show this help message and exit
   --phys                treat ADDRESS as a physical address.
-  --off                 treat ADDRESS as an offset of secure memory top.
+  --off                 treat ADDRESS as an offset from the start of secure memory.
   --virt                treat ADDRESS as a virtual address.
   -v, --verbose         verbose output.
 ```
@@ -16132,7 +16137,7 @@ positional arguments:
 options:
   -h, --help     show this help message and exit
   --phys         treat ADDRESS as a physical address.
-  --off          treat ADDRESS as an offset of secure memory top.
+  --off          treat ADDRESS as an offset from the start of secure memory.
   --virt         treat ADDRESS as a virtual address.
   -v, --verbose  verbose output.
 ```

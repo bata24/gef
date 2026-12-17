@@ -42146,7 +42146,7 @@ class GlibcHeapTopCommand(GenericCommand):
 
 
 @register_command
-class GlibcHeapArenasCommand(GenericCommand):
+class GlibcHeapArenasCommand(GenericCommand, BufferingOutput):
     """List heap arenas."""
 
     _cmdline_ = "heap arenas"
@@ -42154,6 +42154,7 @@ class GlibcHeapArenasCommand(GenericCommand):
     _aliases_ = ["arenas"]
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
+    parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     _syntax_ = parser.format_help()
 
     @Decorator.parse_args
@@ -42169,24 +42170,26 @@ class GlibcHeapArenasCommand(GenericCommand):
             err("Could not find glibc main arena")
             return
 
+        self.out = []
         # [N] is the number for `-a` of the other commands (the index of GlibcHeap.get_all_arenas)
-        gef_print(titlify("main_arena"))
-        gef_print("[0] {}".format(arena))
+        self.out.append(titlify("main_arena"))
+        self.out.append("[0] {}".format(arena))
 
         # thread arena
-        gef_print(titlify("thread_arena"))
+        self.out.append(titlify("thread_arena"))
         seen = {arena.addr}
         arena = arena.get_next()
         if arena is None:
-            gef_print("Not found")
+            self.out.append("Not found")
         while arena:
             if arena.addr in seen:
                 corrupted_msg_color = Config.get("theme.heap_corrupted_msg")
-                gef_print(Color.colorify("{:#x} [Loop detected]".format(arena.addr), corrupted_msg_color))
+                self.out.append(Color.colorify("{:#x} [Loop detected]".format(arena.addr), corrupted_msg_color))
                 break
             seen.add(arena.addr)
-            gef_print("[{:d}] {}".format(len(seen) - 1, arena))
+            self.out.append("[{:d}] {}".format(len(seen) - 1, arena))
             arena = arena.get_next()
+        self.print_output(check_terminal_size=True)
         return
 
 
@@ -42410,7 +42413,7 @@ class GlibcHeapChunkCommand(GenericCommand):
     parser.add_argument("-a", "--arena-addr", type=AddressUtil.parse_address,
                         help="the address or number to interpret as an arena. (default: the arena of LOCATION or main_arena)")
     parser.add_argument("-b", "--as-base", action="store_true",
-                        help="use LOCATION as chunk base address (chunk_base_address = chunk_address - ptrsize * 2).")
+                        help="use LOCATION as chunk base address (chunk_address = LOCATION + ptrsize * 2).")
     _syntax_ = parser.format_help()
 
     def __init__(self):
@@ -42875,7 +42878,7 @@ class GlibcHeapParseCommand(GenericCommand, BufferingOutput):
 
 
 @register_command
-class GlibcHeapBinsSimpleCommand(GenericCommand):
+class GlibcHeapBinsSimpleCommand(GenericCommand, BufferingOutput):
     """Simply display information on the bins of an arena."""
 
     _cmdline_ = "heap bins-simple"
@@ -42889,6 +42892,7 @@ class GlibcHeapBinsSimpleCommand(GenericCommand):
     parser.add_argument("-s", "--skip-size", action="store_true", help="skip size information.")
     parser.add_argument("-v", "--verbose", action="store_true", help="display empty bins.")
     group.add_argument("--all", action="store_true", help="dump all arenas.")
+    parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     _syntax_ = parser.format_help()
 
     _example_ = "\n".join([
@@ -42928,7 +42932,7 @@ class GlibcHeapBinsSimpleCommand(GenericCommand):
 
         # iterate arena ------------------------------------------------------------------------------------------------------
         for arena in arenas:
-            gef_print(titlify("arena: {:s}".format(
+            self.out.append(titlify("arena: {:s}".format(
                 Symbol.format(arena.addr, show_address=True, nocolor=True)),
                 color="bold", msg_color="bold",
             ))
@@ -42949,21 +42953,21 @@ class GlibcHeapBinsSimpleCommand(GenericCommand):
 
             for thread_num, tcache in tcaches:
                 if thread_num is None:
-                    gef_print(titlify("tcache"))
+                    self.out.append(titlify("tcache"))
                 else:
-                    gef_print(titlify("tcache (thread {:d})".format(thread_num)))
+                    self.out.append(titlify("tcache (thread {:d})".format(thread_num)))
                     arena.tcache_override = tcache
                 try:
                     if libc_version < (2, 26):
-                        info("No tcache in this version of libc")
+                        self.info_add_out("No tcache in this version of libc")
                     else:
                         if arena.tcache_perthread_struct is None:
                             if GlibcHeap.is_tcache_not_initialized():
-                                info("tcache is not initialized yet")
+                                self.info_add_out("tcache is not initialized yet")
                             elif libc_version >= (2, 43):
-                                err("Not found tcache_perthread_struct (or not initialized yet)")
+                                self.err_add_out("Not found tcache_perthread_struct (or not initialized yet)")
                             else:
-                                err("Not found tcache_perthread_struct")
+                                self.err_add_out("Not found tcache_perthread_struct")
                             tcache_lists = {}
                         else:
                             tcache_lists = arena.get_tcache_list()
@@ -42989,13 +42993,13 @@ class GlibcHeapBinsSimpleCommand(GenericCommand):
                                     count = Color.colorify("unreadable", corrupted_msg_color)
                                 if "size" in GlibcHeap.get_binsize_table()["tcache"][i]:
                                     size = GlibcHeap.get_binsize_table()["tcache"][i]["size"]
-                                    gef_print("{:#x} [{:d}] ({:s}/{:d}): {:s}".format(
+                                    self.out.append("{:#x} [{:d}] ({:s}/{:d}): {:s}".format(
                                         size, i, count, TCACHE_FILL_COUNT, " -> ".join(m),
                                     ).rstrip())
                                 else:
                                     size_min = GlibcHeap.get_binsize_table()["tcache"][i]["size_min"]
                                     size_max = GlibcHeap.get_binsize_table()["tcache"][i]["size_max"]
-                                    gef_print("{:#x}-{:#x} [{:d}] ({:s}/{:d}): {:s}".format(
+                                    self.out.append("{:#x}-{:#x} [{:d}] ({:s}/{:d}): {:s}".format(
                                         size_min, size_max, i, count, TCACHE_FILL_COUNT, " -> ".join(m),
                                     ).rstrip())
                 finally:
@@ -43003,7 +43007,7 @@ class GlibcHeapBinsSimpleCommand(GenericCommand):
                         del arena.tcache_override
 
             # fastbins -------------------------------------------------------------------------------------------------------
-            gef_print(titlify("fastbins"))
+            self.out.append(titlify("fastbins"))
             if libc_version < (2, 43):
                 for i, chunks in arena.get_fastbins_list().items():
                     m = []
@@ -43019,14 +43023,14 @@ class GlibcHeapBinsSimpleCommand(GenericCommand):
                     if m or self.args.verbose:
                         bin_table = GlibcHeap.get_binsize_table()["fastbins"]
                         if i in bin_table:
-                            gef_print("{:#x} [{:d}]: {:s}".format(bin_table[i]["size"], i, " -> ".join(m)).rstrip())
+                            self.out.append("{:#x} [{:d}]: {:s}".format(bin_table[i]["size"], i, " -> ".join(m)).rstrip())
                         else:
-                            gef_print("[{:d}]: {:s}".format(i, " -> ".join(m)).rstrip())
+                            self.out.append("[{:d}]: {:s}".format(i, " -> ".join(m)).rstrip())
             else:
-                info("No fastbins in this version of libc")
+                self.info_add_out("No fastbins in this version of libc")
 
             # unsorted bin ---------------------------------------------------------------------------------------------------
-            gef_print(titlify("unsorted bin"))
+            self.out.append(titlify("unsorted bin"))
             for chunks in arena.get_unsortedbin_list().values():
                 m = []
                 for c in chunks:
@@ -43035,10 +43039,10 @@ class GlibcHeapBinsSimpleCommand(GenericCommand):
                     else:
                         m.append("{:s}{:s}".format(Symbol.format(c, show_address=True), get_size(arena, c)))
                 if m or self.args.verbose:
-                    gef_print("any [0]: {:s}".format(" <-> ".join(m)).rstrip())
+                    self.out.append("any [0]: {:s}".format(" <-> ".join(m)).rstrip())
 
             # small bins -----------------------------------------------------------------------------------------------------
-            gef_print(titlify("small bins"))
+            self.out.append(titlify("small bins"))
             for i, chunks in arena.get_smallbins_list().items():
                 m = []
                 for c in chunks:
@@ -43048,10 +43052,10 @@ class GlibcHeapBinsSimpleCommand(GenericCommand):
                         m.append(Symbol.format(c, show_address=True))
                 if m or self.args.verbose:
                     size = GlibcHeap.get_binsize_table()["small_bins"][i]["size"]
-                    gef_print("{:#x} [{:d}]: {:s}".format(size, i, " <-> ".join(m)).rstrip())
+                    self.out.append("{:#x} [{:d}]: {:s}".format(size, i, " <-> ".join(m)).rstrip())
 
             # large bins -----------------------------------------------------------------------------------------------------
-            gef_print(titlify("large bins"))
+            self.out.append(titlify("large bins"))
             for i, chunks in arena.get_largebins_list().items():
                 m = []
                 for c in chunks:
@@ -43067,20 +43071,20 @@ class GlibcHeapBinsSimpleCommand(GenericCommand):
                         label = "{:#x}-{:#x}".format(bin_size["size_min"], bin_size["size_max"])
                     else:
                         label = "{:#x}-".format(bin_size["size_min"])
-                    gef_print("{:s} [{:d}]: {:s}".format(label, i, " <-> ".join(m)).rstrip())
+                    self.out.append("{:s} [{:d}]: {:s}".format(label, i, " <-> ".join(m)).rstrip())
 
-            gef_print(titlify("arena"))
+            self.out.append(titlify("arena"))
             # top ------------------------------------------------------------------------------------------------------------
             top = arena.top
-            gef_print("top: {:s}{:s}".format(Symbol.format(top, show_address=True), get_size(arena, top)))
+            self.out.append("top: {:s}{:s}".format(Symbol.format(top, show_address=True), get_size(arena, top)))
 
             # last_remainder -------------------------------------------------------------------------------------------------
             lm = arena.last_remainder
             if lm == 0:
                 # qemu-hppa maps the gateway page at 0, so the size of NULL is readable
-                gef_print("last_remainder: {:s}".format(Symbol.format(lm, show_address=True)))
+                self.out.append("last_remainder: {:s}".format(Symbol.format(lm, show_address=True)))
             else:
-                gef_print("last_remainder: {:s}{:s}".format(Symbol.format(lm, show_address=True), get_size(arena, lm)))
+                self.out.append("last_remainder: {:s}{:s}".format(Symbol.format(lm, show_address=True), get_size(arena, lm)))
         return
 
     @Decorator.parse_args
@@ -43108,7 +43112,9 @@ class GlibcHeapBinsSimpleCommand(GenericCommand):
             err("Heap is not initialized")
             return
 
+        self.out = []
         self.bins_simple(arenas)
+        self.print_output(check_terminal_size=True)
         return
 
 
@@ -44990,7 +44996,7 @@ class GlibcHeapCalcProtectedFdCommand(GenericCommand):
     parser.add_argument("location", metavar="LOCATION", type=AddressUtil.parse_address,
                         help="the address to interpret as a chunk.")
     parser.add_argument("-b", "--as-base", action="store_true",
-                        help="use LOCATION as chunk base address (chunk_base_address = chunk_address - ptrsize * 2).")
+                        help="use LOCATION as chunk base address (chunk_address = LOCATION + ptrsize * 2).")
     _syntax_ = parser.format_help()
 
     _example_ = "\n".join([
@@ -49400,7 +49406,11 @@ class RpCommand(GenericCommand, BufferingOutput):
             astr = ""
         if thumb:
             astr += "th"
-        h = hashlib.sha256(data).hexdigest()[-16:]
+        # another build of rp-lin (e.g., an updated one) may find other gadgets, so it is a part of the key
+        st = os.stat(rp)
+        sha = hashlib.sha256(data)
+        sha.update(String.str2bytes("{:d}:{:d}".format(st.st_size, st.st_mtime_ns)))
+        h = sha.hexdigest()[-16:]
         # the name may be up to NAME_MAX by itself, so it is cut to leave room for the others of the output, which are
         # longer than what GefUtil.mkstemp adds to the copy of the input ("rp-DATETIME-XXXXXXXX-")
         name = os.path.basename(path)
@@ -49920,6 +49930,9 @@ class DisassembleCommand(GenericCommand):
             insns = binascii.unhexlify("".join(elements))
         except ValueError: # binascii.Error, or a non-ASCII character
             err("Invalid format")
+            return
+        if not insns:
+            err("No hex code")
             return
 
         info("Disassembling {:d} bytes for {:s} ({:s} endian) at {:#x}".format(
@@ -151139,7 +151152,11 @@ class KernelSyscallsCommand(GenericCommand, BufferingOutput):
     @Decorator.only_if_in_kernel_or_kpti_disabled
     def do_invoke(self, args):
         self.out = []
-        for table in Kernel.syscall().get_tables(args.filter):
+        tables = Kernel.syscall().get_tables(args.filter)
+        # the tables without any matching syscall are omitted
+        if not tables:
+            self.warn_add_out("No syscall matched")
+        for table in tables:
             self.dump_one_syscall_table(table)
         self.print_output(check_terminal_size=True)
         return
@@ -153314,6 +153331,8 @@ class IdtInfoCommand(GenericCommand, BufferingOutput):
         if cr4 is not None and cr4 & (1 << 32):
             self.info_add_out("FRED is enabled; IDT is not used")
             return
+        if cr4 is None and is_x86_64():
+            self.warn_add_out("Could not read CR4; FRED is not checked")
 
         # Reset IDTR values can also name a live table; keep this guard to avoid dumping up to 256 unset vectors.
         # The real-mode interrupt vector table is usually at the reset value, and has 256 vectors at most.
@@ -211080,7 +211099,7 @@ class KernelPipeCommand(GenericCommand, BufferingOutput):
         if not pipe_files and not fifo_files:
             self.quiet_info("Nothing to dump")
             return
-        self.quiet_info("Num of pipe: {:d}".format(len({x[1] for x in pipe_files + fifo_files})))
+        self.quiet_info("Number of pipes: {:d}".format(len({x[1] for x in pipe_files + fifo_files})))
 
         # a named FIFO that no process opens for reading or writing (e.g., only by O_PATH) has no i_pipe,
         # so the layout is resolved from the anonymous pipes if any
@@ -211099,6 +211118,9 @@ class KernelPipeCommand(GenericCommand, BufferingOutput):
             fifo_files = [x for x in fifo_files if read_int_from_memory(x[1] + self.kpipe.offset_i_pipe, safe=True)]
         self.out = []
         self.dump_pipe(pipe_files + fifo_files, owners)
+        # -i and -f may match nothing
+        if not self.out:
+            self.warn_add_out("No pipe matched")
         self.print_output(check_terminal_size=True)
         return
 
@@ -213371,17 +213393,20 @@ class KernelIrq:
         actions = []
         seen = set()
         while action and action not in seen and len(actions) < self.MAX_ACTIONS:
-            if not is_valid_addr(action):
-                break
             seen.add(action)
             handler = read_int_from_memory(action + layout["offset_handler"], safe=True)
             name_ptr = read_int_from_memory(action + layout["offset_name"], safe=True)
+            # an unreadable action (e.g., under KGDB) is kept, since the irq is in use
             if handler is None or name_ptr is None:
+                actions.append((action, None, "???"))
                 break
             # a chained action always has a primary handler (irq_default_primary_handler at least)
             if actions and not self.check_action(action, irq):
                 break
-            if is_valid_addr(name_ptr):
+            if name_ptr == 0:
+                # chained_action has no name
+                name = "-"
+            elif is_valid_addr(name_ptr):
                 name = read_cstring_from_memory(name_ptr, safe=True)
             else:
                 name = None
@@ -213395,16 +213420,21 @@ class KernelIrq:
     def read_chip_name(self, layout, desc):
         if layout["offset_chip"] is None:
             return "-"
+        # "-" is no chip or no name, and "???" is an unreadable one
         chip = read_int_from_memory(desc + layout["offset_chip"], safe=True)
-        if not chip or not is_valid_addr(chip):
+        if chip == 0:
             return "-"
+        if chip is None or not is_valid_addr(chip):
+            return "???"
         name_ptr = read_int_from_memory(chip + layout["offset_chip_name"], safe=True)
-        if not name_ptr or not is_valid_addr(name_ptr):
+        if name_ptr == 0:
             return "-"
+        if name_ptr is None or not is_valid_addr(name_ptr):
+            return "???"
         name = read_cstring_from_memory(name_ptr, max_length=64, safe=True)
-        if not name or not name.isprintable():
-            return "-"
-        return name
+        if name is None or not name.isprintable():
+            return "???"
+        return name or "-"
 
     def read_count(self, layout, desc):
         if layout["offset_kstat"] is None:
@@ -213587,12 +213617,14 @@ class KernelIrqCommand(GenericCommand, BufferingOutput):
                 if i > 0:
                     # the following actions of a shared IRQ
                     columns = ["", "", "", ""]
-                # a Thumb function has bit 0 (see flow)
-                if is_arm32():
-                    handler &= ~1
+                handler_s = "???"
+                if handler is not None:
+                    # a Thumb function has bit 0 (see flow)
+                    if is_arm32():
+                        handler &= ~1
+                    handler_s = Symbol.format(handler, missing="NO_SYMBOL", show_address=True, nocolor=True)
                 line = fmt.format(
-                    *columns, "{:#0{:d}x}".format(action, width), name,
-                    Symbol.format(handler, missing="NO_SYMBOL", show_address=True, nocolor=True),
+                    *columns, "{:#0{:d}x}".format(action, width), name, handler_s,
                     w=width, cw=chip_width, nw=name_width,
                 ).rstrip()
                 if i == 0:
@@ -226867,14 +226899,15 @@ class SsmallocHeapDumpCommand(GenericCommand, BufferingOutput):
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("-hh", "--help-simple", action="store_true", help="show help without ASCII diagram.")
-    parser.add_argument("--local_heap", type=AddressUtil.parse_address,
-                        help="use a specific address for local_heap.")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--local_heap", type=AddressUtil.parse_address,
+                       help="use a specific address for local_heap.")
     parser.add_argument("--global_pool", type=AddressUtil.parse_address,
                         help="use a specific address for global_pool (implies -g).")
-    parser.add_argument("-a", "--all", action="store_true", help="dump all local_heaps.")
+    group.add_argument("-a", "--all", action="store_true", help="dump all local_heaps.")
     parser.add_argument("-g", "--global", dest="global_pool_queue", action="store_true",
                         help="dump global_pool queues.")
-    parser.add_argument("--global-only", action="store_true", help="dump only global_pool queues without inspecting TLS.")
+    group.add_argument("--global-only", action="store_true", help="dump only global_pool queues without inspecting TLS.")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     parser.add_argument("-v", "--verbose", action="store_true", help="display also empty freelists.")
     _syntax_ = parser.format_help()
@@ -227680,10 +227713,6 @@ class SsmallocHeapDumpCommand(GenericCommand, BufferingOutput):
     @Decorator.exclude_specific_gdb_mode(mode=("qemu-system", "kgdb", "vmware", "wine"))
     @Decorator.only_if_specific_arch(arch=("x86_64",))
     def do_invoke(self, args):
-        if args.global_only and args.local_heap is not None:
-            err("--local_heap cannot be used with --global-only")
-            return
-
         self.out = []
 
         if not args.global_only and self.initialize():
@@ -227723,8 +227752,9 @@ class SfmallocHeapDumpCommand(GenericCommand, BufferingOutput):
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("-hh", "--help-simple", action="store_true", help="show help without ASCII diagram.")
-    parser.add_argument("--tlh", type=AddressUtil.parse_address, help="use a specific address for l_tlh.")
-    parser.add_argument("-a", "--all", action="store_true", help="dump l_tlh of all threads.")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--tlh", type=AddressUtil.parse_address, help="use a specific address for l_tlh.")
+    group.add_argument("-a", "--all", action="store_true", help="dump l_tlh of all threads.")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     parser.add_argument("-v", "--verbose", action="store_true", help="display also empty lists.")
     _syntax_ = parser.format_help()
@@ -228171,8 +228201,9 @@ class RpmallocHeapDumpCommand(GenericCommand, BufferingOutput):
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("-hh", "--help-simple", action="store_true", help="show help without ASCII diagram.")
-    parser.add_argument("--heap", type=AddressUtil.parse_address, help="use a specific address for heap_t.")
-    parser.add_argument("-a", "--all", action="store_true", help="dump heap_t of all threads.")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--heap", type=AddressUtil.parse_address, help="use a specific address for heap_t.")
+    group.add_argument("-a", "--all", action="store_true", help="dump heap_t of all threads.")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     parser.add_argument("-v", "--verbose", action="store_true", help="display also empty lists.")
     _syntax_ = parser.format_help()
@@ -228928,8 +228959,13 @@ class RpmallocHeapDumpCommand(GenericCommand, BufferingOutput):
                 self.dump_heap(thread_num, heap)
             except gdb.error:
                 self.err_add_out("Cannot read heap_t at {:#x}".format(heap.addr))
-        # spans of exited threads and over the thread cache limit are moved to the global caches
+        # spans of exited threads and over the thread cache limit are moved to the global caches, which all heaps share
+        # (the version and the size of v1 are taken from a heap)
         _, heap = heap_list[0]
+        if args.heap is not None:
+            self.info_add_out("The global caches below are shared by all heaps (the layout is taken from {:#x})".format(
+                heap.addr,
+            ))
         try:
             if heap.version.startswith("v1"):
                 self.dump_global_cache_v1(heap)
@@ -228950,8 +228986,9 @@ class TbbmallocHeapDumpCommand(GenericCommand, BufferingOutput):
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("-hh", "--help-simple", action="store_true", help="show help without ASCII diagram.")
-    parser.add_argument("--tls", type=AddressUtil.parse_address, help="use a specific address for TLSData.")
-    parser.add_argument("-a", "--all", action="store_true", help="dump TLSData of all threads.")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--tls", type=AddressUtil.parse_address, help="use a specific address for TLSData.")
+    group.add_argument("-a", "--all", action="store_true", help="dump TLSData of all threads.")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     parser.add_argument("-v", "--verbose", action="store_true", help="display also empty lists.")
     _syntax_ = parser.format_help()
@@ -231216,8 +231253,9 @@ class MeshHeapDumpCommand(GenericCommand, BufferingOutput):
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("-hh", "--help-simple", action="store_true", help="show help without ASCII diagram.")
-    parser.add_argument("--heap", type=AddressUtil.parse_address, help="use a specific address for ThreadLocalHeap.")
-    parser.add_argument("-a", "--all", action="store_true", help="dump ThreadLocalHeap of all threads.")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--heap", type=AddressUtil.parse_address, help="use a specific address for ThreadLocalHeap.")
+    group.add_argument("-a", "--all", action="store_true", help="dump ThreadLocalHeap of all threads.")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     parser.add_argument("-v", "--verbose", action="store_true",
                         help="display also empty lists and free objects of empty miniheaps.")
@@ -231839,8 +231877,9 @@ class StreamflowHeapDumpCommand(GenericCommand, BufferingOutput):
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("-hh", "--help-simple", action="store_true", help="show help without ASCII diagram.")
-    parser.add_argument("--heap", type=AddressUtil.parse_address, help="use a specific address for local_heap.")
-    parser.add_argument("-a", "--all", action="store_true", help="dump local_heap of all threads.")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--heap", type=AddressUtil.parse_address, help="use a specific address for local_heap.")
+    group.add_argument("-a", "--all", action="store_true", help="dump local_heap of all threads.")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     parser.add_argument("-v", "--verbose", action="store_true", help="display also empty lists.")
     _syntax_ = parser.format_help()
@@ -232525,9 +232564,9 @@ class SupermallocHeapDumpCommand(GenericCommand, BufferingOutput):
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("-hh", "--help-simple", action="store_true", help="show help without ASCII diagram.")
-    parser.add_argument("--cache", type=AddressUtil.parse_address,
-                        help="use a specific address for cache_for_thread (-a is ignored).")
-    parser.add_argument("-a", "--all", action="store_true", help="dump cache_for_thread of all threads.")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--cache", type=AddressUtil.parse_address, help="use a specific address for cache_for_thread.")
+    group.add_argument("-a", "--all", action="store_true", help="dump cache_for_thread of all threads.")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     parser.add_argument("-v", "--verbose", action="store_true",
                         help="display also empty lists, stale lists of global_cache, and full and uncommitted folios.")
@@ -233342,6 +233381,9 @@ class DlmallocHeapDumpCommand(GenericCommand, BufferingOutput):
                 sflags = read_int32_from_memory(addr + ptrsize * 3)
             except gdb.MemoryError:
                 return segments, "{:#x} (corrupted)".format(addr)
+            # sflags has USE_MMAP_BIT and EXTERN_BIT only, so the other bits tell a broken chain, which is not followed
+            if sflags & ~9:
+                return segments, "{:#x} (corrupted)".format(addr)
             segments.append((addr, base, size, sflags))
             addr = next_seg
         return segments, None
@@ -233411,9 +233453,9 @@ class DlmallocHeapDumpCommand(GenericCommand, BufferingOutput):
         for i in range(start, start + self.SEG_SEARCH_RANGE // ptrsize + 1):
             seg = addr + 8 + ptrsize * i
             segments, _ = self.get_segments(seg)
-            for _, base, size, sflags in segments:
-                # least_addr is the lowest base of segments, and sflags has USE_MMAP_BIT and EXTERN_BIT only
-                if sflags & ~9 or not ms["least_addr"] <= base < base + size <= 1 << (ptrsize * 8):
+            for _, base, size, _ in segments:
+                # least_addr is the lowest base of segments
+                if not ms["least_addr"] <= base < base + size <= 1 << (ptrsize * 8):
                     break
                 if base <= ms["top"] < base + size:
                     ms["seg"] = seg
@@ -233641,19 +233683,23 @@ class DlmallocHeapDumpCommand(GenericCommand, BufferingOutput):
                 addr = AddressUtil.parse_address("&_gm_")
             except gdb.error:
                 pass
-        if addr is None:
+        ms = None
+        if addr is not None:
+            try:
+                ms = self.read_mstate(addr)
+                error = "Failed to parse malloc_state at {:#x}".format(addr)
+            except gdb.MemoryError:
+                error = "Cannot read malloc_state at {:#x}".format(addr)
+            if ms is None:
+                if args.mstate is not None:
+                    err(error)
+                    return
+                # `_gm_` may be of another library or layout, so the others are searched
+                warn(error + " (_gm_); searching the others")
+        if ms is None:
             ms = self.find_mstate()
             if ms is None:
                 err("Could not find malloc_state")
-                return
-        else:
-            try:
-                ms = self.read_mstate(addr)
-            except gdb.MemoryError:
-                err("Cannot read malloc_state at {:#x}".format(addr))
-                return
-            if ms is None:
-                err("Failed to parse malloc_state at {:#x}".format(addr))
                 return
 
         self.out = []
@@ -234532,7 +234578,9 @@ class ScudoHeapDumpCommand(GenericCommand, BufferingOutput):
         if cookie is not None:
             self.out.append("Cookie: {:#010x}".format(cookie))
         if not cache_list:
-            self.info_add_out("The selected thread has no local cache yet (use -a for the other threads)")
+            threads = ",".join(str(x) for thread_nums, _ in found for x in thread_nums)
+            self.info_add_out("The selected thread has no local cache yet, and the layout is taken from the others "
+                              "(Thread ID: {:s}; use -a for them)".format(threads))
         for thread_nums, cache in cache_list:
             try:
                 self.dump_cache(thread_nums, cache, primary, mode)
@@ -234880,6 +234928,9 @@ class JemallocHeapDumpCommand(GenericCommand, BufferingOutput):
     @Decorator.exclude_specific_gdb_mode(mode=("qemu-system", "kgdb", "vmware", "wine"))
     @Decorator.exclude_specific_arch(arch=("x86_16", "ARM32M"))
     def do_invoke(self, args):
+        selected = (args.arena_index, args.bin_index, args.address)
+        if args.meta and (args.tcache or args.verbose or any(x is not None for x in selected)):
+            warn("-i, -b, -x, -t and -v are ignored with --meta")
         if not self.initialize():
             return
         if args.meta:
@@ -236829,8 +236880,9 @@ class BmallocHeapDumpCommand(GenericCommand, BufferingOutput):
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("-hh", "--help-simple", action="store_true", help="show help without ASCII diagram.")
-    parser.add_argument("-c", "--cache", type=AddressUtil.parse_address, help="use this address as the per-thread Cache.")
-    parser.add_argument("-a", "--all", action="store_true", help="dump the Cache of all threads.")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("-c", "--cache", type=AddressUtil.parse_address, help="use this address as the per-thread Cache.")
+    group.add_argument("-a", "--all", action="store_true", help="dump the Cache of all threads.")
     parser.add_argument("-l", "--log", action="store_true", help="also dump the deallocation log of each Cache.")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     parser.add_argument("-v", "--verbose", action="store_true", help="also dump empty free lists and the free line cache.")
@@ -237356,8 +237408,9 @@ class LibpasHeapDumpCommand(GenericCommand, BufferingOutput):
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("-hh", "--help-simple", action="store_true", help="show help without ASCII diagram.")
-    parser.add_argument("-c", "--cache", type=AddressUtil.parse_address, help="use this address as the thread_local_cache.")
-    parser.add_argument("-a", "--all", action="store_true", help="dump the thread_local_cache of all threads.")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("-c", "--cache", type=AddressUtil.parse_address, help="use this address as the thread_local_cache.")
+    group.add_argument("-a", "--all", action="store_true", help="dump the thread_local_cache of all threads.")
     parser.add_argument("-l", "--log", action="store_true", help="also dump the deallocation log of each cache.")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     parser.add_argument("-v", "--verbose", action="store_true", help="also dump empty size classes and fully used pages.")
@@ -240565,7 +240618,7 @@ class UclibcNgChunkCommand(UclibcNgHeapDumpCommand):
     parser.add_argument("--malloc_state", type=AddressUtil.parse_address,
                         help="use a specific address for malloc_state.")
     parser.add_argument("-b", "--as-base", action="store_true",
-                        help="use LOCATION as chunk base address (chunk_base_address = chunk_address - ptrsize * 2).")
+                        help="use LOCATION as chunk base address (chunk_address = LOCATION + ptrsize * 2).")
     parser.add_argument("-s", "--safe-linking-decode", action="store_true",
                         help="decode Safe-Linking fastbin links during traversal and display (default: plain links).")
     _syntax_ = parser.format_help()
@@ -240848,6 +240901,7 @@ class UclibcNgBinsSimpleCommand(UclibcNgHeapDumpCommand):
     parser.add_argument("-s", "--safe-linking-decode", action="store_true",
                         help="decode Safe-Linking fastbin links during traversal and display (default: plain links).")
     parser.add_argument("-v", "--verbose", action="store_true", help="display empty bins.")
+    parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     _syntax_ = parser.format_help()
 
     _example_ = "\n".join([
@@ -240870,13 +240924,13 @@ class UclibcNgBinsSimpleCommand(UclibcNgHeapDumpCommand):
 
         corrupted_msg_color = Config.get("theme.heap_corrupted_msg")
 
-        gef_print(titlify("malloc_state: {:s}".format(
+        self.out.append(titlify("malloc_state: {:s}".format(
             Symbol.format(malloc_state.address, show_address=True, nocolor=True)),
             color="bold", msg_color="bold",
         ))
 
         # fastbins
-        gef_print(titlify("fastbins"))
+        self.out.append(titlify("fastbins"))
         for i, chunks in self.bins_info["fastbins"].items():
             m = [Symbol.format(c, show_address=True) for c in chunks]
             error = self.bins_errors.get(("fastbins", i))
@@ -240885,22 +240939,22 @@ class UclibcNgBinsSimpleCommand(UclibcNgHeapDumpCommand):
             if m or self.args.verbose:
                 size = self.fast_size_table[i][is_32bit()]
                 if isinstance(size, int):
-                    gef_print("{:#x} [{:d}]: {:s}".format(size, i, " -> ".join(m)).rstrip())
+                    self.out.append("{:#x} [{:d}]: {:s}".format(size, i, " -> ".join(m)).rstrip())
                 else:
-                    gef_print("[{:d}]: {:s}".format(i, " -> ".join(m)).rstrip())
+                    self.out.append("[{:d}]: {:s}".format(i, " -> ".join(m)).rstrip())
 
         # unsorted bin
-        gef_print(titlify("unsorted bin"))
+        self.out.append(titlify("unsorted bin"))
         chunks = self.bins_info["small_bins"][self.UNSORTED_BIN]
         m = ["{:s}{:s}".format(Symbol.format(c, show_address=True), get_size(c)) for c in chunks]
         error = self.bins_errors.get(("small_bins", self.UNSORTED_BIN))
         if error:
             m.append(Color.colorify(error, corrupted_msg_color))
         if m or self.args.verbose:
-            gef_print("any [{:d}]: {:s}".format(self.UNSORTED_BIN, " <-> ".join(m)).rstrip())
+            self.out.append("any [{:d}]: {:s}".format(self.UNSORTED_BIN, " <-> ".join(m)).rstrip())
 
         # small bins
-        gef_print(titlify("small bins"))
+        self.out.append(titlify("small bins"))
         for i, chunks in self.bins_info["small_bins"].items():
             size = self.size_table[i][is_32bit()]
             if not isinstance(size, tuple):
@@ -240910,10 +240964,10 @@ class UclibcNgBinsSimpleCommand(UclibcNgHeapDumpCommand):
             if error:
                 m.append(Color.colorify(error, corrupted_msg_color))
             if m or self.args.verbose:
-                gef_print("{:#x} [{:d}]: {:s}".format(size[0], i, " <-> ".join(m)).rstrip())
+                self.out.append("{:#x} [{:d}]: {:s}".format(size[0], i, " <-> ".join(m)).rstrip())
 
         # large bins
-        gef_print(titlify("large bins"))
+        self.out.append(titlify("large bins"))
         for i, chunks in self.bins_info["large_bins"].items():
             m = ["{:s}{:s}".format(Symbol.format(c, show_address=True), get_size(c)) for c in chunks]
             error = self.bins_errors.get(("large_bins", i))
@@ -240925,14 +240979,14 @@ class UclibcNgBinsSimpleCommand(UclibcNgHeapDumpCommand):
                     label = "{:#x}-".format(size_min)
                 else:
                     label = "{:#x}-{:#x}".format(size_min, size_max)
-                gef_print("{:s} [{:d}]: {:s}".format(label, self.NSMALLBINS + i, " <-> ".join(m)).rstrip())
+                self.out.append("{:s} [{:d}]: {:s}".format(label, self.NSMALLBINS + i, " <-> ".join(m)).rstrip())
 
         # top / last_remainder
-        gef_print(titlify("malloc_state"))
+        self.out.append(titlify("malloc_state"))
         top = malloc_state.top
-        gef_print("top: {:s}{:s}".format(Symbol.format(top, show_address=True), get_size(top)))
+        self.out.append("top: {:s}{:s}".format(Symbol.format(top, show_address=True), get_size(top)))
         lm = malloc_state.last_remainder
-        gef_print("last_remainder: {:s}{:s}".format(Symbol.format(lm, show_address=True), get_size(lm)))
+        self.out.append("last_remainder: {:s}{:s}".format(Symbol.format(lm, show_address=True), get_size(lm)))
         return
 
     @Decorator.parse_args
@@ -240951,7 +241005,9 @@ class UclibcNgBinsSimpleCommand(UclibcNgHeapDumpCommand):
             return
 
         self.init_bins_info(malloc_state)
+        self.out = []
         self.bins_simple(malloc_state)
+        self.print_output(check_terminal_size=True)
         return
 
 
@@ -241982,7 +242038,7 @@ class XSecureMemAddrCommand(GenericCommand):
     parser = argparse.ArgumentParser(prog=_cmdline_)
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--phys", action="store_true", help="treat ADDRESS as a physical address.")
-    group.add_argument("--off", action="store_true", help="treat ADDRESS as an offset of secure memory top.")
+    group.add_argument("--off", action="store_true", help="treat ADDRESS as an offset from the start of secure memory.")
     group.add_argument("--virt", action="store_true", help="treat ADDRESS as a virtual address.")
     parser.add_argument("format", metavar="/FMT", help="output format: /[COUNT][x|i][b|h|w|g] (same as xp).")
     parser.add_argument("location", metavar="ADDRESS", type=AddressUtil.parse_address, help="dump target address.")
@@ -242079,7 +242135,9 @@ class XSecureMemAddrCommand(GenericCommand):
             return
 
         # read up to the end of the secure memory, so that a failure is only for the privilege
-        dump_size = min(dump_size, sm.sm_size - target_offset)
+        if dump_size > sm.sm_size - target_offset:
+            dump_size = sm.sm_size - target_offset
+            warn("Reading only {:#x} bytes up to the end of the secure memory".format(dump_size))
         data = SecureMemory.read(target_offset, dump_size, args.verbose)
         if data is None:
             err("Memory read error ({:s})".format(SecureMemory.PRIVILEGE_HINT))
@@ -242126,7 +242184,7 @@ class WSecureMemAddrCommand(GenericCommand):
     parser.add_argument("mode", choices=modes, help="the mode that represents the value of the argument.")
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--phys", action="store_true", help="treat ADDRESS as a physical address.")
-    group.add_argument("--off", action="store_true", help="treat ADDRESS as an offset of secure memory top.")
+    group.add_argument("--off", action="store_true", help="treat ADDRESS as an offset from the start of secure memory.")
     group.add_argument("--virt", action="store_true", help="treat ADDRESS as a virtual address.")
     parser.add_argument("value", metavar="VALUE", help="write value.")
     parser.add_argument("location", metavar="ADDRESS", type=AddressUtil.parse_address, help="write target address.")
@@ -242736,6 +242794,10 @@ class OpteeSmcServiceDumpCommand(GenericCommand, BufferingOutput):
                 valid_max_addr = s.address
                 break
         else:
+            # a fork of TF-A may name it differently, which the candidates tell from a read failure
+            if self.args.verbose:
+                for s in candidate_services:
+                    info("Candidate descriptor @ {:#x}: {!r}".format(s.address, s.name_string))
             return []
 
         while True:
@@ -243359,6 +243421,7 @@ class OpteeTaDumpDirectoryCommand(OpteeTaDumpCommand):
     def dump_directory(self):
         errors = []
         filenames = []
+        skipped = []
         # GefUtil.walk is not used, since it skips the symlinks that tee-supplicant follows
         for root, dirs, files in os.walk(self.args.host_dir, onerror=errors.append):
             # os.walk lists the directories in the order of the filesystem
@@ -243369,6 +243432,9 @@ class OpteeTaDumpDirectoryCommand(OpteeTaDumpCommand):
                     name,
                 )
                 if not r:
+                    # tee-supplicant opens the file named by the UUID in lowercase only
+                    if name.endswith(".ta"):
+                        skipped.append(os.path.relpath(os.path.join(root, name), self.args.host_dir))
                     continue
                 # the same UUID may be in other directories (e.g., usr/lib/ by usrmerge, vendor/lib/ on Android)
                 filenames.append(os.path.relpath(os.path.join(root, name), self.args.host_dir))
@@ -243440,6 +243506,9 @@ class OpteeTaDumpDirectoryCommand(OpteeTaDumpCommand):
         # os.walk skips unreadable directories silently
         for error in errors:
             self.warn_add_out("Could not read {!s}: {!s}".format(error.filename, error.strerror))
+        for filename in skipped:
+            filename = ProcDumpCommand.escape_unprintable(filename, keep_tab=False)
+            self.warn_add_out("Skipped {:s} (tee-supplicant loads the UUID in lowercase only)".format(filename))
         if not filenames:
             self.warn_add_out("No TA file found")
         return
@@ -245503,7 +245572,7 @@ class MsrCommand(GenericCommand):
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("msr_target", metavar="MSR_NAME|MSR_CONST", nargs="?",
-                        help="the MSR name or constant to know the value.")
+                        help="the MSR name or constant to read or write.")
     # signed and not truncated to the address width, since a 64-bit value of a 32-bit arch may be an expression
     parser.add_argument("msr_value", metavar="MSR_VALUE", nargs="?",
                         type=lambda x: AddressUtil.parse_address(x, signed=True), help="the MSR value to update.")
@@ -245558,10 +245627,11 @@ class MsrCommand(GenericCommand):
         return AddressUtil.parse_address(target_name)
 
     def lookup_const2name(self, target_const):
-        for name, const, _desc, _feature in self.msr_table:
+        """Return the name and the CPU feature it needs."""
+        for name, const, _desc, feature in self.msr_table:
             if const == target_const:
-                return name
-        return "Unknown"
+                return name, feature
+        return "Unknown", None
 
     def print_const_table(self, quiet):
         if not quiet:
@@ -245573,7 +245643,6 @@ class MsrCommand(GenericCommand):
         # TCG of qemu-system returns 0 for an unimplemented MSR instead of #GP (e.g., LSTAR of qemu-system-i386),
         # and a real CPU (VMware) raises #GP for it
         capabilities = CetCommand.get_capabilities()
-        capabilities["cet"] = capabilities["ss"] or capabilities["ibt"]
 
         for name, const, desc, feature in self.msr_table:
             if feature is not None and not capabilities[feature]:
@@ -245623,6 +245692,11 @@ class MsrCommand(GenericCommand):
         if not 0 <= const <= 0xffff_ffff:
             err("MSR_CONST must be a 32-bit value: {:#x}".format(const))
             return
+        # a known MSR that the CPU lacks is not accessed, as the list (see print_const_table)
+        name, feature = self.lookup_const2name(const)
+        if feature is not None and not CetCommand.get_capabilities()[feature]:
+            err("{:s} is unsupported by this CPU".format(name))
+            return
 
         if args.msr_value is None:
             # exec rdmsr
@@ -245630,7 +245704,6 @@ class MsrCommand(GenericCommand):
             if value is None:
                 err("Failed to read")
                 return
-            name = self.lookup_const2name(const)
             if args.quiet:
                 gef_print("{:s}".format(AddressUtil.format_address(value, memalign_size=8)))
             else:
@@ -245686,7 +245759,9 @@ class CetCommand(GenericCommand):
         if maximum >= 0x8000_0001:
             _, _, _, extended_edx = CpuidCommand.execute_cpuid(0x8000_0001)
             long_mode = bool(extended_edx & (1 << 29))
-        return {"ss": bool(ecx & (1 << 7)), "ibt": bool(edx & (1 << 20)), "long_mode": long_mode}
+        ss = bool(ecx & (1 << 7))
+        ibt = bool(edx & (1 << 20))
+        return {"ss": ss, "ibt": ibt, "cet": ss or ibt, "long_mode": long_mode}
 
     def decode_cet_bits(self, val, capabilities):
         if val is None:
@@ -265762,7 +265837,7 @@ class KmallocTracerCommand(GenericCommand):
     parser.add_argument("-d", "--dump-chunk", action="store_true", help="dump the first 0x40 bytes of each chunk.")
     parser.add_argument("-p", "--enable-page-allocator-trace", action="store_true",
                         help="in addition to kmalloc and kfree, it also monitors the page allocator.")
-    parser.add_argument("--meta", action="store_true", help="display offset information.")
+    parser.add_argument("--meta", action="store_true", help="display offset information before tracing.")
     _syntax_ = parser.format_help()
 
     _example_ = "\n".join([
@@ -265944,7 +266019,7 @@ class KmallocAllocatedByCommand(GenericCommand):
     parser.add_argument("-t", "--backtrace", action="store_true", help="display backtrace.")
     parser.add_argument("-d", "--dump-chunk", action="store_true", help="dump the first 0x40 bytes of each chunk.")
     parser.add_argument("-p", "--pid", type=int, help="select the `sleep` process of this pid.")
-    parser.add_argument("--meta", action="store_true", help="display offset information.")
+    parser.add_argument("--meta", action="store_true", help="display offset information before tracing.")
     _syntax_ = parser.format_help()
 
     _example_ = "\n".join([
@@ -270564,9 +270639,9 @@ class KernelWalkCommand(GenericCommand, BufferingOutput):
         elif not entries and not num_values:
             self.info_add_out("No entry was found")
         else:
-            self.quiet_info_add_out("Num of entries: {:d}".format(len(entries)))
+            self.quiet_info_add_out("Number of entries: {:d}".format(len(entries)))
         if num_values:
-            msg = "Num of value entries (not shown): {:d}".format(num_values)
+            msg = "Number of value entries (not shown): {:d}".format(num_values)
             # with -q, a tree holding only the values would show nothing as if it were empty
             if entries:
                 self.quiet_info_add_out(msg)
@@ -270598,6 +270673,8 @@ class KernelWalkListCommand(KernelWalkCommand):
                         default=0, help="dump bytes after linked list location (up to 16 MiB).")
     parser.add_argument("-B", dest="dump_bytes_before", type=lambda x: AddressUtil.parse_address(x, signed=True),
                         default=0, help="dump bytes before linked list location (up to 16 MiB).")
+    parser.add_argument("-m", "--max-count", metavar="N", type=lambda x: AddressUtil.parse_address(x, signed=True), default=0,
+                        help="display at most N entries (0: unlimited).")
     parser.add_argument("address", metavar="ADDRESS", type=AddressUtil.parse_address,
                         help="start address to walk.")
     KernelWalkCommand.add_common_arguments(parser)
@@ -270675,6 +270752,9 @@ class KernelWalkListCommand(KernelWalkCommand):
             if flink in seen:
                 self.err_add_out("loop detected")
                 break
+            if idx == self.args.max_count:
+                self.out.append("...")
+                break
             seen.add(flink)
             current = flink
             idx += 1
@@ -270685,6 +270765,9 @@ class KernelWalkListCommand(KernelWalkCommand):
     def do_invoke(self, args):
         if args.dump_bytes_before < 0 or args.dump_bytes_after < 0:
             err("Dump size must be >= 0")
+            return
+        if args.max_count < 0:
+            err("--max-count must be 0 or more")
             return
         # the same limit as hexdump, for each node
         if args.dump_bytes_before > 0x0100_0000 or args.dump_bytes_after > 0x0100_0000:
@@ -270713,6 +270796,8 @@ class KernelWalkRbtreeCommand(KernelWalkCommand):
                         help="treat ADDRESS as a struct rb_node instead of a struct rb_root.")
     parser.add_argument("-s", "--sorted", action="store_true",
                         help="dump in the order of the key (in-order, as rb_first() and rb_next()).")
+    parser.add_argument("-m", "--max-count", metavar="N", type=lambda x: AddressUtil.parse_address(x, signed=True), default=0,
+                        help="display at most N entries (0: unlimited).")
     KernelWalkCommand.add_common_arguments(parser)
     _syntax_ = parser.format_help()
 
@@ -270734,22 +270819,31 @@ class KernelWalkRbtreeCommand(KernelWalkCommand):
     @Decorator.parse_args
     @Decorator.only_if_gdb_running
     def do_invoke(self, args):
+        if args.max_count < 0:
+            err("--max-count must be 0 or more")
+            return
         if not is_valid_addr(args.address):
             err("Invalid address")
             return
 
+        # one more node tells whether -m stops the walk
+        limit = None
+        if args.max_count:
+            limit = args.max_count + 1
         rb = KernelRBTree(args.address)
         if args.rb_node:
-            nodes = rb.parse_node(args.address, args.sorted)
+            nodes = rb.parse_node(args.address, args.sorted, limit)
         else:
-            nodes = rb.parse(args.sorted)
+            nodes = rb.parse(args.sorted, limit)
 
         self.out = []
         if args.rb_node:
             self.quiet_info_add_out("rb_node: {:#x}".format(args.address))
         else:
             self.quiet_info_add_out("rb_root: {:#x}".format(args.address))
-        self.dump_entries(enumerate(nodes, start=1), rb.broken)
+        self.dump_entries(enumerate(nodes[:args.max_count or None], start=1), rb.broken)
+        if len(nodes) == limit:
+            self.out.append("...")
         self.print_output(check_terminal_size=True)
         return
 
