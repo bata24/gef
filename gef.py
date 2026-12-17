@@ -7645,6 +7645,16 @@ class GlibcHeap:
             table["tcache"][i] = {"size": MIN_SIZE + MALLOC_ALIGNMENT * i}
 
         if get_libc_version() >= (2, 42):
+            # MAX_TCACHE_SMALL_SIZE of 2.42 is tidx2usize(63), which 2.43 and the updates of 2.42 (e.g., Debian 2.42-17) fix to
+            # tidx2csize(63). They set mp_.tcache_max_bytes to the size + 1, which is odd, while 2.42 sets 0x3fc or a multiple
+            # of MALLOC_ALIGNMENT (do_set_tcache_max).
+            old_max_small = get_libc_version() < (2, 43)
+            if old_max_small and not is_64bit() and MALLOC_ALIGNMENT == 0x10:
+                mp = GlibcHeap.resolve_variable("mp_")
+                if mp is None:
+                    mp = GlibcHeap.search_for_mp_()
+                if mp is not None and int(GlibcHeap.MallocPar(mp).tcache_max_bytes) % 2 == 1:
+                    old_max_small = False
             if is_64bit():
                 table["tcache"][64] = {"size_min": 0x420, "size_max": 0x800}
                 table["tcache"][65] = {"size_min": 0x800, "size_max": 0x1000}
@@ -7658,7 +7668,7 @@ class GlibcHeap:
                 table["tcache"][73] = {"size_min": 0x80000, "size_max": 0x100000}
                 table["tcache"][74] = {"size_min": 0x100000, "size_max": 0x200000}
                 table["tcache"][75] = {"size_min": 0x200000, "size_max": 0x400000}
-            elif MALLOC_ALIGNMENT == 0x10 and get_libc_version() < (2, 43): # x86_32, ppc32, mipsn32, riscv32
+            elif MALLOC_ALIGNMENT == 0x10 and old_max_small: # x86_32, ppc32, mipsn32, riscv32
                 # 2.42 uses tidx2usize(63) (= 0x3fc) as MAX_TCACHE_SMALL_SIZE, so large_csize2tidx(0x410) is 65
                 table["tcache"][64] = {"size_min": 0x0, "size_max": 0x0} # unused
                 table["tcache"][65] = {"size_min": 0x410, "size_max": 0x800}
@@ -20862,7 +20872,14 @@ class EventHandler:
             banner = Ksym.banners.get(Cache.inferior_context())
             if banner is not None and not kpti_transition and is_in_kernel():
                 banner_address, data = banner
-                if read_memory(banner_address, len(data), safe=True) != data:
+                restarted = read_memory(banner_address, len(data), safe=True) != data
+                # The same build without KASLR has the same banner, so the cached command line, which the boot loader
+                # may change, is compared too. Not over a serial line (KGDB), whose read is slow.
+                kcmdline = Cache.peek_cache_for(Kernel.cmdline)
+                if not restarted and kcmdline is not None and not is_kgdb():
+                    data = kcmdline.data + b"\0"
+                    restarted = read_memory(kcmdline.address, len(data), safe=True) != data
+                if restarted:
                     # shown after the context, whose clear_screen would erase it
                     msg = "The kernel seems to be restarted, so the cached kallsyms and kernel layout are dropped"
                     ContextCommand.pending_messages.append((warn, msg))
@@ -25239,6 +25256,7 @@ class DisplayTypeCommand(GenericCommand, BufferingOutput):
         '{0:s} "struct malloc_state"       # shortcut for `ptype /ox struct malloc_state`',
         '{0:s} struct malloc_state         # the same as above',
         '{0:s} "struct malloc_state" $rsp  # shortcut for `p ((struct malloc_state*) $rsp)[0]`',
+        "{0:s} \"struct 'b.c'::foo\"         # the one in b.c of the types of the same name",
     ]).format(_cmdline_)
 
     _note_ = "\n".join([
@@ -25554,10 +25572,10 @@ class DisplayTypeCommand(GenericCommand, BufferingOutput):
 
         # like ptype, a variable hides a type of the same name (e.g., `Other Shadow;` and `struct Shadow` of C++),
         # whose type is found by whatis below
-        try:
-            symbol, _ = gdb.lookup_symbol(args.type, block)
-        except gdb.error: # e.g., no frame
+        if block is None: # e.g., no frame, where gdb.lookup_symbol raises TypeError for None
             symbol = gdb.lookup_global_symbol(args.type)
+        else:
+            symbol, _ = gdb.lookup_symbol(args.type, block)
         is_variable = False
         if symbol is not None:
             is_variable = symbol.is_variable or symbol.is_argument
@@ -25565,7 +25583,28 @@ class DisplayTypeCommand(GenericCommand, BufferingOutput):
         # lookup type, not by the result before `set case-sensitive`
         Cache.clear_cache_for(GefUtil.cached_lookup_type)
         tp = None
-        if not is_variable:
+        # a type of a source file written like a static variable (e.g., `struct 'b.c'::foo` of the same name in another file),
+        # which ptype does not take
+        m = re.fullmatch(r"((?:struct|union|enum|class) )?'([^']+)'::(.+)", args.type)
+        if m and GDB_VERSION >= (10, 0): # gdb.lookup_static_symbols
+            keyword, filename, name = m.groups()
+            # a typedef is of VAR_DOMAIN, and a class of C++ without the keyword is of either
+            if keyword:
+                domains = [gdb.SYMBOL_STRUCT_DOMAIN]
+            else:
+                domains = [gdb.SYMBOL_VAR_DOMAIN, gdb.SYMBOL_STRUCT_DOMAIN]
+            symbols = []
+            for domain in domains:
+                symbols.extend(gdb.lookup_static_symbols(name, domain))
+                # a type of C++ is in the global block, where only the first one found is looked up
+                symbols.append(gdb.lookup_global_symbol(name, domain))
+            for symbol in symbols:
+                if symbol is None or symbol.addr_class != gdb.SYMBOL_LOC_TYPEDEF:
+                    continue
+                if filename in [symbol.symtab.filename, symbol.symtab.fullname()]:
+                    tp = symbol.type
+                    break
+        if tp is None and not is_variable:
             tp = GefUtil.cached_lookup_type(args.type, block)
             if not args.type.startswith(("struct ", "union ", "enum ", "class ")):
                 if tp is None:
@@ -26293,8 +26332,8 @@ class LinuxSignal:
     LIBC_RESERVED_NAMES = {
         "glibc": {32: "SIGCANCEL", 33: "SIGSETXID"},
         "musl": {32: "SIGTIMER", 33: "SIGCANCEL", 34: "SIGSYNCCALL"},
-        # NPTL (libc/signal/allocrtsig.c of uClibc-ng 1.0), whose SIGRTMIN is 32 with LinuxThreads or without threads,
-        # which a stripped binary does not tell
+        # NPTL (libc/signal/allocrtsig.c of uClibc-ng 1.0), whose SIGRTMIN is 32 with LinuxThreads or without threads
+        # (see get_uclibc_ng_rtmin)
         "uClibc-ng": {32: "SIGCANCEL", 33: "SIGSETXID"},
     }
 
@@ -26429,13 +26468,48 @@ class LinuxSignal:
         names[rtmax] = "SIGRTMAX"
         return names
 
+    @staticmethod
+    @Cache.cache_this_session(per_inferior=True, until_new_objfile=True)
+    def get_uclibc_ng_rtmin():
+        """Return SIGRTMIN of uClibc-ng in the process, or None if it is unknown (e.g., a static binary not using it).
+        uClibc-ng folds the constant into __libc_current_sigrtmin, which differs from __libc_current_sigrtmax only in it
+        (e.g., `mov $0x22,%eax` and `mov $0x40,%eax`), so the first operand that differs is taken."""
+        rtmin_addr = Symbol.resolve_address("__libc_current_sigrtmin")
+        rtmax_addr = Symbol.resolve_address("__libc_current_sigrtmax")
+        if rtmin_addr is None or rtmax_addr is None:
+            return None
+        # e.g., `entry a1, 32; movi.n a2, 34; retw.n` of Xtensa, and `save; ret; restore %g0, 0x22, %o0` of SPARC
+        try:
+            insns = zip(Disasm.gef_disassemble(rtmin_addr, 4), Disasm.gef_disassemble(rtmax_addr, 4))
+            for insn_min, insn_max in insns:
+                if insn_min.mnemonic != insn_max.mnemonic:
+                    return None
+                for operand_min, operand_max in zip(insn_min.operands, insn_max.operands):
+                    if operand_min == operand_max:
+                        continue
+                    # an immediate, not the load from a variable (e.g., an older build), whose address differs
+                    m = re.match(r"[#$]?(0x[0-9a-f]+|\d+)\b", operand_min)
+                    if m is None or int(m.group(1), 0) not in range(32, 36):
+                        return None
+                    return int(m.group(1), 0)
+        except gdb.error:
+            pass
+        return None
+
     @classmethod
     def get_libc_names(cls, libc, rtmax=64):
         """Return the libc names of the RT signals, which the libc moves after its reserved ones."""
         names = dict(cls.LIBC_RESERVED_NAMES.get(libc, {}))
         if not names:
             return names
-        names.update(cls.get_rt_names(max(names) + 1, rtmax))
+        rtmin = max(names) + 1
+        # only identify_libc of a process returns uClibc-ng, so it is read from the process
+        if libc == "uClibc-ng":
+            value = cls.get_uclibc_ng_rtmin()
+            if value is not None:
+                rtmin = value
+                names = {number: name for number, name in names.items() if number < rtmin}
+        names.update(cls.get_rt_names(rtmin, rtmax))
         return names
 
     @classmethod
@@ -44609,7 +44683,7 @@ class GlibcHeapTcacheIndexHelperCommand(GenericCommand):
     parser.add_argument("-a", "--arena-addr", type=AddressUtil.parse_address,
                         help="the address or number to interpret as an arena. (default: main_arena)")
     parser.add_argument("-i", "--index", type=AddressUtil.parse_address,
-                        help="the index of tcache entry (0 ~ 63 (~glibc 2.41) or 75 (glibc 2.42~)).")
+                        help="the index of tcache entry (0-63 through glibc 2.41, 0-75 from glibc 2.42).")
     parser.add_argument("-c", "--count-addr", type=AddressUtil.parse_address,
                         help="the address of &tcache.counts[i] or &tcache.num_slots[i].")
     parser.add_argument("-e", "--entry-addr", type=AddressUtil.parse_address,
@@ -45416,6 +45490,9 @@ class GlibcHeapDumpImageCommand(GenericCommand):
         "Small chunks may disappear; narrow the range by LOCATION and -c.",
     ])
 
+    # the states of the chunks for make_raw_image
+    FREED, USED, TOP, CORRUPTED = range(4)
+
     def __init__(self):
         super().__init__(complete=gdb.COMPLETE_LOCATION)
         return
@@ -45443,23 +45520,28 @@ class GlibcHeapDumpImageCommand(GenericCommand):
         fenceposts = 0
         MALLOC_ALIGNMENT = GlibcHeap.HeapInfo.MALLOC_ALIGNMENT()
 
+        import array
+
         # The data of chunks is not read, since only the size and whether it is used are drawn.
         # A corrupted chunk is drawn up to the limit (e.g., top) with `corrupted_size`,
         # so that it does not take the whole image.
         # Only the lines and the state of each chunk are kept for make_raw_image, since a large heap has millions of chunks.
-        line_nums = []
-        used_or_freed = []
+        # They are kept in arrays (9 bytes for a chunk instead of 16 bytes of the pointers of 2 lists).
+        line_nums = array.array("Q")
+        used_or_freed = bytearray()
 
         def add(chunk):
             size = getattr(chunk, "corrupted_size", chunk.size)
             # in proportion to the size (make_raw_image divides by the total)
             line_nums.append(max(size // MALLOC_ALIGNMENT, 1))
             if hasattr(chunk, "corrupted_size"):
-                used_or_freed.append(None) # corrupted
+                used_or_freed.append(self.CORRUPTED)
             elif chunk.is_top():
-                used_or_freed.append("top")
+                used_or_freed.append(self.TOP)
+            elif chunk.is_real_used():
+                used_or_freed.append(self.USED)
             else:
-                used_or_freed.append(chunk.is_real_used())
+                used_or_freed.append(self.FREED)
             return
 
         err_msg = None
@@ -45530,7 +45612,7 @@ class GlibcHeapDumpImageCommand(GenericCommand):
 
     @staticmethod
     def make_raw_image(line_nums, used_or_freed):
-        # used_or_freed has True (in-use), False (freed), "top" or None (corrupted) for each chunk
+        # used_or_freed has USED, FREED, TOP or CORRUPTED for each chunk
         total = sum(line_nums)
         if total <= 0:
             return None
@@ -45558,11 +45640,11 @@ class GlibcHeapDumpImageCommand(GenericCommand):
         data_parts = []
         acc = 0 # error accumulation (numerator side)
         for i, (h, u) in enumerate(zip(line_nums, used_or_freed)):
-            if u is None:
+            if u == GlibcHeapDumpImageCommand.CORRUPTED:
                 color = corrupted_col
-            elif u == "top":
+            elif u == GlibcHeapDumpImageCommand.TOP:
                 color = top_col
-            elif u:
+            elif u == GlibcHeapDumpImageCommand.USED:
                 color = used_cols[i & 1]
             else:
                 color = freed_cols[i & 1]
@@ -45701,8 +45783,10 @@ class GlibcHeapDumpImageCommand(GenericCommand):
                 return
 
         # parse chunks
-        line_nums = []
-        used_or_freed = []
+        import array
+
+        line_nums = array.array("Q")
+        used_or_freed = bytearray()
         err_msg = None
         for dump_start, end, top in heaps:
             # -c is the number of the chunks of all heaps
@@ -71877,11 +71961,11 @@ class UcontextCommand(GenericCommand):
     )
 
     @staticmethod
-    def get_layout(arch=None):
+    def get_layout(arch=None, libc=None):
         """Return the offsets of fields in ucontext_t and mcontext_t of the given architecture
         (default: the current one). Fields of the registers are (name, offset from mcontext_t, size, kind).
         kind is None (dereferenced), "raw", "flags", "iaoq" (dereferenced without the privilege level) or "thumb"
-        (dereferenced without the Thumb bit)."""
+        (dereferenced without the Thumb bit). libc is for SPARC32 (default: GefUtil.identify_libc())."""
         if arch is None:
             for key, checker in UcontextCommand.ARCH_DETECT:
                 if checker():
@@ -72096,7 +72180,9 @@ class UcontextCommand(GenericCommand):
             # (sys/ucontext.h)
             layout["name"] = "SPARC32"
             layout["generic_signo"] = False
-            if GefUtil.identify_libc() == "glibc":
+            if libc is None:
+                libc = GefUtil.identify_libc()
+            if libc == "glibc":
                 stack = 136
                 layout["mcontext"] = 152
             else:
@@ -72323,7 +72409,16 @@ class UcontextCommand(GenericCommand):
         out = []
         # get_layout takes the layout of uClibc-ng unless it is glibc (e.g., a core file without the executable)
         if (is_sparc32() or is_sparc32plus()) and not args.mcontext and GefUtil.identify_libc() is None:
-            warn("The libc is unknown, so uClibc-ng is assumed; give &uc->uc_mcontext (+152 on glibc) to -m")
+            # getcontext and makecontext write npc next to pc, whose mcontext_t is at +32 on uClibc-ng and at +152 on glibc
+            follows = []
+            for offset in [32, 152]:
+                pc = read_int_from_memory(base + offset + 4, safe=True)
+                npc = read_int_from_memory(base + offset + 8, safe=True)
+                follows.append(pc is not None and npc == pc + 4)
+            if follows == [False, True]:
+                layout = self.get_layout(libc="glibc")
+            elif follows != [True, False]:
+                warn("The libc is unknown, so uClibc-ng is assumed; give &uc->uc_mcontext (+152 on glibc) to -m")
 
         try:
             if args.mcontext:
@@ -113182,11 +113277,12 @@ class Kernel:
                 else:
                     chars.append("\\x{:02x}".format(byte))
             cmdline = "".join(chars)
-            Kcmdline = collections.namedtuple("Kcmdline", ["address", "cmdline", "complete"])
+            # `data` is the raw bytes, which the stop handler compares to notice a reboot
+            Kcmdline = collections.namedtuple("Kcmdline", ["address", "cmdline", "complete", "data"])
             # an incomplete one is read again, since the rest may be readable later
             if not complete:
-                return Cache.Uncached(Kcmdline(ptr, cmdline, complete))
-            return Kcmdline(ptr, cmdline, complete)
+                return Cache.Uncached(Kcmdline(ptr, cmdline, complete, data))
+            return Kcmdline(ptr, cmdline, complete, data)
         return None
 
     @staticmethod
@@ -241517,28 +241613,32 @@ class UclibcNgDumpImageCommand(UclibcNgHeapDumpCommand, GlibcHeapDumpImageComman
         else:
             dump_start = args.location
 
-        # parse chunks
+        # parse chunks (see GlibcHeapDumpImageCommand.collect_chunks)
+        import array
+
         self.out = []
-        line_nums = []
-        used_or_freed = []
+        line_nums = array.array("Q")
+        used_or_freed = bytearray()
         for chunk in self.iter_chunks(malloc_state, dump_start):
             addr = chunk.chunk_base_address
             if addr == malloc_state.top and not args.include_top:
                 break
             # iter_chunks yields a chunk before checking it, so a corrupted size beyond top is clipped to top
-            # and drawn in red (None), so that it does not take the whole image.
+            # and drawn in red (CORRUPTED), so that it does not take the whole image.
             size = chunk.size
             # an invalid size (e.g., 0), at which iter_chunks stops, is also drawn in red, but not the fenceposts
             invalid = size < current_arch.ptrsize * 4 or size % (current_arch.ptrsize * 2)
             if addr < malloc_state.top < addr + size:
                 size = malloc_state.top - addr
-                used_or_freed.append(None)
+                used_or_freed.append(self.CORRUPTED)
             elif addr == malloc_state.top:
-                used_or_freed.append("top")
+                used_or_freed.append(self.TOP)
             elif invalid and not self.is_fencepost(addr):
-                used_or_freed.append(None)
+                used_or_freed.append(self.CORRUPTED)
+            elif addr in self.bins_dict_for_address:
+                used_or_freed.append(self.FREED)
             else:
-                used_or_freed.append(addr not in self.bins_dict_for_address)
+                used_or_freed.append(self.USED)
             # in proportion to the size (make_raw_image divides by the total)
             line_nums.append(max(size // (current_arch.ptrsize * 2), 1))
             if args.max_count and args.max_count <= len(line_nums):
@@ -250595,12 +250695,12 @@ class PageTablePpc(PageTable):
             self.warn_add_out("$pc is not found in the page tables (unsupported layout?)")
         return
 
-    def run_move_from(self, insns, regs=None):
+    def run_move_from(self, insns, regs=None, code_addr=None):
         """Run the instructions like `mfspr r0, X`, each with its own target register, and return the values."""
         codes = []
         for i, insn in enumerate(insns):
             codes.append((insn | ((i + 3) << 21)).to_bytes(4, "little"))
-        ret = ExecAsm(codes, regs=regs, step=len(codes)).exec_code(check_complete=True)
+        ret = ExecAsm(codes, regs=regs, step=len(codes), code_addr=code_addr).exec_code(check_complete=True)
         if ret is None:
             return None
         return [ret["reg"]["$r{:d}".format(i + 3)] for i in range(len(insns))]
@@ -250618,7 +250718,21 @@ class PageTablePpc(PageTable):
         regs = None
         if msr is not None:
             regs = {"$msr": msr & ~(1 << 14)}
-        self.segment_registers = self.run_move_from([0x7c00_04a6 | (i << 16) for i in range(16)], regs) # mfsr
+        # The code is written at $pc, which QEMU cannot read if its page is not in the hash table (e.g., one evicted from it,
+        # which the TLB of QEMU still has). Then it runs at the reset vector of Linux (PAGE_OFFSET + 0x100), which the BAT of
+        # the kernel text maps only for the kernel mode. Not by read_memory, which would read them by pagewalk again.
+        code_addr = None
+        for addr in [current_arch.pc, 0xc000_0100]:
+            try:
+                MemoryCache.read_raw(addr, 4)
+            except gdb.MemoryError:
+                continue
+            if addr != current_arch.pc:
+                code_addr = addr
+            break
+        else:
+            return
+        self.segment_registers = self.run_move_from([0x7c00_04a6 | (i << 16) for i in range(16)], regs, code_addr) # mfsr
         # IBATn at 528, DBATn at 536, and IBATn at 560, DBATn at 568 if n >= 4
         for kind, low, high in (("i", 528, 560), ("d", 536, 568)):
             sprs = {}
@@ -250633,7 +250747,7 @@ class PageTablePpc(PageTable):
             for spr in sprs.values():
                 for n in (spr, spr + 1):
                     insns.append(0x7c00_02a6 | ((n & 0x1f) << 16) | ((n >> 5) << 11)) # mfspr
-            values = self.run_move_from(insns, regs)
+            values = self.run_move_from(insns, regs, code_addr)
             if values is not None:
                 for position, i in enumerate(sprs):
                     self.bat_registers[(kind, i)] = values[position * 2:position * 2 + 2]
@@ -254258,9 +254372,10 @@ class PageTableArm64(PageTable):
 
         if PIE is not None:
             # TCR2_ELx.PIE takes the permissions from PIR_ELx (privileged) and PIRE0_ELx (unprivileged)
-            # indexed by {UXN, PXN, DBM, AP[1]}, where AP[2] is the dirty state (see compute_s1_permissions() of KVM)
+            # indexed by {UXN, PXN, DBM, AP[1]}, where AP[2] is the dirty state (see compute_s1_permissions() of KVM).
+            # UXN is XN in a regime of one VA range, whose PIRE0 is 0 (no EL0).
             PIR, PIRE0 = PIE
-            index = (UXN << 3) | (PXN << 2) | (("DBM" in flag_info) << 1) | enable_unpriv_access
+            index = ((UXN | XN) << 3) | (PXN << 2) | (("DBM" in flag_info) << 1) | enable_unpriv_access
             pie_perms = [
                 "---", "R--", "--X", "R-X", "---", "RW-", "RWX", "RWX", "R--", "R--", "R-X", "---", "RW-", "---", "RWX", "---",
             ]
@@ -254280,8 +254395,8 @@ class PageTableArm64(PageTable):
                 priv = priv.replace("W", "-")
                 unpriv = unpriv.replace("W", "-")
             flags.extend(["EL0/" + unpriv, "EL{:d}/".format(TargetEL) + priv])
-            # EL0 uses the EL2&0 regime only if HCR_EL2.{TGE,E2H} == {1,1} # codespell:ignore
-            if TargetEL == 2 and not EL2_M20:
+            # EL0 uses the EL2&0 regime only if HCR_EL2.{TGE,E2H} == {1,1}, and not the EL3 regime # codespell:ignore
+            if TargetEL == 3 or (TargetEL == 2 and not EL2_M20):
                 flags = [flag for flag in flags if not flag.startswith("EL0/")]
         elif TargetEL == 1:
             # always support 2VA ranges
@@ -254844,7 +254959,11 @@ class PageTableArm64(PageTable):
                             flags.append("AttrIndx={:03b}".format((entry >> 2) & 0b111))
                             if is_bit_set(entry, 5):
                                 flags.append("NS")
-                            flags.append("AP={:02b}".format((entry >> 6) & 0b11 & 0b10)) # AP[0] must be 0
+                            if self.PIE is None:
+                                flags.append("AP={:02b}".format((entry >> 6) & 0b11 & 0b10)) # AP[0] must be 0
+                            else:
+                                # a part of the index of PIE (see __format_flags)
+                                flags.append("AP={:02b}".format((entry >> 6) & 0b11))
                             if not self.TCR_ELx_DS: # bits[9:8] are OA[51:50] with DS=1
                                 flags.append("SH={:02b}".format((entry >> 8) & 0b11))
                             if is_bit_set(entry, 10):
@@ -254859,6 +254978,8 @@ class PageTableArm64(PageTable):
                                 flags.append("DBM")
                             if is_bit_set(entry, 52):
                                 flags.append("Contiguous")
+                            if is_bit_set(entry, 53) and self.PIE is not None: # a part of the index of PIE
+                                flags.append("PXN")
                             if is_bit_set(entry, 54):
                                 flags.append("XN") # Use XN, not UXN # PXN is undefined
                             flags.append("PBHA={:#x}".format((entry >> 59) & 0b1111))
@@ -255037,7 +255158,11 @@ class PageTableArm64(PageTable):
                             flags.append("AttrIndx={:03b}".format((entry >> 2) & 0b111))
                             if is_bit_set(entry, 5):
                                 flags.append("NS")
-                            flags.append("AP={:02b}".format((entry >> 6) & 0b11 & 0b10)) # AP[0] must be 0
+                            if self.PIE is None:
+                                flags.append("AP={:02b}".format((entry >> 6) & 0b11 & 0b10)) # AP[0] must be 0
+                            else:
+                                # a part of the index of PIE (see __format_flags)
+                                flags.append("AP={:02b}".format((entry >> 6) & 0b11))
                             if not self.TCR_ELx_DS: # bits[9:8] are OA[51:50] with DS=1
                                 flags.append("SH={:02b}".format((entry >> 8) & 0b11))
                             if is_bit_set(entry, 10):
@@ -255052,6 +255177,8 @@ class PageTableArm64(PageTable):
                                 flags.append("DBM")
                             if is_bit_set(entry, 52):
                                 flags.append("Contiguous")
+                            if is_bit_set(entry, 53) and self.PIE is not None: # a part of the index of PIE
+                                flags.append("PXN")
                             if is_bit_set(entry, 54):
                                 flags.append("XN") # Use XN, not UXN # PXN is undefined
                             flags.append("PBHA={:#x}".format((entry >> 59) & 0b1111))
@@ -255241,7 +255368,11 @@ class PageTableArm64(PageTable):
                             flags.append("AttrIndx={:03b}".format((entry >> 2) & 0b111))
                             if is_bit_set(entry, 5):
                                 flags.append("NS")
-                            flags.append("AP={:02b}".format((entry >> 6) & 0b11 & 0b10)) # AP[0] must be 0
+                            if self.PIE is None:
+                                flags.append("AP={:02b}".format((entry >> 6) & 0b11 & 0b10)) # AP[0] must be 0
+                            else:
+                                # a part of the index of PIE (see __format_flags)
+                                flags.append("AP={:02b}".format((entry >> 6) & 0b11))
                             if not self.TCR_ELx_DS: # bits[9:8] are OA[51:50] with DS=1
                                 flags.append("SH={:02b}".format((entry >> 8) & 0b11))
                             if is_bit_set(entry, 10):
@@ -255256,6 +255387,8 @@ class PageTableArm64(PageTable):
                                 flags.append("DBM")
                             if is_bit_set(entry, 52):
                                 flags.append("Contiguous")
+                            if is_bit_set(entry, 53) and self.PIE is not None: # a part of the index of PIE
+                                flags.append("PXN")
                             if is_bit_set(entry, 54):
                                 flags.append("XN") # Use XN, not UXN # PXN is undefined
                             flags.append("PBHA={:#x}".format((entry >> 59) & 0b1111))
@@ -255438,7 +255571,11 @@ class PageTableArm64(PageTable):
                             flags.append("AttrIndx={:03b}".format((entry >> 2) & 0b111))
                             if is_bit_set(entry, 5):
                                 flags.append("NS")
-                            flags.append("AP={:02b}".format((entry >> 6) & 0b11 & 0b10)) # AP[0] must be 0
+                            if self.PIE is None:
+                                flags.append("AP={:02b}".format((entry >> 6) & 0b11 & 0b10)) # AP[0] must be 0
+                            else:
+                                # a part of the index of PIE (see __format_flags)
+                                flags.append("AP={:02b}".format((entry >> 6) & 0b11))
                             if not self.TCR_ELx_DS: # bits[9:8] are OA[51:50] with DS=1
                                 flags.append("SH={:02b}".format((entry >> 8) & 0b11))
                             if is_bit_set(entry, 10):
@@ -255452,6 +255589,8 @@ class PageTableArm64(PageTable):
                                 flags.append("DBM")
                             if is_bit_set(entry, 52):
                                 flags.append("Contiguous")
+                            if is_bit_set(entry, 53) and self.PIE is not None: # a part of the index of PIE
+                                flags.append("PXN")
                             if is_bit_set(entry, 54):
                                 flags.append("XN") # Use XN, not UXN # PXN is undefined
                             flags.append("PBHA={:#x}".format((entry >> 59) & 0b1111))
@@ -255955,10 +256094,10 @@ class PageTableArm64(PageTable):
             self.PIE = self.get_pie(2)
         else:
             self.TCR_ELx_HPD = ((TCR_EL2 >> 24) & 1) == 1 # HPD
-            # the walk of the EL2 regime drops AP[1], which is a part of the index of PIE
-            if self.get_pie(2):
-                self.warn_add_out("TCR2_EL2.PIE of the EL2 regime is not decoded; the permissions may be wrong")
-            self.PIE = None
+            self.PIE = self.get_pie(2)
+            # the EL2 regime has no EL0
+            if self.PIE is not None:
+                self.PIE = (self.PIE[0], 0)
         self.MAIR = get_register("$MAIR_EL2")
 
         self.parse_bit_range(granule_bits, va_bits)
@@ -256092,17 +256231,22 @@ class PageTableArm64(PageTable):
         self.quiet_info_add_out("EL3 Region: {:#018x} - {:#018x} ({:d} bits)".format(region_start, region_end - 1, region_bits))
         self.quiet_info_add_out("EL3 Page Size: {:d}KB (per page)".format(page_size))
         self.TCR_ELx_HPD = ((TCR_EL3 >> 24) & 1) == 1 # HPD
-        # the walk of the EL3 regime drops AP[1] and bit 53, which are a part of the index of PIE (like EL2 without E2H)
-        if (TCR_EL3 >> 35) & 1:
-            self.warn_add_out("TCR_EL3.PIE of the EL3 regime is not decoded; the permissions may be wrong")
+        # TCR_EL3.PIE takes the permissions from PIR_EL3, and the EL3 regime has no EL0 (see get_pie)
         self.PIE = None
+        if (TCR_EL3 >> 35) & 1:
+            PIR_EL3 = get_register("$PIR_EL3")
+            if PIR_EL3 is None:
+                self.warn_add_out("TCR_EL3.PIE=1, but $PIR_EL3 is not found; the permissions may be wrong")
+            else:
+                self.quiet_info_add_out("TCR_EL3.PIE: 1 ($PIR_EL3: {:#x})".format(PIR_EL3))
+                self.PIE = (PIR_EL3, 0)
         self.MAIR = get_register("$MAIR_EL3")
 
         self.parse_bit_range(granule_bits, region_bits)
         if not self.use_cached_mapping(
             "ttbr0el3_mappings", TTBR0_EL3=TTBR0_EL3, TCR_EL3=TCR_EL3,
             SCTLR=get_register("$SCTLR_EL3"), HCR_EL2=get_register("$HCR_EL2"),
-            VTTBR_EL2=get_register("$VTTBR_EL2"), VTCR_EL2=get_register("$VTCR_EL2"), MAIR=self.MAIR,
+            VTTBR_EL2=get_register("$VTTBR_EL2"), VTCR_EL2=get_register("$VTCR_EL2"), PIE=self.PIE, MAIR=self.MAIR,
         ):
             self.flags_strings_cache = {}
             self.do_pagewalk(translation_base_addr, granule_bits, region_start, region_bits, start_level)
@@ -290690,8 +290834,8 @@ class TypesCommand(GenericCommand, BufferingOutput):
     _syntax_ = parser.format_help()
 
     _note_ = "\n".join([
-        "The types of the same name (e.g., a struct defined in each source file) are shown once, and `-v` shows",
-        "the one found from the selected frame, as ptype does.",
+        "The types of the same name in more than one file (e.g., a struct defined in each source file) are shown with",
+        "the file, which `dt` takes like `dt \"struct 'b.c'::foo\"`.",
     ])
 
     def get_type_names(self):
@@ -290700,12 +290844,14 @@ class TypesCommand(GenericCommand, BufferingOutput):
         ret = gdb.execute("info types", to_string=True).strip()
 
         type_names = []
+        filename = ""
         for line in ret.splitlines():
             if line == "All defined types:":
                 continue
             if line == "":
                 continue
-            if line.startswith("File "):
+            if line.startswith("File ") and line.endswith(":"):
+                filename = line[len("File "):-1]
                 continue
 
             # a basic type (e.g., _Bool, __int128, char16_t) is printed without ";",
@@ -290747,9 +290893,20 @@ class TypesCommand(GenericCommand, BufferingOutput):
                 continue
             if self.args.no_union and type_code == gdb.TYPE_CODE_UNION:
                 continue
-            type_names.append(line)
+            type_names.append((line, filename))
 
-        type_names = sorted(set(type_names))
+        # a name is shown once, but once for each file if it is in more than one (e.g., a struct in each source file),
+        # whose definitions may differ
+        filenames = {}
+        for type_name, filename in type_names:
+            filenames.setdefault(type_name, set()).add(filename)
+        type_names = []
+        for type_name, names in filenames.items():
+            if len(names) == 1:
+                type_names.append((type_name, ""))
+            else:
+                type_names.extend((type_name, x) for x in names)
+        type_names = sorted(type_names)
         return type_names
 
     def get_types(self):
@@ -290758,7 +290915,10 @@ class TypesCommand(GenericCommand, BufferingOutput):
 
         with ContextManager.config("context.smart_cpp_function_name", True, enabled=self.args.smart):
             # formatting typenames
-            for type_name in ProgressBar(type_names):
+            for type_name, filename in ProgressBar(type_names):
+                label = Instruction.smartify_text(type_name)
+                if filename:
+                    label += " // {:s}".format(filename)
                 if self.args.verbose:
                     # dt strips a typedef, so it is given the declared name (e.g., `typedef struct foo foo_t` -> `foo_t`)
                     if type_name.startswith("typedef "):
@@ -290775,20 +290935,28 @@ class TypesCommand(GenericCommand, BufferingOutput):
                         dt_name = type_name[start:]
                     else:
                         dt_name = type_name
-                    try:
-                        ret = gdb.execute("dt -n -- {:s}".format(GefUtil.quote_gdb_argument(dt_name)), to_string=True)
-                    except gdb.error:
-                        # e.g., not a struct, union, or enum
+                    if filename:
+                        # the one in the file (e.g., `struct 'b.c'::foo`)
+                        keyword = re.match(r"((struct|union|enum) )?", dt_name).group(0)
+                        dt_name = "{:s}'{:s}'::{:s}".format(keyword, filename, dt_name[len(keyword):])
+                    if filename and GDB_VERSION < (10, 0):
+                        # dt needs gdb.lookup_static_symbols to find the one in the file, and GDB 9 takes another one
                         ret = None
+                    else:
+                        try:
+                            ret = gdb.execute("dt -n -- {:s}".format(GefUtil.quote_gdb_argument(dt_name)), to_string=True)
+                        except gdb.error:
+                            # e.g., not a struct, union, or enum
+                            ret = None
                     if not ret:
-                        self.out.append(Instruction.smartify_text(type_name))
+                        self.out.append(label)
                         self.out.append("")
                         continue
-                    if type_name.startswith("typedef "):
-                        self.out.append(Instruction.smartify_text(type_name))
+                    if type_name.startswith("typedef ") or filename:
+                        self.out.append(label)
                     self.out.append(ret)
                 else:
-                    self.out.append(Instruction.smartify_text(type_name))
+                    self.out.append(label)
         return
 
     @Decorator.parse_args
@@ -293482,11 +293650,13 @@ class ContextManager:
         """Preserve the selected thread and frame, and the language of `set language auto`, yielding the original thread.
         Allow missing frames and ignore restoration errors if the saved context is no longer valid.
         """
+        terminated = False
         try:
             thread = gdb.selected_thread()
         except SystemError:
-            # the selected thread has terminated (e.g., `call (void)pthread_exit(0)`)
+            # the selected thread has terminated (e.g., `call (void)pthread_exit(0)`), which cannot be selected again
             thread = None
+            terminated = True
         try:
             frame = gdb.selected_frame()
         except (gdb.error, RuntimeError):
@@ -293507,6 +293677,14 @@ class ContextManager:
                         frame.select()
                 except (gdb.error, RuntimeError):
                     pass
+            elif terminated:
+                # not silently, since the body selected another thread (e.g., to read the TLS of each thread)
+                try:
+                    thread = gdb.selected_thread()
+                except SystemError:
+                    thread = None
+                if thread is not None:
+                    warn("The selected thread had terminated, so thread {:d} is selected now".format(thread.num))
             if language is not None and frame is not None and gdb.execute("show language", to_string=True) != language:
                 # The language of the frame is unknown, which keeps that of the frame selected before (e.g., the caller
                 # in C++ of a function without DWARF). So select the callers until one has it, and the frame again.

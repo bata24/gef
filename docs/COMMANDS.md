@@ -4055,6 +4055,7 @@ options:
 dt "struct malloc_state"       # shortcut for `ptype /ox struct malloc_state`
 dt struct malloc_state         # the same as above
 dt "struct malloc_state" $rsp  # shortcut for `p ((struct malloc_state*) $rsp)[0]`
+dt "struct 'b.c'::foo"         # the one in b.c of the types of the same name
 ```
 
 ### Notes
@@ -4104,8 +4105,8 @@ options:
 ### Notes
 
 ```text
-The types of the same name (e.g., a struct defined in each source file) are shown once, and `-v` shows
-the one found from the selected frame, as ptype does.
+The types of the same name in more than one file (e.g., a struct defined in each source file) are shown with
+the file, which `dt` takes like `dt "struct 'b.c'::foo"`.
 ```
 
 # 03-a. Memory - Search
@@ -7809,7 +7810,7 @@ options:
   -h, --help            show this help message and exit
   -a, --arena-addr ARENA_ADDR
                         the address or number to interpret as an arena. (default: main_arena)
-  -i, --index INDEX     the index of tcache entry (0 ~ 63 (~glibc 2.41) or 75 (glibc 2.42~)).
+  -i, --index INDEX     the index of tcache entry (0-63 through glibc 2.41, 0-75 from glibc 2.42).
   -c, --count-addr COUNT_ADDR
                         the address of &tcache.counts[i] or &tcache.num_slots[i].
   -e, --entry-addr ENTRY_ADDR
