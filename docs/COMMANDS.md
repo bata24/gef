@@ -714,7 +714,8 @@ multi-line x/4xg $rax; ---t TAG; x/4xg $rbx  # `---t TAG`: bold white line (`=`)
 ### Notes
 
 ```text
-`;` in `"..."`, in a C character literal (e.g., `';'`) or after `\` does not separate the commands.
+`;` in `"..."`, in a C character literal (e.g., `';'`), in `'...'` of a Python command (python, py and pi)
+or after `\` does not separate the commands.
 The quotes and `\` are passed to GDB as they are, except the quotes around the whole arguments and the quotes
 of the same kind escaped in them (`\"` in `"..."`, and `\'` in `'...'`).
 The rest is skipped after a GDB error, but not after a GEF command that only prints an error.
@@ -931,7 +932,7 @@ options:
 ```gdb
 continue-after 3      # continue after 3 seconds
 continue-after 0.5    # continue after 0.5 seconds
-continue-after -q 3   # same as above, but do not show the countdown
+continue-after -q 3   # the same as the first, but do not show the countdown
 ```
 
 ### Notes
@@ -1124,7 +1125,8 @@ exec-until keyword "mov +rax, QWORD PTR \\["              # another example (nee
 
 ```text
 KEYWORD is searched in `MNEMONIC OPERAND, OPERAND, ...` (e.g., `mov rax, QWORD PTR [rbp-0x8]`).
-It does not include the address and the symbol of the instruction.
+It does not include the address and the symbol of the instruction, but includes the symbol of an operand
+(e.g., `<foo>` of `call 0x401136 <foo>`).
 ```
 
 ## `exec-until libc-code`
@@ -1296,7 +1298,7 @@ options:
 ```gdb
 interrupt-after 3      # continue and interrupt after 3 seconds
 interrupt-after 0.5    # continue and interrupt after 0.5 seconds
-interrupt-after -q 3   # same as above, but do not show the countdown
+interrupt-after -q 3   # the same as the first, but do not show the countdown
 ```
 
 ### Notes
@@ -1437,7 +1439,7 @@ Other modes of keystone can be added with `+` (e.g., `-m ARM+V8`).
 
 ## `asm-list`
 
-List general instructions by capstone (x64/x86 only).
+List general instructions with Capstone (x64/x86 only).
 
 ### Syntax
 
@@ -2770,7 +2772,7 @@ options:
 
 ```gdb
 ropper
-ropper -h                  # show detail of options
+ropper -h                  # show option details
 ropper --jmp "rax,rcx"     # filter by jmp registers
 ropper --search "pop r?x"  # filter by pop registers
 ```
@@ -3343,7 +3345,7 @@ options:
 
 ## `vdso`
 
-Disassemble the text area of vdso smartly.
+Disassemble the .text section of the vDSO.
 
 ### Syntax
 
@@ -5285,7 +5287,7 @@ positional arguments:
 options:
   -h, --help          show this help message and exit
   --mode {arm,thumb}  select the instruction mode at LOCATION (ARM32 only).
-  --phys              treat LOCATION as a physical address (qemu-system and vmware only).
+  --phys              treat LOCATION as a physical address (qemu-system and vmware only). -i disassembles it, which needs QEMU 4.1 or later, but -b does not.
   -b BYTE_LENGTH      the patch length in bytes instead of -i.
   -i INST_COUNT       the number of instructions to patch. (default: 1)
 ```
@@ -5539,7 +5541,7 @@ positional arguments:
 options:
   -h, --help          show this help message and exit
   --mode {arm,thumb}  select the instruction mode at LOCATION (ARM32 only).
-  --phys              treat LOCATION as a physical address (qemu-system and vmware only).
+  --phys              treat LOCATION as a physical address (qemu-system and vmware only). The instruction is disassembled, which needs QEMU 4.1 or later.
 ```
 
 ### Examples
@@ -7080,7 +7082,7 @@ options:
 
 ```text
 The Linux kernel with in-kernel PAC (CONFIG_ARM64_PTR_AUTH_KERNEL=y) switches only APIAKEY at the kernel entry
-and exit. So in the kernel, APIAKEY is the key of the kernel, and the others are the keys of the user of current.
+and exit. So in the kernel, APIAKEY is the key of the kernel, and the other keys belong to the current user task.
 The keys of the user are in current->thread.keys_user.
 ```
 
@@ -7157,7 +7159,7 @@ Place -v before or after all flag names; it cannot appear between flag names.
 
 ## `mmxset`
 
-Simply set the value to mm register.
+Set the value of an MMX register.
 
 ### Syntax
 
@@ -7185,7 +7187,7 @@ Disable `-enable-kvm` option for qemu-system.
 
 ## `xmmset`
 
-Simply set the value to xmm, ymm, zmm or k (AVX-512 opmask) register.
+Set the value of an XMM, YMM, ZMM or k (AVX-512 opmask) register.
 
 ### Syntax
 
@@ -7546,15 +7548,15 @@ heap chunks -a 1
 ### Notes
 
 ```text
-about the annotation:
+About the annotations:
   - "tcache[idx=7,sz=0x90][1/2]"
-    - idx: 0-origin index.
+    - idx: zero-based index.
     - sz : the size of the chunk including metadata.
     - 1/ : a position in the free-list.
     -  /2: parsed free-list length including corrupted chunks.
            NOT the value of tcache_perthread_struct.count[idx], be careful!
   - "largebins[idx=98,sz=0x1000-0x1200][8/8]"
-    - idx: 0-origin index that `i-th idx` means `bins[i*2 : (i+1)*2]`.
+    - idx: zero-based index, where the i-th idx means `bins[i*2 : (i+1)*2]`.
     - sz : the size range of the chunk including metadata.
     - 8/ : a position in the free-list. largebins are sorted in descending order of size,
            and malloc takes the smallest chunk that fits (the second one if there are several of the size).
@@ -7695,15 +7697,15 @@ heap parse -a 1
 ### Notes
 
 ```text
-about the annotation:
+About the annotations:
   - "tcache[idx=7,sz=0x90][1/2]"
-    - idx: 0-origin index.
+    - idx: zero-based index.
     - sz : the size of the chunk including metadata.
     - 1/ : a position in the free-list.
     -  /2: parsed free-list length including corrupted chunks.
            NOT the value of tcache_perthread_struct.count[idx], be careful!
   - "largebins[idx=98,sz=0x1000-0x1200][8/8]"
-    - idx: 0-origin index that `i-th idx` means `bins[i*2 : (i+1)*2]`.
+    - idx: zero-based index, where the i-th idx means `bins[i*2 : (i+1)*2]`.
     - sz : the size range of the chunk including metadata.
     - 8/ : a position in the free-list. largebins are sorted in descending order of size,
            and malloc takes the smallest chunk that fits (the second one if there are several of the size).
@@ -8293,14 +8295,14 @@ options:
 ### Notes
 
 ```text
-about the annotation:
+About the annotations:
   - "fastbins[idx=2,sz=0x20][1/2]"
-    - idx: 0-origin index.
+    - idx: zero-based index.
     - sz : the size of the chunk including metadata.
     - 1/ : a position in the free-list.
     -  /2: parsed free-list length up to a corrupted link.
   - "largebins[idx=32,sz=0x100-0x140][1/1]"
-    - idx: 0-origin index that `i-th idx` means `bins[i*2 : (i+1)*2]`.
+    - idx: zero-based index, where the i-th idx means `bins[i*2 : (i+1)*2]`.
     - sz : the size range of the chunk including metadata.
 ```
 
@@ -8412,14 +8414,14 @@ uclibc-ng-parse -s --malloc_state 0x418b80
 ### Notes
 
 ```text
-about the annotation:
+About the annotations:
   - "fastbins[idx=2,sz=0x20][1/2]"
-    - idx: 0-origin index.
+    - idx: zero-based index.
     - sz : the size of the chunk including metadata.
     - 1/ : a position in the free-list.
     -  /2: parsed free-list length up to a corrupted link.
   - "largebins[idx=32,sz=0x100-0x140][1/1]"
-    - idx: 0-origin index that `i-th idx` means `bins[i*2 : (i+1)*2]`.
+    - idx: zero-based index, where the i-th idx means `bins[i*2 : (i+1)*2]`.
     - sz : the size range of the chunk including metadata.
 ```
 
@@ -10391,6 +10393,7 @@ Simplified Zig heap structure:
 * `--allocator` takes a concrete allocator, not a `mem.Allocator`.
 * Slots never allocated are omitted.
 * Retained freed large entries are shown with --verbose; their data is not read because it may be unmapped.
+* --dump shows only the first 16 MiB of an object.
 * Fully freed buckets kept by retain_metadata are shown with --verbose in 0.11-0.13, but not in 0.14 or later.
 * --verbose also shows the requested sizes and the symbolized stack traces of the objects if they are kept.
 * ArenaAllocator, FixedBufferAllocator, page_allocator, and smp_allocator are unsupported.
@@ -12327,7 +12330,7 @@ options:
   -h, --help          show this help message and exit
   -hh, --help-simple  show help without ASCII diagram.
   -H, --hash HASH     list the functions carrying this hex type hash instead (seeded per boot with CONFIG_FINEIBT).
-  -l, --limit LIMIT   stop after this many matching functions. 0 means unlimited. (default: 64)
+  -l, --limit LIMIT   show at most this many matching functions, after collecting all. 0 means unlimited. (default: 64)
   -n, --no-pager      do not use the pager.
   -q, --quiet         show result only.
 ```
@@ -14300,7 +14303,7 @@ ksysctl -s                            # skip symlink (improves performance with 
 
 ```text
 This command requires CONFIG_RANDSTRUCT=n unless vmlinux with debug information is loaded.
-The unit of ParamValue is the one of the stored value (e.g., `jiffies`), not of /proc/sys.
+The unit of ParamValue is that of the stored value (e.g., `jiffies`), not that of /proc/sys.
 
 Simplified sysctl_table structure:
 
@@ -16748,7 +16751,7 @@ print-format -f py -b 8 -l 256 $rsp
 ### Notes
 
 ```text
-"hexn" means hex with a new-line every 16 bytes.
+"hexn" means hex with a newline every 16 bytes.
 "hexs" means hex with a space as the separator.
 "hexsn" means both of them.
 JavaScript uses BigInt for 64-bit values.

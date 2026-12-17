@@ -16623,17 +16623,25 @@ def is_single_link_list(addr):
 
 
 @Cache.cache_until_next
-def is_double_link_list(addr, min_len=0):
+def is_double_link_list(addr, min_len=0, known=None):
     # +------+<-+   +------+<-+        <-+   +------+<-+   +------+
     # | head |--|-->| next |--|--> ... --|-->| next |--|-->| head |
     # +------+  |   +------+  |          |   +------+  |   +------+
     # | tail |  +---| prev |  +---       +---| prev |  +---| tail |
     # +------+      +------+                 +------+      +------+
 
+    # `known` maps the nodes of the cycles walked to whether they make a list (each node of a list is also a list_head).
+    # A walk that enters a cycle without its start never returns to the start (e.g., a pointer to a node of a long list).
+    if known is not None and known.get(addr):
+        return True
+    enters = known is not None and addr not in known
+
     # list next pointer
     seen = []
     seen_addresses = set()
     while True:
+        if enters and addr in known:
+            return False
         # an address in dereference.blacklist must not be read even to check it
         if AddressUtil.is_in_dereference_blacklist(addr):
             return False
@@ -16648,6 +16656,9 @@ def is_double_link_list(addr, min_len=0):
         if addr is None:
             return False
 
+    if known is not None:
+        for x in seen[seen.index(addr):]:
+            known.setdefault(x, False)
     if addr != seen[0]:
         return False
 
@@ -16660,7 +16671,11 @@ def is_double_link_list(addr, min_len=0):
             return False
 
     # minimum length check
-    return len(seen) > min_len
+    if len(seen) <= min_len:
+        return False
+    if known is not None:
+        known.update(dict.fromkeys(seen, True))
+    return True
 
 
 class QemuMonitor:
@@ -25804,7 +25819,7 @@ class PrintFormatCommand(GenericCommand):
     ]).format(_cmdline_)
 
     _note_ = "\n".join([
-        '"hexn" means hex with a new-line every 16 bytes.',
+        '"hexn" means hex with a newline every 16 bytes.',
         '"hexs" means hex with a space as the separator.',
         '"hexsn" means both of them.',
         "JavaScript uses BigInt for 64-bit values.",
@@ -26443,7 +26458,7 @@ class LinuxSignal:
             missing = ~mask & full_mask
             if missing:
                 return "all except " + cls.format_mask(missing, names, nsig=nsig)
-            return "all except none"
+            return "all"
         numbers = range(1, nsig + 1)
         names = [names.get(number, "SIG{:d}".format(number)) for number in numbers if mask & (1 << (number - 1))]
         if names:
@@ -27538,7 +27553,7 @@ class DumpArgsCommand(GenericCommand):
 
 @register_command
 class VdsoCommand(GenericCommand, BufferingOutput):
-    """Disassemble the text area of vdso smartly."""
+    """Disassemble the .text section of the vDSO."""
 
     _cmdline_ = "vdso"
     _category_ = "02-d. Process Information - Trivial Information"
@@ -42543,15 +42558,15 @@ class GlibcHeapChunksCommand(GenericCommand, BufferingOutput):
     ]).format(_cmdline_)
 
     _note_ = "\n".join([
-        "about the annotation:",
+        "About the annotations:",
         '  - "tcache[idx=7,sz=0x90][1/2]"',
-        "    - idx: 0-origin index.",
+        "    - idx: zero-based index.",
         "    - sz : the size of the chunk including metadata.",
         "    - 1/ : a position in the free-list.",
         "    -  /2: parsed free-list length including corrupted chunks.",
         "           NOT the value of tcache_perthread_struct.count[idx], be careful!",
         '  - "largebins[idx=98,sz=0x1000-0x1200][8/8]"',
-        "    - idx: 0-origin index that `i-th idx` means `bins[i*2 : (i+1)*2]`.",
+        "    - idx: zero-based index, where the i-th idx means `bins[i*2 : (i+1)*2]`.",
         "    - sz : the size range of the chunk including metadata.",
         "    - 8/ : a position in the free-list. largebins are sorted in descending order of size,",
         "           and malloc takes the smallest chunk that fits (the second one if there are several of the size).",
@@ -49195,7 +49210,7 @@ class RopperCommand(GenericCommand):
 
     _example_ = "\n".join([
         "{0:s}",
-        "{0:s} -h                  # show detail of options",
+        "{0:s} -h                  # show option details",
         '{0:s} --jmp "rax,rcx"     # filter by jmp registers',
         '{0:s} --search "pop r?x"  # filter by pop registers',
     ]).format(_cmdline_)
@@ -49988,7 +50003,7 @@ class DisassembleCommand(GenericCommand):
 
 @register_command
 class AsmListCommand(GenericCommand):
-    """List general instructions by capstone (x64/x86 only)."""
+    """List general instructions with Capstone (x64/x86 only)."""
 
     _cmdline_ = "asm-list"
     _category_ = "01-e. Debugging Support - Assemble"
@@ -66566,6 +66581,9 @@ class PatchCommand(GenericCommand):
             target_mode = "virt"
         with QemuMonitor.use_mmu_mode(target_mode) as available:
             if not available:
+                if target_mode == "phys":
+                    # gdb disassembles only virtual memory on QEMU before 4.1, which has no PhyMemMode
+                    raise gdb.error("Could not disassemble physical memory (QEMU 4.1 or later is needed)")
                 raise gdb.error("Could not select {:s} memory mode".format(target_mode))
             arm = is_arm32() or is_arm32_cortex_m()
             with contextlib.ExitStack() as force_mode:
@@ -67349,7 +67367,8 @@ class PatchNopCommand(PatchCommand):
     parser.add_argument("--mode", choices=("arm", "thumb"),
                         help="select the instruction mode at LOCATION (ARM32 only).")
     parser.add_argument("--phys", action="store_true",
-                        help="treat LOCATION as a physical address (qemu-system and vmware only).")
+                        help="treat LOCATION as a physical address (qemu-system and vmware only). "
+                             "-i disassembles it, which needs QEMU 4.1 or later, but -b does not.")
     parser.add_argument("location", metavar="LOCATION", nargs="?",
                         help="the memory address to patch. (default: current_arch.pc)")
     group = parser.add_mutually_exclusive_group()
@@ -67618,7 +67637,8 @@ class PatchTrapCommand(PatchCommand):
     parser.add_argument("--mode", choices=("arm", "thumb"),
                         help="select the instruction mode at LOCATION (ARM32 only).")
     parser.add_argument("--phys", action="store_true",
-                        help="treat LOCATION as a physical address (qemu-system and vmware only).")
+                        help="treat LOCATION as a physical address (qemu-system and vmware only). "
+                             "The instruction is disassembled, which needs QEMU 4.1 or later.")
     parser.add_argument("location", metavar="LOCATION", nargs="?",
                         help="the memory address to patch. (default: current_arch.pc)")
     _syntax_ = parser.format_help()
@@ -68786,9 +68806,11 @@ class DereferenceCommand(GenericCommand):
         return
 
     def check_list_head(self, start_address, from_idx, to_idx, step):
+        known = {}
         for idx in range(from_idx, to_idx, step):
             current_address = start_address + idx * current_arch.ptrsize
-            if is_double_link_list(current_address):
+            # the cache of the function takes no dict, and `known` is better for the slots in the same list
+            if is_double_link_list.__wrapped__(current_address, known=known):
                 # next
                 tag = self.tags_dict.get(idx + 0, "")
                 if tag:
@@ -94062,7 +94084,7 @@ class SysregCommand(GenericCommand):
 
 @register_command
 class MmxSetCommand(GenericCommand):
-    """Simply set the value to mm register."""
+    """Set the value of an MMX register."""
 
     _cmdline_ = "mmxset"
     _category_ = "04-b. Register - Modify"
@@ -94189,7 +94211,7 @@ class MmxCommand(GenericCommand):
         return tuple(map(int, m.groups())) < (8, 0)
 
     def print_mmx(self):
-        gef_print(titlify("MMX Register (from fpu register)"))
+        gef_print(titlify("MMX Registers (from FPU registers)"))
         regs = []
 
         for i in range(8):
@@ -94238,7 +94260,7 @@ class MmxCommand(GenericCommand):
 
 @register_command
 class XmmSetCommand(GenericCommand):
-    """Simply set the value to xmm, ymm, zmm or k (AVX-512 opmask) register."""
+    """Set the value of an XMM, YMM, ZMM or k (AVX-512 opmask) register."""
 
     _cmdline_ = "xmmset"
     _category_ = "04-b. Register - Modify"
@@ -94363,7 +94385,7 @@ class SseCommand(GenericCommand):
             err("Could not find sse registers")
             return False
 
-        gef_print(titlify("SSE Data Register"))
+        gef_print(titlify("SSE Data Registers"))
         fmt = "{:7s}: {:s}"
         legend = ["Name", "128-bit hex"]
         gef_print(GefUtil.make_legend(fmt.format(*legend)))
@@ -94475,7 +94497,7 @@ class AvxCommand(GenericCommand):
                 reg = int(words.replace(" ", ""), 16) & ((1 << 256) - 1)
                 regs.append((int(i), reg))
         if regs:
-            gef_print(titlify("AVX Register"))
+            gef_print(titlify("AVX Registers"))
 
             fmt = "{:7s}: {:s}"
             legend = ["Name", "256-bit hex"]
@@ -94547,7 +94569,7 @@ class Avx512Command(GenericCommand):
             for i, words in re.findall(r"\bZMM(\d+)=([0-9a-f]{16}(?: [0-9a-f]{16})+)", res):
                 regs.append((int(i), int(words.replace(" ", ""), 16)))
         if regs:
-            gef_print(titlify("AVX512 Register"))
+            gef_print(titlify("AVX512 Registers"))
 
             fmt = "{:7s}: {:s}"
             legend = ["Name", "512-bit hex"]
@@ -94583,7 +94605,7 @@ class Avx512Command(GenericCommand):
             for i, reg in re.findall(r"\bOpmask(\d+)=([0-9a-f]+)", res):
                 masks.append((int(i), int(reg, 16)))
         if masks:
-            gef_print(titlify("AVX512 Mask Register"))
+            gef_print(titlify("AVX512 Mask Registers"))
 
             fmt = "{:7s}: {:s}"
             legend = ["Name", "64-bit hex"]
@@ -94696,7 +94718,7 @@ class FpuCommand(GenericCommand):
         red = lambda x: Color.colorify("{:4s}".format(x), "bold red") # need padding
 
         # s0-s31, d0-d31, q0-q15
-        gef_print(titlify("FPU/NEON Data Register"))
+        gef_print(titlify("FPU/NEON Data Registers"))
 
         fmt = "{:4s}: {:15s} {:10s} | {:4s}: {:28s} {:18s} | {:4s}: {:34s}"
         legend = [
@@ -94748,7 +94770,7 @@ class FpuCommand(GenericCommand):
         red = lambda x: Color.colorify("{:s}".format(x), "bold red")
 
         # st0-7
-        gef_print(titlify("FPU Data Register"))
+        gef_print(titlify("FPU Data Registers"))
 
         # the value of gdb is up to 29 characters (e.g., -1.18973149535723176502e+4932)
         fmt = "{:9s} : {:29s} {:24s} {:18s} {:17s} {:s}"
@@ -94922,10 +94944,10 @@ class FpuCommand(GenericCommand):
             doubles[regname] = "(double with {:s}: {:.17g})".format(pair, double)
 
         if self.args.vector:
-            gef_print(titlify("Vector Register"))
+            gef_print(titlify("Vector Registers"))
             legend_value = ""
         else:
-            gef_print(titlify("FPU Data Register"))
+            gef_print(titlify("FPU Data Registers"))
             legend_value = "Value"
         width_name = max(len(regname) for regname, _, _ in regs)
         width_raw = max(len(raw) for _, raw, _ in regs)
@@ -96809,6 +96831,11 @@ class AddressifyCommand(GenericCommand):
 
         hex_value = ""
         for value in args.value:
+            # a letter is a typo of a hex digit (e.g., `41gg42`), except `x` of `0x` and `\x`
+            m = re.search(r"[g-wyz]", value.lower())
+            if m:
+                err("Invalid hex digit '{:s}' in {:s}".format(value[m.start()], value))
+                return
             # `0x` after a hex digit is not a prefix (e.g., `\x30\x00` without quotes is `x30x00`)
             value = re.sub(r"(?<![0-9a-f])0x", "", value.lower())
             # a byte of 1 digit (e.g., `0x0 0x5 0xe0` by hex()) is padded to keep the byte boundary
@@ -142669,7 +142696,7 @@ class KernelSysctlCommand(GenericCommand, BufferingOutput):
 
     _note_ = "\n".join([
         "This command requires CONFIG_RANDSTRUCT=n unless vmlinux with debug information is loaded.",
-        "The unit of ParamValue is the one of the stored value (e.g., `jiffies`), not of /proc/sys.",
+        "The unit of ParamValue is that of the stored value (e.g., `jiffies`), not that of /proc/sys.",
         "",
         _aa_,
     ])
@@ -200093,7 +200120,8 @@ class MultiLineCommand(GenericCommand):
     ]).format(_cmdline_)
 
     _note_ = "\n".join([
-        "`;` in `\"...\"`, in a C character literal (e.g., `';'`) or after `\\` does not separate the commands.",
+        "`;` in `\"...\"`, in a C character literal (e.g., `';'`), in `'...'` of a Python command (python, py and pi)",
+        "or after `\\` does not separate the commands.",
         "The quotes and `\\` are passed to GDB as they are, except the quotes around the whole arguments and the quotes",
         "of the same kind escaped in them (`\\\"` in `\"...\"`, and `\\'` in `'...'`).",
         "The rest is skipped after a GDB error, but not after a GEF command that only prints an error.",
@@ -200126,8 +200154,12 @@ class MultiLineCommand(GenericCommand):
                     quote = None
             elif char == "\"":
                 quote = char
-            # `'` is also an apostrophe (e.g., `echo don't\n`), so only a C character literal (e.g., `';'`) is quoted
-            elif char == "'" and re.match(r"'(?:\\.[^'\\]*|[^'\\])'", command_args[index:]):
+            # `'` is also an apostrophe (e.g., `echo don't\n`), so only a C character literal (e.g., `';'`) and a string of
+            # a Python command are quoted
+            elif char == "'" and (
+                re.match(r"'(?:\\.[^'\\]*|[^'\\])'", command_args[index:]) or
+                re.match(r"\s*(?:python|python-interactive|py|pi)\s", command_args[start:index])
+            ):
                 quote = char
             elif char == ";":
                 commands.append(command_args[start:index])
@@ -219172,6 +219204,7 @@ class ZigHeapDumpCommand(GenericCommand, BufferingOutput):
         "* `--allocator` takes a concrete allocator, not a `mem.Allocator`.",
         "* Slots never allocated are omitted.",
         "* Retained freed large entries are shown with --verbose; their data is not read because it may be unmapped.",
+        "* --dump shows only the first 16 MiB of an object.",
         "* Fully freed buckets kept by retain_metadata are shown with --verbose in 0.11-0.13, but not in 0.14 or later.",
         "* --verbose also shows the requested sizes and the symbolized stack traces of the objects if they are kept.",
         "* ArenaAllocator, FixedBufferAllocator, page_allocator, and smp_allocator are unsupported.",
@@ -219980,11 +220013,14 @@ class ZigHeapDumpCommand(GenericCommand, BufferingOutput):
                         label = ""
             if not dump:
                 continue
-            data = read_memory(address, size, safe=True)
+            # only the first 16 MiB, like the data of heap chunk (e.g., a large allocation of 1 GiB)
+            data = read_memory(address, min(size, 0x100_0000), safe=True)
             if data is None:
                 self.out.append("Unreadable object data at {:#x}".format(address))
                 continue
             self.out.extend(hexdump(data, base=address, color=False, show_symbol=False, unit=1).splitlines())
+            if size > 0x100_0000:
+                self.out.append("... (only the first 16 MiB of {:#x} bytes)".format(size))
         return
 
     @Decorator.parse_args
@@ -240755,14 +240791,14 @@ class UclibcNgChunksCommand(UclibcNgHeapDumpCommand, BufferingOutput):
     _syntax_ = parser.format_help()
 
     _note_ = "\n".join([
-        "about the annotation:",
+        "About the annotations:",
         '  - "fastbins[idx=2,sz=0x20][1/2]"',
-        "    - idx: 0-origin index.",
+        "    - idx: zero-based index.",
         "    - sz : the size of the chunk including metadata.",
         "    - 1/ : a position in the free-list.",
         "    -  /2: parsed free-list length up to a corrupted link.",
         '  - "largebins[idx=32,sz=0x100-0x140][1/1]"',
-        "    - idx: 0-origin index that `i-th idx` means `bins[i*2 : (i+1)*2]`.",
+        "    - idx: zero-based index, where the i-th idx means `bins[i*2 : (i+1)*2]`.",
         "    - sz : the size range of the chunk including metadata.",
     ])
 
@@ -241358,8 +241394,9 @@ class UclibcNgSnapshotCompareCommand(UclibcNgSnapshotCommand, GlibcHeapSnapshotC
     def do_invoke(self, args):
         if args.file_path is not None and args.file_path2 is not None:
             # the snapshots already have the states of the chunks
-            if args.malloc_state is not None or args.safe_linking_decode:
-                warn("--malloc_state and -s are not used to compare 2 files")
+            for name, used in (("--malloc_state", args.malloc_state is not None), ("-s", args.safe_linking_decode)):
+                if used:
+                    warn("{:s} is not used to compare 2 files".format(name))
             ret1 = GlibcHeapSnapshotCommand.read_snapshot(args.file_path)
             ret2 = GlibcHeapSnapshotCommand.read_snapshot(args.file_path2)
             file_path1 = os.path.basename(args.file_path)
@@ -246051,7 +246088,7 @@ class PacKeysCommand(GenericCommand):
 
     _note_ = "\n".join([
         "The Linux kernel with in-kernel PAC (CONFIG_ARM64_PTR_AUTH_KERNEL=y) switches only APIAKEY at the kernel entry",
-        "and exit. So in the kernel, APIAKEY is the key of the kernel, and the others are the keys of the user of current.",
+        "and exit. So in the kernel, APIAKEY is the key of the kernel, and the other keys belong to the current user task.",
         "The keys of the user are in current->thread.keys_user.",
     ])
 
@@ -246711,7 +246748,7 @@ class QemuRegistersCommand(GenericCommand, BufferingOutput):
              "If 1, enable paging and use CR3 register, else disable paging"],
             [30, "CD", "Cache disable",
              "If 1, disable the memory cache globally"],
-            [29, "NW", "Not-write through",
+            [29, "NW", "Not Write-through",
              "If 1, disable write-through caching globally"],
             [18, "AM", "Alignment mask",
              "If 1, alignment check enabled when EFLAGS.AC==1 and Ring-3"],
@@ -262748,7 +262785,7 @@ class InterruptAfterCommand(GenericCommand):
     _example_ = "\n".join([
         "{0:s} 3      # continue and interrupt after 3 seconds",
         "{0:s} 0.5    # continue and interrupt after 0.5 seconds",
-        "{0:s} -q 3   # same as above, but do not show the countdown",
+        "{0:s} -q 3   # the same as the first, but do not show the countdown",
     ]).format(_cmdline_)
 
     _note_ = "\n".join([
@@ -262870,7 +262907,7 @@ class ContinueAfterCommand(GenericCommand):
     _example_ = "\n".join([
         "{0:s} 3      # continue after 3 seconds",
         "{0:s} 0.5    # continue after 0.5 seconds",
-        "{0:s} -q 3   # same as above, but do not show the countdown",
+        "{0:s} -q 3   # the same as the first, but do not show the countdown",
     ]).format(_cmdline_)
 
     _note_ = "\n".join([
@@ -263682,7 +263719,8 @@ class ExecUntilKeywordReCommand(ExecUntilCommand):
 
     _note_ = "\n".join([
         "KEYWORD is searched in `MNEMONIC OPERAND, OPERAND, ...` (e.g., `mov rax, QWORD PTR [rbp-0x8]`).",
-        "It does not include the address and the symbol of the instruction.",
+        "It does not include the address and the symbol of the instruction, but includes the symbol of an operand",
+        "(e.g., `<foo>` of `call 0x401136 <foo>`).",
     ])
 
     def __init__(self):
@@ -274762,7 +274800,8 @@ class KernelCfi:
         i = 0
         while i < len(addrs):
             j = i
-            while j + 1 < len(addrs) and addrs[j + 1] - addrs[j] <= gap:
+            # the functions are close all over the text, so a read is bounded (e.g., for a slow stub of KGDB)
+            while j + 1 < len(addrs) and addrs[j + 1] - addrs[j] <= gap and addrs[j + 1] + size - addrs[i] <= 0x10_0000:
                 j += 1
             start = addrs[i]
             buf = read_memory(start, addrs[j] + size - start, safe=True)
@@ -274875,7 +274914,8 @@ class KernelCfiHashCommand(GenericCommand, BufferingOutput):
     parser.add_argument("-H", "--hash", type=lambda x: int(x, 16), default=None,
                         help="list the functions carrying this hex type hash instead (seeded per boot with CONFIG_FINEIBT).")
     parser.add_argument("-l", "--limit", type=lambda x: int(x, 0), default=0x40,
-                        help="stop after this many matching functions. 0 means unlimited. (default: %(default)s)")
+                        help="show at most this many matching functions, after collecting all. 0 means unlimited. "
+                             "(default: %(default)s)")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     parser.add_argument("-q", "--quiet", action="store_true", help="show result only.")
     _syntax_ = parser.format_help()
@@ -290022,12 +290062,22 @@ class VisualDumpCommand(GenericCommand):
         if args.width is not None and args.width <= 0:
             err("--width must be positive")
             return
+        # a wider image is a row padded with zeros (e.g., 4 GiB for `-w 0x100000000`), which convert takes long to make
+        if args.width is not None and args.width > size:
+            err("--width must be at most the size ({:#x})".format(size))
+            return
         if args.auto_width_increment:
             if args.auto_increment_begin_width <= 0:
                 err("--auto-increment-begin-width must be positive")
                 return
+            if args.auto_increment_begin_width > size:
+                err("--auto-increment-begin-width must be at most the size ({:#x})".format(size))
+                return
             if args.auto_increment_end_width is not None and args.auto_increment_end_width <= 0:
                 err("--auto-increment-end-width must be positive")
+                return
+            if args.auto_increment_end_width is not None and args.auto_increment_end_width > size:
+                err("--auto-increment-end-width must be at most the size ({:#x})".format(size))
                 return
             if (
                 args.auto_increment_end_width is not None and
