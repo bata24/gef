@@ -29923,7 +29923,7 @@ class FileDescriptorsCommand(GenericCommand):
 
 @register_command
 class ProcDumpCommand(GenericCommand, BufferingOutput):
-    """Dump each file under `/proc/PID`."""
+    """Dump each file under `/proc/PID`, and under `/proc/PID/task/TID` of the selected thread."""
 
     _cmdline_ = "proc-dump"
     _category_ = "02-a. Process Information - General"
@@ -29936,6 +29936,11 @@ class ProcDumpCommand(GenericCommand, BufferingOutput):
                         help="REGEXP exclude filter of the path under /proc/PID.")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     _syntax_ = parser.format_help()
+
+    _note_ = "\n".join([
+        "Under /proc/PID/task, only the selected thread is dumped if it is not the main thread. Its paths for -f and -e",
+        "are under /proc/PID/task/TID (e.g., `status`), so select another thread with `thread N` to dump it.",
+    ])
 
     @staticmethod
     def escape_unprintable(text, keep_tab=True):
@@ -31227,7 +31232,7 @@ class XtapCommand(GenericCommand):
         "{0:s} 0               # tap stdin",
         "{0:s} 4               # tap fd 4 (e.g. a socket)",
         "{0:s} 0 1 2           # tap stdin/stdout/stderr",
-        "{0:s} -a              # tap all fds (e.g. the sockets that accept returns)",
+        "{0:s} -a              # tap all fds (e.g. the socket fds returned by accept())",
         "{0:s} 4 --max 0x40    # tap fd 4, dump at most 0x40 bytes per transfer",
     ]).format(_cmdline_)
 
@@ -52164,13 +52169,13 @@ class ChecksecCommand(GenericCommand):
         if sec["RUNPATH"]:
             gef_print("{:<40s}: {:s} ({!r})".format("RUNPATH", Color.colorify("Found", "bold red"), sec["RUNPATH"]))
 
-        # Clang CFI
-        if sec["Clang CFI"]:
-            gef_print("{:<40s}: {:s}".format("Clang CFI", self.get_colored_msg(sec["Clang CFI"])))
-
-        # Clang SafeStack
-        if sec["Clang SafeStack"]:
-            gef_print("{:<40s}: {:s}".format("Clang SafeStack", self.get_colored_msg(sec["Clang SafeStack"])))
+        # Clang CFI and SafeStack are found by the symbols (CFI only with `-fno-sanitize-trap=all`)
+        for name in ("Clang CFI", "Clang SafeStack"):
+            if sec[name] is False:
+                msg = Color.colorify("Not found", "bold red")
+            else:
+                msg = self.get_colored_msg(sec[name])
+            gef_print("{:<40s}: {:s}".format(name, msg))
 
         # File and runtime W^X
         direct = sec["W^X LOAD segments"]
@@ -255596,7 +255601,9 @@ class PageTableArm64(PageTable):
         PIR = get_register("$PIR_EL{:d}".format(el))
         PIRE0 = get_register("$PIRE0_EL{:d}".format(el))
         for name, value in (("PIR", PIR), ("PIRE0", PIRE0)):
-            if value is None:
+            # the walks of TTBR0 and TTBR1 read the same registers
+            if value is None and (el, name) not in self.pie_warned:
+                self.pie_warned.add((el, name))
                 self.warn_add_out(
                     "TCR2_EL{0:d}.PIE=1, but ${1:s}_EL{0:d} is not found; the permissions may be wrong".format(el, name),
                 )
@@ -256265,6 +256272,7 @@ class PageTableArm64(PageTable):
             return
 
         self.silent = False
+        self.pie_warned = set()
         self.mappings = None
         self.el2_mappings = None
         self.el2_secure_mappings = None
@@ -287064,7 +287072,7 @@ class StackRecoverCommand(GenericCommand, BufferingOutput):
     # The stack of the user without the maps (e.g., qemu-system) ends at the unmapped page, within _STK_LIM (8MB), the default
     # limit of the stack (also of a thread of glibc), since the kernel may be readable in the user mode (e.g., x86 without PTI)
     USER_STACK_SIZE = 0x800000
-    # each slot is kept with its value and the candidates, which take far more memory than the scanned bytes
+    # the candidates and the cache of the values checked (see is_code) take far more memory than the scanned bytes
     MAX_SCAN_SIZE = 0x1000000
 
     X86_CALL_LENGTHS = [5, 6, 2, 3, 7, 4, 8, 9]
@@ -287138,8 +287146,12 @@ class StackRecoverCommand(GenericCommand, BufferingOutput):
                     size = start - (start & ~(thread_size - 1))
         size &= ~(ptrsize - 1)
 
+        import array
+
+        # The slots read are contiguous, so they are kept as the lowest address and the array of the values above it, instead
+        # of (address, value) of each slot, which takes about 100 bytes (e.g., 200 MB for 16 MiB)
         pagesize = get_pagesize()
-        slots = []
+        chunks = []
         if current_arch.stack_grow_down:
             addr, end = start, start + size
             while addr < end:
@@ -287147,9 +287159,9 @@ class StackRecoverCommand(GenericCommand, BufferingOutput):
                 data = read_memory(addr, chunk_end - addr, safe=True)
                 if data is None:
                     break
-                for i, v in enumerate(slice_unpack(data, ptrsize)):
-                    slots.append((addr + i * ptrsize, v))
+                chunks.append(data)
                 addr = chunk_end
+            lo = start
         else:
             addr, end = start, start - size
             while addr > end:
@@ -287157,10 +287169,15 @@ class StackRecoverCommand(GenericCommand, BufferingOutput):
                 data = read_memory(chunk_start, addr - chunk_start, safe=True)
                 if data is None:
                     break
-                for i, v in reversed(list(enumerate(slice_unpack(data, ptrsize)))):
-                    slots.append((chunk_start + i * ptrsize, v))
+                chunks.append(data)
                 addr = chunk_start
-        return slots
+            chunks.reverse()
+            lo = addr
+        values = array.array({2: "H", 4: "I", 8: "Q"}[ptrsize], b"".join(chunks))
+        # the byte order of the target, which may differ from the one of GDB (e.g., qemu-user of big endian)
+        if Endian.is_big_endian() != (sys.byteorder == "big"):
+            values.byteswap()
+        return lo, values
 
     def get_section(self, addr):
         for section in self.exec_sections:
@@ -288168,9 +288185,18 @@ class StackRecoverCommand(GenericCommand, BufferingOutput):
                 score += self.SCORE_SIZE_SKIP
         return score, match
 
-    def collect_candidates(self, slots, fp_value):
+    def collect_candidates(self, lo, values, fp_value):
         ptrsize = current_arch.ptrsize
-        slot_values = dict(slots)
+        # the slots of the stack, and of the one where a signal interrupted (see get_scan_slots)
+        regions = [(lo, values)]
+
+        def get_slot_value(addr):
+            for lo, values in regions:
+                index, rest = divmod(addr - lo, ptrsize)
+                if rest == 0 and 0 <= index < len(values):
+                    return values[index]
+            return None
+
         candidates = []
         rejected = []
         # x86_16: CS of the callers, which the far calls found so far push for the older frames
@@ -288213,13 +288239,14 @@ class StackRecoverCommand(GenericCommand, BufferingOutput):
                 far_frames = []
                 if slot is not None:
                     far_frames.append((slot + 2, False))
-                    if slot_values.get(slot + 2) == 0:
+                    if get_slot_value(slot + 2) == 0:
                         far_frames.append((slot + 4, True))
                 for cs_slot, is_32bit in far_frames:
-                    if cs_slot not in slot_values:
+                    cs = get_slot_value(cs_slot)
+                    if cs is None:
                         continue
                     try:
-                        far_pc = current_arch.real2phys(slot_values[cs_slot], value)
+                        far_pc = current_arch.real2phys(cs, value)
                     except gdb.error:
                         # not a selector in the descriptor table (protected mode)
                         continue
@@ -288236,7 +288263,7 @@ class StackRecoverCommand(GenericCommand, BufferingOutput):
                     if (b"\x66" in far_insn.opcodes[:far_insn.size - len(code)]) != is_32bit:
                         continue
                     pc = far_pc
-                    code_segments.append(slot_values[cs_slot])
+                    code_segments.append(cs)
                     break
             if self.is_code(pc):
                 call_insn = self.get_call_insn(pc)
@@ -288290,7 +288317,7 @@ class StackRecoverCommand(GenericCommand, BufferingOutput):
                             "call": None,
                             "target": None,
                             # the handler pushes the frame pointer of the interrupted function
-                            "fp_link": slot_values.get(slot - ptrsize),
+                            "fp_link": get_slot_value(slot - ptrsize),
                             "sp": interrupted_sp,
                             "lr_slot": None,
                         })
@@ -288698,9 +288725,9 @@ class StackRecoverCommand(GenericCommand, BufferingOutput):
                     fp_link = self.get_caller_fp(current_arch.pc, fp_value)
             elif is_xtensa():
                 # sp of the callee, which is saved next to the return address in the base save area
-                fp_link = slot_values.get(slot + ptrsize)
+                fp_link = get_slot_value(slot + ptrsize)
             else:
-                fp_link = slot_values.get(slot - ptrsize)
+                fp_link = get_slot_value(slot - ptrsize)
             target = self.get_call_target(call_insn)
             entry = current_arch.pc
             if is_arm32() or is_arm32_cortex_m():
@@ -288772,13 +288799,22 @@ class StackRecoverCommand(GenericCommand, BufferingOutput):
                 a0 = get_register(reg)
                 sp = get_register("$ar{:d}".format(windowbase * 4 + 1))
                 items.append((None, reg, a0))
-        items += [(slot, None, value) for slot, value in slots]
 
+        def get_slot_items(lo, values):
+            # in the order of the scan, one by one
+            indexes = range(len(values))
+            if not current_arch.stack_grow_down:
+                indexes = reversed(indexes)
+            for index in indexes:
+                yield lo + index * ptrsize, None, values[index]
+
+        items = itertools.chain(items, get_slot_items(lo, values))
         signal_sp = None
-        index = 0
-        while index < len(items):
-            slot, reg, value = items[index]
-            index += 1
+        while True:
+            item = next(items, None)
+            if item is None:
+                break
+            slot, reg, value = item
             if signal_sp is not None and slot is not None:
                 # inside the signal frame
                 if current_arch.stack_grow_down:
@@ -288802,7 +288838,7 @@ class StackRecoverCommand(GenericCommand, BufferingOutput):
                 for candidate in candidates:
                     if candidate["slot"] is None or candidate["slot"] >= slot:
                         continue
-                    if slot_values.get(candidate["slot"] - link_offset) == slot - base_offset:
+                    if get_slot_value(candidate["slot"] - link_offset) == slot - base_offset:
                         callee_slot = candidate["slot"]
                     elif candidate["call"] is not None and (is_x86_64() or is_x86_32()):
                         frame_size, _ = self.get_frame_size(candidate["pc"])
@@ -288818,15 +288854,16 @@ class StackRecoverCommand(GenericCommand, BufferingOutput):
                             kept.append(candidate)
                     candidates[:] = kept
             signal_sp = next_sp
-            scanned = [item[0] for item in items if item[0] is not None]
-            if min(scanned) <= signal_sp <= max(scanned):
+            first = min(lo for lo, _ in regions)
+            last = max(lo + (len(values) - 1) * ptrsize for lo, values in regions)
+            if first <= signal_sp <= last:
                 continue
             # the handler runs on the alternate signal stack, so move to the interrupted one
-            more_slots = self.get_scan_slots(signal_sp)
-            if more_slots:
+            more_lo, more_values = self.get_scan_slots(signal_sp)
+            if more_values:
                 self.info_add_out("Continued scanning from {:#x}, where the signal interrupted".format(signal_sp))
-            items[index:] = [(more_slot, None, more_value) for more_slot, more_value in more_slots]
-            slot_values.update(more_slots)
+                regions.append((more_lo, more_values))
+            items = get_slot_items(more_lo, more_values)
         return candidates, rejected
 
     def is_duplicated(self, frames, best, i, j, match):
@@ -289011,18 +289048,18 @@ class StackRecoverCommand(GenericCommand, BufferingOutput):
         self.window_frame_ends = {}
         self.out = []
 
-        slots = self.get_scan_slots(start)
-        if not slots:
+        lo, values = self.get_scan_slots(start)
+        if not values:
             err("Failed to read the stack at {:#x}".format(start))
             return
 
-        self.stack_lo = min(slots[0][0], slots[-1][0])
-        self.stack_hi = max(slots[0][0], slots[-1][0]) + current_arch.ptrsize
+        self.stack_lo = lo
+        self.stack_hi = lo + len(values) * current_arch.ptrsize
         if self.fp_register and self.is_fp_established(pc):
             fp_value = get_register(self.fp_register)
         else:
             fp_value = None
-        candidates, rejected = self.collect_candidates(slots, fp_value)
+        candidates, rejected = self.collect_candidates(lo, values, fp_value)
         # The direct call targets are the starts of functions, which tell whether the callee belongs to the function of
         # a near call target without symbols. A call to the next instruction (e.g., `call 1f; 1: pop ebx` of PIC) is not
         self.call_targets = set()
@@ -289034,7 +289071,7 @@ class StackRecoverCommand(GenericCommand, BufferingOutput):
         chain = self.select_chain(frames)
 
         self.info_add_out("Scanned {:#x}-{:#x} ({:d} slots), {:d} candidates after call instructions".format(
-            self.stack_lo, self.stack_hi, len(slots), len(candidates),
+            self.stack_lo, self.stack_hi, len(values), len(candidates),
         ))
 
         conf_color = {"high": "bold green", "medium": "bold yellow", "low": "bold red"}

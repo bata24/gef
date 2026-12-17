@@ -2413,7 +2413,7 @@ options:
 xtap 0               # tap stdin
 xtap 4               # tap fd 4 (e.g. a socket)
 xtap 0 1 2           # tap stdin/stdout/stderr
-xtap -a              # tap all fds (e.g. the sockets that accept returns)
+xtap -a              # tap all fds (e.g. the socket fds returned by accept())
 xtap 4 --max 0x40    # tap fd 4, dump at most 0x40 bytes per transfer
 ```
 
@@ -2891,7 +2891,7 @@ options:
 
 ## `proc-dump`
 
-Dump each file under `/proc/PID`.
+Dump each file under `/proc/PID`, and under `/proc/PID/task/TID` of the selected thread.
 
 - Alias: `prd`
 
@@ -2906,6 +2906,13 @@ options:
   -e, --exclude EXCLUDE
                         REGEXP exclude filter of the path under /proc/PID.
   -n, --no-pager        do not use the pager.
+```
+
+### Notes
+
+```text
+Under /proc/PID/task, only the selected thread is dumped if it is not the main thread. Its paths for -f and -e
+are under /proc/PID/task/TID (e.g., `status`), so select another thread with `thread N` to dump it.
 ```
 
 ## `proc-info`
