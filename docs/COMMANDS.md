@@ -7870,6 +7870,7 @@ Start the web viewer when recording begins. Emulate from a selected state in the
 malloc, free, calloc and realloc are recorded and can be emulated. memalign, aligned_alloc, posix_memalign,
 valloc and pvalloc are also recorded if their symbols are found.
 Without the symbols (e.g., a stripped static binary), specify the addresses as heap try-* does.
+The states are kept until `clear`, so `gef config heap_timeline.max_events N` stops a long recording at N events.
 ```
 
 ## `heap top`
@@ -17345,7 +17346,8 @@ options:
 ### Notes
 
 ```text
-`--hard` also deletes the files that other GDB sessions are using.
+`--hard` keeps the temporary files that the commands (e.g., of other GDB sessions) are using now,
+but deletes the others, including the files they reuse (e.g., the outputs of rp).
 ```
 
 ## `gef restore`

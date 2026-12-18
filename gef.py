@@ -17551,7 +17551,6 @@ class SecureMemory:
         data = SecureMemory.read_all(verbose)
         if data is None:
             return []
-        data_list = slice_unpack(data, 8)
 
         """
         struct tee_mmap_region {
@@ -17565,28 +17564,30 @@ class SecureMemory:
         """
         maps = []
         old_i = -1
-        for i in range(len(data_list) - 4):
-            type_ = data_list[i] & 0xffff_ffff
-            region_size = (data_list[i] >> 32) & 0xffff_ffff
-            if type_ == 0 or 30 < type_: # enum teecore_memtypes
-                continue
-            if region_size & 0xfff or region_size < 0x1000 or 0xffff_f000 < region_size:
-                continue
-            pa, va, size, attr = data_list[i + 1:i + 5]
-            if pa & 0xfff or 0xffff_f000 < pa:
-                continue
-            if va & 0xfff or 0xffff_f000 < va:
-                continue
-            if size & 0xfff or size < 0x1000 or 0xffff_f000 < size:
-                continue
-            if maps and old_i + 5 != i: # Judging continuity
-                continue
-            flags = "TEE_MATTR={:#x}".format(attr)
-            maps.append(AddrMap.Entry(
-                va, va + size, pa, pa + size, flags=flags,
-                permission=Permission(value=Permission.ALL), page_size=region_size,
-            ))
-            old_i = i
+        # the words are unpacked by chunks, since the secure memory may be large
+        for base, data_list in GefUtil.iter_word_chunks(data, 8, 4):
+            for i in range(len(data_list) - 4):
+                type_ = data_list[i] & 0xffff_ffff
+                region_size = (data_list[i] >> 32) & 0xffff_ffff
+                if type_ == 0 or 30 < type_: # enum teecore_memtypes
+                    continue
+                if region_size & 0xfff or region_size < 0x1000 or 0xffff_f000 < region_size:
+                    continue
+                pa, va, size, attr = data_list[i + 1:i + 5]
+                if pa & 0xfff or 0xffff_f000 < pa:
+                    continue
+                if va & 0xfff or 0xffff_f000 < va:
+                    continue
+                if size & 0xfff or size < 0x1000 or 0xffff_f000 < size:
+                    continue
+                if maps and old_i + 5 != base + i: # Judging continuity
+                    continue
+                flags = "TEE_MATTR={:#x}".format(attr)
+                maps.append(AddrMap.Entry(
+                    va, va + size, pa, pa + size, flags=flags,
+                    permission=Permission(value=Permission.ALL), page_size=region_size,
+                ))
+                old_i = base + i
         return maps
 
     @staticmethod
@@ -18603,7 +18604,15 @@ def is_in_kernel():
         if priv is None:
             return False
         # bit 2 is V of the H extension (e.g., 5 for VS-mode where the guest kernel runs)
-        return (priv & 0b11) == 1
+        if (priv & 0b11) == 1:
+            return True
+        # M-mode runs the firmware (e.g., OpenSBI) under the kernel of S-mode, and also a NOMMU kernel
+        # (CONFIG_RISCV_M_MODE), which keeps mscratch 0 and sets mtvec to its handler. OpenSBI keeps its scratch area in
+        # mscratch after its first steps from reset (where mtvec is 0 at first), and swaps it with tp at its trap entry,
+        # where satp has the page table of the kernel of S-mode.
+        if priv == 3:
+            return get_register("$mscratch") == 0 and bool(get_register("$mtvec")) and not get_register("$satp")
+        return False
     elif is_mips():
         sr = get_register("$sr")
         if sr is None:
@@ -46251,6 +46260,17 @@ class GlibcHeapTimelineReturnBreakpoint(gdb.FinishBreakpoint):
                 GlibcHeap.known_tls = {}
         except Exception as e:
             warn("Heap timeline capture failed: {!s}".format(e))
+
+        # the states are kept until `clear`, so a long recording is stopped at the limit
+        limit = Config.get("heap_timeline.max_events")
+        if limit > 0 and len(self.state["events"]) >= limit:
+            # this one is deleted by gdb at the reported stop, as a used temporary breakpoint
+            self.state["returns"].discard(self)
+            GlibcHeapTimelineCommand.stop_recording(self.state)
+            warn("Recording stopped at {:d} events (heap_timeline.max_events). Viewer: {:s}".format(
+                limit, self.state["url"],
+            ))
+            return True
         return False
 
     def out_of_scope(self): # noqa: V105
@@ -46294,6 +46314,7 @@ class GlibcHeapTimelineCommand(GenericCommand):
         "malloc, free, calloc and realloc are recorded and can be emulated. memalign, aligned_alloc, posix_memalign,",
         "valloc and pvalloc are also recorded if their symbols are found.",
         "Without the symbols (e.g., a stripped static binary), specify the addresses as heap try-* does.",
+        "The states are kept until `clear`, so `gef config heap_timeline.max_events N` stops a long recording at N events.",
     ])
 
     # the allocators that return a chunk (memalign and the others call _int_memalign without malloc)
@@ -46306,6 +46327,7 @@ class GlibcHeapTimelineCommand(GenericCommand):
         self.add_setting("listen_port", 61234, "Port the viewer listens on (0 for a free port)")
         self.add_setting("allowed_hosts", "*",
                          "Space-separated host names the viewer accepts besides IP addresses and localhost (* for any)")
+        self.add_setting("max_events", 0, "The number of the events to stop recording at (0 for no limit)")
         return
 
     def complete(self, text, word):
@@ -49532,8 +49554,18 @@ class RpCommand(GenericCommand, BufferingOutput):
         return
 
     def exec_rp(self, rp, ropN, allow_branches, thumb, rescan, data, path):
-        """Run rp++ to search for ROP gadgets in data (the content of path), saving output to a file and returning its path
-        and its content, or (None, None)."""
+        """Run rp++ to search for ROP gadgets in data (the content of path, which is read if data is None), saving output
+        to a file and returning its path and the file opened to read it, or (None, None)."""
+
+        def read_chunks():
+            if data is not None:
+                yield data
+                return
+            # a local file is read by chunks, since it may be large
+            with open(path, "rb") as f:
+                yield from iter(functools.partial(f.read, 0x10_0000), b"")
+            return
+
         if allow_branches:
             astr = "ab"
         else:
@@ -49542,7 +49574,13 @@ class RpCommand(GenericCommand, BufferingOutput):
             astr += "th"
         # another build of rp-lin (e.g., an updated one) may find other gadgets, so it is a part of the key
         st = os.stat(rp)
-        sha = hashlib.sha256(data)
+        sha = hashlib.sha256()
+        try:
+            for chunk in read_chunks():
+                sha.update(chunk)
+        except OSError as e:
+            err("{}".format(e))
+            return None, None
         sha.update(String.str2bytes("{:d}:{:d}".format(st.st_size, st.st_mtime_ns)))
         h = sha.hexdigest()[-16:]
         # the name may be up to NAME_MAX by itself, so it is cut to leave room for the others of the output, which are
@@ -49559,11 +49597,10 @@ class RpCommand(GenericCommand, BufferingOutput):
             # since another user may replace it after the check. A missing one (e.g., removed by another session) is made.
             fd = GefUtil.open_own_file(output_path)
             if fd is not None:
-                with os.fdopen(fd, "r") as f:
-                    output = f.read()
-                if output:
+                if os.fstat(fd).st_size:
                     info("A previously used file found, will be reused")
-                    return output_path, output
+                    return output_path, os.fdopen(fd, "r")
+                os.close(fd)
 
         if allow_branches:
             aops = "--allow-branches "
@@ -49575,7 +49612,10 @@ class RpCommand(GenericCommand, BufferingOutput):
         # rp-lin may fail or be interrupted, so its output is moved to output_path only when it succeeds.
         with contextlib.ExitStack() as stack:
             try:
-                input_path = stack.enter_context(ContextManager.temporary_file(data, prefix="rp", suffix="-" + name))
+                input_path = stack.enter_context(ContextManager.temporary_file(b"", prefix="rp", suffix="-" + name))
+                with open(input_path, "wb") as f:
+                    for chunk in read_chunks():
+                        f.write(chunk)
                 tmp_output_path = stack.enter_context(ContextManager.temporary_file(b"", prefix="rp", suffix=".txt"))
             except OSError as e:
                 # e.g., GEF_TEMP_DIR is full
@@ -49593,15 +49633,14 @@ class RpCommand(GenericCommand, BufferingOutput):
             if fd is None:
                 err("Could not read {!r}".format(tmp_output_path))
                 return None, None
-            with os.fdopen(fd, "r") as f:
-                output = f.read()
             os.replace(tmp_output_path, output_path)
-        return output_path, output
+        return output_path, os.fdopen(fd, "r")
 
     def apply_filter(self, output, base_address, text_range):
-        """Apply regex filters to rp++ output, adjust gadget addresses, and store matching lines."""
-        for line in output.splitlines():
-            line = Color.remove_color(line)
+        """Apply regex filters to rp++ output (a file object), adjust gadget addresses, and store matching lines.
+        The lines are read one by one, since the output may be large."""
+        for line in output:
+            line = Color.remove_color(line.rstrip("\n"))
 
             match = True
             for re_pattern in self.args.filter:
@@ -49743,27 +49782,20 @@ class RpCommand(GenericCommand, BufferingOutput):
             base_address += delta
             text_range = (klayout.text_base + delta, klayout.text_end + delta)
 
-        if data is None:
-            try:
-                with open(path, "rb") as fd:
-                    data = fd.read()
-            except OSError as e:
-                err("{}".format(e))
-                return
-
         # invoke rp++
         rp_output_path, rp_output = self.exec_rp(rp, args.rop_N, args.allow_branches, args.thumb, args.rescan, data, path)
         if rp_output_path is None:
             return
 
-        # the file of the command line above is a temporary one, which is moved to this
-        if args.no_print:
-            info("The output is saved to {:s}".format(rp_output_path))
-            return
+        with rp_output:
+            # the file of the command line above is a temporary one, which is moved to this
+            if args.no_print:
+                info("The output is saved to {:s}".format(rp_output_path))
+                return
 
-        # filtering
-        self.out = []
-        self.apply_filter(rp_output, base_address, text_range)
+            # filtering
+            self.out = []
+            self.apply_filter(rp_output, base_address, text_range)
 
         # print
         self.print_output(check_terminal_size=True)
@@ -103825,15 +103857,18 @@ class KernelAddressHeuristicFinder:
                 candidates = [get_register("$tp"), get_register("$sscratch")]
             elif priv == 0:
                 candidates = [get_register("$sscratch")]
+            elif priv == 3 and is_in_kernel():
+                # a NOMMU kernel runs in M-mode, which has mscratch, and in the physical address space
+                candidates = [get_register("$tp"), get_register("$mscratch")]
             else:
                 return None
             for r in candidates:
                 if not r:
                     continue
-                if is_riscv64() and not AddressUtil.is_msb_on(r):
+                if is_riscv64() and not AddressUtil.is_msb_on(r) and priv != 3:
                     continue
                 # PAGE_OFFSET is fixed to 0xc0000000 on RV32
-                if is_riscv32() and r < 0xc000_0000:
+                if is_riscv32() and r < 0xc000_0000 and priv != 3:
                     continue
                 # A U-mode hart cannot reach the kernel pages, so it is not validated by reading. # codespell:ignore
                 if priv == 0 or is_valid_addr(r):
@@ -114296,10 +114331,13 @@ class KernelLayout:
                 return vbar
 
         elif is_riscv():
-            # The `stvec` register has the address of the trap vector
-            stvec = get_register("stvec")
-            if is_valid_addr(stvec):
-                return stvec
+            # The `stvec` register has the address of the trap vector, and `mtvec` has it for a NOMMU kernel of M-mode
+            if get_register("priv") == 3 and is_in_kernel():
+                tvec = get_register("$mtvec")
+            else:
+                tvec = get_register("stvec")
+            if is_valid_addr(tvec):
+                return tvec
 
         elif is_loongarch64():
             # `EENTRY` has exception_handlers[] in .bss of the kernel image.
@@ -114399,6 +114437,13 @@ class KernelLayout:
                         dic["text_base"] = entry.vstart
                         dic["text_end"] = entry.vend
                         text_base_map_index = i
+                        # A NOMMU kernel has no paging, and the map is the whole space, so `_start` is the nearest
+                        # Image header (the magic "RSC\x05" at +0x38) below the vector in .text.
+                        if AddrMap.riscv_bare():
+                            for addr in range(stvec & ~0xfff, max(entry.vstart, stvec - 0x400_0000) - 1, -0x1000):
+                                if read_memory(addr + 0x38, 4, safe=True) == b"RSC\x05":
+                                    dic["text_base"] = addr
+                                    break
                         break
 
         elif is_ppc64():
@@ -134874,7 +134919,8 @@ class KernelTask:
                 return "CPU is in EL0; sp_el0 holds a user stack pointer"
         elif is_riscv():
             priv = get_register("priv")
-            if priv == 3:
+            # but a NOMMU kernel runs in M-mode
+            if priv == 3 and not is_in_kernel():
                 return "hart is in M-mode; tp belongs to the SBI firmware" # codespell:ignore
         elif is_mips():
             if not is_in_kernel():
@@ -220065,14 +220111,21 @@ class ZigHeapDumpCommand(GenericCommand, BufferingOutput):
         values = read(header, self.header_fields, "values")
         if keys != align(metadata + capacity, self.ptrsize) or values != keys + capacity * self.ptrsize:
             raise ValueError("Invalid small allocation table")
-        keys = slice_unpack(read_memory(keys, capacity * self.ptrsize), self.ptrsize)
-        data = read_memory(values, capacity * self.small_size)
         offset, width = self.small_fields["requested_size"]
-        for index, bit in enumerate(read_memory(metadata, capacity)):
-            if not bit & 0x80:
+        bits = read_memory(metadata, capacity)
+        # The table may be huge and sparse (the keys of 1 << 24 slots are 128 MiB on 64-bit), so the keys and the values
+        # are read by blocks of the slots, and only the blocks that have a used slot.
+        block = 0x1000
+        for base in range(0, capacity, block):
+            used = [index for index in range(base, min(base + block, capacity)) if bits[index] & 0x80]
+            if not used:
                 continue
-            start = index * self.small_size + offset
-            sizes[keys[index]] = int.from_bytes(data[start:start + width], self.byteorder)
+            nslots = min(block, capacity - base)
+            slots = slice_unpack(read_memory(keys + base * self.ptrsize, nslots * self.ptrsize), self.ptrsize)
+            data = read_memory(values + base * self.small_size, nslots * self.small_size)
+            for index in used:
+                start = (index - base) * self.small_size + offset
+                sizes[slots[index - base]] = int.from_bytes(data[start:start + width], self.byteorder)
         if len(sizes) != count:
             raise ValueError("Invalid small allocation table count")
         return sizes
@@ -242926,56 +242979,57 @@ class OpteeSmcServiceDumpCommand(GenericCommand, BufferingOutput):
         } rt_svc_desc_t;
         """
         candidate_services = []
-        data_list = slice_unpack(data, current_arch.ptrsize)
-        for i in range(len(data_list) - 3):
-            # https://github.com/ARM-software/arm-trusted-firmware/blob/master/include/lib/smccc.h
+        # the words are unpacked by chunks, since the secure memory may be large
+        for base, data_list in GefUtil.iter_word_chunks(data, current_arch.ptrsize, 3):
+            for i in range(len(data_list) - 3):
+                # https://github.com/ARM-software/arm-trusted-firmware/blob/master/include/lib/smccc.h
 
-            # start_oen, end_oen (OEN is 6 bits, and OEN_LIMIT 64 is exclusive)
-            v = data_list[i]
-            start_oen = v & 0xff
-            end_oen = (v >> 8) & 0xff
-            if start_oen >= 64 or end_oen >= 64:
-                continue
-            if start_oen > end_oen:
-                continue
+                # start_oen, end_oen (OEN is 6 bits, and OEN_LIMIT 64 is exclusive)
+                v = data_list[i]
+                start_oen = v & 0xff
+                end_oen = (v >> 8) & 0xff
+                if start_oen >= 64 or end_oen >= 64:
+                    continue
+                if start_oen > end_oen:
+                    continue
 
-            # call_type
-            call_type = (v >> 16) & 0xff
-            if call_type > 1:
-                continue
+                # call_type
+                call_type = (v >> 16) & 0xff
+                if call_type > 1:
+                    continue
 
-            # padding
-            if (v >> 24) != 0:
-                continue
+                # padding
+                if (v >> 24) != 0:
+                    continue
 
-            # name
-            name_ptr = data_list[i + 1]
-            if not is_valid_secure_addr(name_ptr):
-                continue
-            name = read_cstring_from_secure_memory(name_ptr)
-            if not name:
-                continue
+                # name
+                name_ptr = data_list[i + 1]
+                if not is_valid_secure_addr(name_ptr):
+                    continue
+                name = read_cstring_from_secure_memory(name_ptr)
+                if not name:
+                    continue
 
-            # init
-            init_ptr = data_list[i + 2]
-            if init_ptr != 0 and not is_valid_secure_addr(init_ptr):
-                continue
+                # init
+                init_ptr = data_list[i + 2]
+                if init_ptr != 0 and not is_valid_secure_addr(init_ptr):
+                    continue
 
-            # handle
-            handle_ptr = data_list[i + 3]
-            if not is_valid_secure_addr(handle_ptr):
-                continue
+                # handle
+                handle_ptr = data_list[i + 3]
+                if not is_valid_secure_addr(handle_ptr):
+                    continue
 
-            s = {}
-            s["address"] = sm.sm_base + i * current_arch.ptrsize
-            s["start_oen"] = start_oen
-            s["end_oen"] = end_oen
-            s["call_type"] = call_type
-            s["name"] = name_ptr
-            s["name_string"] = name
-            s["init"] = init_ptr
-            s["handle"] = handle_ptr
-            candidate_services.append(GefUtil.dict_to_namedtuple("Service", s))
+                s = {}
+                s["address"] = sm.sm_base + (base + i) * current_arch.ptrsize
+                s["start_oen"] = start_oen
+                s["end_oen"] = end_oen
+                s["call_type"] = call_type
+                s["name"] = name_ptr
+                s["name_string"] = name
+                s["init"] = init_ptr
+                s["handle"] = handle_ptr
+                candidate_services.append(GefUtil.dict_to_namedtuple("Service", s))
 
         # filter false positive
         # The descriptors are in the section rt_svc_descs, so they are collected from the one of BL31 itself,
@@ -243314,34 +243368,35 @@ class OpteeTaDumpMemoryCommand(OpteeTaDumpCommand):
 
         offsets = self.get_offsets()
         candidate_head = []
-        data_list = slice_unpack(data, current_arch.ptrsize)
-        for i in range(len(data_list) - 1):
-            # check if head
-            addr = virt_start + current_arch.ptrsize * i
-            next_value = data_list[i]
-            prev_value = data_list[i + 1]
-            if not is_tailq_head(addr, next_value, prev_value, offsets["link"]):
-                continue
+        # the words are unpacked by chunks, since the mapping may be large
+        for base, data_list in GefUtil.iter_word_chunks(data, current_arch.ptrsize, 1):
+            for i in range(len(data_list) - 1):
+                # check if head
+                addr = virt_start + current_arch.ptrsize * (base + i)
+                next_value = data_list[i]
+                prev_value = data_list[i + 1]
+                if not is_tailq_head(addr, next_value, prev_value, offsets["link"]):
+                    continue
 
-            # check flags, which is outside of the data for a fake node (e.g., just before .data)
-            flags = self.read_value(data, virt_start, next_value + offsets["flags"])
-            if flags is None or is_valid_rw_addr(flags):
-                continue
+                # check flags, which is outside of the data for a fake node (e.g., just before .data)
+                flags = self.read_value(data, virt_start, next_value + offsets["flags"])
+                if flags is None or is_valid_rw_addr(flags):
+                    continue
 
-            # check uuid
-            uuid_addr = next_value + offsets["uuid"]
-            uuid_words = [self.read_value(data, virt_start, uuid_addr + j) for j in range(0, 16, current_arch.ptrsize)]
-            if None in uuid_words:
-                continue
-            if any(is_valid_rw_addr(word) for word in uuid_words):
-                continue
+                # check uuid
+                uuid_addr = next_value + offsets["uuid"]
+                uuid_words = [self.read_value(data, virt_start, uuid_addr + j) for j in range(0, 16, current_arch.ptrsize)]
+                if None in uuid_words:
+                    continue
+                if any(is_valid_rw_addr(word) for word in uuid_words):
+                    continue
 
-            # check ops
-            ops = self.read_value(data, virt_start, next_value + offsets["ops"])
-            if ops is None or not is_valid_ops(ops):
-                continue
+                # check ops
+                ops = self.read_value(data, virt_start, next_value + offsets["ops"])
+                if ops is None or not is_valid_ops(ops):
+                    continue
 
-            candidate_head.append(addr)
+                candidate_head.append(addr)
         return candidate_head
 
     def get_flags_str(self, flags_value):
@@ -243849,33 +243904,34 @@ class OpteeShmListCommand(GenericCommand, BufferingOutput):
             return parsed[current]
 
         candidate_head = []
-        data_list = slice_unpack(data, current_arch.ptrsize)
         # Every node of a list looks like the head of the rest of it, so each node is parsed once and whether
         # the list from it is valid is kept. Rebuilding the rest for each of them takes O(N^2) of the list.
         parsed = {} # node -> (entry, next) or None
         valid_from = {} # node -> whether the list from it ends with NULL
-        for i in range(len(data_list)):
-            # check if head
-            head_addr = virt_start + current_arch.ptrsize * i
-            first = data_list[i]
+        # the words are unpacked by chunks, since the mapping may be large
+        for base, data_list in GefUtil.iter_word_chunks(data, current_arch.ptrsize):
+            for i in range(len(data_list)):
+                # check if head
+                head_addr = virt_start + current_arch.ptrsize * (base + i)
+                first = data_list[i]
 
-            # walk until the end, a loop, an invalid node, or a node whose result is known
-            current = first
-            walked = []
-            seen = set()
-            while current and current not in valid_from and current not in seen:
-                node = parse_node(current)
-                if node is None:
-                    break
-                walked.append(current)
-                seen.add(current)
-                current = node[1]
-            valid = current == 0 or valid_from.get(current, False)
-            for node_addr in walked:
-                valid_from[node_addr] = valid
+                # walk until the end, a loop, an invalid node, or a node whose result is known
+                current = first
+                walked = []
+                seen = set()
+                while current and current not in valid_from and current not in seen:
+                    node = parse_node(current)
+                    if node is None:
+                        break
+                    walked.append(current)
+                    seen.add(current)
+                    current = node[1]
+                valid = current == 0 or valid_from.get(current, False)
+                for node_addr in walked:
+                    valid_from[node_addr] = valid
 
-            if valid_from.get(first):
-                candidate_head.append([head_addr, first])
+                if valid_from.get(first):
+                    candidate_head.append([head_addr, first])
 
         # A word pointing into the list (e.g., a stale thread_ctx.rpc_mobj) looks like the head of the rest of it.
         # Such a candidate may come before the real head, so drop it after collecting all of them.
@@ -261650,46 +261706,50 @@ class QemuMemoryRegionDumpCommand(GenericCommand, BufferingOutput):
             self.meta.append((self.quiet_err, "Could not identify the QEMU writable mapping for AddressSpace search"))
             return None
 
-        try:
-            rw_content = read_memory(rw_map.page_start, rw_map.size)
-        except gdb.MemoryError as e:
-            self.meta.append((self.quiet_err, "Could not scan QEMU writable mapping: {}".format(e)))
-            return None
-        rw_content_sliced = slice_unpack(rw_content, current_arch.ptrsize)
+        # Since it is near the end of the RW area, searching in reverse is faster.
+        # It is read by chunks from the end, since the area may be large (e.g., a large .bss).
+        for chunk_end in range(rw_map.page_end, rw_map.page_start, -0x40_0000):
+            chunk_start = max(rw_map.page_start, chunk_end - 0x40_0000)
+            try:
+                rw_content = read_memory(chunk_start, chunk_end - chunk_start)
+            except gdb.MemoryError as e:
+                self.meta.append((self.quiet_err, "Could not scan QEMU writable mapping: {}".format(e)))
+                return None
+            rw_content_sliced = slice_unpack(rw_content, current_arch.ptrsize)
 
-        # Since it is near the end of the RW area, searching in reverse is faster
-        for i, val in enumerate(rw_content_sliced[::-1], start=1):
-            if not is_valid_addr(val):
-                continue
-
-            # name check
-            name = read_cstring_from_memory(val, safe=True)
-            if name != name_target:
-                continue
-            ofs_name = rw_map.size - (current_arch.ptrsize * i)
-
-            # root check
-            ofs_root = ofs_name + current_arch.ptrsize
-            root = read_int_from_memory(rw_map.page_start + ofs_root, safe=True)
-            if not is_valid_addr(root):
-                continue
-            if not self.is_writable(root):
-                continue
-
-            # current_map check
-            for ofs_current_map in (ofs_root + current_arch.ptrsize, ofs_root + current_arch.ptrsize + 8):
-                current_map = read_int_from_memory(rw_map.page_start + ofs_current_map, safe=True)
-                if not is_valid_addr(current_map):
+            for i in range(len(rw_content_sliced) - 1, -1, -1):
+                val = rw_content_sliced[i]
+                if not is_valid_addr(val):
                     continue
-                if not self.is_writable(current_map):
-                    continue
-                break
-            else:
-                continue
 
-            if self.check_root_name(root, root_name):
-                self.meta.append((self.quiet_info, "Root source: AddressSpace name scan ({:s})".format(name_target)))
-                return root
+                # name check
+                name = read_cstring_from_memory(val, safe=True)
+                if name != name_target:
+                    continue
+                ofs_name = chunk_start - rw_map.page_start + current_arch.ptrsize * i
+
+                # root check
+                ofs_root = ofs_name + current_arch.ptrsize
+                root = read_int_from_memory(rw_map.page_start + ofs_root, safe=True)
+                if not is_valid_addr(root):
+                    continue
+                if not self.is_writable(root):
+                    continue
+
+                # current_map check
+                for ofs_current_map in (ofs_root + current_arch.ptrsize, ofs_root + current_arch.ptrsize + 8):
+                    current_map = read_int_from_memory(rw_map.page_start + ofs_current_map, safe=True)
+                    if not is_valid_addr(current_map):
+                        continue
+                    if not self.is_writable(current_map):
+                        continue
+                    break
+                else:
+                    continue
+
+                if self.check_root_name(root, root_name):
+                    self.meta.append((self.quiet_info, "Root source: AddressSpace name scan ({:s})".format(name_target)))
+                    return root
         return None
 
     def is_writable(self, addr):
@@ -269378,8 +269438,25 @@ class KtraceBreakpoint(gdb.Breakpoint):
             return True
         Cache.reset_gef_caches()
         KernelAllocTracer.clear_disabled_breakpoints("KtraceRetBreakpoint", owner=self.owner)
-
         task_addr, task_name = KernelAllocTracer.get_task()
+        # a new task may reuse the task_struct and the stack of an exited one, which the pid tells apart
+        pid = None
+        if task_addr and self.owner.offset_pid is not None:
+            pid = read_int32_from_memory(task_addr + self.owner.offset_pid, safe=True)
+
+        # A call that does not return (e.g., do_exit) leaves its return breakpoint, which gdb.FinishBreakpoint deleted
+        # as out of scope. Its frame is gone if its task_struct is used by another task, or if the same stack runs
+        # above it. A kernel stack is aligned to THREAD_SIZE (8 KiB or more), so the same 8 KiB block of sp is on
+        # the same stack, whichever task runs on it.
+        sp = current_arch.sp
+        for bp in GefUtil.get_owned_breakpoints(self.owner):
+            if not isinstance(bp, KtraceRetBreakpoint):
+                continue
+            _, ret_sp = bp.call_context
+            if (bp.task_addr == task_addr and bp.pid != pid) or (ret_sp < sp and ret_sp >> 13 == sp >> 13):
+                warn("call_id:{:#x}: return is not observed: the frame is gone".format(bp.call_id))
+                bp.delete()
+
         if self.owner.task_names and task_name not in self.owner.task_names:
             return False
 
@@ -269409,7 +269486,7 @@ class KtraceBreakpoint(gdb.Breakpoint):
             ret_addr = Kernel.get_return_address()
             if ret_addr is None:
                 raise gdb.error("Return address unavailable")
-            KtraceRetBreakpoint(ret_addr, self.loc, self.sym, task_addr, call_id, self.owner)
+            KtraceRetBreakpoint(ret_addr, self.loc, self.sym, task_addr, pid, call_id, self.owner)
         except gdb.error as e:
             warn("call_id:{:#x}: return is not observed: {:s}".format(call_id, str(e)))
 
@@ -269422,12 +269499,14 @@ class KtraceBreakpoint(gdb.Breakpoint):
 class KtraceRetBreakpoint(gdb.Breakpoint):
     """Create a breakpoint to print information for kernel functions."""
 
-    def __init__(self, ret_addr, loc, sym, task_addr, call_id, owner):
+    def __init__(self, ret_addr, loc, sym, task_addr, pid, call_id, owner):
         self.owner = owner
         self.call_context = Kernel.get_call_context(task_addr)
         super().__init__("*{:#x}".format(ret_addr), gdb.BP_BREAKPOINT, internal=True)
         self.loc = loc
         self.sym = sym
+        self.task_addr = task_addr
+        self.pid = pid
         self.call_id = call_id
         return
 
@@ -269437,6 +269516,14 @@ class KtraceRetBreakpoint(gdb.Breakpoint):
         if self.call_context != Kernel.get_call_context(task_addr, at_return=True):
             return False
         self.enabled = False
+
+        # The return address of a call that does not return may be the start of the next function (e.g., do_exit at
+        # the end of do_group_exit, followed by the handler of exit_group), which a new task with the reused
+        # task_struct and stack of the caller may run with the same sp.
+        if task_addr and self.owner.offset_pid is not None:
+            if read_int32_from_memory(task_addr + self.owner.offset_pid, safe=True) != self.pid:
+                warn("call_id:{:#x}: return is not observed: the frame is gone".format(self.call_id))
+                return False
 
         arg_key_color = Config.get("theme.registers_register_name")
         reg = current_arch.return_register
@@ -269537,6 +269624,8 @@ class KernelTraceCommand(GenericCommand):
         self.call_ids = itertools.count(1)
         self.task_names = args.task_name
         self.max_count = args.max_count
+        # None if the layout of task_struct is not resolved, and then a reused task_struct is not told apart
+        self.offset_pid = KernelAllocTracer.get_offset_pid()
         if is_x86_32():
             if args.asmlinkage:
                 info("Argument ABI: {:s}".format("asmlinkage (stack)"))
@@ -286811,9 +286900,10 @@ class PeekPageFrameCommand(GenericCommand, BufferingOutput):
             fmt = "{:{:d}s} {:>{:d}s} {:s}"
             legend = ["Address", addr_width, "PFN", pfn_width, "PSFDEUG"]
             self.out.append(GefUtil.make_legend(fmt.format(*legend)))
-            for address, pfn_str, flags_str, shift_str in rows:
-                line = "{:#0{:d}x} {:>{:d}s} {:s}{:s}".format(address, addr_width, pfn_str, pfn_width, flags_str, shift_str)
-                self.out.append(line)
+            # the rows are replaced by the lines, not to keep both of them for a large range
+            for i, (address, pfn_str, flags_str, shift_str) in enumerate(rows):
+                rows[i] = "{:#0{:d}x} {:>{:d}s} {:s}{:s}".format(address, addr_width, pfn_str, pfn_width, flags_str, shift_str)
+            self.out.extend(rows)
         elif self.args.ignore_non_present and (read_pages or unread_page is None):
             self.out.append("All pages are non-present and ignored")
 
@@ -290479,20 +290569,26 @@ class BinwalkMemoryCommand(GenericCommand):
                     entry.page_start, entry.page_end, entry.permission,
                     ProcDumpCommand.escape_unprintable(entry.path, keep_tab=False),
                 )))
-                data = read_memory(start, end - start, safe=True)
-                if data is None:
-                    warn("Memory read error; skipped")
-                    continue
                 prefix = dumpfile_name[:-4]
                 # NAME_MAX may be shorter than the others (e.g., 14 of minix), and then creating the file fails below
                 while prefix and len(os.fsencode(prefix)) > name_limit:
                     prefix = prefix[:-1]
                 with contextlib.ExitStack() as stack:
                     try:
-                        filepath = stack.enter_context(ContextManager.temporary_file(data, prefix=prefix, suffix=".raw"))
+                        filepath = stack.enter_context(ContextManager.temporary_file(b"", prefix=prefix, suffix=".raw"))
+                        # the mapping is written by chunks, since it may be huge (e.g., `--maxsize 0`)
+                        with open(filepath, "wb") as f:
+                            for chunk in range(start, end, 0x40_0000):
+                                data = read_memory(chunk, min(0x40_0000, end - chunk), safe=True)
+                                if data is None:
+                                    break
+                                f.write(data)
                     except OSError as e:
                         # e.g., GEF_TEMP_DIR is full
                         raise gdb.GdbError("Failed to create a temporary file: {!s}".format(e)) from None
+                    if data is None:
+                        warn("Memory read error; skipped")
+                        continue
                     if binwalk_command is None:
                         binwalk.scan(filepath, signature=True, base=start)
                     else:
@@ -290580,48 +290676,114 @@ class BincompareCommand(GenericCommand, BufferingOutput):
         super().__init__(complete=gdb.COMPLETE_FILENAME)
         return
 
-    def compare(self, from1data, from2data, size):
-        if len(from1data) < size or len(from2data) < size:
+    def compare(self, fd, size):
+        """Compare the file from its position with the memory, by chunks since the file may be huge.
+        Only the differing 16-byte lines (all lines with -f) are kept, and the lines are made at the end,
+        since the width of their labels is that of the compared size. Return False on an error."""
+        reader = functools.partial(read_memory, safe=True)
+        rows = []
+        badchars = set()
+        diff_count = 0
+        first_pos = None
+        file_size = 0
+        memory_size = None # the readable size, which is set when the readable memory ends
+        chunk_size = 0x10_0000
+        while size is None or file_size < size:
+            want = chunk_size
+            if size is not None:
+                want = min(chunk_size, size - file_size)
+            # a file may return less than requested (e.g., procfs), so the chunk is filled to keep the 16-byte lines
+            file_data = b""
+            while len(file_data) < want:
+                try:
+                    data = fd.read(want - len(file_data))
+                except (OSError, ValueError, OverflowError) as e:
+                    err("Cannot read file '{:s}': {!s}".format(self.args.filename, e))
+                    return False
+                if not data:
+                    break
+                file_data += data
+            if not file_data:
+                break
+            pos = file_size
+            file_size += len(file_data)
+            # after the readable memory ends, the rest of the file is only counted
+            if memory_size is not None:
+                continue
+
+            # the readable part from the start is compared, e.g., the file crosses the end of the mapping, or the readable
+            # memory ends within a page (e.g., a device smaller than a page in qemu-system)
+            memory_data = reader(self.args.address + pos, len(file_data))
+            if memory_data is None:
+                memory_data = GefUtil.read_readable_part(self.args.address + pos, len(file_data), reader)
+                memory_size = pos + len(memory_data)
+                file_data = file_data[:len(memory_data)]
+            if file_data == memory_data and not self.args.full:
+                continue
+            for i in range(0, len(file_data), 16):
+                data1 = file_data[i:i + 16]
+                data2 = memory_data[i:i + 16]
+                if data1 != data2 or self.args.full:
+                    rows.append((pos + i, data1, data2))
+                if data1 == data2:
+                    continue
+                # the bytes of the file that are broken in memory are the candidates of badchars
+                for j, (byte1, byte2) in enumerate(zip(data1, data2)):
+                    if byte1 == byte2:
+                        continue
+                    if first_pos is None:
+                        first_pos = pos + i + j
+                    badchars.add(byte1)
+                    diff_count += 1
+
+        if size is not None and file_size < size:
+            err("The file size is too short")
+            return False
+        if file_size == 0:
+            err("Comparing size is 0, nothing to do")
+            return False
+        if memory_size == 0:
+            err("Cannot reach memory {:#x}".format(self.args.address))
+            return False
+
+        size = file_size
+        if memory_size is not None:
             self.warn_add_out("Insufficient data: requested {:#x} bytes, file has {:#x}, memory has {:#x}".format(
-                size, len(from1data), len(from2data),
+                size, file_size, memory_size,
             ))
             # compare the readable part from the start
-            size = min(len(from1data), len(from2data))
+            size = memory_size
             self.warn_add_out("Only the first {:#x} bytes are compared".format(size))
 
         # the width of the label of the last line
         width = len(hex(self.args.file_offset + size - 1))
-        lines = GefUtil.hexdump_diff(
-            from1data[:size], from2data[:size],
-            lambda pos: "{:#{:d}x}".format(self.args.file_offset + pos, width),
-            lambda pos: ProcessMap.lookup(self.args.address + pos),
-            full=self.args.full,
-        )
-
         # identical lines are omitted as "*" unless full
-        if from1data[:size] == from2data[:size]:
+        lines = []
+        next_pos = 0
+        for pos, data1, data2 in rows:
+            if pos != next_pos:
+                lines.append("*")
+            lines += GefUtil.hexdump_diff(
+                data1, data2,
+                lambda x, pos=pos: "{:#{:d}x}".format(self.args.file_offset + pos + x, width),
+                lambda x, pos=pos: ProcessMap.lookup(self.args.address + pos + x),
+                full=self.args.full,
+            )
+            next_pos = pos + 16
+        if next_pos < size:
+            lines.append("*")
+
+        if diff_count == 0:
             if self.args.full:
                 self.out.extend(lines)
             self.info_add_out("No difference")
-            return
+            return True
         self.out.extend(lines)
-
-        # the bytes of the file that are broken in memory are the candidates of badchars
-        badchars = set()
-        diff_count = 0
-        first_pos = None
-        for pos, (byte1, byte2) in enumerate(zip(from1data[:size], from2data[:size])):
-            if byte1 == byte2:
-                continue
-            if first_pos is None:
-                first_pos = pos
-            badchars.add(byte1)
-            diff_count += 1
         self.info_add_out("Different bytes: {:#x} (first at file offset {:#x}, memory {:#x})".format(
             diff_count, self.args.file_offset + first_pos, self.args.address + first_pos,
         ))
         self.info_add_out("Badchar candidates: {:s}".format(" ".join("{:#04x}".format(x) for x in sorted(badchars))))
-        return
+        return True
 
     @Decorator.parse_args
     @Decorator.only_if_gdb_running
@@ -290638,47 +290800,22 @@ class BincompareCommand(GenericCommand, BufferingOutput):
             return
         try:
             # the path may be replaced after the check (e.g., by a FIFO, whose open waits for the writer)
-            with open(os.open(args.filename, os.O_RDONLY | os.O_NONBLOCK), "rb") as fd:
-                if not stat.S_ISREG(os.fstat(fd.fileno()).st_mode):
-                    err("Specified file '{:s}' does not exist".format(args.filename))
-                    return
-                fd.seek(args.file_offset)
-                if args.size is not None:
-                    file_data = fd.read(args.size)
-                else:
-                    file_data = fd.read()
+            fd = open(os.open(args.filename, os.O_RDONLY | os.O_NONBLOCK), "rb")
         except (OSError, ValueError, OverflowError) as e:
             err("Cannot read file '{:s}': {!s}".format(args.filename, e))
             return
-        file_size = len(file_data)
-
-        # size
-        if args.size is None:
-            size = file_size
-        else:
-            if args.size > file_size:
-                err("The file size is too short")
+        with fd:
+            if not stat.S_ISREG(os.fstat(fd.fileno()).st_mode):
+                err("Specified file '{:s}' does not exist".format(args.filename))
                 return
-            size = args.size
-            file_data = file_data[:size]
-
-        if size == 0:
-            err("Comparing size is 0, nothing to do")
-            return
-
-        # memory_data
-        # the readable part from the start is compared, e.g., the file crosses the end of the mapping, or the readable
-        # memory ends within a page (e.g., a device smaller than a page in qemu-system)
-        reader = functools.partial(read_memory, safe=True)
-        memory_data = reader(args.address, size)
-        if memory_data is None:
-            memory_data = GefUtil.read_readable_part(args.address, size, reader)
-        if not memory_data:
-            err("Cannot reach memory {:#x}".format(args.address))
-            return
-
-        self.out = []
-        self.compare(file_data, memory_data, size)
+            try:
+                fd.seek(args.file_offset)
+            except (OSError, ValueError, OverflowError) as e:
+                err("Cannot read file '{:s}': {!s}".format(args.filename, e))
+                return
+            self.out = []
+            if not self.compare(fd, args.size):
+                return
         self.print_output(check_terminal_size=True)
         return
 
@@ -291583,7 +291720,8 @@ class GefResetCacheCommand(GenericCommand):
     _syntax_ = parser.format_help()
 
     _note_ = "\n".join([
-        "`--hard` also deletes the files that other GDB sessions are using.",
+        "`--hard` keeps the temporary files that the commands (e.g., of other GDB sessions) are using now,",
+        "but deletes the others, including the files they reuse (e.g., the outputs of rp).",
     ])
 
     @Decorator.parse_args
@@ -291596,7 +291734,7 @@ class GefResetCacheCommand(GenericCommand):
 
         if args.hard:
             # GEF uses the target of the link (e.g., to a larger disk), which GefUtil.rmdir does not follow
-            GefUtil.rmdir(os.path.realpath(GEF_TEMP_DIR), verbose=True, keep_root=True)
+            GefUtil.rmdir(os.path.realpath(GEF_TEMP_DIR), verbose=True, keep_root=True, keep_locked=True)
         return
 
 
@@ -293915,12 +294053,17 @@ class ContextManager:
     @contextlib.contextmanager
     def temporary_file(data, prefix="", suffix=None):
         """Yield a file containing data and remove it on exit."""
+        import fcntl
+
         tmp_fd, tmp_path = GefUtil.mkstemp(prefix=prefix, suffix=suffix)
         try:
             with os.fdopen(tmp_fd, "wb") as fdw:
+                # `gef reset-cache --hard` (e.g., of another session) keeps the file while it is locked
+                fcntl.flock(fdw, fcntl.LOCK_SH)
                 fdw.write(data)
-            del data
-            yield tmp_path
+                fdw.flush()
+                del data
+                yield tmp_path
         finally:
             if os.path.exists(tmp_path):
                 os.unlink(tmp_path)
@@ -294206,6 +294349,16 @@ class GefUtil:
         if len(raw_argv) != len(argv) or argv.count(arg) != 1:
             return arg
         return raw_argv[argv.index(arg)]
+
+    @staticmethod
+    def iter_word_chunks(data, size, extra=0):
+        """Yield the index of the first word and the words of each chunk of `data`, followed by `extra` words of the next
+        chunk, instead of unpacking a large memory at once. The windows of `extra` + 1 words start below
+        `len(words) - extra`."""
+        chunk_words = 0x10000
+        for base in range(0, len(data) // size, chunk_words):
+            yield base, slice_unpack(data[base * size:(base + chunk_words + extra) * size], size)
+        return
 
     @staticmethod
     def read_memory_padded(addr, length, chunk_size=None):
@@ -295470,8 +295623,10 @@ class GefUtil:
         return None
 
     @staticmethod
-    def rmdir(directory, verbose=False, keep_root=False):
-        """Recursively delete the target directory."""
+    def rmdir(directory, verbose=False, keep_root=False, keep_locked=False):
+        """Recursively delete the target directory. keep_locked keeps the files of ContextManager.temporary_file in use."""
+        import fcntl
+
         directory = os.fspath(directory).rstrip(os.sep) or os.sep
         if os.path.islink(directory):
             if not keep_root:
@@ -295481,6 +295636,20 @@ class GefUtil:
         for root, dirs, files in os.walk(directory, topdown=False):
             for file in files:
                 file_path = os.path.join(root, file)
+                if keep_locked:
+                    try:
+                        fd = os.open(file_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                    except OSError: # e.g., a link, which is not locked
+                        fd = None
+                    if fd is not None:
+                        try:
+                            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        except BlockingIOError:
+                            if verbose:
+                                info("Kept (in use): {:s}".format(file_path))
+                            continue
+                        finally:
+                            os.close(fd)
                 try:
                     os.remove(file_path)
                 except OSError as e:
