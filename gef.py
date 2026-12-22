@@ -534,7 +534,7 @@ class Cache:
             for fcache in Cache.__objfile_caches__:
                 fcache.clear()
         if all or new_objfile:
-            Ksym.reset()
+            Ksym.reset(new_objfile=not all)
 
         # gdb cache
         if gdb_dcache and not new_objfile:
@@ -1023,6 +1023,8 @@ class Config:
     __gef_config__ = {} # keep gef configs
     # {name: value} given temporarily by ContextManager.config, which `gef save` does not save
     overrides = {}
+    # {name: (value before, value after)} changed by GEF for the current target, which `gef save` does not save
+    target_values = {}
 
     # the int settings which take an address are displayed in hex
     address_settings = ["gef.physmap_base_for_read_physmem_kgdb_work_around"]
@@ -1155,8 +1157,11 @@ class Config:
             sect, optname = key.split(".", 1)
             value = Config.__gef_config__[key]["value"]
 
-            # the tty of the pane split by `gef tmux-setup` is gone at the next launch
-            before, after = GefTmuxSetupCommand.saved_configs.get(key, (value, value))
+            # the tty of the pane split by `gef tmux-setup` is gone at the next launch, also the one set again by hand
+            before, after = GefTmuxSetupCommand.saved_configs.get(key, ("", None))
+            if value == after or value in GefTmuxSetupCommand.split_panes.values():
+                value = before
+            before, after = Config.target_values.get(key, (None, None))
             if value == after:
                 value = before
 
@@ -1198,6 +1203,11 @@ class Config:
         # A failure while writing must not leave a truncated rc, so a temporary file replaces it.
         # The rc is UTF-8 regardless of the locale (GDB's Python may be ASCII under LANG=C).
         filepath = os.path.realpath(filepath) # replace the target of the symlink
+        # but a special file (e.g., /dev/null) is written as it is, which root would replace by a regular file
+        if os.path.exists(filepath) and not os.path.isfile(filepath):
+            with open(filepath, "w", encoding="utf-8") as fd:
+                cfg.write(fd)
+            return
         try:
             tmp_fd, tmp_path = tempfile.mkstemp(dir=os.path.dirname(filepath), prefix=".gef.rc-")
         except PermissionError:
@@ -1221,8 +1231,15 @@ class Config:
         try:
             with os.fdopen(tmp_fd, "w", encoding="utf-8") as fd:
                 cfg.write(fd)
-            if os.path.exists(filepath):
-                os.chmod(tmp_path, os.stat(filepath).st_mode & 0o7777)
+                # mkstemp makes it 0600 of the current user, but the user must be able to read the rc saved by root
+                # (e.g., `sudo -E gdb`)
+                with contextlib.suppress(OSError): # e.g., only root changes the owner
+                    if os.path.exists(filepath):
+                        st = os.stat(filepath)
+                        os.fchmod(fd.fileno(), st.st_mode & 0o7777)
+                        os.fchown(fd.fileno(), st.st_uid, st.st_gid)
+                    else:
+                        os.fchmod(fd.fileno(), 0o644)
             os.replace(tmp_path, filepath)
         finally:
             if os.path.exists(tmp_path):
@@ -1405,7 +1422,12 @@ def gef_print(x="", less=False, redirect=None, skip_color=False, *args, **kwargs
 
     # less, which may fail to start (e.g., removed after GefUtil.which found it)
     less_option = Config.get("gef.less_option")
-    if GefUtil.os_system("{:s} {:s} {:s}".format(shlex.quote(less), less_option, shlex.quote(tmp_path))):
+    TimeoutCommand.in_pager = True
+    try:
+        failed = GefUtil.os_system("{:s} {:s} {:s}".format(shlex.quote(less), less_option, shlex.quote(tmp_path)))
+    finally:
+        TimeoutCommand.in_pager = False
+    if failed:
         print(x, *args, **kwargs)
 
     # cleanup
@@ -2352,6 +2374,19 @@ class AddressUtil:
         return int(m.group(1), 16)
 
     @staticmethod
+    def value_to_integer(value):
+        """Convert a gdb.Value to an Integer. A negative one is kept, and a function and an array are taken as their address."""
+        value_type = value.type.strip_typedefs()
+        # int() refuses them (e.g., `buf` of call-syscall)
+        if value_type.code in [gdb.TYPE_CODE_ARRAY, gdb.TYPE_CODE_FUNC]:
+            return to_unsigned_long(value)
+        number = int(value)
+        if value_type.code == gdb.TYPE_CODE_PTR:
+            # ~gdb 12.x sign-extends a pointer of MIPS32 (e.g., `(char*)0x80001010`)
+            number &= (1 << (value_type.sizeof * 8)) - 1
+        return number
+
+    @staticmethod
     def parse_address(addr, signed=False, phys=False):
         """Parse an address (or a signed value if `signed` is True) and return it as an Integer.
         A physical address (`phys` is True) is not truncated to the width of a virtual address (e.g., 4GiB of PAE)."""
@@ -2379,19 +2414,19 @@ class AddressUtil:
         # Don't enclose it in a try-catch. This is because it is used with argparse,
         # and is intended to raise an exception if parsing fails.
         value = gdb.parse_and_eval(addr)
+        # a reference of C++ is taken as the object, since int() refuses it
+        if value.type.strip_typedefs().code in [gdb.TYPE_CODE_REF, gdb.TYPE_CODE_RVALUE_REF]:
+            value = value.referenced_value()
         # a fraction is not truncated to an address or a count (e.g., `1.9`)
         if value.type.strip_typedefs().code == gdb.TYPE_CODE_FLT:
             raise gdb.error("Not an integer: {:s}".format(addr))
-        # e.g., a length of `0-1` or a negative `$len` should be rejected, not masked to a huge value.
-        # An array is taken as its address below (e.g., `buf` of call-syscall), which int() refuses.
-        if signed and value.type.strip_typedefs().code != gdb.TYPE_CODE_ARRAY:
-            return int(value)
+        # e.g., a length of `0-1` or a negative `$len` should be rejected, not masked to a huge value
+        if signed:
+            return AddressUtil.value_to_integer(value)
         # GDB casts a struct or union in memory (also by a reference) to an integer read from its first bytes,
         # not to its address (e.g., `dt node n1` showed the next node), and `x` refuses it.
         # The one not in memory (e.g., `$xmm0`) fails to be cast.
         value_type = value.type.strip_typedefs()
-        if value_type.code in [gdb.TYPE_CODE_REF, gdb.TYPE_CODE_RVALUE_REF]:
-            value_type = value_type.target().strip_typedefs()
         if value_type.code in [gdb.TYPE_CODE_STRUCT, gdb.TYPE_CODE_UNION] and value.address is not None:
             raise gdb.error("Not an integer: {0:s} (use &{0:s} for the address of a struct or union)".format(addr))
         # the default architecture of GDB without the target (see above) is masked to its width
@@ -2805,6 +2840,16 @@ class Section:
     def is_executable(self):
         v = self.permission.value
         return v and bool(v & Permission.EXECUTE)
+
+    def is_anonymous(self):
+        """Return whether the region is made without a file by the program (e.g., mmap, memfd_create and shmat).
+        It is not of the names of the kernel such as `[heap]` and `[stack]`."""
+        path = re.sub(r"(<(?:tls|stack)-th[^<>]*>)+$", "", self.path) # e.g., `<tls-th1>` of the TLS merged with it on x86
+        # the last two are MAP_SHARED | MAP_ANONYMOUS and MAP_HUGETLB
+        if path in ("", "/dev/zero", "/dev/zero (deleted)", "/anon_hugepage (deleted)"):
+            return True
+        # it may be named (e.g., `[anon:name]` of Linux 5.17~ and `[anon_shmem:name]` of 6.2~)
+        return path.startswith(("[anon:", "[anon_shmem:", "/memfd:", "/SYSV"))
 
     @property
     def size(self):
@@ -7200,9 +7245,29 @@ class GlibcHeap:
         return arenas[0]
 
     @staticmethod
+    def extend_break(end, heap_base=0):
+        """Extend the main heap to `end` by brk. Return the original break to restore it, or None if it is not changed."""
+        # the maps tell it without running the syscall
+        section = ProcessMap.process_lookup_address(end - 1)
+        if section is not None and section.is_writable():
+            return None
+        if ExecAsm.in_bp_stop:
+            raise gdb.GdbError("The viewer cannot extend the heap to {:#x} by brk".format(end))
+        original = None
+        current = Checksec.call_syscall("brk", [0])
+        if current is not None and heap_base < current < end:
+            if Checksec.call_syscall("brk", [end]) == end:
+                original = current
+            else:
+                Checksec.call_syscall("brk", [current])
+        Cache.reset_gef_caches()
+        return original
+
+    @staticmethod
     def resolve_function(name):
         """Resolve a function of the allocator (e.g., malloc), except the minimal one of ld.so."""
-        func_address = Symbol.resolve_address(name)
+        # `::` skips a local variable and a member function of the current frame (e.g., `int free;`)
+        func_address = Symbol.resolve_address("::{:s}".format(name))
 
         # The ld.so of glibc 2.31 and earlier also exports the minimal malloc/free/calloc/realloc as weak symbols,
         # and gdb resolves the name to them first. They do almost nothing (e.g., free just returns), so use another one.
@@ -7317,6 +7382,11 @@ class GlibcHeap:
 
         def get_prev_chunk_size(self):
             return self.read_header_int(self.prev_size_addr, 0)
+
+        def is_backward(self, next_chunk):
+            """A size corrupted to a negative value goes back to the chunks before it, which is an endless loop."""
+            mask = AddressUtil.get_vmem_end_mask()
+            return (next_chunk.chunk_base_address & mask) <= (self.chunk_base_address & mask)
 
         def get_next_chunk(self):
             try:
@@ -8477,8 +8547,8 @@ class Symbol:
         """
         candidates = [name]
         # the gdb of SH4 drops the leading underscore of symbols (e.g., `_libc_setup_tls` for `__libc_setup_tls`)
-        if is_sh4() and name.startswith("_"):
-            candidates.append(name[1:])
+        if is_sh4() and re.match(r"(::)?_", name):
+            candidates.append(name.replace("_", "", 1))
         for candidate in candidates:
             # a quoted name is a string in another language (e.g., Fortran), which gdb puts in the memory allocated by
             # malloc of the process, so it is evaluated only in C (also a name of C++, e.g., 'ns::Class::member')
@@ -9431,7 +9501,8 @@ class Checksec:
         sp = current_arch.sp
         if sp is None: # e.g., the thread is running
             return None
-        with ContextManager.temporary_memory(sp, length=current_arch.ptrsize * 3, safe=True) as original:
+        # 8 bytes each also for x32
+        with ContextManager.temporary_memory(sp, length=8 * 3, safe=True) as original:
             if original is None: # e.g., $sp is moved to an unmapped address
                 return None
             ret = Checksec.call_syscall("arch_prctl", [0x3001, sp]) # ARCH_CET_STATUS
@@ -9449,7 +9520,8 @@ class Checksec:
         sp = current_arch.sp
         if sp is None: # e.g., the thread is running
             return None
-        with ContextManager.temporary_memory(sp, length=current_arch.ptrsize, safe=True) as original:
+        # 8 bytes also for x32
+        with ContextManager.temporary_memory(sp, length=8, safe=True) as original:
             if original is None: # e.g., $sp is moved to an unmapped address
                 return None
             ret = Checksec.call_syscall("arch_prctl", [0x5005, sp]) # ARCH_SHSTK_STATUS
@@ -10598,7 +10670,9 @@ class ARM(Architecture):
             return None
         # One element, since check_complete takes the end of the first one as the end of the step.
         # The element is reversed for big-endian, which keeps the order of the halfwords of Thumb-2.
-        if self.is_thumb() and Endian.is_little_endian():
+        with ContextManager.newest_frame():
+            thumb = self.is_thumb()
+        if thumb and Endian.is_little_endian():
             codes = [b"\x1d\xee\x70\x2f"] # mrc p15, #0, r2, c13, c0, #3
         else:
             codes = [b"\x70\x2f\x1d\xee"] # mrc p15, #0, r2, c13, c0, #3
@@ -10626,8 +10700,10 @@ class ARM(Architecture):
         # Thumb of ARMv6 and older (without Thumb-2) loads only to r0-r7.
         codes = []
         regs = {}
+        with ContextManager.newest_frame():
+            thumb = self.is_thumb()
         for n in range(7):
-            if self.is_thumb():
+            if thumb:
                 codes.append(struct.pack("<H", 0x6800 | n << 3 | n)) # ldr rN, [rN]
             else:
                 codes.append(struct.pack("<I", 0xe590_0000 | n << 16 | n << 12)) # ldr rN, [rN]
@@ -11091,6 +11167,9 @@ class X86(Architecture):
         return None
 
     def get_canary_offset(self):
+        # the TLS is of the libc that Wine uses, not of the PE
+        if is_wine():
+            return None
         return 0x14
 
     def decode_cookie_legacy(self, value, cookie):
@@ -11325,6 +11404,9 @@ class X86_64(X86):
         return None
 
     def get_canary_offset(self):
+        # the TLS is of the libc that Wine uses, not of the PE
+        if is_wine():
+            return None
         # x32 has 32-bit pointers before it in tcbhead_t (sysdeps/x86_64/nptl/tls.h)
         if is_32bit():
             return 0x18
@@ -11469,7 +11551,7 @@ class X86_64(X86):
             "$rax", "$rcx", "$rdx", "$rbx", "$rsi", "$rdi",
             "$r8", "$r9", "$r10", "$r11", "$r12", "$r13", "$r14", "$r15",
         ]
-        regs = {reg: addr + i * current_arch.ptrsize for i, reg in enumerate(regs)}
+        regs = {reg: addr + i * 8 for i, reg in enumerate(regs)} # also for x32, whose ptrsize is 4
         # gdb also deletes the watchpoint if a stepi leaves the function, so resume only once
         ret = ExecAsm(codes, regs=regs, step=len(codes), use_bp=True).exec_code(check_complete=True)
         if ret is None:
@@ -12254,6 +12336,10 @@ class SPARC(Architecture):
         try:
             frame = gdb.selected_frame()
             caller = frame.older()
+            # an inlined frame has the window of the function that it is inlined in
+            while caller is not None and frame.type() == gdb.INLINE_FRAME:
+                frame = caller
+                caller = frame.older()
             if caller is not None:
                 return int(frame.read_register("fp")) == int(caller.read_register("sp"))
         except (gdb.error, ValueError):
@@ -12740,7 +12826,7 @@ class MIPS(Architecture):
         ret = ExecAsm(codes, regs=regs, step=len(codes), use_bp=True).exec_code(check_complete=True)
         if ret is None:
             raise gdb.error("Could not complete the vvar read")
-        values = [ret["reg"][reg] for reg in regs]
+        values = [ret["reg"][reg] & 0xffff_ffff for reg in regs] # lw sign-extends to the 64-bit registers of n32
         return b"".join([p32(v) for v in values])
 
 
@@ -16273,7 +16359,8 @@ def read_int64_from_memory(addr, safe=False, signed=False):
 
 
 def read_cstring_from_memory(addr, max_length=None, safe=False, allow_non_ascii=False, raw=False, phys=False):
-    """Return a C-string read from memory (as bytes if raw is True), or None on error when safe is True.
+    """Return a C-string read from memory, or None on error when safe is True. `[...]` follows one longer than `max_length`.
+    If raw is True, return the bytes without `[...]`, which are longer than `max_length` if the string is.
     `addr` is a physical address if phys is True. `max_length` of 0 means unlimited, like xs."""
 
     def read(addr, size, safe=False):
@@ -16303,18 +16390,22 @@ def read_cstring_from_memory(addr, max_length=None, safe=False, allow_non_ascii=
         if res is None:
             return None
 
-        # if too short, more read
-        while max_length == 0 or len(res) < max_length:
-            if b"\x00" in res:
+        # if too short, more read. One more character tells that the string is longer than max_length
+        while b"\x00" not in res:
+            if max_length == 0:
+                read_length = block_size
+            elif allow_non_ascii and not raw:
+                # a character of UTF-8 has up to 4 bytes
+                read_length = (max_length + 1 - len(res.decode("utf-8", "replace"))) * 4
+            else:
+                read_length = max_length + 1 - len(res)
+            if read_length <= 0:
                 break
             try:
-                if max_length == 0:
-                    read_length = block_size
-                else:
-                    read_length = min(max_length - len(res), block_size)
-                res += read(addr + len(res), read_length)
+                res += read(addr + len(res), min(read_length, block_size))
             except gdb.MemoryError:
-                if safe:
+                # but max_length bytes just before an unreadable page are enough
+                if safe and (max_length == 0 or len(res) < max_length):
                     return None
                 break
 
@@ -16696,6 +16787,27 @@ def is_double_link_list(addr, min_len=0, known=None):
 class QemuMonitor:
     """A collection of utility functions that are related to qemu-monitor."""
 
+    detected_parameters = {} # {name: value} of gdb set by GEF for the current target
+
+    @staticmethod
+    def set_parameter(name, value):
+        gdb.execute("set {:s} {:s}".format(name, value), to_string=True)
+        QemuMonitor.detected_parameters[name] = value
+        return
+
+    @staticmethod
+    def reset_parameters(ended=None):
+        """Set back what GEF set for the target that has ended, since they do not fit the next one (e.g., a native process)."""
+        # they are common to the inferiors
+        if any(inferior.pid for inferior in gdb.inferiors() if inferior != ended):
+            return
+        for name, value in QemuMonitor.detected_parameters.items():
+            # the user may have changed it since
+            if re.search(r"\b{:s}\b".format(re.escape(value)), gdb.execute("show {:s}".format(name), to_string=True)):
+                gdb.execute("set {:s} auto".format(name), to_string=True)
+        QemuMonitor.detected_parameters.clear()
+        return
+
     @staticmethod
     def set_mips_architecture():
         """qemu-system-mips* sends no target description, so `target remote` fails at the first register access.
@@ -16721,10 +16833,10 @@ class QemuMonitor:
             arch = "mips:isa32" + release
             if len(match.group(1)) == 584 * 2:
                 arch = "mips:isa64" + release
-            gdb.execute("set endian {:s}".format(endian), to_string=True)
-            gdb.execute("set architecture {:s}".format(arch), to_string=True)
+            QemuMonitor.set_parameter("endian", endian)
+            QemuMonitor.set_parameter("architecture", arch)
             if arch.startswith("mips:isa64"):
-                gdb.execute("set mips abi n64", to_string=True)
+                QemuMonitor.set_parameter("mips abi", "n64")
         except gdb.error:
             return
         info("Detected {:s}, {:s} endian".format(arch, endian))
@@ -16755,7 +16867,7 @@ class QemuMonitor:
             return
         if "currently {:s} endian".format(endian) in res:
             return
-        gdb.execute("set endian {:s}".format(endian), to_string=True)
+        QemuMonitor.set_parameter("endian", endian)
         info("Detected {:s} endian".format(endian))
         return
 
@@ -16768,7 +16880,7 @@ class QemuMonitor:
         res = gdb.execute("show endian", to_string=True)
         if "automatically" not in res or "currently big endian" in res:
             return
-        gdb.execute("set endian big", to_string=True)
+        QemuMonitor.set_parameter("endian", "big")
         info("Detected big endian")
         return
 
@@ -16787,7 +16899,7 @@ class QemuMonitor:
             return
         if "<architecture>loongarch64</architecture>" not in res:
             return
-        gdb.execute("set architecture Loongarch64", to_string=True)
+        QemuMonitor.set_parameter("architecture", "Loongarch64")
         info("Detected Loongarch64")
         return
 
@@ -16806,8 +16918,8 @@ class QemuMonitor:
             return
         if "sparc64-core.xml" not in res:
             return
-        gdb.execute("set endian big", to_string=True)
-        gdb.execute("set architecture sparc:v9", to_string=True)
+        QemuMonitor.set_parameter("endian", "big")
+        QemuMonitor.set_parameter("architecture", "sparc:v9")
         info("Detected sparc:v9, big endian")
         return
 
@@ -16830,8 +16942,8 @@ class QemuMonitor:
             return
         if not re.search(r"(?m)^psr: [0-9a-f]+ .* wim: ", registers):
             return
-        gdb.execute("set endian big", to_string=True)
-        gdb.execute("set architecture sparc", to_string=True)
+        QemuMonitor.set_parameter("endian", "big")
+        QemuMonitor.set_parameter("architecture", "sparc")
         info("Detected sparc, big endian")
         return
 
@@ -19076,9 +19188,12 @@ class Pid:
             return pid
         elif is_wine():
             return Pid.get_pid_wine()
-        elif remote is False and is_remote_debug():
-            return None # gdbserver etc.
-        return gdb.selected_inferior().pid or None
+        elif is_remote_debug(): # gdbserver etc.
+            if remote is False:
+                return None
+            return gdb.selected_inferior().pid or None
+        # `restart` of a checkpoint replaces the process of the inferior without an event that clears the cache
+        return Cache.Uncached(gdb.selected_inferior().pid or None)
 
     @staticmethod
     def get_tid():
@@ -19185,15 +19300,15 @@ class Path:
             if filepath is None:
                 filepath = Path.get_filepath_from_info_proc()
                 if append_proc_root_prefix:
-                    # maybe different mnt namespace, so use /proc/<PID>/root
-                    filepath = Path.append_proc_root(filepath)
+                    # maybe different mnt namespace, so use /proc/<PID>/root, whose PID may be replaced (see Pid.get_pid)
+                    return Cache.Uncached(Path.append_proc_root(filepath))
             # not remote, but different PID namespace and attaching by pid. it shows with `target:`
             elif filepath.startswith("target:"):
                 # /proc/PID/root is not given when used for purposes such as comparing with entry in vmmap
                 filepath = filepath[len("target:"):]
                 if append_proc_root_prefix:
-                    # maybe different mnt namespace, so use /proc/<PID>/root
-                    filepath = Path.append_proc_root(filepath)
+                    # maybe different mnt namespace, so use /proc/<PID>/root, whose PID may be replaced (see Pid.get_pid)
+                    return Cache.Uncached(Path.append_proc_root(filepath))
             # normal path
             return filepath
 
@@ -19372,7 +19487,9 @@ class ProcessMap:
                             tls = get_register("$fs_base") # note: for speed up
                         else:
                             tls = None
-                        if is_x86_32() or tls is None:
+                        # winedbg does not step a thread waiting in a system call until the end of it, and the one stopped at
+                        # __fastfail exits by the step, so no instruction is injected only for the annotation
+                        if tls is None and not is_wine():
                             tls = current_arch.get_tls()
                         # the main thread has the LWP of the PID
                         tls_list.append([thread.num, tls, current_arch.sp, thread.ptid[1] == thread.ptid[0]])
@@ -20508,7 +20625,6 @@ class EventHandler:
     __gef_check_once__ = True # the flag to process only once at startup
     __gef_check_continue_once__ = True # the flag to redirect `c` only once, also after another target
     __gef_check_step_once__ = True # the flag to redirect `ni` and `si` only once, also after another target
-    __gef_check_target_once__ = True # the flag to detect MIPS, PPC and s390x only once, since the first stop is too late
     __gef_check_disabled_bp__ = False # the flag to remove unnecessary breakpoints
     continue_hooks_enabled = False
     kpti_transition_active = False
@@ -20538,6 +20654,7 @@ class EventHandler:
             ("register_changed", EventHandler.state_changed_handler),
             ("inferior_call", ContextRegistersCommand.update_inferior_call),
             ("inferior_call", EventHandler.inferior_call_handler),
+            ("inferior_call", ExecAsm.keep_stop_over_call),
         ]
         if hasattr(gdb.events, "selected_context"):
             handlers.extend([
@@ -20730,11 +20847,15 @@ class EventHandler:
                 gdb.post_event(functools.partial(EventHandler.set_continue_hooks, True))
                 return
 
-        if EventHandler.__gef_check_target_once__:
-            EventHandler.__gef_check_target_once__ = False
+        # at the first thread of each target, since the first stop is too late
+        if event.inferior_thread.num == 1:
             # gdb 9.2 has already selected the thread when it starts a native process, and crashes on `gdb.execute` here.
             # A remote target has no selected thread yet, and a native process needs no detection.
-            if gdb.selected_thread() is not None:
+            try:
+                if gdb.selected_thread() is not None:
+                    return
+            except SystemError:
+                # the thread before exec has terminated (`set follow-exec-mode new`)
                 return
             QemuMonitor.set_mips_architecture()
             QemuMonitor.set_ppc_endian()
@@ -20935,16 +21056,23 @@ class EventHandler:
                     NextiForQemuUserCommand("ni")
                     EventHandler.__gef_check_step_once__ = False
 
-        if EventHandler.__gef_check_once__:
-            # disable for cortex-m
-            if is_arm32_cortex_m():
-                gdb.execute("gef config context.disable_vmmap True")
-                gdb.execute("gef config context.disable_auxv True")
+        # disable for cortex-m, and enable again for the next target
+        if is_arm32_cortex_m():
+            if not Config.target_values:
+                for name in ("context.disable_vmmap", "context.disable_auxv"):
+                    Config.target_values[name] = (Config.get(name), True)
+                    Config.set(name, True)
+        elif Config.target_values:
+            for name, (before, after) in Config.target_values.items():
+                if Config.get(name) == after:
+                    Config.set(name, before)
+            Config.target_values.clear()
 
         # gdb shows nothing at the silent breakpoints of GEF (e.g., `ni` of qemu-user on OpenRISC 1000),
         # so show the frame like native `nexti` (`0x... in f ()`) when the context does not show the stop,
         # and the expressions of `display`, which native `nexti` shows also before the context
-        if isinstance(event, gdb.BreakpointEvent):
+        suppressed = GDB_VERSION >= (12, 0) and gdb.parameter("suppress-cli-notifications")
+        if isinstance(event, gdb.BreakpointEvent) and not suppressed:
             if all(isinstance(bp, SimpleInternalTemporaryBreakpoint) for bp in event.breakpoints):
                 if ContextCommand.is_hide():
                     frame_s = gdb.execute("frame", to_string=True)
@@ -21042,10 +21170,20 @@ class EventHandler:
         # do not show the messages of the exited process at the first stop of the next one
         ContextExtraCommand.empty_extra_messages(_event)
         EventHandler.kpti_transition_active = False
-        # the breakpoint at 0x0 cannot be inserted in the next target (e.g., a native process)
+        # The breakpoint at 0x0 cannot be inserted in the next target (e.g., a native process), and the ones not hit yet
+        # corrupt it or cannot be inserted either. The user can neither see nor delete them.
         for bp in gdb.breakpoints():
             if isinstance(bp, TemporaryDummyBreakpoint):
                 bp.delete()
+            elif isinstance(bp, EntryBreakBreakpoint) and EntryBreakCommand.running:
+                continue
+            elif isinstance(bp, (EntryBreakBreakpoint, OpteeThreadEnterUserModeBreakpoint)):
+                if bp.placed_inferior == _event.inferior:
+                    bp.delete()
+        QemuMonitor.reset_parameters(_event.inferior)
+        # the next target may be Cortex-A, and the arch is not resolved again for the same name of gdb
+        if current_arch is not None and current_arch.arch == "ARM":
+            current_arch.cached_is_cortex_m = None
         ExecAsm.queued_signals = {thread: sig for thread, sig in ExecAsm.queued_signals.items() if thread.is_valid()}
         for context in list(ExecAsm.stop_reasons):
             if not context.is_valid() or context == _event.inferior or getattr(context, "inferior", None) == _event.inferior:
@@ -21090,10 +21228,13 @@ class EventHandler:
         PatchCommand.invalidate_history(connection_num=_event.connection.num)
         KernelVersion.clear_override(connection_num=_event.connection.num)
         GefUtil.clear_user_bases(connection_num=_event.connection.num)
-        # the breakpoint at 0x0 cannot be inserted in the next target (e.g., a native process)
+        # see exit_handler
         for bp in gdb.breakpoints():
             if isinstance(bp, TemporaryDummyBreakpoint):
                 bp.delete()
+            elif isinstance(bp, OpteeThreadEnterUserModeBreakpoint) and not bp.placed_inferior.pid:
+                bp.delete()
+        QemuMonitor.reset_parameters()
         Cache.reset_gef_caches(all=True)
         return
 
@@ -21188,7 +21329,10 @@ class UnicornKeystoneCapstone:
     def get_unicorn_cpu_model():
         """Return the module and the name of the CPU model of unicorn for the current arch, or None for the default."""
         # the default models lack the newer instructions (e.g., crc32b of ARMv8, casp of ARMv8.1, and mul of R6)
-        if is_arm32():
+        if is_x86_32() or is_x86_64():
+            # the default (Haswell) with SMAP (e.g., stac of the kernel). The server models have a larger area of xsave
+            return "x86_const", "UC_CPU_X86_SKYLAKE_CLIENT"
+        elif is_arm32():
             return "arm_const", "UC_CPU_ARM_MAX"
         elif is_arm64():
             return "arm64_const", "UC_CPU_ARM64_MAX"
@@ -21444,6 +21588,10 @@ def is_emulated32():
         # corner case (e.g., using qemu-system-x86_64, but process is executed as 32bit mode)
         # is not able to be detected
         return True
+
+    if is_kgdb():
+        # the maps are explored page by page to the end of the linear mapping, and the kernel stack looks like [stack]
+        return False
 
     for m in ProcessMap.get_process_maps():
         # native x86:
@@ -23130,12 +23278,11 @@ class HighlightAddCommand(GenericCommand):
     def complete(self, text, word):
         if word is None: # GDB asks only for the word break characters
             return []
-        # the colors after MATCH
-        argv = gdb.string_to_argv(text)
-        if argv and not text.endswith(" "):
-            # an option is not a color (e.g., `--bl`)
-            if argv.pop().startswith("-"):
-                return []
+        # the colors after MATCH. The appended character is in the last word even after a space (e.g., `"call `, `foo\ `)
+        argv = gdb.string_to_argv(text + "x")
+        # an option is not a color (e.g., `--bl`)
+        if argv.pop().startswith("-"):
+            return []
         # `--` ends the options, and is not MATCH (e.g., `-- -h red`)
         if argv[:1] == ["--"]:
             argv.pop(0)
@@ -24345,6 +24492,7 @@ class StepiForKGDBCommand(GenericCommand):
         "On ARM32, GDB steps by temporary breakpoints, which a pending IRQ handler may hit first.",
         "On ARM32, Thumb code is stepped without the mask.",
         "With `&`, it runs `stepi` in the background without the mask.",
+        "With `&`, older AArch64 kernels (e.g., 5.15.18) run only one instruction even with COUNT.",
         "On AArch64, DAIF.D masks the step, so the step is refused where it is set.",
         "GDB steps an LDXR/STXR (LDREX/STREX) sequence at once; on AArch64, the step also stops where a branch leaves it.",
     ])
@@ -24460,9 +24608,6 @@ class StepiForKGDBCommand(GenericCommand):
             return True
         if instruction in (0xd65f_0bff, 0xd65f_0fff): # RETAA/RETAB
             return True
-        # LDXR, LDAR and their family, from which gdb steps the whole sequence
-        if StepiForKGDBCommand.get_exclusive_type(instruction) == "load":
-            return True
         return False
 
     @staticmethod
@@ -24491,8 +24636,8 @@ class StepiForKGDBCommand(GenericCommand):
         """Detect exception transitions from PC and processor mode changes."""
         # ARM32 is stepped by temporary breakpoints, so it never stops at an exception vector.
         # Its new PC is not checked, since gdb also steps over a whole LDREX/STREX sequence at once.
-        # The same happens with LDXR/STXR on ARM64, which is_branch_instruction accepts.
-        if is_arm64() and not did_not_advance:
+        # The same happens with a closed LDXR/STXR sequence on ARM64.
+        if is_arm64() and not did_not_advance and not state["closed"]:
             if pc != state["pc"] + 4 and not StepiForKGDBCommand.is_branch_instruction(state["instruction"]):
                 return True
         if (state["cpsr"] & 0x1f) != (cpsr & 0x1f):
@@ -24705,7 +24850,7 @@ class StepiForKGDBCommand(GenericCommand):
         # (e.g., after `msr daifset, #0xf` before returning to the user space, it stopped at el0_interrupt)
         if is_arm64() and cpsr & 0x200:
             raise gdb.GdbError("DAIF.D masks the step here; set a breakpoint and continue instead")
-        if (cpsr & step_mask) == step_mask:
+        if is_arm32() and cpsr & self.irq_mask_bit:
             gdb.execute("stepi", from_tty=True)
             return
         if is_arm32() and cpsr & 0x20: # Thumb instructions are not decoded
@@ -24730,97 +24875,102 @@ class StepiForKGDBCommand(GenericCommand):
         }
         irq = None
         unknown = None
+        closed = False # whether gdb steps a whole exclusive sequence
         exits = []
-        if not (cpsr & self.irq_mask_bit):
-            try:
+        try:
+            instruction = int.from_bytes(gdb.selected_inferior().read_memory(pc, 4), "little")
+            if is_arm64() and instruction == 0xd420_8020: # BRK #0x401, the compiled break of KGDB
+                # KGDB skips the BRK only if it handled the compiled breakpoint on the preceding stop.
+                pc += 4
                 instruction = int.from_bytes(gdb.selected_inferior().read_memory(pc, 4), "little")
-                if is_arm64() and instruction == 0xd420_8020: # BRK #0x401, the compiled break of KGDB
-                    # KGDB skips the BRK only if it handled the compiled breakpoint on the preceding stop.
-                    pc += 4
-                    instruction = int.from_bytes(gdb.selected_inferior().read_memory(pc, 4), "little")
-                else:
-                    # KGDB also skips 4 bytes from the PC changed after its compiled break (kgdb_arch_update_addr).
-                    # A stop of `stepi` at the BRK may be before or after running it. On ARM32, gdb sets the temporary
-                    # breakpoint for the instruction at the PC, which the skip may pass or hit without running it.
-                    program = gdb.execute("info program", to_string=True)
-                    r = re.search(r"Program stopped at (0x[0-9a-f]+)\.", program)
-                    if is_arm64():
-                        compiled_break = 0xd420_8020 # BRK #0x401
-                    elif is_arm32():
-                        compiled_break = 0xe7ff_deff # KGDB_COMPILED_BREAK
-                    if r and int(r.group(1), 16) != pc:
-                        stop_pc = int(r.group(1), 16)
-                        stop_instruction = int.from_bytes(gdb.selected_inferior().read_memory(stop_pc, 4), "little")
-                        if stop_instruction == compiled_break:
-                            if is_arm64() and "It stopped after being stepped." not in program:
-                                pc += 4
-                                instruction = int.from_bytes(gdb.selected_inferior().read_memory(pc, 4), "little")
-                            else:
-                                unknown = "KGDB may skip the instruction at the PC changed after its compiled break"
-
-                mask_reader = self.get_mask_reader(instruction)
+            else:
+                # KGDB also skips 4 bytes from the PC changed after its compiled break (kgdb_arch_update_addr).
+                # A stop of `stepi` at the BRK may be before or after running it. On ARM32, gdb sets the temporary
+                # breakpoint for the instruction at the PC, which the skip may pass or hit without running it.
+                program = gdb.execute("info program", to_string=True)
+                r = re.search(r"Program stopped at (0x[0-9a-f]+)\.", program)
                 if is_arm64():
-                    action, irq = self.get_daif_update(instruction)
+                    compiled_break = 0xd420_8020 # BRK #0x401
                 elif is_arm32():
-                    # ConditionHolds() of the ARM ARM by the flags before the step; a failed condition changes nothing
-                    n, z, c, v = (cpsr >> 31) & 1, (cpsr >> 30) & 1, (cpsr >> 29) & 1, (cpsr >> 28) & 1
-                    # EQ, CS, MI, VS, HI, GE, GT, AL and their inversions
-                    holds = [z, c, n, v, c and not z, n == v, n == v and not z, True][instruction >> 29]
-                    if (instruction >> 28) != 0xf and (instruction >> 28) & 1:
-                        holds = not holds
-                    if holds:
-                        action, irq = self.get_cpsr_update(instruction)
-                    else:
-                        action, irq, mask_reader = None, 0, None
+                    compiled_break = 0xe7ff_deff # KGDB_COMPILED_BREAK
+                if r and int(r.group(1), 16) != pc:
+                    stop_pc = int(r.group(1), 16)
+                    stop_instruction = int.from_bytes(gdb.selected_inferior().read_memory(stop_pc, 4), "little")
+                    if stop_instruction == compiled_break:
+                        if is_arm64() and "It stopped after being stepped." not in program:
+                            pc += 4
+                            instruction = int.from_bytes(gdb.selected_inferior().read_memory(pc, 4), "little")
+                        else:
+                            unknown = "KGDB may skip the instruction at the PC changed after its compiled break"
 
-                # gdb steps a whole LDREX/STREX (LDXR/STXR) sequence of up to 16 instructions at once,
-                # but only its first one is decoded above.
-                if self.get_exclusive_type(instruction) == "load":
-                    branch_targets = []
-                    for sequence_pc in range(pc + 4, pc + 4 + 16 * 4, 4):
-                        # gdb reads them one by one up to the closing one, and fails on ARM32 if it cannot,
-                        # but steps only the first one on ARM64 (e.g., near the end of the text of a module)
-                        try:
-                            sequence_instruction = int.from_bytes(gdb.selected_inferior().read_memory(sequence_pc, 4), "little")
-                        except gdb.MemoryError:
-                            if is_arm32():
-                                raise
-                            break
-                        if self.get_exclusive_type(sequence_instruction) == "store":
-                            # gdb puts breakpoints after it and at the target of B.cond, but the other branches of ARM64
-                            # may leave the sequence (ARM32 steps only the first one then), so end the step also there
-                            exits = [x for x in branch_targets if not pc <= x <= sequence_pc + 4]
-                            break
-                        if is_arm64():
-                            sequence_action, _ = self.get_daif_update(sequence_instruction)
-                        elif is_arm32():
-                            sequence_action, _ = self.get_cpsr_update(sequence_instruction)
-                        if sequence_action or self.get_mask_reader(sequence_instruction):
-                            unknown = "The exclusive sequence reads or writes {:s}".format(self.irq_mask_name)
-                            break
-                        if is_arm64():
-                            if (sequence_instruction & 0x7c00_0000) == 0x1400_0000: # B/BL
-                                offset = ((sequence_instruction & 0x3ff_ffff) ^ 0x200_0000) - 0x200_0000
-                                branch_targets.append(sequence_pc + offset * 4)
-                            elif (sequence_instruction & 0x7e00_0000) == 0x3400_0000: # CBZ/CBNZ
-                                offset = (((sequence_instruction >> 5) & 0x7_ffff) ^ 0x4_0000) - 0x4_0000
-                                branch_targets.append(sequence_pc + offset * 4)
-                            elif (sequence_instruction & 0x7e00_0000) == 0x3600_0000: # TBZ/TBNZ
-                                offset = (((sequence_instruction >> 5) & 0x3fff) ^ 0x2000) - 0x2000
-                                branch_targets.append(sequence_pc + offset * 4)
-                            elif (sequence_instruction & 0xfe00_0000) == 0xd600_0000: # BR/BLR/RET and their family
-                                unknown = "The exclusive sequence has a branch to a register"
-                                break
+            mask_reader = self.get_mask_reader(instruction)
+            if is_arm64():
+                action, irq = self.get_daif_update(instruction)
+            elif is_arm32():
+                # ConditionHolds() of the ARM ARM by the flags before the step; a failed condition changes nothing
+                n, z, c, v = (cpsr >> 31) & 1, (cpsr >> 30) & 1, (cpsr >> 29) & 1, (cpsr >> 28) & 1
+                # EQ, CS, MI, VS, HI, GE, GT, AL and their inversions
+                holds = [z, c, n, v, c and not z, n == v, n == v and not z, True][instruction >> 29]
+                if (instruction >> 28) != 0xf and (instruction >> 28) & 1:
+                    holds = not holds
+                if holds:
+                    action, irq = self.get_cpsr_update(instruction)
+                else:
+                    action, irq, mask_reader = None, 0, None
 
-                state.update({
-                    "pc": pc, "instruction": instruction, "action": action, "mask_reader": mask_reader,
-                })
-            except gdb.error as e:
-                raise gdb.GdbError("Could not prepare the KGDB step: {}".format(e)) from None
-        if unknown:
+            # gdb steps a whole LDREX/STREX (LDXR/STXR) sequence of up to 16 instructions at once,
+            # but only its first one is decoded above.
+            if self.get_exclusive_type(instruction) == "load":
+                branch_targets = []
+                reason = None
+                for sequence_pc in range(pc + 4, pc + 4 + 16 * 4, 4):
+                    # gdb reads them one by one up to the closing one, and fails on ARM32 if it cannot,
+                    # but steps only the first one on ARM64 (e.g., near the end of the text of a module)
+                    try:
+                        sequence_instruction = int.from_bytes(gdb.selected_inferior().read_memory(sequence_pc, 4), "little")
+                    except gdb.MemoryError:
+                        if is_arm32():
+                            raise
+                        break
+                    if self.get_exclusive_type(sequence_instruction) == "store":
+                        closed = True
+                        if is_arm64() and instruction & 0x80_0000:
+                            # LDAR is not exclusive, but gdb takes it as the start and may run over a RET before this
+                            exits = [pc + 4]
+                            break
+                        # gdb puts breakpoints after it and at the target of B.cond, but the other branches of ARM64
+                        # may leave the sequence (ARM32 steps only the first one then), so end the step also there
+                        exits = [x for x in branch_targets if not pc <= x <= sequence_pc + 4]
+                        # without the closing one, gdb steps only the first one
+                        unknown = reason or unknown
+                        break
+                    if is_arm64():
+                        sequence_action, _ = self.get_daif_update(sequence_instruction)
+                    elif is_arm32():
+                        sequence_action, _ = self.get_cpsr_update(sequence_instruction)
+                    if sequence_action or self.get_mask_reader(sequence_instruction):
+                        reason = "The exclusive sequence reads or writes {:s}".format(self.irq_mask_name)
+                    if is_arm64():
+                        if (sequence_instruction & 0x7c00_0000) == 0x1400_0000: # B/BL
+                            offset = ((sequence_instruction & 0x3ff_ffff) ^ 0x200_0000) - 0x200_0000
+                            branch_targets.append(sequence_pc + offset * 4)
+                        elif (sequence_instruction & 0x7e00_0000) == 0x3400_0000: # CBZ/CBNZ
+                            offset = (((sequence_instruction >> 5) & 0x7_ffff) ^ 0x4_0000) - 0x4_0000
+                            branch_targets.append(sequence_pc + offset * 4)
+                        elif (sequence_instruction & 0x7e00_0000) == 0x3600_0000: # TBZ/TBNZ
+                            offset = (((sequence_instruction >> 5) & 0x3fff) ^ 0x2000) - 0x2000
+                            branch_targets.append(sequence_pc + offset * 4)
+                        elif (sequence_instruction & 0xfe00_0000) == 0xd600_0000: # BR/BLR/RET and their family
+                            reason = "The exclusive sequence has a branch to a register"
+
+            state.update({
+                "pc": pc, "instruction": instruction, "action": action, "mask_reader": mask_reader, "closed": closed,
+            })
+        except gdb.error as e:
+            raise gdb.GdbError("Could not prepare the KGDB step: {}".format(e)) from None
+        if unknown and not (cpsr & self.irq_mask_bit):
             warn("{:s}; `stepi` runs without the temporary mask".format(unknown))
-            gdb.execute("stepi", from_tty=True)
-            return
+            step_mask &= ~self.irq_mask_bit
         # set_register at the stop needs it, and the first lookup runs `show endian`, where the commands of a breakpoint run
         Endian.endian_str()
         group = QemuUserStepBreakpointGroup()
@@ -24828,9 +24978,11 @@ class StepiForKGDBCommand(GenericCommand):
         try:
             # `=` of some languages (e.g., Ada) compares
             with ContextManager.gdb_parameter("language", "c"):
-                self.prepare_step(cpsr, step_mask)
+                if (cpsr & step_mask) != step_mask:
+                    self.prepare_step(cpsr, step_mask)
                 # before restoring the language, which may fail or be interrupted
-                StepiForKGDBCommand.pending_restore = (self, state, irq)
+                if step_mask & self.irq_mask_bit:
+                    StepiForKGDBCommand.pending_restore = (self, state, irq)
             for target in exits:
                 SimpleInternalTemporaryBreakpoint(loc=target, group=group)
             gdb.execute("stepi", from_tty=True)
@@ -24854,8 +25006,19 @@ class StepiForKGDBCommand(GenericCommand):
     def do_invoke(self, args):
 
         def remember_stop(event):
-            nonlocal show_context
+            nonlocal show_context, hidden_stop
             show_context = not ContextManager.stop_handler_suspended and EventHandler.should_show_stop_context(event)
+            hidden_stop = None
+            if hide:
+                hidden_stop = ""
+                for bp in getattr(event, "breakpoints", []):
+                    if isinstance(bp, SimpleInternalTemporaryBreakpoint):
+                        continue
+                    if bp.temporary:
+                        hidden_stop = "\nTemporary breakpoint {:d}, ".format(bp.number)
+                    else:
+                        hidden_stop = "\nBreakpoint {:d}, ".format(bp.number)
+                    break
             events.append(event)
             return
 
@@ -24865,7 +25028,14 @@ class StepiForKGDBCommand(GenericCommand):
             if self.command_args.strip().endswith("&"):
                 warn("`stepi` runs in the background without the temporary mask")
                 try:
+                    gdb.newest_frame().select()
+                    cpsr = get_register("$cpsr")
+                    if is_arm64():
+                        # PSTATE.SS for the older stubs, like `step`
+                        with ContextManager.gdb_parameter("language", "c"):
+                            self.prepare_step(cpsr, 1 << 21)
                     gdb.execute("stepi " + self.command_args.strip(), from_tty=True)
+                    ContextRegistersCommand.old_registers["$cpsr"] = cpsr
                 except gdb.error as e:
                     raise gdb.GdbError(str(e)) from None
                 return
@@ -24889,12 +25059,27 @@ class StepiForKGDBCommand(GenericCommand):
         events = []
         # of the last stop, also if the next step is refused before `stepi` (e.g., by DAIF.D)
         show_context = False
+        hidden_stop = None
+        # Like `stepi N`, gdb shows the location and the expressions of `display` only at the last stop. All stops are shown
+        # with a watchpoint, whose values are lost otherwise, and with the commands of a breakpoint, which may resume.
+        hideable = GDB_VERSION >= (12, 0) and not gdb.parameter("suppress-cli-notifications")
+        if hideable:
+            for bp in gdb.breakpoints():
+                if not bp.visible or not bp.enabled:
+                    continue
+                if bp.commands or bp.silent or bp.type not in (gdb.BP_BREAKPOINT, gdb.BP_HARDWARE_BREAKPOINT):
+                    hideable = False
         # Like `stepi N`, show the context only at the last stop, and after restoring the mask.
         try:
             with ContextManager.hidden_context(), EventHooking.temporary("stop", remember_stop):
-                for _ in range(count):
+                for i in range(count):
                     events.clear()
-                    self.step(events)
+                    hide = hideable and i < count - 1
+                    if hide:
+                        with ContextManager.gdb_parameter("suppress-cli-notifications", "on"):
+                            self.step(events)
+                    else:
+                        self.step(events)
                     stop = GefUtil.get_stop_reason(use_saved=False)
                     if stop is None:
                         break
@@ -24906,6 +25091,10 @@ class StepiForKGDBCommand(GenericCommand):
         except gdb.error as e:
             raise gdb.GdbError(str(e)) from None
         finally:
+            if hidden_stop is not None and is_alive():
+                frame_s = gdb.execute("frame", to_string=True)
+                gef_print(hidden_stop + re.sub(r"^#0\s+", "", frame_s).rstrip())
+                gdb.execute("display")
             if show_context and not ContextCommand.is_hide():
                 gdb.execute("context")
         return
@@ -25560,9 +25749,10 @@ class DisplayTypeCommand(GenericCommand, BufferingOutput):
                 # in hex for any `set input-radix`
                 stack.enter_context(ContextManager.gdb_parameter("max-value-size", "{:#x}".format(tp.sizeof)))
             v = gdb.Value(args_address)
-            s = v.cast(tp.pointer()).dereference()
             unreadable = []
             try:
+                # this also reads the memory of a dynamic type (e.g., the discriminant of a Rust enum with data)
+                s = v.cast(tp.pointer()).dereference()
                 s.fetch_lazy()
             except gdb.MemoryError:
                 if tp.sizeof is None:
@@ -25677,11 +25867,24 @@ class DisplayTypeCommand(GenericCommand, BufferingOutput):
                         break
                     except gdb.error:
                         pass
-        if tp is None:
-            # like ptype, the type of an expression (e.g., a variable), whose name is found by whatis,
-            # which does not evaluate it (e.g., `$n++`) unlike gdb.parse_and_eval
+        # like ptype, the type of an expression (e.g., a variable). It is taken from the value first, since its name may be
+        # of another type (e.g., `struct foo` in both a.c and b.c) or missing (e.g., `struct {...}` of C and Go),
+        # unless it may have a side effect (e.g., `$_shell("ls")`, an assignment and `$n++`).
+        is_value = False
+        if tp is None and not re.search(r"\$\w+\s*\(|=|\+\+|--", args.type):
             try:
-                description = gdb.execute("whatis {:s}".format(args.type), to_string=True)
+                # including an operator of C++ (e.g., `*it`)
+                with ContextManager.gdb_parameter("may-call-functions", "off"):
+                    tp = gdb.parse_and_eval(args.type).type
+                is_value = True
+            except gdb.error:
+                pass
+        if tp is None:
+            # the name is found by whatis, which does not evaluate the expression unlike gdb.parse_and_eval
+            try:
+                # `set print object on` adds a comment of the real type (e.g., `/* real type = Derived * */` of `(Base*)p`)
+                with ContextManager.gdb_parameter("print object", "off"):
+                    description = gdb.execute("whatis {:s}".format(args.type), to_string=True)
             except gdb.error:
                 description = ""
             if description.startswith("type = "):
@@ -25691,17 +25894,12 @@ class DisplayTypeCommand(GenericCommand, BufferingOutput):
                 while re.fullmatch(r"\[.+; \d+\]", type_name):
                     type_name = type_name[1:type_name.rindex(";")]
                 type_name = re.sub(r"^(\[\d+\])+", "", type_name)
+                # C++ has no pointer to a reference (e.g., `V &` of an operator like `*it`), which the cast below makes
+                type_name = re.sub(r"\s*&+$", "", type_name)
                 tp = GefUtil.cached_lookup_type(type_name, block)
                 if tp is None:
                     try:
                         tp = gdb.parse_and_eval("({:s} *) 0".format(type_name)).type.target()
-                    except gdb.error:
-                        pass
-                # a type without a name (e.g., `struct {...}` of C and Go) is only of the value, so evaluate the expression
-                # unless it may have a side effect (e.g., a call, an assignment and `$n++`)
-                if tp is None and not re.search(r"\(|=|\+\+|--", args.type):
-                    try:
-                        tp = gdb.parse_and_eval(args.type).type
                     except gdb.error:
                         pass
 
@@ -25713,6 +25911,12 @@ class DisplayTypeCommand(GenericCommand, BufferingOutput):
         tp = tp.strip_typedefs()
         while tp.code in [gdb.TYPE_CODE_PTR, gdb.TYPE_CODE_ARRAY, gdb.TYPE_CODE_REF, gdb.TYPE_CODE_RVALUE_REF]:
             tp = tp.target().strip_typedefs()
+
+        # GDB leaves only the current variant in a Rust enum with data of a value, so take its definition by the name
+        if is_value:
+            definition = GefUtil.cached_lookup_type(str(tp), block)
+            if getattr(definition, "dynamic", False): # gdb 10.x~
+                tp = definition
 
         # check if valid type
         if tp.code not in [gdb.TYPE_CODE_STRUCT, gdb.TYPE_CODE_UNION, gdb.TYPE_CODE_ENUM]:
@@ -26137,7 +26341,11 @@ class CanaryCommand(GenericCommand):
         auxval = Auxv.get_auxiliary_values()
         if not auxval:
             return None
-        libc = GefUtil.get_libc()
+        libc = GefUtil.identify_libc()
+        # the others do not make the guard from AT_RANDOM like glibc (e.g., uClibc-ng reads /dev/urandom), or do not use it
+        # (e.g., Go without cgo)
+        if libc not in (None, "glibc", "musl"):
+            return None
         if libc == "musl":
             libc_version = None
         # the version is looked up only here, since it may read the whole libc (or the static binary)
@@ -26191,6 +26399,8 @@ class CanaryCommand(GenericCommand):
         # gef_read_canary() does not run get_tls() again if it has failed
         res = CanaryCommand.gef_read_canary(tls, use_tls=tls is not None)
         if not res:
+            if tls is not None or Symbol.resolve_address("__stack_chk_guard") is not None:
+                raise gdb.GdbError("Failed to get the canary (the guard is not set yet or not used)")
             raise gdb.GdbError("Failed to get the canary")
 
         canary, canary_location = res
@@ -26251,14 +26461,15 @@ class CanaryCommand(GenericCommand):
                 warn("Canary scan limit reached after {:#x} bytes".format(scanned))
                 break
             # a huge anonymous map (e.g., the shadow memory of ASAN) takes hours to read and fills the page table
-            # of the target, but the one with sp is the stack of this thread. It may be named (e.g., `[anon:name]` of
-            # Linux 5.17~ and `[anon_shmem:name]` of 6.2~)
-            is_anonymous = m.path == "" or m.path.startswith(("[anon:", "[anon_shmem:"))
-            if region_size_threshold and is_anonymous and m.size >= region_size_threshold:
+            # of the target, but the one with sp is the stack of this thread
+            if region_size_threshold and m.is_anonymous() and m.size >= region_size_threshold:
                 if sp is None or sp < m.page_start or m.page_end <= sp:
                     warn("Canary scan skipped a large anonymous map {:#x}-{:#x} (see --region-size-threshold)".format(
                         m.page_start, m.page_end,
                     ))
+                    # but the guard, which is already read, may be in the TLS merged with it
+                    if source == "TLS" and canary_location is not None and m.page_start <= canary_location < m.page_end:
+                        info("Found at {!s} in {!r}".format(ProcessMap.lookup(canary_location), m.path or "unknown"))
                     continue
             end = m.page_end
             if max_scan_size:
@@ -26613,6 +26824,7 @@ class SignalHandlersCommand(GenericCommand, BufferingOutput):
     _note_ = "\n".join([
         "Reads dispositions by running rt_sigaction in the inferior; seccomp may block or terminate it.",
         "Flags and Mask are ??? if the target refuses to query SIGKILL or SIGSTOP (always SIG_DFL).",
+        "If SIGTRAP is ignored or blocked, it may be reset to SIG_DFL and unblocked, as by any step or breakpoint on Linux.",
     ])
 
     # the architectures whose struct sigaction has sa_restorer (__ARCH_HAS_SA_RESTORER)
@@ -26660,7 +26872,7 @@ class SignalHandlersCommand(GenericCommand, BufferingOutput):
             args = [signal_number, 0, address, 0, sigsetsize] # the restorer precedes sigsetsize
         else:
             args = [signal_number, 0, address, sigsetsize]
-        exec_syscall = ExecSyscall(syscall_number, args)
+        exec_syscall = self.syscall_class(syscall_number, args)
         state = exec_syscall.exec_code(check_complete=True)
         if state is None:
             # ExecAsm has told the reason
@@ -26703,6 +26915,8 @@ class SignalHandlersCommand(GenericCommand, BufferingOutput):
 
     @staticmethod
     def format_handler(handler):
+        if handler is None:
+            return "???"
         if handler == 0:
             return "SIG_DFL"
         if handler == 1:
@@ -26736,7 +26950,12 @@ class SignalHandlersCommand(GenericCommand, BufferingOutput):
     @Decorator.require_arch_set
     def do_invoke(self, args):
         # e.g., `continue &` in non-stop mode
-        thread = gdb.selected_thread()
+        try:
+            thread = gdb.selected_thread()
+        except SystemError:
+            # e.g., the end of a worker thread
+            err("The current thread has terminated")
+            return
         if thread is not None and thread.is_running():
             raise gdb.GdbError("Selected thread is running; stop it first (e.g., `interrupt`)")
 
@@ -26781,14 +27000,42 @@ class SignalHandlersCommand(GenericCommand, BufferingOutput):
                     "`handle {0:s} nopass` discards it to query".format(stop_signal[1])
                 )
 
+        # The trap of a step or a breakpoint resets SIGTRAP to SIG_DFL and unblocks it, if it is ignored or blocked
+        # (force_sig_info_to_task of Linux). So read them before the first run. QEMU-user does the same without telling them.
+        signals = {"SigBlk": 0, "SigIgn": 0, "SigCgt": 0}
+        if not is_qemu_user() and not is_pin():
+            path = "/proc/{:d}/task/{:d}/status".format(Pid.get_pid(remote=is_remote_debug()), Pid.get_tid())
+            if is_remote_debug():
+                status = Path.read_remote_file(path, as_byte=False)
+            else:
+                try:
+                    status = open(path, errors="backslashreplace").read()
+                except OSError:
+                    status = ""
+            for name, mask in re.findall(r"^(SigBlk|SigIgn|SigCgt):\s+([0-9a-f]+)$", status, re.MULTILINE):
+                signals[name] = int(mask, 16)
+        sigtrap_bit = 1 << (5 - 1)
+        sigill_bit = 1 << (4 - 1)
+        forced = signals["SigBlk"] | signals["SigIgn"]
+        code_addr = ExecSyscall.get_code_addr()
+        self.syscall_class = ExecSyscall
+        if is_x86() and forced & sigtrap_bit and not forced & sigill_bit:
+            line = gdb.execute("info signals SIGILL", to_string=True).splitlines()[1]
+            # a syscall catchpoint stops the code, which ExecSyscallWithoutTrap runs by `continue`
+            res = gdb.execute("info breakpoints", to_string=True)
+            catchpoint = re.search(r"^\d+\s+catchpoint\s+\S+\s+y\s.*\bsyscall", res, re.MULTILINE)
+            # the code is longer than that of ExecSyscall, and may not fit near the end of the mapping
+            code = read_memory(code_addr, len(ExecSyscallWithoutTrap(syscall_number, []).code), safe=True)
+            if line.split()[1] == "Yes" and catchpoint is None and code is not None:
+                self.syscall_class = ExecSyscallWithoutTrap
+
         # ExecSyscall runs in the innermost frame even if another frame is selected
         frame = gdb.newest_frame()
         sp = int(frame.read_register("sp")) & AddressUtil.get_vmem_end_mask()
         # $sp of SPARC64 is the stack minus BIAS (an odd value)
         if is_sparc64() and sp & 1:
             sp += 0x7ff
-        pc = frame.pc()
-        code_size = len(ExecSyscall(syscall_number, []).code)
+        code_size = len(self.syscall_class(syscall_number, []).code)
         length = layout["size"]
         # Pin and SDE stop answering after about 50 runs of rt_sigaction by ExecSyscall, but not if the program or a loop
         # in one run calls it. So a loop queries all the signals at once, each followed by the return value (x86 only).
@@ -26836,15 +27083,15 @@ class SignalHandlersCommand(GenericCommand, BufferingOutput):
         if loop is not None:
             code_size = len(ExecAsm(loop).code)
             length = stride * (layout["nsig"] + 1)
-        # ExecSyscall writes the code at pc
-        if read_memory(pc, code_size, safe=True) is None:
+        # ExecSyscall writes the code there
+        if read_memory(code_addr, code_size, safe=True) is None:
             raise gdb.GdbError("The code to run rt_sigaction ({:d} bytes) does not fit in the memory at $pc".format(code_size))
         # below the stack pointer, since ExecSyscall restores the stack argument slots above it on MIPS o32,
         # or just below it if the stack has less than 0x100 bytes there
         for address in [(sp - max(0x100, length)) & ~0xf, (sp - length) & ~0xf]:
-            # apart from the code that ExecSyscall writes at pc and restores (e.g., shellcode on the stack)
-            if address < pc + code_size and pc < address + length:
-                address = (pc - length) & ~0xf
+            # apart from the code that ExecSyscall writes and restores (e.g., shellcode on the stack)
+            if address < code_addr + code_size and code_addr < address + length:
+                address = (code_addr - length) & ~0xf
             if read_memory(address, length, safe=True) is None:
                 continue
             # rt_sigaction of the inferior writes there, while gdb also writes a read-only page (e.g., by ptrace)
@@ -26863,7 +27110,7 @@ class SignalHandlersCommand(GenericCommand, BufferingOutput):
             if loop is not None:
                 # not zeros, which look like SIG_DFL (see query)
                 write_memory(address, b"\xff" * length)
-                exec_asm = ExecAsm(loop, regs={base_reg: address}, step=len(loop), use_bp=True)
+                exec_asm = ExecAsm(loop, regs={base_reg: address}, step=len(loop), use_bp=True, code_addr=code_addr)
                 with ContextManager.gdb_parameter("suppress-cli-notifications", "on", ignore_error=True):
                     state = exec_asm.exec_code(check_complete=True)
                 if state is None:
@@ -26882,7 +27129,8 @@ class SignalHandlersCommand(GenericCommand, BufferingOutput):
             actions = []
             msg = None
             with ContextManager.gdb_parameter("suppress-cli-notifications", "on", ignore_error=True):
-                for signal_number in range(1, layout["nsig"] + 1):
+                # SIGTRAP first, since the trap after it may reset it
+                for signal_number in sorted(range(1, layout["nsig"] + 1), key=lambda number: number != 5):
                     if loop is not None:
                         ret = results[signal_number]
                     else:
@@ -26904,7 +27152,14 @@ class SignalHandlersCommand(GenericCommand, BufferingOutput):
                     elif action is None:
                         msg = "rt_sigaction({:d}) did not write the result (blocked by seccomp?)".format(signal_number)
                         break
+                    # ExecAsm may step before the first run (e.g., at the stop of fork), whose trap has already reset it
+                    elif signal_number == 5 and action["handler"] == 0:
+                        if signals["SigIgn"] & sigtrap_bit:
+                            action["handler"] = 1
+                        elif signals["SigCgt"] & sigtrap_bit:
+                            action["handler"] = None
                     actions.append((signal_number, action))
+                actions.sort(key=lambda x: x[0])
 
             # the blocked signals and the alternate stack are of the selected thread, unlike the dispositions
             thread_lines = []
@@ -26921,7 +27176,7 @@ class SignalHandlersCommand(GenericCommand, BufferingOutput):
                         # not the previous result, which would be shown if the syscall is skipped (see query).
                         # SIGKILL and SIGSTOP are never blocked.
                         write_memory(address, b"\xff" * sigsetsize)
-                        state = ExecSyscall(entry.nr, [0, 0, address, sigsetsize]).exec_code(check_complete=True)
+                        state = self.syscall_class(entry.nr, [0, 0, address, sigsetsize]).exec_code(check_complete=True)
                     data = None
                     if state is not None and ExecSyscall.get_errno(state) is None:
                         data = read_memory(address, sigsetsize)
@@ -26931,6 +27186,7 @@ class SignalHandlersCommand(GenericCommand, BufferingOutput):
                         mask = 0
                         for i in range(sigsetsize // ptrsize):
                             mask |= unpack(data[i * ptrsize:(i + 1) * ptrsize]) << (i * ptrsize * 8)
+                        mask |= signals["SigBlk"] & sigtrap_bit # the traps of the runs above may have unblocked it
                         blocked = LinuxSignal.format_mask(mask, names, compact=True, nsig=layout["nsig"])
                     thread_lines.append("Blocked signals (thread {:d}): {:s}".format(thread_num, blocked))
 
@@ -26939,7 +27195,7 @@ class SignalHandlersCommand(GenericCommand, BufferingOutput):
                     if entry is not None:
                         # the same for stack_t, whose ss_flags is never all ones
                         write_memory(address, b"\xff" * (ptrsize * 3))
-                        state = ExecSyscall(entry.nr, [0, address]).exec_code(check_complete=True)
+                        state = self.syscall_class(entry.nr, [0, address]).exec_code(check_complete=True)
                     data = None
                     if state is not None and ExecSyscall.get_errno(state) is None:
                         data = read_memory(address, ptrsize * 3)
@@ -26984,6 +27240,8 @@ class SignalHandlersCommand(GenericCommand, BufferingOutput):
                 mask = LinuxSignal.format_mask(action["mask"], names, compact=True, nsig=layout["nsig"])
             if action["restorer"] is None:
                 restorer = "-"
+            elif action["restorer"] == 0: # not SIG_DFL (e.g., on Pin)
+                restorer = AddressUtil.format_address(0, long_fmt=True)
             else:
                 restorer = self.format_handler(action["restorer"])
             rows.append((
@@ -27113,7 +27371,8 @@ class AuxvCommand(GenericCommand):
             if k == "AT_NULL":
                 additional_message = " (End of vector)"
             elif k in ["AT_EXECFN", "AT_PLATFORM", "AT_BASE_PLATFORM"]:
-                data = read_cstring_from_memory(v, raw=True)
+                # the path of AT_EXECFN is at most PATH_MAX
+                data = read_cstring_from_memory(v, max_length=0x1000, raw=True)
                 if data is None:
                     s = repr("Cannot access memory")
                 else:
@@ -27577,19 +27836,22 @@ class DumpArgsCommand(GenericCommand):
     ])
 
     @staticmethod
-    def get_entry_sp():
+    def get_entry_sp(frame):
         """Return the stack pointer at the function entry, recovered from the caller frame (or None)."""
         if is_x86_16():
             return None # the caller frame gives sp without the SS base, which current_arch.sp adds
         if is_sparc():
             return None # the current sp is the entry sp until `save`, after which the stack arguments are read from fp
         try:
-            caller = gdb.selected_frame().older()
+            caller = frame.older()
             if caller is None:
                 return None
             sp = int(caller.read_register("sp")) & AddressUtil.get_vmem_end_mask()
         except (gdb.error, ValueError):
             return None
+        # its sp is that at the jump of the tail call, which pushes no return address
+        if caller.type() == gdb.TAILCALL_FRAME:
+            return sp
         if is_x86_64():
             sp -= 8 # the return address pushed by the call, which is also 8 bytes on x32
         elif is_x86() or is_m68k():
@@ -27617,7 +27879,15 @@ class DumpArgsCommand(GenericCommand):
                 if block:
                     function = block.function
         else:
-            function = gdb.selected_frame().function()
+            # the arguments are those of the function that the current one is inlined in
+            frame = gdb.selected_frame()
+            while frame.type() == gdb.INLINE_FRAME:
+                if not frame.older():
+                    break
+                frame = frame.older()
+            if frame != gdb.selected_frame():
+                info("Arguments of {!s}, which the current function is inlined in".format(frame.name()))
+            function = frame.function()
         variadic = False
         if function is not None:
             # the parameters of the returned function pointer come last (e.g., `int (*(int))(const char *, ...)`), so the
@@ -27647,7 +27917,7 @@ class DumpArgsCommand(GenericCommand):
         if args.out_of_function:
             entry_sp = None
         else:
-            entry_sp = self.get_entry_sp()
+            entry_sp = self.get_entry_sp(frame)
         # the i386 kernel is built with -mregparm=3, and passes the first 3 arguments in registers,
         # but a variadic function takes all of them on the stack
         if is_x86_32() and is_in_kernel() and not variadic:
@@ -28043,11 +28313,11 @@ class CppVtableCommand(GenericCommand, BufferingOutput):
         vptr = read_int_from_memory(address)
         nameptr = read_int_from_memory(address + self.ptrsize)
         if nameptr:
-            # GCC 10 and later accept UTF-8 identifiers
-            name = read_cstring_from_memory(nameptr, max_length=0x1000, safe=True, allow_non_ascii=True)
+            # GCC 10 and later accept UTF-8 identifiers. A type of nested templates may have a name of several KB
+            name = read_cstring_from_memory(nameptr, max_length=0x10000, safe=True, allow_non_ascii=True)
         else:
             name = None
-        if not vptr or not name or name.endswith("[...]"):
+        if not vptr or not name:
             raise ValueError("Invalid RTTI at {:#x}".format(address))
 
         location = Symbol.lookup_gdb(vptr)
@@ -28186,8 +28456,9 @@ class CppVtableCommand(GenericCommand, BufferingOutput):
             # .rodata may be in the executable segment with .text (e.g., ppc32, m68k and sh4 static binaries)
             if zone.zone_start <= address < zone.zone_end and zone.name.startswith(".rodata"):
                 return False
-        if self.code_ranges is not None:
-            return any(start <= address < end for start, end in self.code_ranges)
+        if self.code_ranges is not None and any(start <= address < end for start, end in self.code_ranges):
+            return True
+        # gcore does not dump the code of a library, whose file tells it
         return ProcessMap.lookup(address).is_in_text_segment()
 
     def dump_functions(self, table, count):
@@ -28472,7 +28743,8 @@ class IouringDumpCommand(GenericCommand, BufferingOutput):
                 codes += [b"\xa1\xff\xff\x54"] # b.ne <ldr>
             return codes, "$x0"
         if is_arm32():
-            thumb = current_arch.is_thumb()
+            with ContextManager.newest_frame():
+                thumb = current_arch.is_thumb()
             for entry in entries:
                 codes += arm32_mov_imm(1, entry.page_start, thumb)
                 codes += arm32_mov_imm(2, entry.size, thumb)
@@ -29427,7 +29699,7 @@ class ProcInfoCommand(GenericCommand):
             return []
         return slicer([int(x) for x in gid_map.split()], 3)
 
-    def get_tty_str(self, pid, major, minor):
+    def get_tty_str(self, tid, major, minor):
 
         def get_major_minor(name):
             try:
@@ -29441,10 +29713,15 @@ class ProcInfoCommand(GenericCommand):
         # /proc/devices has no minor, and the first name of a major may not exist
         # (e.g., /dev/vc/0, tty and ttyS of major 4 for /dev/tty1 and /dev/ttyS0), so search /dev.
         # It is that of the process, since another devpts (e.g., of a container) reuses the numbers.
-        root = "/proc/{:d}/root".format(pid)
-        for path in GefUtil.walk(root + "/dev"):
-            if get_major_minor(path) == (major, minor):
-                return path[len(root):]
+        roots = ["/proc/{:d}/root".format(tid)]
+        # the process may not reach it (e.g., chroot without /dev), while gdb in the same mount namespace does
+        with contextlib.suppress(OSError):
+            if os.readlink("/proc/{:d}/ns/mnt".format(tid)) == os.readlink("/proc/self/ns/mnt"):
+                roots.append("")
+        for root in roots:
+            for path in GefUtil.walk(root + "/dev"):
+                if get_major_minor(path) == (major, minor):
+                    return path[len(root):]
         return "Not found"
 
     def show_info_proc(self, pid, tid, state):
@@ -29473,20 +29750,22 @@ class ProcInfoCommand(GenericCommand):
                 gef_print("{:30s}  ->  {:s} ({:s})".format("  Seccomp Mode", seccomp_n, seccomp_s))
         return
 
-    def show_info_proc_extra(self, pid):
+    def show_info_proc_extra(self, pid, tid):
         gef_print(titlify("Additional Process Information"))
 
         stat = self.get_stat_of(pid)
         if not stat:
             warn("Could not read /proc/{:d}/stat".format(pid))
             return
+        # exe and cmdline of the exited leader are gone, so those of the process itself are read from the selected thread
+        owners = {pid: tid}
         pgid = stat[4]
         # the kernel shows 0 for the IDs outside the PID namespace of procfs (e.g., of PID 1 in a container)
         if pgid == 0:
             gef_print("{:30s}  ->  0 (outside the PID namespace)".format("Process Group ID"))
         else:
-            pgid_exec = self.get_process_path_of(pgid)
-            pgid_cmdline = self.get_cmdline_of(pgid)
+            pgid_exec = self.get_process_path_of(owners.get(pgid, pgid))
+            pgid_cmdline = self.get_cmdline_of(owners.get(pgid, pgid))
             gef_print("{:30s}  ->  {:d}".format("Process Group ID", pgid))
             gef_print("{:30s}  ->  {:s}".format("  Executable", pgid_exec))
             gef_print("{:30s}  ->  {:s}".format("  Command Line", pgid_cmdline))
@@ -29494,8 +29773,8 @@ class ProcInfoCommand(GenericCommand):
         if sid == 0:
             gef_print("{:30s}  ->  0 (outside the PID namespace)".format("Session ID"))
         else:
-            sid_exec = self.get_process_path_of(sid)
-            sid_cmdline = self.get_cmdline_of(sid)
+            sid_exec = self.get_process_path_of(owners.get(sid, sid))
+            sid_cmdline = self.get_cmdline_of(owners.get(sid, sid))
             gef_print("{:30s}  ->  {:d}".format("Session ID", sid))
             gef_print("{:30s}  ->  {:s}".format("  Executable", sid_exec))
             gef_print("{:30s}  ->  {:s}".format("  Command Line", sid_cmdline))
@@ -29508,13 +29787,13 @@ class ProcInfoCommand(GenericCommand):
         if tpgid == 0:
             gef_print("{:30s}  ->  0 (outside the PID namespace)".format("TTY Process Group ID"))
         else:
-            tpgid_exec = self.get_process_path_of(tpgid)
-            tpgid_cmdline = self.get_cmdline_of(tpgid)
+            tpgid_exec = self.get_process_path_of(owners.get(tpgid, tpgid))
+            tpgid_cmdline = self.get_cmdline_of(owners.get(tpgid, tpgid))
             gef_print("{:30s}  ->  {:d}".format("TTY Process Group ID", tpgid))
             gef_print("{:30s}  ->  {:s}".format("  Executable", tpgid_exec))
             gef_print("{:30s}  ->  {:s}".format("  Command Line", tpgid_cmdline))
         major, minor = (ttynr >> 8) & 0xfff, ((ttynr >> 20) << 8) | (ttynr & 0xff) # new_encode_dev()
-        ttystr = self.get_tty_str(pid, major, minor)
+        ttystr = self.get_tty_str(tid, major, minor)
         gef_print("{:30s}  ->  {:d} ({!r})".format("  TTY Device Number", ttynr, ttystr))
         return
 
@@ -29908,7 +30187,7 @@ class ProcInfoCommand(GenericCommand):
         if not state or not tid_state:
             raise gdb.GdbError("Could not read /proc/{:d}/status".format(pid))
         self.show_info_proc(pid, tid, tid_state)
-        self.show_info_proc_extra(pid)
+        self.show_info_proc_extra(pid, tid)
         self.show_parent(state)
         self.show_children(pid)
         self.show_info_thread(pid, state)
@@ -30019,9 +30298,9 @@ class FileDescriptorsCommand(GenericCommand):
                 values.append("pos: {:#x}".format(int(pos.group(1)) & 0xffff_ffff_ffff_ffff))
             if flags:
                 flags = int(flags.group(1), 8)
-                # the access mode is not a bit
-                names = [["O_RDONLY", "O_WRONLY", "O_RDWR", "O_ACCMODE"][flags & os.O_ACCMODE]]
-                rest = flags & ~os.O_ACCMODE
+                # the access mode is not a bit but the lower 2 bits, while os.O_ACCMODE of musl also has O_PATH
+                names = [["O_RDONLY", "O_WRONLY", "O_RDWR", "O_ACCMODE"][flags & 3]]
+                rest = flags & ~3
                 # O_SYNC and O_TMPFILE include O_DSYNC and O_DIRECTORY
                 for mask, name in [(os.O_SYNC, "O_SYNC"), (o_tmpfile, "O_TMPFILE")]:
                     if mask and rest & mask == mask:
@@ -30151,8 +30430,9 @@ class ProcDumpCommand(GenericCommand, BufferingOutput):
                 if is_x86_64() and read_memory(pc - 2, 2, safe=True) == b"\xcd\x80":
                     syscall_table = Syscall.get_syscall_table("X86", "Emulated-32")
                 # and that of `svc 0x9000NN` of ARM32 is of OABI (e.g., socketcall), which is before pc,
-                # or at pc after a signal interrupts it, since the kernel moves pc back to restart it
-                elif is_arm32() and nr in (Syscall.get_arm_oabi_nr(pc - 4), Syscall.get_arm_oabi_nr(pc)):
+                # or at pc after a signal interrupts it, since the kernel moves pc back to restart it.
+                # Out of a syscall (-1), pc may be anywhere (e.g., 0 by calling NULL)
+                elif is_arm32() and nr >= 0 and nr in (Syscall.get_arm_oabi_nr(pc - 4), Syscall.get_arm_oabi_nr(pc)):
                     syscall_table = Syscall.get_syscall_table("ARM", "OABI")
                 else:
                     syscall_table = Syscall.get_syscall_table()
@@ -30421,9 +30701,24 @@ class ProcDumpCommand(GenericCommand, BufferingOutput):
         if tid != pid and os.path.isdir("/proc/{:d}/task/{:d}".format(pid, tid)):
             tops.append("/proc/{:d}/task/{:d}/".format(pid, tid))
 
+        failures = []
+
+        def add_failure(top, e):
+            relative = os.path.relpath(e.filename, top)
+            names = (relative, relative + "/") # the filters may be for the files under it (e.g., `^fd/`)
+            if any(not GefUtil.matches_regex(name, excludes=self.args.exclude) for name in names):
+                return
+            message = "Failed to read: {!s}".format(e)
+            # `-f` may still be for a file under it (e.g., `net/tcp`), so it is told only if no file matches
+            if not any(GefUtil.matches_regex(name, self.args.filter) for name in names):
+                failures.append(message)
+                return
+            self.err_add_out(message)
+            return
+
         for top in tops:
             # os.walk skips a directory that cannot be listed (e.g., by permission) without onerror
-            for root, dirs, files in os.walk(top, onerror=lambda e: self.err_add_out("Failed to read: {!s}".format(e))):
+            for root, dirs, files in os.walk(top, onerror=functools.partial(add_failure, top)):
                 files = sorted(files + [d for d in dirs if os.path.islink(os.path.join(root, d))])
                 # in the order of the numbers (e.g., fd/2 before fd/10) and the start addresses in hex of map_files
                 if os.path.relpath(root, top) == "map_files":
@@ -30454,6 +30749,8 @@ class ProcDumpCommand(GenericCommand, BufferingOutput):
                     except OSError as e:
                         self.err_add_out("Failed to read: {!s}".format(e))
         if not self.out:
+            for message in failures:
+                self.err_add_out(message)
             self.warn_add_out("No file matched")
         return
 
@@ -30697,6 +30994,8 @@ class CapabilityCommand(GenericCommand, BufferingOutput):
                     parent_fd = None
                 os.close(fd)
                 fd = parent_fd
+            # NS_GET_PARENT also fails at the user namespace of gdb, whose ancestors are unknown
+            reached_initial = KernelNamespace.INIT_INUMS["user"] in namespaces
             owned = False
             for x in os.listdir("/proc"):
                 if owned or not namespaces:
@@ -30714,7 +31013,7 @@ class CapabilityCommand(GenericCommand, BufferingOutput):
                     if inner == 0 and outer == rootid:
                         owned = True
             if not owned:
-                if namespaces:
+                if namespaces or not reached_initial:
                     # e.g., no process is left in an ancestor, or its processes are of another user
                     msg = "Could not check if Root ID {:d} is root in all the ancestor user namespaces of the process"
                 else:
@@ -30884,48 +31183,50 @@ class SmartMemoryDumpCommand(GenericCommand):
         total_size = 0
         aborted = False
 
-        for entry in maps:
-            perm = str(entry.permission)
-            if isinstance(entry, AddrMap.Entry):
-                start = entry.vstart
-                end = entry.vend
-                size = entry.vsize
-                path = ""
-            else:
-                start = entry.page_start
-                end = entry.page_end
-                size = end - start
-                path = GefUtil.mapping_path_to_filename(entry.path)
+        try:
+            for entry in maps:
+                perm = str(entry.permission)
+                if isinstance(entry, AddrMap.Entry):
+                    start = entry.vstart
+                    end = entry.vend
+                    size = entry.vsize
+                    path = ""
+                else:
+                    start = entry.page_start
+                    end = entry.page_end
+                    size = end - start
+                    path = GefUtil.mapping_path_to_filename(entry.path)
 
-            name_start = "{:s}{:0{:d}x}-{:0{:d}x}_{:s}_".format(prefix, start, width, end, width, perm)
-            name_end = "{:s}.raw".format(suffix)
+                name_start = "{:s}{:0{:d}x}-{:0{:d}x}_{:s}_".format(prefix, start, width, end, width, perm)
+                name_end = "{:s}.raw".format(suffix)
 
-            # filtering, before the name is cut
-            if not GefUtil.matches_regex(name_start + path + name_end, self.args.filter, self.args.exclude):
-                continue
+                # filtering, before the name is cut
+                if not GefUtil.matches_regex(name_start + path + name_end, self.args.filter, self.args.exclude):
+                    continue
 
-            available = name_limit - len(os.fsencode(name_start + name_end))
-            while len(os.fsencode(path)) > available:
-                path = path[:-1]
-            dumpfile_name = name_start + path + name_end
-            filepath = os.path.join(dirpath, dumpfile_name)
+                available = name_limit - len(os.fsencode(name_start + name_end))
+                while len(os.fsencode(path)) > available:
+                    path = path[:-1]
+                dumpfile_name = name_start + path + name_end
+                filepath = os.path.join(dirpath, dumpfile_name)
 
-            region_io_ranges = []
-            for s, e in io_ranges:
-                if s < end and start < e:
-                    region_io_ranges.append((max(s, start), min(e, end)))
+                region_io_ranges = []
+                for s, e in io_ranges:
+                    if s < end and start < e:
+                        region_io_ranges.append((max(s, start), min(e, end)))
 
-            # dump
-            saved_size = self.do_dump(filepath, start, size, region_io_ranges)
-            if saved_size is None:
-                aborted = True
-                break
-            total_size += saved_size
+                # dump
+                saved_size = self.do_dump(filepath, start, size, region_io_ranges)
+                if saved_size is None:
+                    aborted = True
+                    break
+                total_size += saved_size
+        finally:
+            # also by Ctrl-C and MemoryError
+            if self.args.commit and not os.listdir(dirpath):
+                os.rmdir(dirpath)
 
         info("Total size: {:s}".format(GefUtil.get_size_str(total_size)))
-
-        if self.args.commit and not os.listdir(dirpath):
-            os.rmdir(dirpath)
 
         if aborted:
             raise gdb.GdbError("Aborted, since no space is left")
@@ -30943,6 +31244,7 @@ class SmartMemoryDumpCommand(GenericCommand):
         if args.max_region_size < 0:
             err("Maximum region size must not be negative")
             return
+        args.output_dir = os.path.expanduser(args.output_dir)
         if not os.path.isdir(args.output_dir):
             err("Not a directory: {:s}".format(args.output_dir))
             return
@@ -31278,6 +31580,15 @@ class HijackFdCommand(GenericCommand):
     def do_invoke(self, args):
         if not 0 <= args.old_fd <= 0x7fff_ffff:
             raise gdb.GdbError("Invalid FD")
+        try:
+            thread = gdb.selected_thread()
+        except SystemError:
+            # e.g., the end of a worker thread
+            err("The current thread has terminated")
+            return
+        if thread is None or not thread.is_stopped():
+            err("Stop the selected thread before calling a syscall")
+            return
         self.SOCK_STREAM = 1
         self.O_APPEND = 0o2000
         self.O_CREAT = 0o100
@@ -33321,7 +33632,6 @@ class ValueScanNewCommand(ValueScanCommand):
         reader = functools.partial(read_memory, safe=True)
         found_writable = False
         found_readable = False
-        skipped = False
         prev_end = None
         for section in ProcessMap.get_process_maps_exclude_special_regions():
             if not section.is_readable():
@@ -33343,6 +33653,7 @@ class ValueScanNewCommand(ValueScanCommand):
             if section.page_start != prev_end:
                 tail = b""
             prev_end = section.page_end
+            skipped = False
             for chunk_addr, mem in GefUtil.iter_readable_chunks(section.page_start, section.page_end, step, reader):
                 if mem is None:
                     # e.g., a guard page, or the region unmapped after the maps were read
@@ -33739,10 +34050,10 @@ class PtrDemangleCommand(GenericCommand):
     def get_cookie_from_rtld_relro():
         # Find _dl_argv and nearby guard variables in rtld RELRO when available.
         try:
-            auxv = Auxv.get_auxiliary_values()
-            if not auxv or not auxv.get("AT_BASE"):
+            ld_base = LdBaseCommand.get_ld_base()
+            if ld_base is None:
                 return None
-            relro = PtrDemangleCommand.get_relro_range(auxv["AT_BASE"])
+            relro = PtrDemangleCommand.get_relro_range(ld_base)
         except (gdb.error, gdb.MemoryError):
             return None
         if relro is None:
@@ -33921,19 +34232,46 @@ class PtrDemangleCommand(GenericCommand):
 
     @staticmethod
     @Cache.cache_this_session(per_inferior=True, until_new_objfile=True)
-    def get_cookie_symbols():
-        """Return the pointer guard symbols that gdb is able to resolve.
-        gdb keeps no cache for a symbol it failed to find, so it rescans every symtab on
-        each attempt (2.5ms once the glibc debug symbols are loaded). get_cookie runs on
-        every stop, so the symbols that do not exist are dropped here once."""
-        symbols = []
-        for symbol in ("&__pointer_chk_guard", "&__pointer_chk_guard_local"):
-            try:
-                AddressUtil.parse_address(symbol)
-            except (gdb.error, OverflowError, ValueError):
-                continue
-            symbols.append(symbol)
-        return symbols
+    def get_other_libc():
+        """Return the libc other than glibc, which does not have PTR_MANGLE of glibc, or None for glibc and the unknown one.
+        get_cookie runs on every stop, so glibc is remembered."""
+        if not is_alive(): # e.g., --source before `run`
+            return Cache.Uncached(None)
+        libc = GefUtil.identify_libc()
+        if libc == "glibc":
+            return None
+        # it may be found later (e.g., before ld.so maps the libc, or before UPX unpacks a static binary)
+        return Cache.Uncached(libc)
+
+    @staticmethod
+    def get_cookie_from_at_random():
+        try:
+            auxv = Auxv.get_auxiliary_values()
+            if auxv is None:
+                Cache.reset_gef_caches()
+                auxv = Auxv.get_auxiliary_values()
+            # The pointer guard is derived from the second uintptr_t at AT_RANDOM.
+            if auxv and "AT_RANDOM" in auxv:
+                cookie = read_int_from_memory(auxv["AT_RANDOM"] + current_arch.ptrsize)
+                if cookie != 0:
+                    return cookie, "AT_RANDOM (initial guard estimate)"
+        except gdb.error:
+            pass
+        return None
+
+    @staticmethod
+    def is_guard_set():
+        """Return whether glibc has set the guards. It sets the canary just before the pointer guard, so the pointer guard
+        that is 0 after that is the real value (e.g., static glibc before 2.19 never sets it)."""
+        res = CanaryCommand.gef_read_canary()
+        if res is None:
+            return False
+        _, canary_location = res
+        if canary_location is None: # TLS
+            return True
+        # the canary that is not set yet is estimated from AT_RANDOM
+        auxv = Auxv.get_auxiliary_values() or {}
+        return canary_location != auxv.get("AT_RANDOM")
 
     @staticmethod
     @Cache.cache_until_next(per_inferior=True)
@@ -33942,7 +34280,7 @@ class PtrDemangleCommand(GenericCommand):
         libc_version is the glibc version taken instead of the detected one."""
         if is_in_kernel():
             return None
-        if GefUtil.get_libc() == "musl":
+        if PtrDemangleCommand.get_other_libc() is not None: # e.g., musl, uClibc-ng and Go
             return None
         if is_arm32_cortex_m():
             return None
@@ -33964,19 +34302,29 @@ class PtrDemangleCommand(GenericCommand):
         if not force_heuristic:
             # glibc 2.44 stores the pointer guard in a RELRO variable on every architecture.
             # rtld and several architectures used these variables before 2.44.
-            for symbol in PtrDemangleCommand.get_cookie_symbols():
+            for symbol in ("__pointer_chk_guard", "__pointer_chk_guard_local"):
+                # gdb keeps no cache for a symbol it failed to find, so it rescans every symtab on each attempt (2.5ms once
+                # the glibc debug symbols are loaded). get_cookie runs on every stop, but resolve_address caches also None.
+                cookie_ptr = Symbol.resolve_address(symbol)
+                if cookie_ptr is None:
+                    continue
                 try:
-                    cookie_ptr = AddressUtil.parse_address(symbol)
                     section = ProcessMap.lookup(cookie_ptr).section
                     binary_path = Path.get_binary_map_path()
                     if section is not None and section.path == binary_path:
                         binary_base = ProcessMap.get_section_base_address(binary_path)
                         if binary_base is None:
                             continue
+                        # neither a static binary nor ld.so run directly (e.g., `ld.so.1 ./a.out`) has PT_INTERP
                         elf = Elf.get_elf(binary_base)
-                        if elf is None or not elf.is_static():
+                        if elf is None or elf.get_phdr(Elf.Phdr.PT_INTERP):
                             continue
-                    return read_int_from_memory(cookie_ptr), symbol[1:]
+                    cookie = read_int_from_memory(cookie_ptr)
+                    if cookie != 0 or PtrDemangleCommand.is_guard_set():
+                        return cookie, symbol
+                    # It is not set yet (e.g., the entry). AT_RANDOM still has it also on glibc 2.44, which refills
+                    # AT_RANDOM after setting it (_dl_reseed_random).
+                    return PtrDemangleCommand.get_cookie_from_at_random()
                 except (gdb.error, OverflowError):
                     pass
 
@@ -33998,33 +34346,29 @@ class PtrDemangleCommand(GenericCommand):
         # fast path for x86/x64
         try:
             # x86 stored the pointer guard in the TCB.
+            guard_offset = None
             if is_x86_64():
-                tls = current_arch.get_tls()
-                if tls is not None:
-                    # x32 has 32-bit pointers before it in tcbhead_t (sysdeps/x86_64/nptl/tls.h)
-                    if is_32bit():
-                        return read_int_from_memory(tls + 0x1c), "TLS"
-                    return read_int_from_memory(tls + 0x30), "TLS"
+                # x32 has 32-bit pointers before it in tcbhead_t (sysdeps/x86_64/nptl/tls.h)
+                if is_32bit():
+                    guard_offset = 0x1c
+                else:
+                    guard_offset = 0x30
             if is_x86_32():
+                guard_offset = 0x18
+            if guard_offset is not None:
                 tls = current_arch.get_tls()
                 if tls is not None:
-                    return read_int_from_memory(tls + 0x18), "TLS"
+                    cookie = read_int_from_memory(tls + guard_offset)
+                    # 0 means that it is not set yet (e.g., ld.so before security_init)
+                    if cookie != 0 or PtrDemangleCommand.is_guard_set():
+                        return cookie, "TLS"
         except (gdb.error, OverflowError):
             pass
 
         # generic slow path
-        try:
-            auxv = Auxv.get_auxiliary_values()
-            if auxv is None:
-                Cache.reset_gef_caches()
-                auxv = Auxv.get_auxiliary_values()
-            # The pointer guard is derived from the second uintptr_t at AT_RANDOM.
-            if auxv and "AT_RANDOM" in auxv:
-                cookie = read_int_from_memory(auxv["AT_RANDOM"] + current_arch.ptrsize)
-                if cookie != 0:
-                    return cookie, "AT_RANDOM (initial guard estimate)"
-        except gdb.error:
-            pass
+        res = PtrDemangleCommand.get_cookie_from_at_random()
+        if res is not None:
+            return res
 
         # Before glibc 2.44, try the static RELRO fallback on architectures where GEF does not have a TCB canary offset.
         if current_arch.get_canary_offset() is None:
@@ -34037,6 +34381,8 @@ class PtrDemangleCommand(GenericCommand):
     def is_formula_known():
         """Return whether the formula of PTR_MANGLE is known. glibc 2.44 changed it except on x86, whose rotation is
         the same, so the other architectures need the libc version (e.g., RISC-V did not mangle pointers before)."""
+        if PtrDemangleCommand.get_other_libc() is not None:
+            return False
         if get_libc_version(silent=True) is not None:
             return True
         rotation = current_arch.ptrsize * 2 + 1 # Architecture.ptr_mangle_rotation of glibc 2.44
@@ -34044,13 +34390,16 @@ class PtrDemangleCommand(GenericCommand):
 
     @staticmethod
     def print_cookie_error():
-        if GefUtil.get_libc() == "musl":
+        libc = PtrDemangleCommand.get_other_libc()
+        if libc == "musl":
             err("musl does not mangle pointers")
+        elif libc is not None:
+            err("PTR_MANGLE is only for glibc (detected {:s})".format(libc))
         elif get_libc_version(silent=True) is None:
-            err("Failed to get the cookie of PTR_MANGLE since the libc version could not be determined")
+            err("Failed to get the cookie or the formula of PTR_MANGLE since the libc version could not be determined")
             err("Please specify it with the following command: `gef config libc.assume_version (2,39)`")
         else:
-            err("Failed to get the cookie of PTR_MANGLE")
+            err("Failed to get the cookie of PTR_MANGLE (it may not be set yet, e.g., at the entry)")
         return
 
     @staticmethod
@@ -34077,6 +34426,10 @@ class PtrDemangleCommand(GenericCommand):
             s = GefUtil.get_source(current_arch.decode_cookie_legacy)
             gef_print(s)
             gef_print()
+            if not PtrDemangleCommand.is_formula_known():
+                PtrDemangleCommand.print_cookie_error()
+                return
+            PtrDemangleCommand.warn_host_version()
             rotation = current_arch.ptr_mangle_rotation
             if rotation is None:
                 info("This target uses decode_cookie_legacy")
@@ -34151,6 +34504,10 @@ class PtrMangleCommand(GenericCommand):
             s = GefUtil.get_source(current_arch.encode_cookie_legacy)
             gef_print(s)
             gef_print()
+            if not PtrDemangleCommand.is_formula_known():
+                PtrDemangleCommand.print_cookie_error()
+                return
+            PtrDemangleCommand.warn_host_version()
             rotation = current_arch.ptr_mangle_rotation
             if rotation is None:
                 info("This target uses encode_cookie_legacy")
@@ -35169,7 +35526,12 @@ class CallSyscallCommand(GenericCommand):
             err("Too many arguments for the syscall registers")
             return
 
-        thread = gdb.selected_thread()
+        try:
+            thread = gdb.selected_thread()
+        except SystemError:
+            # e.g., the selected thread has exited in non-stop mode
+            err("The current thread has terminated")
+            return
         if thread is None or not thread.is_stopped():
             err("Stop the selected thread before calling a syscall")
             return
@@ -35198,6 +35560,11 @@ class CallSyscallCommand(GenericCommand):
             else:
                 err("Failed to execute the syscall (e.g., the page of $pc is not executable)")
             return
+
+        # the memory map is changed, so retry memory exploring in get_process_maps()
+        if name in ("mmap", "mmap2", "munmap", "mremap", "mprotect", "brk", "shmat", "shmdt"):
+            Cache.clear_cache_for(ProcessMap.get_explored_regions)
+            Cache.reset_gef_caches()
 
         regvalue = ret["reg"][current_arch.return_register]
         line = "{:s} = {:#x}".format(current_arch.return_register, regvalue)
@@ -35261,7 +35628,12 @@ class MmapMemoryCommand(GenericCommand):
     @Decorator.require_arch_set
     def do_invoke(self, args):
         # the frame, auxv and stack below are not readable while it runs
-        thread = gdb.selected_thread()
+        try:
+            thread = gdb.selected_thread()
+        except SystemError:
+            # e.g., the selected thread has exited in non-stop mode
+            err("The current thread has terminated")
+            return
         if thread is None or not thread.is_stopped():
             err("Stop the selected thread before calling a syscall")
             return
@@ -35381,7 +35753,7 @@ class MmapMemoryCommand(GenericCommand):
         if not output_lines:
             raise gdb.GdbError("Failed to mmap")
         # the reason is also in the error, since the output is lost if the caller takes it (e.g., load-file-mmap)
-        reason = re.fullmatch(r"\[!\] (.*)", output_lines[-1])
+        reason = re.fullmatch(r"\[[!*]\] (.*)", output_lines[-1])
         if reason:
             raise gdb.GdbError("Failed to mmap ({:s})".format(reason.group(1)))
         match = re.fullmatch(r"\S+ = (0x[0-9a-f]+)(?: \((.*)\))?", output_lines[-1])
@@ -35434,7 +35806,12 @@ class MunmapMemoryCommand(GenericCommand):
     @Decorator.require_arch_set
     def do_invoke(self, args):
         # the frame and auxv below are not readable while it runs
-        thread = gdb.selected_thread()
+        try:
+            thread = gdb.selected_thread()
+        except SystemError:
+            # e.g., the selected thread has exited in non-stop mode
+            err("The current thread has terminated")
+            return
         if thread is None or not thread.is_stopped():
             err("Stop the selected thread before calling a syscall")
             return
@@ -35504,7 +35881,7 @@ class MunmapMemoryCommand(GenericCommand):
         if not output_lines:
             raise gdb.GdbError("Failed to munmap")
         # the reason is also in the error, since the output is lost if the caller takes it (e.g., load-file-mmap)
-        reason = re.fullmatch(r"\[!\] (.*)", output_lines[-1])
+        reason = re.fullmatch(r"\[[!*]\] (.*)", output_lines[-1])
         if reason:
             raise gdb.GdbError("Failed to munmap ({:s})".format(reason.group(1)))
         match = re.fullmatch(r"\S+ = 0x[0-9a-f]+(?: \((.*)\))?", output_lines[-1])
@@ -35556,7 +35933,12 @@ class MprotectCommand(GenericCommand):
     @Decorator.require_arch_set
     def do_invoke(self, args):
         # auxv below is not readable while it runs
-        thread = gdb.selected_thread()
+        try:
+            thread = gdb.selected_thread()
+        except SystemError:
+            # e.g., the selected thread has exited in non-stop mode
+            err("The current thread has terminated")
+            return
         if thread is None or not thread.is_stopped():
             err("Stop the selected thread before calling a syscall")
             return
@@ -35638,7 +36020,7 @@ class MprotectCommand(GenericCommand):
         if not output_lines:
             raise gdb.GdbError("Failed to mprotect")
         # the reason is also in the error, since the output is lost if the caller takes it (e.g., load-file-mmap)
-        reason = re.fullmatch(r"\[!\] (.*)", output_lines[-1])
+        reason = re.fullmatch(r"\[[!*]\] (.*)", output_lines[-1])
         if reason:
             raise gdb.GdbError("Failed to mprotect ({:s})".format(reason.group(1)))
         match = re.fullmatch(r"\S+ = 0x[0-9a-f]+(?: \((.*)\))?", output_lines[-1])
@@ -35964,6 +36346,9 @@ class ReadSystemRegisterForKgdbCommand(GenericCommand):
         return None
 
     def execute_stub(self, stub_address, return_register):
+        # $pc of an outer frame (e.g., after `up`) is not where the CPU has stopped
+        frame = gdb.selected_frame()
+        gdb.newest_frame().select()
         codes = []
         regs = {
             "$pc": stub_address,
@@ -36055,8 +36440,11 @@ class ReadSystemRegisterForKgdbCommand(GenericCommand):
                         return ret["reg"][return_register]
             return None
         finally:
+            gdb.newest_frame().select()
             if compiled_break and resumed:
                 gdb.execute("set $pc = {:#x}".format(pc + 4), to_string=True)
+            if frame.is_valid():
+                frame.select()
 
     @Decorator.parse_args
     @Decorator.only_if_gdb_running
@@ -37037,7 +37425,8 @@ class ReadSystemRegisterForQemuArmCommand(GenericCommand):
         if reg_name.startswith("$"):
             reg_name = reg_name[1:]
 
-        ret = self.mrc_execute(reg_name)
+        with ContextManager.newest_frame():
+            ret = self.mrc_execute(reg_name)
         if ret is None:
             # a newer QEMU gives some of them as the registers of gdb, which it reads in any mode
             if get_register("$" + reg_name) is not None:
@@ -37205,6 +37594,20 @@ class UnicornEmulator:
                 cpu = getattr(getattr(self.unicorn, module), name, None)
                 if cpu is not None:
                     self.emu.ctl_set_cpu_model(cpu)
+            # unicorn keeps only 52 bits of the address of x86_64, moves kseg0 and kseg1 of MIPS, and has no TBI of ARM64.
+            # Its virtual TLB (2.1.2~) passes the whole address, so the kernel is also mapped at its own address
+            is_kernel = is_in_kernel() or is_qemu_system() or is_kgdb() or is_vmware()
+            self.kernel_tag = False
+            if is_arm64() and is_kernel:
+                # Linux sets TBI1 of TCR_EL1 only for KASAN_SW_TAGS and MTE, while it always sets TBI0
+                tcr = get_register("$TCR_EL1")
+                self.kernel_tag = tcr is None or (tcr >> 38) & 1 == 1
+            if is_arm64() or (is_kernel and (is_x86_64() or is_mips())):
+                if hasattr(self.emu, "ctl_set_tlb_mode"):
+                    self.emu.ctl_set_tlb_mode(self.unicorn.UC_TLB_VIRTUAL)
+                    self.emu.hook_add(self.unicorn.UC_HOOK_TLB_FILL, self.guard_hook(self.tlb_fill_hook))
+                elif is_x86_64() and is_in_kernel():
+                    raise OSError("unicorn 2.1.2 or later is required for the kernel of x86_64")
 
             # capstone for the displayed instruction trace (disassembled from emulator memory)
             cs_arch, cs_mode = UnicornKeystoneCapstone.get_capstone_arch()
@@ -37219,25 +37622,19 @@ class UnicornEmulator:
                 self.cs = capstone.Cs(cs_arch, cs_mode)
 
             self.mapped = set()
-            self.aliases = {}
-            self.valid_pages = {}
-            # the kernel of 64-bit arches is mapped in the alias space (that of 32-bit arches is at its own addresses)
-            self.alias_base = 0x10_0000_0000
-            self.alias_window = 0x1_0000_0000
-            self.alias_stride = 0x4_0000_0000
-            self.use_alias = is_64bit() and (is_in_kernel() or is_qemu_system() or is_kgdb() or is_vmware())
             # the linear address of x86_16 is wider than its pointer
             if is_x86_16():
                 self.memalign_size = 2.5
+            # x32 has 64-bit registers and 32-bit pointers
+            elif is_x86_64():
+                self.memalign_size = 8
             else:
                 self.memalign_size = None
             self.start_address = kwargs["start_insn"]
             self.fs_base = None
             self.gs_base = None
-            self.current_segment = None
             self.last_fault = None
             self.last_map_error = None
-            self.last_map_source = None
             # instruction trace counter and tracked memory changes (for the diff dump)
             self.count = 0
             self.changed_mem = {}
@@ -37245,6 +37642,8 @@ class UnicornEmulator:
             self.zeroed_pages = set() # set by emulate_madvise(): the cleared pages, which are not in changed_mem
             self.overcommit_offset = 0 # set by emulate_overcommit_memory(): the file offset of the fake fd
             self.protected_pages = {} # set by emulate_mprotect(): {page: prot} made readable and writable
+            self.unmapped_ranges = [] # set by unmap_pages(): (start, end) that the process still has
+            self.page_prots = {}      # {page: prot} of the pages that are not mapped with Permission.ALL
             self.end_mark = None      # set by run(): the end address without any mapping, which is mapped when fetched
             self.mem_write_callback = kwargs.get("mem_write_callback")
             self.failed = None        # set by run(): the reason string when emulation stops abnormally (else None)
@@ -37257,7 +37656,7 @@ class UnicornEmulator:
                 hook |= getattr(self.unicorn, "UC_HOOK_MEM_FETCH_INVALID", 0)
             self.emu.hook_add(hook, self.guard_hook(self.mem_hook))
             self.emu.hook_add(self.unicorn.UC_HOOK_MEM_WRITE, self.guard_hook(self.mem_write_hook))
-            self.map_page(self.start_address, translate=False)
+            self.map_page(self.start_address)
             sp = self.read_gdb_register("$sp") or self.read_gdb_register("$rsp") or self.read_gdb_register("$esp")
             if sp:
                 self.map_page(sp, zero_fill=True)
@@ -37283,22 +37682,23 @@ class UnicornEmulator:
                     self.gs_base = current_arch.get_tls()
                 fs_base = self.fs_base
                 gs_base = self.gs_base
-                if is_x86_64():
-                    # the userland of qemu-system etc. keeps the TLS in fs
-                    if self.use_alias and is_in_kernel():
-                        if fs_base is not None:
-                            fs_base = 0
-                        else:
-                            fs_base = None
-                        gs_base = 0
-                    elif fs_base is None:
-                        fs_base = current_arch.get_tls() or 0x2000
+                kernel_gs_base = None
+                if is_in_kernel():
+                    # the per-cpu offset is in gs of x86_64 and fs of x86_32, and also in KernelGSbase of x86_64 before swapgs
+                    if is_x86_32() and fs_base is None:
+                        fs_base = self.get_per_cpu_offset()
+                    elif is_x86_64():
+                        if gs_base is None:
+                            gs_base = self.get_per_cpu_offset()
+                        kernel_gs_base = self.read_gdb_register("$k_gs_base")
+                elif is_x86_64() and fs_base is None:
+                    fs_base = current_arch.get_tls() or 0x2000
                 if is_x86_32() and gs_base is None:
                     gs_base = current_arch.get_tls() or 0x2000
                 try:
                     const = self.unicorn.x86_const
                     scratch_pages = (0xf000, 0x10000, 0x20000, 0x30000)
-                    for msr, value in ((0xc0000100, fs_base), (0xc0000101, gs_base)):
+                    for msr, value in ((0xc0000100, fs_base), (0xc0000101, gs_base), (0xc0000102, kernel_gs_base)):
                         if value is None:
                             continue
                         value = AddressUtil.normalize_address(value)
@@ -37334,7 +37734,11 @@ class UnicornEmulator:
                 except AttributeError:
                     pass
             if is_arm():
-                self.write_reg("$cpsr", self.read_gdb_register("$cpsr"))
+                cpsr = self.read_gdb_register("$cpsr")
+                # ITSTATE of Thumb is only for $pc, not for another start address
+                if is_arm32() and cpsr is not None and (self.start_address ^ current_arch.pc) & ~1:
+                    cpsr &= ~0x0600_fc00
+                self.write_reg("$cpsr", cpsr)
             if is_arm32():
                 fpexc = self.read_gdb_register("$fpexc")
                 # Linux enables the VFP of a process at its first use (EN of FPEXC), and ptrace does not show FPEXC.
@@ -37345,6 +37749,13 @@ class UnicornEmulator:
                     fpexc |= 0x4000_0000
                 if fpexc is not None:
                     self.emu.reg_write(self.unicorn.arm_const.UC_ARM_REG_FPEXC, fpexc)
+                # Linux allows PL0 to read cntvct (e.g., clock_gettime of the vdso), which traps in the initial state of
+                # unicorn (unicorn 1.x cannot write it)
+                cp_reg = getattr(self.unicorn.arm_const, "UC_ARM_REG_CP_REG", None)
+                if not is_in_kernel() and cp_reg is not None:
+                    cntkctl = (15, 0, 0, 14, 1, 0, 0) # cp, is64, sec, CRn, CRm, opc1, opc2
+                    value = self.emu.reg_read(cp_reg, cntkctl)
+                    self.emu.reg_write(cp_reg, (*cntkctl, value | 0x2)) # PL0VCTEN
                 current = None
                 if is_in_kernel() or is_qemu_system() or is_kgdb() or is_vmware():
                     try:
@@ -37365,11 +37776,12 @@ class UnicornEmulator:
                 tpidrurw = self.read_gdb_register("$TPIDRURW")
                 if tpidrurw is None:
                     tpidrurw = self.read_gdb_register("$c13_c0_2")
-                tpidrprw = self.read_gdb_register("$TPIDRPRW")
+                # the kernel of a board with TrustZone may run in the secure state (e.g., vexpress of QEMU)
+                tpidrprw = self.read_gdb_register("$TPIDRPRW") or self.read_gdb_register("$TPIDRPRW_S")
                 if tpidrprw is None:
                     tpidrprw = self.read_gdb_register("$c13_c0_4")
-                if tpidrprw is None:
-                    tpidrprw = current
+                if tpidrprw is None and is_in_kernel():
+                    tpidrprw = self.get_per_cpu_offset()
                 self.arm32_c13_c0 = {2: tpidrurw, 3: tls, 4: tpidrprw}
                 # also preset the CP15 register, so it is shown by the register dump
                 if "$c13_c0_3" in self.regs and self.arm32_c13_c0[3] is not None:
@@ -37394,7 +37806,19 @@ class UnicornEmulator:
                             value = current_arch.get_tls()
                         except Exception:
                             value = None
+                    if value is None and reg == "$tpidr_el1" and is_in_kernel():
+                        value = self.get_per_cpu_offset()
                     self.write_reg(reg, value)
+                # Linux allows EL0 to use dc zva (e.g., memset), ctr_el0, the cache maintenance (e.g., __clear_cache) and
+                # cntvct_el0, which trap in the initial state of unicorn (unicorn 1.x cannot write them)
+                cp_reg = getattr(self.unicorn.arm64_const, "UC_ARM64_REG_CP_REG", None)
+                if cpsr is not None and (cpsr & 0xc) == 0 and cp_reg is not None:
+                    sctlr_el1 = (1, 0, 3, 0, 0) # CRn, CRm, op0, op1, op2
+                    value = self.emu.reg_read(cp_reg, sctlr_el1)
+                    self.emu.reg_write(cp_reg, (*sctlr_el1, value | 0x400_c000)) # UCI, UCT, DZE
+                    cntkctl_el1 = (14, 1, 3, 0, 0)
+                    value = self.emu.reg_read(cp_reg, cntkctl_el1)
+                    self.emu.reg_write(cp_reg, (*cntkctl_el1, value | 0x2)) # EL0VCTEN
             # glibc reads the thread pointer (the TLS + TLS_TCB_OFFSET) by `rdhwr $3, $29`, which Unicorn returns
             # from UserLocal (0 if not set). The kernel does not use it, and rdhwr may trap there (no ULRI)
             if is_mips() and not is_in_kernel():
@@ -37431,6 +37855,17 @@ class UnicornEmulator:
                             self.emu.reg_write(self.regs[reg], int(found[0], 16))
                         except self.unicorn.UcError:
                             pass
+                # the upper halves are used by the AVX2 instructions emulated in gef
+                lines = Color.remove_color(gdb.execute("ymm", to_string=True))
+                for i in range(16):
+                    found = re.findall(r"\$ymm{:d} +: (0x\S+)".format(i), lines)
+                    if found:
+                        uc_reg = getattr(self.unicorn.x86_const, "UC_X86_REG_YMM{:d}".format(i))
+                        self.emu.reg_write(uc_reg, int(found[0], 16))
+                # the rounding mode, FZ and DAZ
+                mxcsr = self.read_gdb_register("$mxcsr")
+                if mxcsr is not None:
+                    self.emu.reg_write(self.unicorn.x86_const.UC_X86_REG_MXCSR, mxcsr)
 
             # SIMD/FP registers (ARM: $d0-31, ARM64: $q0-31); written directly to avoid pointer normalization
             if kwargs["add_sse"] and (is_arm32() or is_arm64()):
@@ -37481,98 +37916,45 @@ class UnicornEmulator:
             """Read a register from GDB, using monitor access when needed."""
             try:
                 extra = is_in_kernel() or is_qemu_system() or is_kgdb() or is_vmware()
-                return get_register(name, use_mbed_exec=extra, use_monitor=extra)
+                return get_register(name, use_mbed_exec=extra, use_monitor=extra, full_width=is_x86_64())
             except Exception:
                 return None
 
-        def anchor(self, address):
-            """Return the address anchor used for kernel aliasing."""
-            if not self.use_alias:
+        def get_per_cpu_offset(self):
+            """Return the per-cpu offset of the stopped CPU, whose register is not readable (e.g., KGDB)."""
+            thread = gdb.selected_thread()
+            cpu = KernelPerCpu.get_cpu_index(thread)
+            if cpu is None and is_kgdb():
+                # a task thread of KGDB is not a CPU, so the CPU that KGDB stopped on is used
+                kgdb_active = Ksym.get_addr("kgdb_active")
+                if kgdb_active:
+                    cpu = read_int32_from_memory(kgdb_active, signed=True)
+            if cpu is None:
+                cpu = thread.num - 1
+            try:
+                return Kernel.per_cpu().get_offset(cpu)
+            except Exception:
                 return None
-            address = AddressUtil.normalize_address(address)
-            if address >> 56 == 0xff:
-                return address & 0xffff_ffff_0000_0000
-            return None
-
-        def arm64_kernel_address_candidates(self, address, allow_low=False):
-            """Build possible AArch64 kernel addresses from a truncated pointer."""
-            if not (is_arm64() and self.use_alias and is_in_kernel()):
-                return []
-            address = AddressUtil.normalize_address(address)
-            if (not allow_low and address < 0x1_0000_0000) or self.anchor(address) is not None:
-                return []
-
-            anchors = []
-            for anchor in self.aliases:
-                if anchor not in anchors:
-                    anchors.append(anchor)
-            start_anchor = self.anchor(self.start_address)
-            if start_anchor is not None and start_anchor not in anchors:
-                anchors.append(start_anchor)
-
-            candidates = []
-            offset = address & 0xffff_ffff
-            for anchor in anchors:
-                candidate = AddressUtil.normalize_address(anchor + offset)
-                if candidate != address and candidate not in candidates:
-                    candidates.append(candidate)
-            return candidates
 
         def to_emu(self, address):
-            """Translate a GDB address into the Unicorn address space."""
+            """Translate a GDB address into the Unicorn address space, which has no tag that the CPU ignores (TBI)."""
             address = AddressUtil.normalize_address(address, memalign_size=self.memalign_size)
-            anchor = self.anchor(address)
-            if anchor is None:
-                return address
-            if anchor not in self.aliases:
-                self.aliases[anchor] = self.alias_base + len(self.aliases) * self.alias_stride
-            return self.aliases[anchor] + address - anchor
+            if is_arm64():
+                if not address & (1 << 55):
+                    address &= 0x00ff_ffff_ffff_ffff
+                elif self.kernel_tag:
+                    address |= 0xff00_0000_0000_0000
+            return address
 
         def from_emu(self, address):
             """Translate a Unicorn address back into the GDB address space."""
-            address = AddressUtil.normalize_address(address, memalign_size=self.memalign_size)
-            for anchor, base in self.aliases.items():
-                if base <= address < base + self.alias_window:
-                    return anchor + address - base
-                if self.use_alias and is_x86_64():
-                    overflow = base + self.alias_window
-                    if overflow <= address < overflow + self.alias_window:
-                        return address - overflow
-            if self.use_alias and is_x86_64() and address & (1 << 47):
-                address |= 0xffff_0000_0000_0000
             return AddressUtil.normalize_address(address, memalign_size=self.memalign_size)
 
-        def is_kernel_address(self, value):
-            """Return whether an anchored value is a valid address or the end of a valid area, unlike -1 and -EINVAL
-            (ERR_PTR) that share the anchor with the kernel. The result is remembered per page."""
-            for page in (value & self.page_mask, (value - 1) & self.page_mask):
-                if page not in self.valid_pages:
-                    self.valid_pages[page] = is_valid_addr(page)
-                if self.valid_pages[page]:
-                    return True
-            return False
-
-        def translate_pointers(self, data):
-            """Rewrite pointer-sized values in mapped data for Unicorn."""
-            if not self.use_alias:
-                return data
-            data = bytearray(data)
-            for i in range(0, len(data) - self.ptrsize + 1, self.ptrsize):
-                value = int.from_bytes(data[i:i + self.ptrsize], self.endian)
-                if self.anchor(value) is not None:
-                    if self.is_kernel_address(value):
-                        value = self.to_emu(value)
-                        data[i:i + self.ptrsize] = int(value).to_bytes(self.ptrsize, self.endian)
-                    continue
-                for candidate in self.arm64_kernel_address_candidates(value):
-                    try:
-                        if is_valid_addr(candidate):
-                            value = self.to_emu(candidate)
-                            data[i:i + self.ptrsize] = int(value).to_bytes(self.ptrsize, self.endian)
-                            break
-                    except Exception:
-                        pass
-            return bytes(data)
+        def tlb_fill_hook(self, _emu, address, _access, entry, _user_data):
+            """Tell Unicorn the address where the page is mapped."""
+            entry.paddr = self.to_emu(address)
+            entry.perms = Permission.ALL # noqa: V101
+            return True
 
         def guard_hook(self, hook):
             """Wrap a hook to keep Ctrl-C in it, since the binding of Unicorn drops it when emu_start fails."""
@@ -37637,7 +38019,8 @@ class UnicornEmulator:
                 self.mapped.add(address & self.page_mask)
                 self.synthetic_pages.add(address & self.page_mask)
                 return True
-            if address == 0:
+            # valid in some cases (e.g., the interrupt vectors of x86_16)
+            if address == 0 and not is_valid_addr(0):
                 return False
             if access in (
                 getattr(self.unicorn, "UC_MEM_READ_PROT", -1),
@@ -37650,81 +38033,10 @@ class UnicornEmulator:
                         self.changed_mem.pop(address + i, None)
                 return False
 
-            mapped = None
-            offset = self.from_emu(address)
-            # gs-segment per-cpu access: the classic `gs:[off]` form carries a small per-cpu
-            # offset, while the RIP-relative `gs:[rip + disp]` form (emitted by recent kernels)
-            # resolves to a full anchored kernel address, so route anchored offsets through
-            # gs_base/per-cpu base as well instead of treating them as a raw mapping.
-            if (
-                is_x86_64()
-                and self.use_alias
-                and self.current_segment == "gs"
-                and (offset < self.alias_window or self.anchor(offset) is not None)
-            ):
-                self.last_map_error = None
-                self.last_map_source = None
-                emu_page = AddressUtil.normalize_address(address) & self.page_mask
-                offset_page = self.from_emu(emu_page) & self.page_mask
-                if emu_page in self.mapped:
-                    mapped = True
-                else:
-                    bases = []
-                    if self.gs_base is not None:
-                        bases.append(("gs_base", self.gs_base))
-                    try:
-                        # `Kernel.per_cpu()` is cached per stop, so no local copy is kept
-                        per_cpu_offsets = Kernel.per_cpu().offsets
-                    except Exception:
-                        per_cpu_offsets = []
-                    if per_cpu_offsets:
-                        try:
-                            cpu = max(0, gdb.selected_thread().num - 1)
-                        except Exception:
-                            cpu = 0
-                        if cpu >= len(per_cpu_offsets):
-                            ordered = per_cpu_offsets
-                        else:
-                            ordered = per_cpu_offsets[cpu:cpu + 1]
-                            ordered += per_cpu_offsets[:cpu] + per_cpu_offsets[cpu + 1:]
-                        bases.extend(("per_cpu", base) for base in ordered)
-                    errors = []
-                    for name, base in bases:
-                        source_page = AddressUtil.normalize_address(base + offset_page) & self.page_mask
-                        data, error = self.read_page(source_page)
-                        if data is None:
-                            errors.append(error)
-                            continue
-                        try:
-                            self.emu.mem_map(emu_page, self.page_size, Permission.ALL)
-                        except self.unicorn.UcError as e:
-                            self.last_map_error = "mem_map {:#x}: {!s}".format(emu_page, e)
-                            mapped = False
-                            break
-                        self.mapped.add(emu_page)
-                        try:
-                            if not is_fetch:
-                                data = self.translate_pointers(data)
-                            self.emu.mem_write(emu_page, data)
-                        except self.unicorn.UcError as e:
-                            self.last_map_error = "mem_write {:#x}: {!s}".format(emu_page, e)
-                            self.emu.mem_unmap(emu_page, self.page_size)
-                            self.mapped.discard(emu_page)
-                            mapped = False
-                            break
-                        self.last_map_source = "{:s}+{:#x}->{:#x}".format(name, offset_page, source_page)
-                        mapped = True
-                        break
-                    if mapped is None and bases:
-                        self.last_map_error = "; ".join(x for x in errors if x) or "per-cpu page not found"
-                        mapped = False
-            if mapped is None:
-                mapped = self.map_page(address, zero_fill=is_write, translate=not is_fetch, emu_address=True)
+            mapped = self.map_page(address, zero_fill=is_write, emu_address=True)
             self.last_fault["mapped"] = mapped
             if self.last_map_error:
                 self.last_fault["map_error"] = self.last_map_error
-            if self.last_map_source:
-                self.last_fault["map_source"] = self.last_map_source
             return mapped
 
         def read_page(self, page):
@@ -37743,10 +38055,9 @@ class UnicornEmulator:
                 return bytes(data), None
             return None, "read_memory {:#x}-{:#x} failed".format(page, page + self.page_size)
 
-        def map_page(self, address, zero_fill=False, translate=True, emu_address=False):
+        def map_page(self, address, zero_fill=False, emu_address=False):
             """Map a GDB or Unicorn page into the emulator."""
             self.last_map_error = None
-            self.last_map_source = None
             if address is None:
                 self.last_map_error = "address is None"
                 return False
@@ -37757,6 +38068,9 @@ class UnicornEmulator:
             page = self.from_emu(emu_page) & self.page_mask
             if emu_page in self.mapped:
                 return True
+            if self.is_unmapped(emu_page):
+                self.last_map_error = "unmapped in the emulation"
+                return False
             if not is_in_kernel():
                 section = ProcessMap.process_lookup_address(page)
             else:
@@ -37770,40 +38084,37 @@ class UnicornEmulator:
 
             data, error = self.read_page(page)
             if data is None:
-                if error:
-                    errors = [error]
+                if not zero_fill:
+                    is_fillable = False
+                elif is_in_kernel():
+                    # the user space of RV32 is also above the MSB, until just below vmemmap (0x9e000000 or 0x9f000000)
+                    if is_riscv32():
+                        is_kernel_page = page >= 0x9e00_0000
+                    else:
+                        is_kernel_page = KernelAddressHeuristicFinderUtil.is_kernel_space(page)
+                    if is_kernel_page:
+                        # QEMU cannot read some MMIO (e.g., IOAPIC of KVM)
+                        is_fillable = is_qemu_system() and QemuMonitor.gva2gpa(page) is not None
+                    else:
+                        # the kernel handles the page fault of a user page not touched yet (e.g., copy_to_user), except for
+                        # the NULL page (e.g., a member of a NULL structure), since vm.mmap_min_addr is 65536 by default
+                        is_fillable = page >= 0x1_0000
                 else:
-                    errors = []
-                for candidate in self.arm64_kernel_address_candidates(page, allow_low=True):
-                    source_page = candidate & self.page_mask
-                    data, source_error = self.read_page(source_page)
-                    if data is not None:
-                        self.last_map_source = "aarch64_kernel+{:#x}->{:#x}".format(
-                            page & 0xffff_ffff, source_page,
-                        )
-                        break
-                    if source_error:
-                        errors.append(source_error)
-                if data is None:
-                    if not zero_fill or (not is_in_kernel() and section is None):
-                        if errors:
-                            self.last_map_error = "; ".join(errors)
-                        else:
-                            self.last_map_error = error
-                        self.emu.mem_unmap(emu_page, self.page_size)
-                        self.mapped.discard(emu_page)
-                        return False
-                    data = b"\x00" * self.page_size
+                    is_fillable = section is not None
+                if not is_fillable:
+                    self.last_map_error = error
+                    self.emu.mem_unmap(emu_page, self.page_size)
+                    self.mapped.discard(emu_page)
+                    return False
+                data = b"\x00" * self.page_size
 
             try:
-                if translate:
-                    self.emu.mem_write(emu_page, self.translate_pointers(data))
-                else:
-                    self.emu.mem_write(emu_page, data)
+                self.emu.mem_write(emu_page, data)
                 # the maps of a core file come from NT_FILE without permissions if the core file cannot be read,
                 # so all of them are r--
                 if section is not None and not is_core_file():
                     self.emu.mem_protect(emu_page, self.page_size, section.permission.value)
+                    self.page_prots[emu_page] = section.permission.value
             except self.unicorn.UcError as e:
                 self.last_map_error = "mem_write {:#x}: {!s}".format(emu_page, e)
                 self.emu.mem_unmap(emu_page, self.page_size)
@@ -37824,20 +38135,7 @@ class UnicornEmulator:
                 except self.unicorn.UcError:
                     pass
                 return
-            value = AddressUtil.normalize_address(value)
-            for candidate in self.arm64_kernel_address_candidates(value):
-                try:
-                    if is_valid_addr(candidate):
-                        value = candidate
-                        break
-                except Exception:
-                    pass
-            if self.anchor(value) is not None:
-                try:
-                    if self.is_kernel_address(value):
-                        value = self.to_emu(value)
-                except Exception:
-                    pass
+            value = AddressUtil.normalize_address(value, memalign_size=self.memalign_size)
             try:
                 self.emu.reg_write(self.regs[name], value)
             except self.unicorn.UcError:
@@ -37886,6 +38184,9 @@ class UnicornEmulator:
                     emu, self.unicorn.UC_MEM_WRITE_UNMAPPED, max(address, page), size, value, _user_data,
                 ):
                     return
+                # the write fails after this
+                if not self.page_prots.get(page, Permission.ALL) & Permission.WRITE:
+                    return
             if self.mem_write_callback is not None:
                 self.mem_write_callback(emu, _access, address, size, value, _user_data)
             if self.kwargs["only_insns"]:
@@ -37905,12 +38206,25 @@ class UnicornEmulator:
                 self.changed_mem[accessed]["type"] = "modified"
             return
 
+        def check_protection(self, address, size, prot):
+            """Raise the error of Unicorn if a page refuses the access of an instruction emulated in gef (e.g., AVX2), since
+            mem_read and mem_write of Unicorn ignore the protection."""
+            for page in range(address & self.page_mask, address + size, self.page_size):
+                if self.page_prots.get(page, Permission.ALL) & prot:
+                    continue
+                if prot == Permission.READ:
+                    raise self.unicorn.UcError(self.unicorn.UC_ERR_READ_PROT)
+                if prot == Permission.WRITE:
+                    raise self.unicorn.UcError(self.unicorn.UC_ERR_WRITE_PROT)
+                raise self.unicorn.UcError(self.unicorn.UC_ERR_FETCH_PROT)
+            return
+
         def read_code(self, pc):
             """Read up to one instruction worth of bytes from emulator memory."""
             out = bytearray()
             addr = pc
             while len(out) < 16:
-                if not self.map_page(addr, translate=False):
+                if not self.map_page(addr):
                     break
                 emu_addr = self.to_emu(addr)
                 page_off = emu_addr & (self.page_size - 1)
@@ -37931,6 +38245,12 @@ class UnicornEmulator:
                     thumb = 0
                 if thumb:
                     cs = self.cs_thumb
+                    # capstone gives the condition to an instruction in an IT block only after `it`, so put it before
+                    itstate = self.get_arm32_itstate()
+                    if itstate & 0xf:
+                        for insn in cs.disasm(bytes([(itstate & 0xf0) | 0x8, 0xbf]) + code, addr - 2):
+                            if insn.address == addr:
+                                return insn
                 else:
                     cs = self.cs_arm
             else:
@@ -37967,9 +38287,10 @@ class UnicornEmulator:
                 elif re.fullmatch(r"\$d\d+", name):
                     width, per_line = 16, 4
                 else:
-                    if self.use_alias:
-                        value = self.from_emu(value)
                     width, per_line = current_arch.ptrsize * 2, 4
+                    # x32 has 64-bit registers
+                    if is_x86_64():
+                        width = 16
                 # e.g., $xmm0 of x86_32 starts a new line after $eip and $eflags
                 if line and width != prev_width:
                     gef_print(line)
@@ -38005,6 +38326,13 @@ class UnicornEmulator:
             prev_address = None
             for chunk in sliced:
                 address = chunk[0][0]
+                # the hook receives the value before the byte swap (e.g., movbe), so read the written one
+                try:
+                    data = self.emu.mem_read(address, 16)
+                except self.unicorn.UcError:
+                    data = b"" # e.g., a page unmapped by emulate_munmap
+                for (_, change), byte in zip(chunk, data):
+                    change["after"] = byte
                 prefix = "{:#0{:d}x}".format(self.from_emu(address), current_arch.ptrsize * 2 + 2)
                 before = ""
                 after = ""
@@ -38012,15 +38340,6 @@ class UnicornEmulator:
                     word = chunk[i * current_arch.ptrsize:(i + 1) * current_arch.ptrsize]
                     afters = bytes(x[1]["after"] for x in word)
                     befores = bytes(x[1]["before"] for x in word)
-                    # the pointers in the alias space are shown as those of the kernel (see translate_pointers)
-                    if self.use_alias:
-                        restored = []
-                        for data in (afters, befores):
-                            value = int.from_bytes(data, self.endian)
-                            if any(base <= value < base + self.alias_window for base in self.aliases.values()):
-                                data = self.from_emu(value).to_bytes(self.ptrsize, self.endian)
-                            restored.append(data)
-                        afters, befores = restored
                     atmp = []
                     btmp = []
                     for j in range(current_arch.ptrsize):
@@ -38127,8 +38446,8 @@ class UnicornEmulator:
 
         def handle_syscall(self, insn):
             """Emulate (or report) a syscall; return None to continue or a reason to stop."""
-            # ARM32: a conditional one (e.g., `svcne` of ARM, and svc in an IT block of Thumb, which capstone decodes alone
-            # without the condition) is skipped if the condition is false. ITSTATE advances in both cases
+            # ARM32: a conditional one (e.g., `svcne` of ARM, and svc in an IT block of Thumb, whose encoding has no
+            # condition) is skipped if the condition is false. ITSTATE advances in both cases
             itstate = 0
             if is_arm32():
                 itstate = self.get_arm32_itstate()
@@ -38209,9 +38528,8 @@ class UnicornEmulator:
             entry = self.mmap_entry
             if sysno != entry.nr:
                 return False
+            # just a hint without MAP_FIXED (e.g., aligned_heap_area of new_heap), so it is ignored
             a1 = self.emu.reg_read(self.regs[entry.arg_regs[0]])
-            if a1 != 0:
-                return False
             a2 = self.emu.reg_read(self.regs[entry.arg_regs[1]])
             if a2 == 0:
                 return False
@@ -38222,9 +38540,11 @@ class UnicornEmulator:
             a3 = self.emu.reg_read(self.regs[entry.arg_regs[2]]) & 7
             a4 = self.emu.reg_read(self.regs[entry.arg_regs[3]])
             flags = 0x22 # MAP_ANONYMOUS|MAP_PRIVATE
+            noreserve = 0x4000 # MAP_NORESERVE (e.g., new_heap of glibc 2.31), which changes nothing visible
             if is_mips():
                 flags = 0x802 # MAP_ANONYMOUS is 0x800 (0x20 is MAP_RENAME)
-            if a4 != flags:
+                noreserve = 0x400
+            if a4 & ~noreserve != flags:
                 return False
             a5 = read_arg(entry.arg_regs[4])
             if a5 not in (0xffff_ffff, (1 << (current_arch.ptrsize * 8)) - 1):
@@ -38235,7 +38555,7 @@ class UnicornEmulator:
             # __kernel_vsyscall runs `push ebp; mov ebp, esp; sysenter; int 0x80`, and unicorn skips sysenter,
             # so the sixth argument is at [esp]
             pc = self.emu.reg_read(self.pc_reg)
-            if is_x86_32() and self.map_page(pc - 2, translate=False, emu_address=True):
+            if is_x86_32() and self.map_page(pc - 2, emu_address=True):
                 if self.emu.mem_read(pc - 2, 2) == b"\x0f\x34":
                     a6 = read_arg("$esp+0")
 
@@ -38250,6 +38570,7 @@ class UnicornEmulator:
             for page in range(map_start & self.page_mask, map_start + size, self.page_size):
                 self.mapped.add(page)
                 self.synthetic_pages.add(page)
+                self.page_prots[page] = a3
             if not self.kwargs["quiet"]:
                 gef_print("  --> syscall={:d} (emulated)".format(sysno))
                 gef_print("    --> {:#x} = mmap({:#x}, {:#x}, {:#x}, {:#x}, {:#x}, {:#x})".format(
@@ -38257,26 +38578,60 @@ class UnicornEmulator:
                 ))
             return True
 
+        def iter_page_runs(self, pages):
+            """Yield (start, size) of each contiguous run of the sorted pages. Unicorn takes the time proportional to the
+            size of the region or the number of the regions for each call, so they are not mapped or unmapped one by one."""
+            start = end = None
+            for page in pages:
+                if page != end:
+                    if start is not None:
+                        yield start, end - start
+                    start = page
+                end = page + self.page_size
+            if start is not None:
+                yield start, end - start
+            return
+
+        def unmap_pages(self, start, end):
+            """Unmap the mapped pages in the range, since only the touched pages are mapped (e.g., a mmapped chunk)."""
+            pages = sorted(page for page in self.mapped if start <= page < end)
+            for run_start, size in self.iter_page_runs(pages):
+                self.emu.mem_unmap(run_start, size)
+            self.mapped.difference_update(pages)
+            self.synthetic_pages.difference_update(pages)
+            for page in pages:
+                self.page_prots.pop(page, None)
+            self.unmapped_ranges.append((start, end))
+            return
+
+        def is_unmapped(self, page):
+            """Return whether the page was unmapped in the emulation, while the process may still have it."""
+            if page in self.mapped:
+                return False
+            return any(start <= page < end for start, end in self.unmapped_ranges)
+
+        def map_pages(self, start, end):
+            """Map the pages not mapped yet in the range, and return them."""
+            pages = [page for page in range(start, end, self.page_size) if page not in self.mapped]
+            for run_start, size in self.iter_page_runs(pages):
+                self.emu.mem_map(run_start, size, Permission.ALL)
+            self.mapped.update(pages)
+            return pages
+
         def emulate_munmap(self, sysno):
             """Best-effort emulation of munmap."""
             entry = self.munmap_entry
             if sysno != entry.nr:
                 return False
-            a1 = self.emu.reg_read(self.regs[entry.arg_regs[0]])
+            a1 = self.to_emu(self.emu.reg_read(self.regs[entry.arg_regs[0]]))
             a2 = self.emu.reg_read(self.regs[entry.arg_regs[1]])
             # the kernel rounds the length up to the page size (see below), but not the address
             if a2 == 0 or (a1 & (self.page_size - 1)) != 0:
                 return False
-            # Only the touched pages are mapped (e.g., a mmapped chunk of try-free), so unmap them one by one.
-            for page in range(a1 & self.page_mask, a1 + a2, self.page_size):
-                if page not in self.mapped:
-                    continue
-                try:
-                    self.emu.mem_unmap(page, self.page_size)
-                except Exception:
-                    return False
-                self.mapped.discard(page)
-                self.synthetic_pages.discard(page)
+            try:
+                self.unmap_pages(a1, a1 + a2)
+            except Exception:
+                return False
             self.emu.reg_write(self.regs[entry.ret_regs[0]], 0)
             if not self.kwargs["quiet"]:
                 gef_print("  --> syscall={:d} (emulated)".format(sysno))
@@ -38288,7 +38643,7 @@ class UnicornEmulator:
             entry = self.mremap_entry
             if sysno != entry.nr:
                 return False
-            a1 = self.emu.reg_read(self.regs[entry.arg_regs[0]])
+            a1 = self.to_emu(self.emu.reg_read(self.regs[entry.arg_regs[0]]))
             a2 = self.emu.reg_read(self.regs[entry.arg_regs[1]])
             a3 = self.emu.reg_read(self.regs[entry.arg_regs[2]])
             a4 = self.emu.reg_read(self.regs[entry.arg_regs[3]])
@@ -38313,23 +38668,12 @@ class UnicornEmulator:
                         return False # no free space found
 
             if new_start == a1:
-                # Only the touched pages are mapped, so map or unmap the difference page by page
-                for page in range(a1 + new_size, a1 + old_size, self.page_size):
-                    if page not in self.mapped:
-                        continue
-                    try:
-                        self.emu.mem_unmap(page, self.page_size)
-                    except Exception:
-                        return False
-                    self.mapped.discard(page)
-                    self.synthetic_pages.discard(page)
-                for page in range(a1 + old_size, a1 + new_size, self.page_size):
-                    try:
-                        self.emu.mem_map(page, self.page_size, Permission.ALL)
-                    except Exception:
-                        return False
-                    self.mapped.add(page)
-                    self.synthetic_pages.add(page)
+                # map or unmap only the difference
+                try:
+                    self.unmap_pages(a1 + new_size, a1 + old_size)
+                    self.synthetic_pages.update(self.map_pages(a1 + old_size, a1 + new_size))
+                except Exception:
+                    return False
             else:
                 # The untouched pages are also copied from the process
                 data = bytearray()
@@ -38345,10 +38689,7 @@ class UnicornEmulator:
                 for page in range(new_start, new_start + new_size, self.page_size):
                     self.mapped.add(page)
                     self.synthetic_pages.add(page)
-                for page in range(a1, a1 + old_size, self.page_size):
-                    self.emu.mem_unmap(page, self.page_size)
-                    self.mapped.discard(page)
-                    self.synthetic_pages.discard(page)
+                self.unmap_pages(a1, a1 + old_size)
 
             self.emu.reg_write(self.regs[entry.ret_regs[0]], new_start)
             if not self.kwargs["quiet"]:
@@ -38381,24 +38722,13 @@ class UnicornEmulator:
             # brk is byte-granular, but the heap mapping is bounded by page-aligned breaks
             old_end = (self.current_brk + self.page_size - 1) & self.page_mask
             new_end = (a1 + self.page_size - 1) & self.page_mask
-            if new_end > old_end:
-                for page in range(old_end, new_end, self.page_size):
-                    if page in self.mapped:
-                        continue
-                    try:
-                        self.emu.mem_map(page, self.page_size, Permission.ALL)
-                    except Exception:
-                        return False
-                    self.mapped.add(page)
-            else:
-                for page in range(new_end, old_end, self.page_size):
-                    if page not in self.mapped:
-                        continue
-                    try:
-                        self.emu.mem_unmap(page, self.page_size)
-                    except Exception:
-                        return False
-                    self.mapped.discard(page)
+            try:
+                if new_end > old_end:
+                    self.map_pages(old_end, new_end)
+                else:
+                    self.unmap_pages(new_end, old_end)
+            except Exception:
+                return False
 
             self.emu.reg_write(self.regs[entry.ret_regs[0]], a1)
             if not self.kwargs["quiet"]:
@@ -38412,7 +38742,7 @@ class UnicornEmulator:
             entry = self.mprotect_entry
             if sysno != entry.nr:
                 return False
-            a1 = self.emu.reg_read(self.regs[entry.arg_regs[0]])
+            a1 = self.to_emu(self.emu.reg_read(self.regs[entry.arg_regs[0]]))
             a2 = self.emu.reg_read(self.regs[entry.arg_regs[1]])
             a3 = self.emu.reg_read(self.regs[entry.arg_regs[2]])
             if a2 == 0 or (a1 & (self.page_size - 1)) != 0:
@@ -38425,15 +38755,22 @@ class UnicornEmulator:
             # The pages not mapped yet are read from the process (e.g., W^X), and the pages reserved with PROT_NONE
             # (which may not be read) are mapped with zero.
             for page in range(a1, a1 + a2, self.page_size):
+                if self.is_unmapped(page):
+                    return False
                 try:
-                    if page in self.mapped or self.map_page(page, zero_fill=True, emu_address=True):
-                        self.emu.mem_protect(page, self.page_size, Permission.READ | Permission.WRITE)
-                    else:
+                    if page not in self.mapped and not self.map_page(page, zero_fill=True, emu_address=True):
                         self.emu.mem_map(page, self.page_size, Permission.READ | Permission.WRITE)
                 except Exception:
                     return False
                 self.mapped.add(page)
                 self.protected_pages[page] = a3
+                self.page_prots[page] = Permission.READ | Permission.WRITE
+            # not one by one (see iter_page_runs)
+            size = (a2 + self.page_size - 1) & self.page_mask
+            try:
+                self.emu.mem_protect(a1, size, Permission.READ | Permission.WRITE)
+            except Exception:
+                return False
 
             self.emu.reg_write(self.regs[entry.ret_regs[0]], 0)
             if not self.kwargs["quiet"]:
@@ -38446,7 +38783,7 @@ class UnicornEmulator:
             entry = self.madvise_entry
             if sysno != entry.nr:
                 return False
-            a1 = self.emu.reg_read(self.regs[entry.arg_regs[0]])
+            a1 = self.to_emu(self.emu.reg_read(self.regs[entry.arg_regs[0]]))
             a2 = self.emu.reg_read(self.regs[entry.arg_regs[1]])
             a3 = self.emu.reg_read(self.regs[entry.arg_regs[2]])
             if (a1 & (self.page_size - 1)) != 0:
@@ -38464,6 +38801,8 @@ class UnicornEmulator:
                 # Linux fails for an unmapped page (ENOMEM). The maps lack the pages made by the emulation (e.g., mmap),
                 # and some modes lack the maps (e.g., qemu-system)
                 if section is None and page not in self.mapped and not is_valid_addr(page):
+                    return False
+                if self.is_unmapped(page):
                     return False
                 if a3 in (14, 15):
                     continue
@@ -38641,13 +38980,16 @@ class UnicornEmulator:
                 if reg is not None and reg not in self.regs:
                     return "unsupported {:s} register {:s}".format(insn.mnemonic, reg)
             try:
-                mem_addr = self.emu.reg_read(self.regs[base_reg])
+                mem_addr = self.to_emu(self.emu.reg_read(self.regs[base_reg]))
                 if not self.map_page(mem_addr, emu_address=True):
                     if self.last_map_error:
                         detail = " ({:s})".format(self.last_map_error)
                     else:
                         detail = ""
                     return "cannot map {:#x}{:s}".format(self.from_emu(mem_addr), detail)
+                # cas also needs a writable page if the comparison fails
+                self.check_protection(mem_addr, width, Permission.WRITE)
+                self.check_protection(mem_addr, width, Permission.READ)
                 mask = (1 << (width * 8)) - 1
                 mem_val = int.from_bytes(bytes(self.emu.mem_read(mem_addr, width)), "little")
                 if src_reg is not None:
@@ -38728,7 +39070,7 @@ class UnicornEmulator:
                 # cpyp/cpym/cpye (memmove) copy backward if needed, where Xd and Xs stay at the start
                 is_move = re.match(r"cpy[pme]", mnemonic) is not None
                 if re.match(r"(?:setg?|cpyf?)p", mnemonic):
-                    moved = not (is_move and src < dst < src + size)
+                    moved = not (is_move and self.to_emu(src) < self.to_emu(dst) < self.to_emu(src) + size)
                 elif size >> 63:
                     # the state of option A after a forward prologue: Xd and Xs at the end, and the negative Xn
                     size = (1 << 64) - size
@@ -38742,16 +39084,23 @@ class UnicornEmulator:
                 if size > 0x10_0000: # too large to emulate in Python
                     return "unsupported {:s} of size {:#x}".format(insn.mnemonic, size)
                 if size:
+                    # the registers keep the tags
+                    emu_dst = self.to_emu(dst)
                     if mnemonic.startswith("set"):
                         data = bytes([src & 0xff]) * size
                     else:
-                        for page in range(src & self.page_mask, src + size, self.page_size):
+                        emu_src = self.to_emu(src)
+                        for page in range(emu_src & self.page_mask, emu_src + size, self.page_size):
                             if not self.map_page(page, emu_address=True):
                                 return "cannot map {:#x}".format(self.from_emu(page))
+                        self.check_protection(emu_src, size, Permission.READ)
                         # read all at first, so an overlapping copy works like memmove
-                        data = bytes(self.emu.mem_read(src, size))
-                    self.mem_write_hook(self.emu, self.unicorn.UC_MEM_WRITE, dst, size, int.from_bytes(data, "little"), None)
-                    self.emu.mem_write(dst, data)
+                        data = bytes(self.emu.mem_read(emu_src, size))
+                    self.mem_write_hook(
+                        self.emu, self.unicorn.UC_MEM_WRITE, emu_dst, size, int.from_bytes(data, "little"), None,
+                    )
+                    self.check_protection(emu_dst, size, Permission.WRITE)
+                    self.emu.mem_write(emu_dst, data)
                     self.emu.reg_write(self.regs[size_reg], 0)
                     if moved:
                         self.emu.reg_write(self.regs[dst_reg], dst + size)
@@ -38810,17 +39159,15 @@ class UnicornEmulator:
                 if mnemonic.startswith("ldra"):
                     if match.group(3):
                         value += int(match.group(3), 0)
-                    # Unicorn has no TBI, so the tag of the user space is dropped only for the access
-                    address = value
-                    if not value & (1 << 55):
-                        address &= mask
-                    address = self.to_emu(address)
+                    # the register keeps the tag, which is dropped only for the access
+                    address = self.to_emu(value)
                     if not self.map_page(address, emu_address=True):
                         if self.last_map_error:
                             detail = " ({:s})".format(self.last_map_error)
                         else:
                             detail = ""
                         return "cannot map {:#x}{:s}".format(self.from_emu(address), detail)
+                    self.check_protection(address, 8, Permission.READ)
                     loaded = int.from_bytes(bytes(self.emu.mem_read(address, 8)), "little")
                     if match.group(4):
                         self.write_reg(reg, value)
@@ -38990,6 +39337,7 @@ class UnicornEmulator:
                     # as Unicorn fails (e.g., strlen(NULL)), not as an unsupported instruction
                     if not self.map_page(page, emu_address=True):
                         raise self.unicorn.UcError(self.unicorn.UC_ERR_READ_UNMAPPED)
+                self.check_protection(address, size, Permission.READ)
                 return bytes(self.emu.mem_read(address, size))
 
             def write_operand(operand, data):
@@ -39001,6 +39349,7 @@ class UnicornEmulator:
                 address = self.get_x86_address(insn, operand)
                 value = int.from_bytes(data, "little")
                 self.mem_write_hook(self.emu, self.unicorn.UC_MEM_WRITE, address, len(data), value, None)
+                self.check_protection(address, len(data), Permission.WRITE)
                 self.emu.mem_write(address, data)
                 return
 
@@ -39102,7 +39451,7 @@ class UnicornEmulator:
             # these read the first xmm operand without writing it
             not_written = (
                 "vptest", "vtestps", "vtestpd", "vucomiss", "vucomisd", "vcomiss", "vcomisd",
-                "vpcmpistri", "vpcmpestri", "vpcmpistrm", "vpcmpestrm",
+                "vpcmpistri", "vpcmpestri", "vpcmpistrm", "vpcmpestrm", "vmaskmovdqu",
             )
             if not mnemonic.startswith("v"):
                 return
@@ -39134,6 +39483,7 @@ class UnicornEmulator:
                 # xsave does not write all of the header, whose other bits make xrstor fail, so it is cleared first
                 header = self.get_x86_address(insn, operand) + 512
                 self.mem_write_hook(self.emu, self.unicorn.UC_MEM_WRITE, header, 64, 0, None)
+                self.check_protection(header, 64, Permission.WRITE)
                 self.emu.mem_write(header, bytes(64))
                 # 0f c7 /4 -> 0f ae /4 only in the emulator, where the translated code is dropped before and after the run
                 self.emu.mem_write(start, opcodes.replace(b"\x0f\xc7", b"\x0f\xae", 1))
@@ -39174,14 +39524,8 @@ class UnicornEmulator:
             """Emulate one instruction; return None on success or a reason string on stop."""
             self.last_fault = None
             self.last_map_error = None
-            self.current_segment = None
             mnemonic = insn.mnemonic.lower()
             op_str = insn.op_str.lower()
-            if is_x86():
-                if "gs:" in op_str:
-                    self.current_segment = "gs"
-                elif "fs:" in op_str:
-                    self.current_segment = "fs"
             # arm32 TLS access via mrc p15 (handled directly for userland and kernel)
             if is_arm32():
                 reason = self.emulate_arm32_mrc(insn)
@@ -39219,6 +39563,11 @@ class UnicornEmulator:
                 # its delay slot. So use count=1 with the end that is never reached (a branch runs with its delay slot),
                 # unless the emulation stops at the next address, which may be a delay slot (it stops before that)
                 end = 0
+                # a compact branch of R6 (e.g., `bnezc`) also runs the next instruction if it is not taken, so it stops before
+                # that too. The PC does not tell whether it is taken there if it goes to itself (the offset is -1)
+                compact = mnemonic.startswith("b") and mnemonic.endswith("c")
+                if compact and bytes(insn.bytes[:2]) != b"\xff\xff":
+                    end = start + insn.size
                 if stop_address == insn.address + insn.size:
                     end = self.to_emu(stop_address)
             self.write_pc(insn.address)
@@ -39236,13 +39585,14 @@ class UnicornEmulator:
             # but up to MAX_REP_ROUNDS rounds (e.g., a huge rcx), where it stops at the instruction. The count has
             # the last round, which only finds that the count register is 0
             count = 1
-            if (is_x86_32() or is_x86_64()) and re.match(r"rep(?:n?[ez])? (?:movs|stos|lods|cmps|scas)", mnemonic):
+            if is_x86() and re.match(r"rep(?:n?[ez])? (?:movs|stos|lods|cmps|scas)", mnemonic):
                 count = self.MAX_REP_ROUNDS + 1
             try:
                 self.emu.emu_start(start, end, count=count)
             except self.unicorn.UcError as e:
                 detail = str(e)
-                if self.last_fault is not None:
+                # an access to a page mapped on demand is not the cause (e.g., `div` by 0 in the page)
+                if self.last_fault is not None and not self.last_fault.get("mapped"):
                     address = self.last_fault.get("address")
                     if address is not None:
                         detail += " (access={:s}, addr={:#x}".format(self.last_fault.get("access", "?"), address)
@@ -39251,29 +39601,34 @@ class UnicornEmulator:
                         detail += ")"
                 return detail
             finally:
-                self.current_segment = None
                 # Ctrl-C in a hook only stops Unicorn (see guard_hook and unraisable_hook)
                 if self.interrupted:
                     raise KeyboardInterrupt
-            if count > 1 and self.emu.reg_read(self.pc_reg) == start:
-                return "rep limit reached ({:#x} rounds)".format(self.MAX_REP_ROUNDS)
+            if count > 1:
+                pc = self.emu.reg_read(self.pc_reg)
+                # EIP of x86_16 is the offset from CS (see write_pc)
+                if is_x86_16():
+                    pc += self.emu.reg_read(self.unicorn.x86_const.UC_X86_REG_CS) << 4
+                if pc == start:
+                    return "rep limit reached ({:#x} rounds)".format(self.MAX_REP_ROUNDS)
             if is_x86():
                 self.zero_ymm_upper(mnemonic, op_str)
             if itstate & 0xf == 0x8:
                 self.advance_arm32_itstate(itstate)
-            if is_mips() and end:
-                self.write_pc(stop_address)
+            # a taken compact branch has moved it to the target
+            if is_mips() and end and self.emu.reg_read(self.pc_reg) == start:
+                self.write_pc(insn.address + insn.size)
             # unicorn 2.1.4 keeps the delay slot state if a hook is called in a delay slot (e.g., mem_write_hook), and runs
             # the branch target as a delay slot again. So a nop (zero) on a scratch page takes it over after a branch
             if is_mips():
                 pc = self.emu.reg_read(self.pc_reg)
-                scratch = 0xf000 & self.page_mask
-                # the nop jumps to the branch target as a delay slot, and the target is fetched
-                mapped = self.map_page(pc, translate=False, emu_address=True)
-                if pc != start + insn.size and scratch not in self.mapped and mapped:
+                scratch = max(0xf000 & self.page_mask, self.page_size)
+                if pc != start + insn.size and scratch not in self.mapped:
                     self.emu.mem_map(scratch, self.page_size, Permission.ALL)
                     try:
-                        self.emu.emu_start(scratch, 0, count=1)
+                        # the nop jumps to the branch target as a delay slot, and stops there before the target is fetched,
+                        # which may fail (e.g., not executable)
+                        self.emu.emu_start(scratch, pc, count=1)
                     finally:
                         self.emu.mem_unmap(scratch, self.page_size)
                         self.emu.reg_write(self.pc_reg, pc)
@@ -39294,7 +39649,7 @@ class UnicornEmulator:
             # unicorn fetches the next instruction even with count=1, so the end address needs a page
             # even if it is just a mark without any mapping (e.g., the return address of heap try-free).
             # It is mapped when the end is fetched (see mem_hook), so the other accesses to the page fail
-            if end is not None and not self.map_page(end, translate=False):
+            if end is not None and not self.map_page(end):
                 self.end_mark = self.to_emu(end)
 
             if not kwargs["only_insns"]:
@@ -39318,7 +39673,7 @@ class UnicornEmulator:
                             break
                     elif self.count >= nb_gadget:
                         break
-                    if not self.map_page(pc, translate=False):
+                    if not self.map_page(pc):
                         if self.last_map_error:
                             detail = " ({:s})".format(self.last_map_error)
                         else:
@@ -39338,7 +39693,8 @@ class UnicornEmulator:
                     # MIPS runs a branch with its delay slot in one step. The delay slot is counted and shown as an instruction
                     # as unicorn-emulate-script does (also if a branch-likely nullifies it), but not at the limit of -g, where
                     # it is run without being shown (as the script does)
-                    if is_mips():
+                    # A compact branch of R6 (e.g., `bnezc`) has no delay slot
+                    if is_mips() and not insn.mnemonic.replace(".hb", "").endswith("c"):
                         slot = pc + insn.size
                         if self.from_emu(self.emu.reg_read(self.pc_reg)) != slot:
                             if nb_gadget is None or self.count < nb_gadget:
@@ -39366,15 +39722,7 @@ class UnicornEmulator:
             """Emulate one instruction and return a reason string on failure."""
             self.last_fault = None
             self.last_map_error = None
-            self.last_map_source = None
-            self.current_segment = None
-            if is_x86():
-                operands = " ".join(insn.operands).lower()
-                if "gs:" in operands:
-                    self.current_segment = "gs"
-                elif "fs:" in operands:
-                    self.current_segment = "fs"
-            if not self.map_page(insn.address, translate=False):
+            if not self.map_page(insn.address):
                 if self.last_map_error:
                     detail = " ({:s})".format(self.last_map_error)
                 else:
@@ -39382,9 +39730,13 @@ class UnicornEmulator:
                 return "cannot map {:#x}{:s}".format(insn.address, detail)
             start = self.to_emu(insn.address)
             end = start + max(1, len(insn.opcodes))
-            # MIPS runs a branch with its delay slot by count=1 with the end that is never reached (see step_one)
+            # MIPS runs a branch with its delay slot by count=1 with the end that is never reached, except for a compact branch
+            # of R6 (see step_one)
             if is_mips():
-                end = 0
+                mnemonic = insn.mnemonic.lower()
+                compact = mnemonic.startswith("b") and mnemonic.endswith("c")
+                if not compact or bytes(insn.opcodes[:2]) == b"\xff\xff":
+                    end = 0
             self.write_pc(insn.address)
             # ARM: emu_start selects Thumb mode from bit 0 of the start address (see step_one).
             if is_arm32() and (self.emu.reg_read(self.regs["$cpsr"]) & 0x20):
@@ -39416,13 +39768,21 @@ class UnicornEmulator:
             count = 1
             if (is_x86_32() or is_x86_64()) and re.match(r"rep(?:n?[ez])? (?:movs|stos|lods|cmps|scas)", insn.mnemonic.lower()):
                 count = self.MAX_REP_ROUNDS + 1
+            context = None
+            if is_mips():
+                context = self.emu.context_save()
             try:
+                # unicorn 2.1.4 crashes at the next run after a fetch of MIPS fails, while future-calls goes on after the call
+                if is_mips():
+                    self.check_protection(start, len(insn.opcodes), Permission.EXECUTE)
                 self.emu.emu_start(start, end, count=count)
             except self.unicorn.UcError as e:
+                # the delay slot state remains if the delay slot fails
+                if context is not None:
+                    self.emu.context_restore(context)
                 # do not go to the target by capstone, since a real CPU also truncates EIP of `66 e9 rel16` to 16 bits
                 return str(e)
             finally:
-                self.current_segment = None
                 # Ctrl-C in a hook only stops Unicorn (see guard_hook and unraisable_hook)
                 if self.interrupted:
                     raise KeyboardInterrupt
@@ -39434,15 +39794,16 @@ class UnicornEmulator:
                 self.zero_ymm_upper(insn.mnemonic.lower(), ", ".join(insn.operands).lower())
             if itstate & 0xf == 0x8:
                 self.advance_arm32_itstate(itstate)
+            if is_mips() and end and self.emu.reg_read(self.pc_reg) == start:
+                self.write_pc(insn.address + len(insn.opcodes))
             # the delay slot state that a hook in it keeps is taken over by a nop on a scratch page (see step_one)
             if is_mips():
                 pc = self.emu.reg_read(self.pc_reg)
-                scratch = 0xf000 & self.page_mask
-                mapped = self.map_page(pc, translate=False, emu_address=True)
-                if pc != start + insn.size and scratch not in self.mapped and mapped:
+                scratch = max(0xf000 & self.page_mask, self.page_size)
+                if pc != start + insn.size and scratch not in self.mapped:
                     self.emu.mem_map(scratch, self.page_size, Permission.ALL)
                     try:
-                        self.emu.emu_start(scratch, 0, count=1)
+                        self.emu.emu_start(scratch, pc, count=1)
                     finally:
                         self.emu.mem_unmap(scratch, self.page_size)
                         self.emu.reg_write(self.pc_reg, pc)
@@ -39513,6 +39874,7 @@ class UnicornEmulateCommand(GenericCommand):
         "This command emulates entirely inside gef, without generating an external script or dumping memory to files.",
         "Memory is mapped on demand from the inferior, so Linux kernel emulation is supported (like future-calls).",
         "Kernel emulation is only supported on x86, x86-64, ARM32, and ARM64.",
+        "Kernel emulation on x86-64 needs unicorn 2.1.2 or later.",
         "Big endian is not supported.",
         "MIPS16e and microMIPS are not supported.",
         "Unicorn does not emulate syscalls (use -E to emulate mmap/munmap/mremap/brk/mprotect/madvise).",
@@ -39566,8 +39928,10 @@ class UnicornEmulateCommand(GenericCommand):
         except gdb.MemoryError:
             err("Memory read error")
             return None
-        # capstone tells the read error by itself, and stops without raising it
         if len(dis) < nb:
+            # capstone tells the read error by itself, and stops without raising it
+            if not Disasm.use_capstone():
+                err("Memory read error")
             return None
         last_insn = dis[-1]
         return last_insn.address + last_insn.size
@@ -39763,13 +40127,23 @@ class UnicornEmulateScriptCommand(GenericCommand):
         return os.path.basename(filepath)
 
     def make_script(self, kwargs):
-        arch, mode = UnicornKeystoneCapstone.get_unicorn_arch(to_string=True)
+        code_endian = Endian.endian_str()
+        if is_arm32() and Endian.is_big_endian():
+            elf = Elf.get_elf()
+            # the code is little-endian also on BE8, and unicorn switches only the data by E of the cpsr
+            if elf and elf.is_valid() and elf.e_flags & 0x0080_0000: # EF_ARM_BE8
+                code_endian = "little"
+        arch, mode = UnicornKeystoneCapstone.get_unicorn_arch(
+            current_arch.arch, current_arch.mode, code_endian == "big", to_string=True,
+        )
         unicorn_registers = UnicornKeystoneCapstone.get_unicorn_registers(to_string=True, add_sse=kwargs["add_sse"])
         if is_x86_32():
             # the segment registers are not written (see reset_regs), so do not show them as 0
             for reg in X86.special_registers:
                 unicorn_registers.pop(reg, None)
-        cs_arch, cs_mode = UnicornKeystoneCapstone.get_capstone_arch(to_string=True)
+        cs_arch, cs_mode = UnicornKeystoneCapstone.get_capstone_arch(
+            current_arch.arch, current_arch.mode, code_endian == "big", to_string=True,
+        )
         filename = self.get_filename()
 
         Cache.reset_gef_caches(all=True)
@@ -39854,6 +40228,26 @@ class UnicornEmulateScriptCommand(GenericCommand):
         content += "    for insn in cs.disasm(code, addr):\n"
         content += "        return insn\n"
         content += "\n"
+        if is_arm32():
+            content += "# the instructions in the IT block of Thumb. capstone gives the condition to them only after `it`.\n"
+            content += "# ITSTATE of the cpsr is not updated in the hooks, so the block is decoded at `it`.\n"
+            content += "it_block = {}\n"
+            content += "\n"
+            content += "def decode_it_block(emu, itstate, addr):\n"
+            content += "    it_block.clear()\n"
+            content += "    code = (0xbf00 | itstate).to_bytes(2, '{:s}') # `it` has the same bits as ITSTATE\n".format(
+                code_endian,
+            )
+            content += "    for i in range(0, 16, 2):\n"
+            content += "        try:\n"
+            content += "            code += emu.mem_read(addr + i, 2)\n"
+            content += "        except unicorn.UcError:\n"
+            content += "            break\n"
+            content += "    nb = '{:04b}'.format(itstate & 0xf).rfind('1') + 1\n"
+            content += "    for insn in list(cs_thumb.disasm(code, addr - 2))[1:nb + 1]:\n"
+            content += "        it_block[insn.address] = insn\n"
+            content += "    return\n"
+            content += "\n"
         if is_x86_32() or is_x86_64():
             content += "def is_rep(emu, address, size):\n"
             content += "    insn = disassemble(emu, emu.mem_read(address, size), address)\n"
@@ -39901,9 +40295,17 @@ class UnicornEmulateScriptCommand(GenericCommand):
         content += "            except unicorn.UcError:\n"
         content += "                # the next page may be unmapped, while unicorn runs the instruction before it\n"
         content += "                break\n"
-        content += "            insn = disassemble(emu, code, address)\n"
+        if is_arm32():
+            content += "            insn = it_block.pop(address, None) or disassemble(emu, code, address)\n"
+        else:
+            content += "            insn = disassemble(emu, code, address)\n"
         content += "            if insn:\n"
         content += "                break\n"
+        if is_arm32():
+            content += "        if insn and re.fullmatch('it[te]*', insn.mnemonic):\n"
+            content += "            decode_it_block(emu, int.from_bytes(insn.bytes, '{:s}') & 0xff, address + 2)\n".format(
+                code_endian,
+            )
         content += "        # capstone may not know an instruction that unicorn runs (e.g., vsetvli of capstone 5)\n"
         content += "        if insn:\n"
         content += "            code_hex, mnemonic, op_str = code[:insn.size].hex(), insn.mnemonic, insn.op_str\n"
@@ -40038,16 +40440,19 @@ class UnicornEmulateScriptCommand(GenericCommand):
                 else:
                     arg_reads.append("emu.reg_read(registers['{:s}'])".format(reg))
             flags = 0x22 # MAP_ANONYMOUS|MAP_PRIVATE
+            noreserve = 0x4000 # MAP_NORESERVE
             if is_mips():
                 flags = 0x802 # MAP_ANONYMOUS is 0x800 (0x20 is MAP_RENAME)
+                noreserve = 0x400
+            elif is_ppc() or is_sparc():
+                noreserve = 0x40
 
             content += "def emulate_mmap(emu, sysno):\n"
             content += "    if sysno != {:d}:\n".format(mmap_entry.nr)
             content += "        return False\n"
             content += "\n"
+            content += "    # just a hint without MAP_FIXED (e.g., aligned_heap_area of new_heap), so it is ignored\n"
             content += "    a1 = emu.reg_read(registers['{:s}'])\n".format(mmap_entry.arg_regs[0])
-            content += "    if a1 != 0:\n"
-            content += "        return False\n"
             content += "    a2 = emu.reg_read(registers['{:s}'])\n".format(mmap_entry.arg_regs[1])
             content += "    if a2 == 0:\n"
             content += "        return False\n"
@@ -40059,7 +40464,8 @@ class UnicornEmulateScriptCommand(GenericCommand):
             content += "    a3 = emu.reg_read(registers['{:s}'])\n".format(mmap_entry.arg_regs[2])
             content += "    a3 &= 7\n"
             content += "    a4 = emu.reg_read(registers['{:s}'])\n".format(mmap_entry.arg_regs[3])
-            content += "    if a4 != {:#x}: # MAP_ANONYMOUS|MAP_PRIVATE\n".format(flags)
+            content += "    # MAP_ANONYMOUS|MAP_PRIVATE; MAP_NORESERVE (e.g., new_heap of glibc 2.31) changes nothing visible\n"
+            content += "    if a4 & ~{:#x} != {:#x}:\n".format(noreserve, flags)
             content += "        return False\n"
             content += "    a5 = {:s}\n".format(arg_reads[0])
             content += "    if a5 not in (0xffff_ffff, {:#x}):\n".format((1 << (current_arch.ptrsize * 8)) - 1)
@@ -40305,7 +40711,11 @@ class UnicornEmulateScriptCommand(GenericCommand):
         content += "        elif re.fullmatch(r'\\$d\\d+', r):\n"
         content += "            width, per_line = 16, 4\n"
         content += "        else:\n"
-        content += "            width, per_line = {:d}, 4\n".format(current_arch.ptrsize * 2)
+        # x32 has 64-bit registers and 32-bit pointers
+        if is_x86_64():
+            content += "            width, per_line = 16, 4\n"
+        else:
+            content += "            width, per_line = {:d}, 4\n".format(current_arch.ptrsize * 2)
         content += "        # e.g., $xmm0 of x86_32 starts a new line after $eip and $eflags\n"
         content += "        if nb and width != prev_width:\n"
         content += "            print('')\n"
@@ -40343,6 +40753,13 @@ class UnicornEmulateScriptCommand(GenericCommand):
         content += "    prev_address = None\n"
         content += "    for chunk in sliced:\n"
         content += "        address = chunk[0][0]\n"
+        content += "        # the hook receives the value before the byte swap (e.g., movbe), so read the written one\n"
+        content += "        try:\n"
+        content += "            data = emu.mem_read(address, 16)\n"
+        content += "        except unicorn.UcError:\n"
+        content += "            data = b'' # e.g., a page unmapped by emulate_munmap\n"
+        content += "        for (_, change), byte in zip(chunk, data):\n"
+        content += "            change['after'] = byte\n"
         content += "        prefix = '{{:#0{:d}x}}'.format(address)\n".format(current_arch.ptrsize * 2 + 2)
         content += "        before = ''\n"
         content += "        after = ''\n"
@@ -40417,6 +40834,12 @@ class UnicornEmulateScriptCommand(GenericCommand):
         if is_arm():
             cpsr = get_register("$cpsr")
             if cpsr is not None:
+                # ITSTATE of Thumb is only for $pc, not for another start address
+                if is_arm32() and (kwargs["start_insn"] ^ current_arch.pc) & ~1:
+                    cpsr &= ~0x0600_fc00
+                if is_arm32() and code_endian == "big":
+                    cpsr |= 0x200
+                    content += "    # E (0x200) is added for BE32, whose data unicorn reads as little endian without it.\n"
                 content += "    # need first. because other register values may be broken when $cpsr is set.\n"
                 content += "    emu.reg_write({:s}, {:#x})\n".format(unicorn_registers["$cpsr"], cpsr)
         if is_m68k():
@@ -40437,6 +40860,17 @@ class UnicornEmulateScriptCommand(GenericCommand):
                 tpidr = current_arch.get_tls()
             if tpidr is not None:
                 content += "    emu.reg_write({:s}, {:#x})\n".format(unicorn_registers["$tpidr_el0"], tpidr)
+            # Linux allows EL0 to use dc zva (e.g., memset), ctr_el0, the cache maintenance (e.g., __clear_cache) and
+            # cntvct_el0, which trap in the initial state of unicorn
+            if cpsr is not None and (cpsr & 0xc) == 0:
+                content += "    if hasattr(unicorn.arm64_const, 'UC_ARM64_REG_CP_REG'): # unicorn 1.x cannot write them\n"
+                content += "        cp_reg = unicorn.arm64_const.UC_ARM64_REG_CP_REG\n"
+                content += "        sctlr_el1 = (1, 0, 3, 0, 0) # CRn, CRm, op0, op1, op2\n"
+                content += "        value = emu.reg_read(cp_reg, sctlr_el1)\n"
+                content += "        emu.reg_write(cp_reg, (*sctlr_el1, value | 0x400_c000)) # UCI, UCT, DZE\n"
+                content += "        cntkctl_el1 = (14, 1, 3, 0, 0)\n"
+                content += "        value = emu.reg_read(cp_reg, cntkctl_el1)\n"
+                content += "        emu.reg_write(cp_reg, (*cntkctl_el1, value | 0x2)) # EL0VCTEN\n"
         if is_arm32():
             tls = current_arch.get_tls()
             if tls is not None:
@@ -40450,6 +40884,13 @@ class UnicornEmulateScriptCommand(GenericCommand):
                 fpexc |= 0x4000_0000
             if fpexc is not None:
                 content += "    emu.reg_write(unicorn.arm_const.UC_ARM_REG_FPEXC, {:#x})\n".format(fpexc)
+            # Linux allows PL0 to read cntvct (e.g., clock_gettime of the vdso), which traps in the initial state of unicorn
+            if not is_in_kernel():
+                content += "    if hasattr(unicorn.arm_const, 'UC_ARM_REG_CP_REG'): # unicorn 1.x cannot write it\n"
+                content += "        cp_reg = unicorn.arm_const.UC_ARM_REG_CP_REG\n"
+                content += "        cntkctl = (15, 0, 0, 14, 1, 0, 0) # cp, is64, sec, CRn, CRm, opc1, opc2\n"
+                content += "        value = emu.reg_read(cp_reg, cntkctl)\n"
+                content += "        emu.reg_write(cp_reg, (*cntkctl, value | 0x2)) # PL0VCTEN\n"
         # glibc reads the thread pointer (the TLS + TLS_TCB_OFFSET) by `rdhwr $3, $29`, which Unicorn returns
         # from UserLocal (0 if not set). The kernel does not use it, and rdhwr may trap there (no ULRI)
         if is_mips() and not is_in_kernel():
@@ -40475,6 +40916,10 @@ class UnicornEmulateScriptCommand(GenericCommand):
                 if r:
                     regvalue = int(r[0], 16)
                     content += "    emu.reg_write({:s}, {:#x})\n".format(unicorn_registers[reg], regvalue)
+            # the rounding mode, FZ and DAZ
+            regvalue = get_register("$mxcsr")
+            if regvalue is not None:
+                content += "    emu.reg_write(unicorn.x86_const.UC_X86_REG_MXCSR, {:#x})\n".format(regvalue)
         # special register (ARM: $d0-31, ARM64: $q0-31)
         if kwargs["add_sse"] and (is_arm32() or is_arm64()):
             for reg in unicorn_registers:
@@ -40502,7 +40947,7 @@ class UnicornEmulateScriptCommand(GenericCommand):
             # read-only, and unicorn warns on writing it (2.1.4)
             if is_mips() and reg == "$fir":
                 continue
-            regvalue = get_register(reg)
+            regvalue = get_register(reg, full_width=is_x86_64())
             if regvalue is None:
                 continue
             # ARM: writing an even PC clears the cpsr T bit
@@ -40525,30 +40970,32 @@ class UnicornEmulateScriptCommand(GenericCommand):
         for sect in vmmap:
             if sect.permission == Permission.NONE:
                 continue
+            start = sect.page_start
+            end = sect.page_end
             # a huge anonymous map (e.g., the shadow memory of ASAN) exhausts the memory, but the one with sp is the stack
-            if threshold and sect.path == "" and sect.size >= threshold:
-                if sp is None or sp < sect.page_start or sect.page_end <= sp:
-                    warn("Skipped a large anonymous map {:#x}-{:#x} (see --region-size-threshold)".format(
-                        sect.page_start, sect.page_end,
-                    ))
-                    continue
-            content += "    # Mapping {!r}: {:#x}-{:#x} [{!s}]\n".format(
-                sect.path, sect.page_start, sect.page_end, sect.permission,
-            )
+            if threshold and sect.is_anonymous() and sect.size >= threshold:
+                if sp is None or sp < start or end <= sp:
+                    warn("Skipped a large anonymous map {:#x}-{:#x} (see --region-size-threshold)".format(start, end))
+                    # but the TLS, which the code often uses (e.g., canary and errno), may be merged with it
+                    tls = current_arch.get_tls()
+                    if tls is None or tls < start or end <= tls:
+                        continue
+                    start = max(start, (tls & get_pagesize_mask_high()) - 0x10_0000)
+                    end = min(end, start + 0x20_0000)
+                    info("Dumped only {:#x}-{:#x} of it around the TLS".format(start, end))
+            content += "    # Mapping {!r}: {:#x}-{:#x} [{!s}]\n".format(sect.path, start, end, sect.permission)
             # the maps of a core file come from NT_FILE without permissions if the core file cannot be read,
             # so all of them are r--
             if is_core_file():
                 permission = Permission.ALL
             else:
                 permission = sect.permission.value
-            content += "    emu.mem_map({:#x}, {:#x}, {})\n".format(
-                sect.page_start, sect.size, oct(permission),
-            )
+            content += "    emu.mem_map({:#x}, {:#x}, {})\n".format(start, end - start, oct(permission))
             if sect.permission & Permission.READ:
                 # read by chunks not to hold a large map at once, and a zero chunk needs no write (mem_map fills zero)
-                for chunk_addr in range(sect.page_start, sect.page_end, 0x10_0000):
+                for chunk_addr in range(start, end, 0x10_0000):
                     # some pages may not be readable (e.g., beyond the EOF of a mapped file), so they are zero-filled
-                    code = GefUtil.read_memory_padded(chunk_addr, min(0x10_0000, sect.page_end - chunk_addr))
+                    code = GefUtil.read_memory_padded(chunk_addr, min(0x10_0000, end - chunk_addr))
                     if code.count(0) == len(code):
                         continue
                     loc = os.path.join(kwargs["dloc"], "{:s}-{:#x}.raw".format(prefix, chunk_addr))
@@ -40654,6 +41101,10 @@ class UnicornEmulateScriptCommand(GenericCommand):
         if is_arm32():
             content += "        # bit 0 of the address also sets the cpsr T bit\n"
         content += "        emu.reg_write(pc_reg, start_addr)\n"
+        if is_arm32():
+            content += "        cpsr = emu.reg_read(registers['$cpsr'])\n"
+            content += "        if cpsr & 0x20: # it may start in an IT block\n"
+            content += "            decode_it_block(emu, ((cpsr >> 8) & 0xfc) | ((cpsr >> 25) & 3), start_addr & ~1)\n"
         content += "\n"
         content += "    if not only_insns:\n"
         content += "        print('========================= Initial registers =========================')\n"
@@ -40937,6 +41388,7 @@ class FutureCallsCommand(GenericCommand, BufferingOutput):
     _note_ = "\n".join([
         "This command is a best-effort concrete preview based on Unicorn emulation.",
         "Only x86, x86-64, ARM32, ARM64, RISC-V, and MIPS32 are supported (big endian is not supported).",
+        "The kernel of x86-64 needs unicorn 2.1.2 or later.",
         "A loop is cut only when the registers and written memory repeat; other loops run until --nb-insn.",
         "The left column is the address of each call or ret instruction.",
         "-a reads up to 6 arguments by the calling convention and the return register at each ret; both are guesses.",
@@ -41007,12 +41459,8 @@ class FutureCallsCommand(GenericCommand, BufferingOutput):
                 event = "{:s} -> {:s}{:s}".format(text, colored_reason, extra)
             else:
                 fault = tracer.last_fault
-                for key in ("map_error", "map_source"):
-                    if fault.get(key) is not None:
-                        val = fault[key]
-                        if isinstance(val, int):
-                            val = "{:#x}".format(val)
-                        extra += ", {:s}={:s}".format(key, str(val))
+                if fault.get("map_error") is not None:
+                    extra += ", map_error={:s}".format(fault["map_error"])
                 if fault.get("pc") is None:
                     pc = "None"
                 else:
@@ -41121,7 +41569,7 @@ class FutureCallsCommand(GenericCommand, BufferingOutput):
                 self.mark_truncated(parent, "cannot disassemble {:#x}".format(pc))
                 return False
 
-            # capstone decodes one instruction at a time, so an instruction in a Thumb IT block has no condition
+            # an instruction in a Thumb IT block may have no condition in its name (see Emulator.disasm)
             conditional = current_arch.is_conditional_branch(insn)
             if is_arm32() and tracer.emu.reg_read(tracer.regs["$cpsr"]) & 0x0600_fc00: # ITSTATE (bit 10-15, 25-26)
                 conditional = True
@@ -41803,12 +42251,19 @@ class StubBreakpoint(gdb.Breakpoint):
                 self.label += " " + symbol
 
         m = "All calls to {:s} will be skipped".format(self.label)
-        m += " (with return value set to {:#x})".format(self.retval)
+        m += " (with return value set to {:s})".format(self.format_retval(self.retval))
         info(m)
         return
 
+    @staticmethod
+    def format_retval(retval):
+        # a negative value is shown in the pointer width (e.g., `-1`)
+        if retval < 0 and AddressUtil.fits_width(retval, current_arch.ptrsize * 8):
+            retval = AddressUtil.normalize_address(retval)
+        return "{:#x}".format(retval & 0xffff_ffff_ffff_ffff)
+
     def stop(self):
-        # silenced only for the stop of `next` below
+        # silenced only for the stop at the caller below
         self.silent = False
 
         # Another stub at the same address may have already returned, and `return` here returns from the caller.
@@ -41825,7 +42280,7 @@ class StubBreakpoint(gdb.Breakpoint):
             res = gdb.execute("info breakpoints {:d}".format(self.number), to_string=True)
             for line in res.splitlines():
                 # e.g., `2.1    y   0x000055555555506e in bar at t.c:5`, and ` inf 1` follows for multiple inferiors
-                m = re.search(r"\s0x0*{:x} in (.+?)(?: at \S+)?(?: inf .*)?$".format(pc), line)
+                m = re.search(r"\s0x0*{:x} in (.+?)(?: at .+:\d+)?(?: inf .*)?$".format(pc), line)
                 if m and m.group(1) != frame.function().print_name:
                     inlined = True
         if inlined:
@@ -41877,27 +42332,47 @@ class StubBreakpoint(gdb.Breakpoint):
         retval = self.retvals.get(pc, self.retval)
         function = gdb.selected_frame().function()
         returns_value = True
+        ret_code = None
         if function is not None:
             # gdb cannot cast an integer to the returned struct (e.g., `struct S f(void)`)
             ret_code = function.type.target().strip_typedefs().code
-            returns_value = ret_code not in (gdb.TYPE_CODE_STRUCT, gdb.TYPE_CODE_UNION, gdb.TYPE_CODE_ARRAY)
+            struct_codes = (gdb.TYPE_CODE_STRUCT, gdb.TYPE_CODE_UNION, gdb.TYPE_CODE_ARRAY, gdb.TYPE_CODE_METHODPTR)
+            returns_value = ret_code not in struct_codes
         if returns_value:
-            m += "(setting return value to {:#x})".format(retval)
-            if current_arch.ptrsize == 8 or retval > 0xffff_ffff:
-                ret_type = "unsigned long long"
-            else:
-                ret_type = "unsigned int"
+            m += "(setting return value to {:s})".format(self.format_retval(retval))
+            ret_type = "long long"
+            if current_arch.ptrsize == 4 and AddressUtil.fits_width(retval, 32):
+                # gdb casts it to the type of the function, but to a pointer to a member only from the same size
+                if ret_code is not None:
+                    if function.type.target().sizeof == 4:
+                        ret_type = "int"
+                # Without the debug information, the function may return either width. The lower half is in the same register
+                # for both on little-endian and on n32 (64-bit registers), and the halves of 0 and -1 are the same.
+                elif Endian.is_little_endian() or is_mipsn32() or retval in (0, -1):
+                    pass
+                # but big-endian returns the lower half of a 64-bit value in the second register
+                else:
+                    ret_type = "int"
+            if retval >= 0:
+                ret_type = "unsigned " + ret_type
             command = "return ({:s}){:#x}".format(ret_type, retval)
         else:
             m += "(without setting the returned struct)"
+            command = "return"
+        # gdb cannot cast it to a reference (e.g., `int &f(void)`) either, which is returned as the address, and discards
+        # the value for a void function, which may still return it (e.g., Go, whose DWARF has no type)
+        by_register = returns_value and ret_code in (gdb.TYPE_CODE_VOID, gdb.TYPE_CODE_REF, gdb.TYPE_CODE_RVALUE_REF)
+        if by_register:
             command = "return"
         sp = get_register("$sp")
         # the cast is of C, not of the current language (e.g., Rust and Go)
         with ContextManager.gdb_parameter("language", "c"):
             gdb.execute(command)
-            # gdb discards the value for a void function, which may still return it (e.g., Go, whose DWARF has no type)
-            if returns_value and function is not None and function.type.target().code == gdb.TYPE_CODE_VOID:
+            if by_register:
                 gdb.execute("set {:s} = {:#x}".format(current_arch.return_register, retval))
+            # m68k returns a pointer and a reference in $a0
+            if is_m68k() and (by_register or ret_code is None):
+                gdb.execute("set $a0 = {:#x}".format(retval))
             # gdb of SPARC64 drops the stack bias (2047) from %sp of the caller of a frameless function (e.g., at the entry)
             if is_sparc64() and get_register("$sp") == sp + 0x7ff:
                 gdb.execute("set $sp = {:#x}".format(sp))
@@ -41916,20 +42391,48 @@ class StubBreakpoint(gdb.Breakpoint):
 
         # gdb steps over the breakpoints where it resumes, so stop for them at the caller (e.g., `b *ADDR` after the call)
         pc = get_register("$pc")
-        if any(stops_at(bp, pc) for bp in gdb.breakpoints() or []):
-            return True
-        # also for the momentary breakpoints numbered 0 (e.g., the step-resume breakpoint of `next` and `nexti`)
+        caller_bp = None
+        ignored = []
+        for bp in gdb.breakpoints() or []:
+            if not stops_at(bp, pc):
+                continue
+            if bp.ignore_count > 0:
+                ignored.append(bp)
+                continue
+            caller_bp = bp
+            break
+        stops = caller_bp is not None
+        # also for the momentary breakpoints numbered 0 (e.g., the step-resume breakpoint of `next` and `nexti`),
+        # unless it is of another thread (`stop only in thread 1` follows, or `1.2` for multiple inferiors)
+        thread = gdb.selected_thread()
+        thread_ids = (str(thread.num), "{:d}.{:d}".format(thread.inferior.num, thread.num))
         res = gdb.execute("maint info breakpoints", to_string=True)
-        for line in res.splitlines():
-            m = re.match(r"0\s.*?\sy\s+(0x[0-9a-f]+)\s", line)
-            if m and int(m.group(1), 16) == pc:
-                # gdb would report it as the hit of this stub (`Breakpoint N, ...`), so show the caller as a stop of `next`
-                # `frame` prints nothing until the thread stops, but `backtrace` does
-                self.silent = True
-                frame = gdb.execute("backtrace 1", to_string=True).splitlines()[0]
-                gef_print(re.sub(r"^#0\s+", "", frame))
-                return True
-        return False
+        for m in re.finditer(r"(?m)^0\s.*?\sy\s+(0x[0-9a-f]+)\s.*((?:\n\t.*)*)", res):
+            if int(m.group(1), 16) != pc:
+                continue
+            limited = re.search(r"\tstop only in thread (\S+)", m.group(2))
+            if limited is None or limited.group(1) in thread_ids:
+                stops = True
+        # and the one of gef (e.g., `xuntil`)
+        for bp in gdb.breakpoints() or []:
+            if isinstance(bp, SimpleInternalTemporaryBreakpoint):
+                if pc in GefUtil.get_breakpoint_addresses(bp, enabled_only=True) and bp.stop():
+                    stops = True
+        if not stops:
+            # gdb does not count the crossing of the ones which it steps over (e.g., `ignore 2 3`)
+            for bp in ignored:
+                bp.ignore_count -= 1
+            return False
+
+        # gdb would report it as the hit of this stub (`Breakpoint N, ...`), so show the caller as a stop of `next`
+        # `frame` prints nothing until the thread stops, but `backtrace` does
+        self.silent = True
+        frame = gdb.execute("backtrace 1", to_string=True).splitlines()[0]
+        gef_print(re.sub(r"^#0\s+", "", frame))
+        if caller_bp is not None:
+            # gdb steps over a breakpoint only where the thread stopped (the stub), so `continue` hits this one at once
+            info("Stopped for breakpoint {:d} at the caller, which the next `continue` hits here".format(caller_bp.number))
+        return True
 
 
 @register_command
@@ -41941,7 +42444,8 @@ class StubCommand(GenericCommand):
     _aliases_ = ["deactivate"]
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
-    parser.add_argument("-r", "--retval", type=AddressUtil.parse_address, default=0,
+    # signed and not truncated to the address width, since a 32-bit arch may return a 64-bit value
+    parser.add_argument("-r", "--retval", type=lambda x: AddressUtil.parse_address(x, signed=True), default=0,
                         help="the return value from stub. (default: %(default)s)")
     parser.add_argument("location", metavar="LOCATION",
                         help="address/symbol to stub out.")
@@ -41985,10 +42489,11 @@ class StubCommand(GenericCommand):
         else:
             address = None
 
-        # a negative value is shown in the pointer width (e.g., `-1`)
         retval = args.retval
-        if retval < 0:
-            retval = AddressUtil.normalize_address(retval)
+        if not AddressUtil.fits_width(retval, 64):
+            err("The return value is out of range for 64 bits")
+            return
+        retval_s = StubBreakpoint.format_retval(retval)
 
         # A second stub at the same address would `return` again from the caller, so update the existing one.
         # One of its addresses (e.g., an overload of the function) is updated alone
@@ -41998,11 +42503,15 @@ class StubCommand(GenericCommand):
             if bp.func == loc:
                 bp.retval = retval
                 bp.retvals.clear()
-                info("The return value of {:s} is updated to {:#x}".format(bp.label, bp.retval))
+                info("The return value of {:s} is updated to {:s}".format(bp.label, retval_s))
+                if not bp.enabled:
+                    bp.enabled = True
+                    info("Breakpoint {:d} is enabled again".format(bp.number))
                 return
-            if address in GefUtil.get_breakpoint_addresses(bp):
+            # a disabled one does not skip the call
+            if address in GefUtil.get_breakpoint_addresses(bp, enabled_only=True):
                 bp.retvals[address] = retval
-                info("The return value of {:s} at {:#x} is updated to {:#x}".format(bp.label, address, retval))
+                info("The return value of {:s} at {:#x} is updated to {:s}".format(bp.label, address, retval_s))
                 return
 
         new_bp = StubBreakpoint(loc, retval)
@@ -42017,8 +42526,9 @@ class StubCommand(GenericCommand):
                 continue
             for shared_address in sorted(shared):
                 bp.retvals[shared_address] = retval
-                info("The return value of {:s} at {:#x} is updated to {:#x}".format(bp.label, shared_address, retval))
-            covered |= shared
+                info("The return value of {:s} at {:#x} is updated to {:s}".format(bp.label, shared_address, retval_s))
+            # a disabled one does not skip the call, but it may be enabled later
+            covered |= shared & set(GefUtil.get_breakpoint_addresses(bp, enabled_only=True))
         if new_addresses and new_addresses <= covered:
             new_bp.delete()
         return
@@ -42801,7 +43311,7 @@ class GlibcHeapChunksCommand(GenericCommand, BufferingOutput):
                     break
                 # the address of the last fencepost of an old heap reaching HEAP_MAX_SIZE is the end of the heap.
                 # The size of a misaligned chunk (e.g., a fake one) may cross the end of the mapping
-                if read_int_from_memory(next_chunk.size_addr, safe=True) is None:
+                if current_chunk.is_backward(next_chunk) or read_int_from_memory(next_chunk.size_addr, safe=True) is None:
                     self.err_add_out("Corrupted: next_chunk_address is invalid")
                     break
                 current_chunk = next_chunk
@@ -43025,7 +43535,7 @@ class GlibcHeapParseCommand(GenericCommand, BufferingOutput):
                 if next_chunk is None:
                     break
                 # the address of the last fencepost of an old heap reaching HEAP_MAX_SIZE is the end of the heap
-                if not is_valid_addr(next_chunk.size_addr):
+                if current_chunk.is_backward(next_chunk) or not is_valid_addr(next_chunk.size_addr):
                     self.err_add_out("Corrupted: next_chunk_address is invalid")
                     break
                 current_chunk = next_chunk
@@ -44537,13 +45047,7 @@ class GlibcHeapTryFreeCommand(GenericCommand):
             # The heap extended by the emulation (sbrk of main_arena and grow_heap of a thread arena) is also extended
             # in the process while the changes are reflected.
             if emulator.current_brk is not None:
-                current_brk = Checksec.call_syscall("brk", [0])
-                if current_brk is not None and 0 < current_brk < emulator.current_brk:
-                    if Checksec.call_syscall("brk", [emulator.current_brk]) == emulator.current_brk:
-                        live_brk = current_brk
-                    else:
-                        Checksec.call_syscall("brk", [current_brk])
-                    Cache.reset_gef_caches()
+                live_brk = GlibcHeap.extend_break(emulator.current_brk)
             # grow_heap makes the reserved pages (PROT_NONE) readable and writable, with PROT_MTE if memory tagging is on
             for page, prot in sorted(emulator.protected_pages.items()):
                 address = emulator.from_emu(page)
@@ -44554,6 +45058,8 @@ class GlibcHeapTryFreeCommand(GenericCommand):
                     protected[-1][1] += emulator.page_size
                 else:
                     protected.append([address, emulator.page_size, prot])
+            if protected and ExecAsm.in_bp_stop:
+                raise gdb.GdbError("The viewer cannot extend the heap by mprotect")
             for address, size, prot in protected:
                 Checksec.call_syscall("mprotect", [address, size, prot])
                 Cache.reset_gef_caches()
@@ -46013,7 +46519,7 @@ class GlibcHeapSnapshotCommand(GenericCommand):
                     stopped = "{:#x} (Corrupted: chunk.size is unreadable)".format(current_chunk.chunk_base_address)
                     break
                 # the address of the last fencepost of an old heap reaching HEAP_MAX_SIZE is the end of the heap
-                if not is_valid_addr(next_chunk.size_addr):
+                if current_chunk.is_backward(next_chunk) or not is_valid_addr(next_chunk.size_addr):
                     stopped = "{:#x} (Corrupted: next_chunk_address is invalid)".format(next_chunk.chunk_base_address)
                     break
                 current_chunk = next_chunk
@@ -46223,6 +46729,9 @@ class GlibcHeapTimelineEntryBreakpoint(gdb.Breakpoint):
         self.silent = True
         self.name = name
         self.state = state
+        # otherwise gdb also inserts it to the other inferiors, where the address is of another code or not mapped
+        if hasattr(gdb.Breakpoint, "inferior"): # gdb 14+
+            self.inferior = state["inferior"].num
         return
 
     def stop(self):
@@ -47289,6 +47798,8 @@ class GlibcHeapTimelineCommand(GenericCommand):
                     def perform():
                         if not claim.acquire(blocking=False):
                             return
+                        ExecAsm.in_bp_stop = True
+                        GlibcHeap.known_tls = state["tls"]
                         try:
                             if batch:
                                 result.update(GlibcHeapTimelineCommand.emulate_batch(state, source_number, script))
@@ -47297,6 +47808,8 @@ class GlibcHeapTimelineCommand(GenericCommand):
                         except Exception as e:
                             result["error"] = str(e)
                         finally:
+                            ExecAsm.in_bp_stop = False
+                            GlibcHeap.known_tls = {}
                             done.set()
                         return
 
@@ -47342,7 +47855,8 @@ class GlibcHeapTimelineCommand(GenericCommand):
         if address in ("0.0.0.0", ""):
             address = "127.0.0.1"
         state["url"] = "http://{:s}:{:d}/".format(address, server.server_port)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
+        # the threads for the requests inherit the mask of the signals
+        GefUtil.start_thread(threading.Thread(target=server.serve_forever, daemon=True))
         return state["url"]
 
     @staticmethod
@@ -47388,6 +47902,11 @@ class GlibcHeapTimelineCommand(GenericCommand):
         for inferior, state in GlibcHeapTimelineCommand.states.items():
             if not inferior.is_valid() or inferior.progspace != event.progspace:
                 continue
+            # also by the commands for the symbols (e.g., `file` and `remove-symbol-file`), which keep the program.
+            # The kernel gives other random bytes to each program.
+            address, data = state["at_random"]
+            if data is not None and inferior == gdb.selected_inferior() and read_memory(address, 16, safe=True) == data:
+                continue
             if state["enabled"]:
                 warn("Heap timeline stopped since the program is replaced. Viewer: {:s}".format(state["url"]))
             GlibcHeapTimelineCommand.stop_recording(state)
@@ -47414,10 +47933,10 @@ class GlibcHeapTimelineCommand(GenericCommand):
 
     @staticmethod
     def get_state(create=False):
-        """Return the timeline state for the selected inferior."""
+        """Return the timeline state for the selected inferior. The one of the previous run is kept until create."""
         inferior = gdb.selected_inferior()
         state = GlibcHeapTimelineCommand.states.get(inferior)
-        if state is not None and is_alive() and state["pid"] != inferior.pid:
+        if create and state is not None and state["pid"] != inferior.pid:
             GlibcHeapTimelineCommand.stop_recording(state)
             GlibcHeapTimelineCommand.stop_server(state)
             del GlibcHeapTimelineCommand.states[inferior]
@@ -47433,6 +47952,7 @@ class GlibcHeapTimelineCommand(GenericCommand):
                 "batch_serials": {}, "batch_context": None, "groups": {}, "deleted": set(),
                 "latest_observed_by_arena": {}, "pending_event": None, "tls": {}, "tls_offset": None, "tid_offset": None,
                 "session": "{:x}".format(int.from_bytes(os.urandom(8), "little")), "caller_addresses": {},
+                "at_random": (None, None),
             }
             GlibcHeapTimelineCommand.states[inferior] = state
         return state
@@ -48270,13 +48790,7 @@ class GlibcHeapTimelineCommand(GenericCommand):
             # The main heap trimmed after the recording (brk is lowered) is extended to the recorded end while replaying.
             # The break must be in the heap, since the main heap may be mmapped if brk fails.
             if source["arena_name"] == "main_arena" and source["heap_base"] is not None:
-                current_brk = Checksec.call_syscall("brk", [0])
-                if current_brk is not None and source["heap_base"] < current_brk < source["heap_end"]:
-                    if Checksec.call_syscall("brk", [source["heap_end"]]) == source["heap_end"]:
-                        live_brk = current_brk
-                    else:
-                        Checksec.call_syscall("brk", [current_brk])
-                    Cache.reset_gef_caches()
+                live_brk = GlibcHeap.extend_break(source["heap_end"], source["heap_base"])
             for address, digest in segments:
                 compressed, stored = state["blobs"][digest]
                 data = stored
@@ -48501,10 +49015,13 @@ class GlibcHeapTimelineCommand(GenericCommand):
                 if address is None or address in addresses.values():
                     continue
                 addresses[name] = address
-            if state is None:
-                state = self.get_state(create=True)
+            state = self.get_state(create=True)
             state["caller_addresses"] = caller_addresses
             state["skip_remaining"] = args.skip
+            address = (Auxv.get_auxiliary_values() or {}).get("AT_RANDOM")
+            state["at_random"] = (address, None)
+            if address is not None:
+                state["at_random"] = (address, read_memory(address, 16, safe=True))
             # read the TLS of the threads while they are stopped (see capture)
             state["tls"] = {}
             # the offset from the thread handle (struct pthread) to the TLS, for the threads made after the start
@@ -48578,7 +49095,7 @@ class GlibcHeapTimelineCommand(GenericCommand):
                 import webbrowser
                 webbrowser.open(url, new=2)
             return
-        if state is None:
+        if state is None or state["pid"] != state["inferior"].pid:
             err("No heap timeline is available")
             return
         if action == "mark":
@@ -49978,14 +50495,20 @@ class AssembleCommand(GenericCommand):
             base = args.overwrite_location
         else:
             base = 0
+        location = args.overwrite_location
+        # the address of Thumb may have bit0 (e.g., $lr)
+        if arch_s == "ARM" and mode_s.startswith("THUMB"):
+            base &= ~1
+            if location is not None:
+                location &= ~1
         info("Assembling for {:s} ({:s} endian) at {:#x}".format(arch_mode_s, endian_s, base))
         raw = UnicornKeystoneCapstone.keystone_assemble(insns, arch, mode, addr=base, raw=True)
         if not raw:
             gef_print("(Invalid)")
             return
 
-        if args.overwrite_location is not None:
-            gdb.execute("patch hex {:#x} {:s}".format(args.overwrite_location, raw.hex()))
+        if location is not None:
+            gdb.execute("patch hex {:#x} {:s}".format(location, raw.hex()))
             return
 
         if args.hex:
@@ -50147,8 +50670,12 @@ class DisassembleCommand(GenericCommand):
             err("No hex code")
             return
 
+        base = args.base
+        # the address of Thumb may have bit0 (e.g., $lr)
+        if arch_s == "ARM" and mode_s.startswith("THUMB"):
+            base &= ~1
         info("Disassembling {:d} bytes for {:s} ({:s} endian) at {:#x}".format(
-            len(insns), arch_mode_s, endian_s, args.base,
+            len(insns), arch_mode_s, endian_s, base,
         ))
 
         try:
@@ -50159,12 +50686,12 @@ class DisassembleCommand(GenericCommand):
         cs.detail = True
 
         consumed = 0
-        for insn in cs.disasm(insns, args.base):
+        for insn in cs.disasm(insns, base):
             b = binascii.hexlify(insn.bytes).decode("utf-8")
             gef_print("{:>#6x}:\t{:<10s}\t{:s}\t{:s}".format(insn.address, b, insn.mnemonic, insn.op_str))
-            consumed = insn.address + insn.size - args.base
+            consumed = insn.address + insn.size - base
         if consumed < len(insns):
-            warn("Undecoded bytes at {:#x}: {:s}".format(args.base + consumed, insns[consumed:].hex()))
+            warn("Undecoded bytes at {:#x}: {:s}".format(base + consumed, insns[consumed:].hex()))
         return
 
 
@@ -60854,6 +61381,7 @@ class EntryBreakBreakpoint(gdb.Breakpoint):
         super().__init__(location, gdb.BP_BREAKPOINT, internal=True, temporary=True)
         self.silent = True
         self.hit = False
+        self.placed_inferior = gdb.selected_inferior()
         return
 
     def stop(self):
@@ -60886,6 +61414,7 @@ class EntryBreakCommand(GenericCommand):
         "or at the ELF entry point (after ld.so maps a PIE).",
     ])
 
+    running = False # `run` kills the old program after the breakpoint for the new one is placed
     placed = False # stop_callback is called for each objfile (e.g., ld.so, vdso and libc), but places one breakpoint
     context_hidden = False # whether the context was hidden before `run`, which stop_callback restores for the stop
 
@@ -60960,11 +61489,13 @@ class EntryBreakCommand(GenericCommand):
     def run(self, ask):
         pid = gdb.selected_inferior().pid
         # pass the arguments as is, since splitting and quoting them breaks `start < file` and `start *.c`
+        EntryBreakCommand.running = True
         try:
             gdb.execute("run {:s}".format(self.command_args), from_tty=ask)
         except gdb.error as e:
             raise gdb.GdbError(str(e)) from None
         finally:
+            EntryBreakCommand.running = False
             # the breakpoint that is not hit stops the next run silently (e.g., the program exited before, or `n` was answered)
             if not is_alive() or gdb.selected_inferior().pid == pid:
                 for bp in gdb.breakpoints():
@@ -64699,8 +65230,11 @@ class ContextSourceCommand(GenericCommand):
         for b in breakpoints:
             # gdb.decode_line returns the line before the prologue, so do not use it even for old gdb.
             # The disabled ones do not stop, like context-code.
-            locations = [gdb.find_pc_line(x) for x in GefUtil.get_breakpoint_addresses(b, enabled_only=True)]
-            for sal in locations:
+            for address in GefUtil.get_breakpoint_addresses(b, enabled_only=True):
+                # gdb has the lines of MIPS32 at the sign-extended addresses (e.g., 0xffffffff80100010 of the kernel)
+                if is_mips32():
+                    address = u2i(address, 32) & 0xffff_ffff_ffff_ffff
+                sal = gdb.find_pc_line(address)
                 if sal.symtab and sal.line:
                     bp_locations.add((os.path.realpath(sal.symtab.fullname()), sal.line))
         return bp_locations
@@ -78038,22 +78572,34 @@ class FormatStringBreakpoint(gdb.Breakpoint):
 
     last_report = None # (ptid, address of the format string) reported last
 
-    def __init__(self, func_address, func_name, fmt_index, verbose=False):
+    def __init__(self, func_address, func_name, fmt_index, inferior, verbose=False):
         # A name would place the breakpoint after the prologue, where the arguments may be overwritten,
         # and also in the functions of the same name in other scopes (e.g., C++ namespaces).
         super().__init__("*{:#x}".format(func_address), type=gdb.BP_BREAKPOINT, internal=not verbose)
+        self.set_inferior(inferior)
+        self.solib_name = gdb.solib_name(func_address)
         self.func_address = func_address
         self.func_name = func_name
         self.fmt_index = fmt_index
         return
 
+    def set_inferior(self, inferior):
+        # otherwise gdb also inserts it to the other inferiors, where the address is of another code or not mapped
+        self.traced_inferior = inferior
+        if hasattr(gdb.Breakpoint, "inferior"): # gdb 14+
+            self.inferior = inferior.num
+        return
+
     def read_format_string(self, addr):
         max_length = Config.get("context.nb_max_string_length")
         if "wprintf" not in self.func_name and "wscanf" not in self.func_name:
+            # a character of UTF-8 has up to 4 bytes, and one more character tells that it is truncated
+            read_length = 0 # unlimited, like read_cstring_from_memory
+            if max_length:
+                read_length = (max_length + 1) * 4
             # escape the raw bytes (e.g., the addresses in an attacking format string) and the newlines
-            data = read_cstring_from_memory(addr, raw=True) or b""
+            data = read_cstring_from_memory(addr, read_length, raw=True) or b""
             content = data.decode("utf-8", "surrogateescape")
-            # 0 means unlimited, like read_cstring_from_memory
             if max_length and len(content) > max_length:
                 return String.repr_os_path(content[:max_length]) + "[...]"
             return String.repr_os_path(content)
@@ -78079,6 +78625,8 @@ class FormatStringBreakpoint(gdb.Breakpoint):
         return String.repr_os_path(data.decode(encoding, errors="backslashreplace")) + suffix
 
     def stop(self):
+        if gdb.selected_inferior() != self.traced_inferior:
+            return False
         Cache.reset_gef_caches()
         msg = []
         ptr, addr = current_arch.get_ith_parameter(self.fmt_index)
@@ -78259,8 +78807,7 @@ class FormatStringSearchCommand(GenericCommand):
 
     breakpoints = []
     verbose = False
-    progspace = None # the program space of the breakpoints, whose program exec replaces
-    msymbols = None # {name: (global addresses, local addresses)} of the objfiles scanned so far
+    msymbols = {} # {inferior: {name: (global addresses, local addresses)}} of the objfiles scanned so far
     hooked = False # by --setup-only
 
     @staticmethod
@@ -78273,15 +78820,20 @@ class FormatStringSearchCommand(GenericCommand):
             return False
         return elf.is_static()
 
-    def get_function_addresses(self, objfile_name=None):
+    def get_function_addresses(self, inferior, objfile_name=None):
         elfv1 = False
         if is_ppc64():
             elfv1 = PPC64.is_elfv1()
         # Scanning all objfiles for each new one takes time proportional to the square of their number (e.g., python3 loads 34),
         # so only the new one is scanned. But all are scanned again after the exit, since the main program may be
         # relocated by the next run, and also for PPC64 ELFv1, since .opd of a library may be relocated after loading.
-        if objfile_name is None or elfv1 or FormatStringSearchCommand.msymbols is None:
-            FormatStringSearchCommand.msymbols = {name: (set(), set()) for name in self.dangerous_functions}
+        msymbols = FormatStringSearchCommand.msymbols.get(inferior)
+        if msymbols is not None and inferior.progspace != gdb.current_progspace():
+            # the child of fork, which has the same functions as the parent, while gdb still selects the parent
+            symbols = ""
+        elif objfile_name is None or elfv1 or msymbols is None:
+            msymbols = {name: (set(), set()) for name in self.dangerous_functions}
+            FormatStringSearchCommand.msymbols[inferior] = msymbols
             symbols = gdb.execute("maintenance print msymbols", to_string=True)
         else:
             objfile_name = GefUtil.quote_gdb_argument(objfile_name)
@@ -78293,7 +78845,7 @@ class FormatStringSearchCommand(GenericCommand):
         # below) and the global ones, which gdb gives the last STT_FILE. So a local symbol of another file is static.
         global_files = {filename for symbol_type, _, _, _, filename in entries if symbol_type in "TD"}
         for symbol_type, address, name, section, filename in entries:
-            if name not in FormatStringSearchCommand.msymbols:
+            if name not in msymbols:
                 continue
             if symbol_type in "td" and filename not in global_files:
                 continue
@@ -78310,7 +78862,7 @@ class FormatStringSearchCommand(GenericCommand):
                     continue
             # the callers in the same module of PPC64 ELFv2 enter the local entry, skipping the TOC setup
             address = Kernel.get_local_entry(address)
-            global_addresses, local_addresses = FormatStringSearchCommand.msymbols[name]
+            global_addresses, local_addresses = msymbols[name]
             if symbol_type in "TD":
                 global_addresses.add(address)
             else:
@@ -78319,27 +78871,70 @@ class FormatStringSearchCommand(GenericCommand):
         # but a static binary has the hidden functions of libc as the local ones (e.g., __sprintf_chk and warn of MIPS).
         is_static = self.is_static()
         functions = {}
-        for name, (global_addresses, local_addresses) in FormatStringSearchCommand.msymbols.items():
+        for name, (global_addresses, local_addresses) in msymbols.items():
             if global_addresses:
                 functions[name] = global_addresses
             elif is_static:
                 functions[name] = local_addresses
         return functions
 
-    def remove_breakpoints(self):
+    def remove_breakpoints(self, inferior=None):
         bp_count = 0
-        while FormatStringSearchCommand.breakpoints:
-            bp = FormatStringSearchCommand.breakpoints.pop()
+        for bp in FormatStringSearchCommand.breakpoints[:]:
+            if inferior is not None and bp.traced_inferior != inferior:
+                continue
+            FormatStringSearchCommand.breakpoints.remove(bp)
             if bp.is_valid():
                 bp.delete()
                 bp_count += 1
+        if inferior is None:
+            FormatStringSearchCommand.msymbols.clear()
+        else:
+            FormatStringSearchCommand.msymbols.pop(inferior, None)
         ok("Removed {:d} FormatStringBreakpoint".format(bp_count))
         return
 
-    def add_breakpoints(self, verbose=False, objfile_name=None):
-        functions = self.get_function_addresses(objfile_name)
+    def remove_unloaded_breakpoints(self, breakpoints):
+        """Remove the breakpoints in the libraries unloaded by dlclose. If another library is loaded there before it,
+        gdb writes the breakpoints and the original bytes of the old library to the new one."""
+        for bp in breakpoints:
+            for addresses in FormatStringSearchCommand.msymbols[bp.traced_inferior][bp.func_name]:
+                addresses.discard(bp.func_address)
+            FormatStringSearchCommand.breakpoints.remove(bp)
+            if bp.is_valid():
+                bp.delete()
+        return
+
+    def on_free_objfile(self, event):
+        objfile = event.objfile
+        # the same library may be also in another namespace by dlmopen
+        if any(other != objfile and other.filename == objfile.filename for other in objfile.progspace.objfiles()):
+            return
+        self.remove_unloaded_breakpoints([
+            bp for bp in FormatStringSearchCommand.breakpoints
+            if bp.traced_inferior.progspace == objfile.progspace and bp.solib_name == objfile.filename
+        ])
+        return
+
+    def on_stop(self, _event):
+        # for the older gdb without the free_objfile event
+        inferior = gdb.selected_inferior()
+        self.remove_unloaded_breakpoints([
+            bp for bp in FormatStringSearchCommand.breakpoints
+            if bp.traced_inferior == inferior and gdb.solib_name(bp.func_address) != bp.solib_name
+        ])
+        return
+
+    def get_hooks(self):
+        hooks = [("new_objfile", self.on_new_objfile), ("new_inferior", self.on_new_inferior)]
+        if hasattr(gdb.events, "free_objfile"):
+            hooks.append(("free_objfile", self.on_free_objfile))
+        return hooks
+
+    def add_breakpoints(self, inferior, verbose=False, objfile_name=None):
+        functions = self.get_function_addresses(inferior, objfile_name)
         # the breakpoints already set keep their addresses, so add only the new ones (e.g., in a new objfile)
-        addresses = {bp.func_address for bp in FormatStringSearchCommand.breakpoints}
+        addresses = {bp.func_address for bp in FormatStringSearchCommand.breakpoints if bp.traced_inferior == inferior}
 
         bp_count = 0
         for func_name, func_addresses in functions.items():
@@ -78366,7 +78961,7 @@ class FormatStringSearchCommand(GenericCommand):
                 # The breakpoint set before the library is loaded (e.g., by --setup-only) is removed
                 elif gdb.solib_name(func_address) is None and any(gdb.solib_name(x) for x in func_addresses):
                     for bp in FormatStringSearchCommand.breakpoints[:]:
-                        if bp.func_address == func_address:
+                        if bp.func_address == func_address and bp.traced_inferior == inferior:
                             if bp.is_valid():
                                 bp.delete()
                             FormatStringSearchCommand.breakpoints.remove(bp)
@@ -78376,34 +78971,60 @@ class FormatStringSearchCommand(GenericCommand):
                 if verbose:
                     # GDB prints breakpoint details when the breakpoint is visible.
                     gef_print(func_name + ": ", end="")
-                bp = FormatStringBreakpoint(func_address, func_name, fmt_index, verbose=verbose)
+                bp = FormatStringBreakpoint(func_address, func_name, fmt_index, inferior, verbose=verbose)
                 FormatStringSearchCommand.breakpoints.append(bp)
                 addresses.add(func_address)
                 bp_count += 1
         return bp_count
 
     def on_new_objfile(self, event):
-        # exec raises no exited event, and gdb keeps the breakpoints of the old program at the same addresses.
-        # The child of fork (`detach-on-fork off`) loads the program into its own copy of the program space.
         objfile = event.new_objfile
-        if objfile.progspace == FormatStringSearchCommand.progspace and objfile.filename == objfile.progspace.filename:
-            if FormatStringSearchCommand.breakpoints:
-                self.remove_breakpoints()
-                FormatStringSearchCommand.msymbols = None
-        added = self.add_breakpoints(FormatStringSearchCommand.verbose, objfile.filename)
+        inferior = next((inf for inf in gdb.inferiors() if inf.pid and inf.progspace == objfile.progspace), None)
+        if inferior is None: # e.g., `file` before running
+            return
+        # The child of fork (`detach-on-fork off`) loads the program into its own copy of the program space, while gdb
+        # selects the parent (see get_function_addresses).
+        if objfile.progspace == gdb.current_progspace():
+            if objfile.filename == objfile.progspace.filename:
+                # exec raises no exited event, and gdb keeps the breakpoints of the old program at the same addresses
+                if any(bp.traced_inferior == inferior for bp in FormatStringSearchCommand.breakpoints):
+                    self.remove_breakpoints(inferior)
+                FormatStringSearchCommand.msymbols.pop(inferior, None)
+                # a PIE is not relocated yet at exec, so all objfiles are scanned at the next one (e.g., the vdso)
+                functions = self.get_function_addresses(inferior)
+                if not all(is_valid_addr(address) for addresses in functions.values() for address in addresses):
+                    del FormatStringSearchCommand.msymbols[inferior]
+                    return
+        added = self.add_breakpoints(inferior, FormatStringSearchCommand.verbose, objfile.filename)
         if added:
             ok("Enabled {:d} more FormatStringBreakpoint".format(added))
         return
 
+    def on_new_inferior(self, event):
+        # the child of fork, which gdb tells while it selects the parent
+        inferior = event.inferior
+        parent = gdb.selected_inferior()
+        if not inferior.pid or parent not in FormatStringSearchCommand.msymbols:
+            return
+        if gdb.parameter("follow-fork-mode") == "child" and gdb.parameter("detach-on-fork"):
+            # gdb detaches the parent and moves its program space with the breakpoints to the child
+            FormatStringSearchCommand.msymbols[inferior] = FormatStringSearchCommand.msymbols.pop(parent)
+            for bp in FormatStringSearchCommand.breakpoints:
+                if bp.traced_inferior == parent and bp.is_valid():
+                    bp.set_inferior(inferior)
+        else:
+            # the breakpoints are set at the first objfile of the child (see on_new_objfile)
+            FormatStringSearchCommand.msymbols[inferior] = {
+                name: (global_addresses.copy(), local_addresses.copy())
+                for name, (global_addresses, local_addresses) in FormatStringSearchCommand.msymbols[parent].items()
+            }
+        return
+
     def on_exit(self, event):
-        # another inferior (e.g., the parent of a fork with `detach-on-fork off`) still uses them
-        for inferior in gdb.inferiors():
-            if inferior.num != event.inferior.num and inferior.pid:
-                return
         # The breakpoints at the addresses in the libraries cannot be inserted at the start of the next run,
         # so remove them, and on_new_objfile sets them again (at the new addresses if randomized).
-        self.remove_breakpoints()
-        FormatStringSearchCommand.msymbols = None
+        if event.inferior in FormatStringSearchCommand.msymbols:
+            self.remove_breakpoints(event.inferior)
         return
 
     @Decorator.parse_args
@@ -78414,7 +79035,9 @@ class FormatStringSearchCommand(GenericCommand):
             self.remove_breakpoints()
             # disconnecting the handlers that are not connected raises an exception
             if FormatStringSearchCommand.hooked:
-                gdb.events.new_objfile.disconnect(self.on_new_objfile)
+                for name, callback in self.get_hooks():
+                    getattr(gdb.events, name).disconnect(callback)
+                EventHooking.gef_on_stop_unhook(self.on_stop)
                 EventHooking.gef_on_exit_unhook(self.on_exit)
                 FormatStringSearchCommand.hooked = False
             return
@@ -78440,22 +79063,25 @@ class FormatStringSearchCommand(GenericCommand):
             return
 
         FormatStringSearchCommand.verbose = args.verbose
-        FormatStringSearchCommand.progspace = gdb.current_progspace()
         try:
-            bp_count = self.add_breakpoints(args.verbose)
+            bp_count = self.add_breakpoints(gdb.selected_inferior(), args.verbose)
             # the table has the aliases (e.g., __printfieee128 of PPC64LE), and a name may have several addresses
             ok("Enabled {:d} FormatStringBreakpoint".format(bp_count))
             if args.setup_only:
                 # keep them for the libraries loaded later and the next runs, where the handlers remain after the exit
                 if not FormatStringSearchCommand.hooked:
-                    gdb.events.new_objfile.connect(self.on_new_objfile)
+                    for name, callback in self.get_hooks():
+                        getattr(gdb.events, name).connect(callback)
+                    EventHooking.gef_on_stop_hook(self.on_stop)
                     EventHooking.gef_on_exit_hook(self.on_exit)
                     FormatStringSearchCommand.hooked = True
             elif bp_count == 0 and self.is_static():
                 # a static binary loads no library later (e.g., stripped), so continue would check nothing
                 err("No function to check is found")
             else:
-                with EventHooking.temporary("new_objfile", self.on_new_objfile):
+                with contextlib.ExitStack() as stack:
+                    for name, callback in self.get_hooks():
+                        stack.enter_context(EventHooking.temporary(name, callback))
                     gdb.execute("continue")
         finally:
             # --setup-only keeps them only when they are set up completely (e.g., not interrupted by Ctrl+C)
@@ -96638,14 +97264,38 @@ class ErrnoCommand(GenericCommand, BufferingOutput):
                     break
             else:
                 func_name = "__errno_location"
+            # The call breaks the target at some stops, where only the variable is read
+            try:
+                thread = gdb.selected_thread()
+            except SystemError:
+                # e.g., the end of a worker thread
+                err("The current thread has terminated")
+                return
+            siginfo = GefUtil.get_siginfo()
+            si_code = 0
+            if siginfo is not None and int(siginfo["si_signo"]) == 5: # SIGTRAP
+                # MIPS puts si_code before si_errno, but the siginfo type of GDB does not swap them
+                si_code = int(siginfo["si_errno" if is_mips() else "si_code"])
+            if ExecAsm.in_bp_stop or thread.is_running():
+                # gdb waits for the end of the call forever
+                refused = "gdb cannot call a function in a running thread (e.g., in the stop() of a breakpoint)"
+            elif gdb.current_recording() is not None and "Replay mode:" in gdb.execute("info record", to_string=True):
+                refused = "the call discards the record after here"
+            elif si_code == 0x85 or si_code > 0xff or ContextRegistersCommand.no_syscall_result_thread == thread:
+                # SIGTRAP | 0x80 of a syscall stop, and PTRACE_EVENT_* << 8 (e.g., `catch fork`)
+                refused = "the call breaks the syscall of the stop"
+            elif (is_arc32() or is_arc64()) and is_qemu_user():
+                # gdb crashes in restoring the registers after any call (e.g., gdb 17 and gdb-arc 18)
+                refused = "gdb cannot call a function on ARC of qemu-user"
+            else:
+                refused = None
             # the casts are of C, not of the language of the frame (e.g., Rust)
             with ContextManager.gdb_parameter("language", "c"):
                 # do not stay in the call on a signal (e.g., TLS is not set yet at `starti`) or a breakpoint
                 # (e.g., on the function), nor resume other threads
                 try:
-                    # gdb crashes in restoring the registers after any call on ARC of qemu-user (e.g., gdb 17 and gdb-arc 18)
-                    if (is_arc32() or is_arc64()) and is_qemu_user():
-                        raise gdb.error("gdb cannot call a function on ARC of qemu-user")
+                    if refused is not None:
+                        raise gdb.error(refused)
                     with ContextManager.gdb_parameter("unwindonsignal", "on"), \
                             ContextManager.disabled_breakpoints(gdb.breakpoints() or []):
                         with ContextManager.gdb_parameter("scheduler-locking", "on", ignore_error=True):
@@ -96659,7 +97309,8 @@ class ErrnoCommand(GenericCommand, BufferingOutput):
                         # the first member of `struct _reent`, since newlib does not use `errno` of reent.c
                         exprs = ["**(int **)&_impure_ptr"]
                     elif GlibcHeap.can_eval_tls_variable():
-                        exprs = ["(int)errno", "(int)__libc_errno"]
+                        # quoted, since the macro of -g3 calls the function
+                        exprs = ["(int)'errno'", "(int)'__libc_errno'"]
                     for expr in exprs:
                         try:
                             val = AddressUtil.parse_address(expr)
@@ -96925,10 +97576,13 @@ class U2dCommand(GenericCommand):
                 # an expression (e.g., `$rax` and `$xmm0.v2_double[0]`), whose type tells a float from an integer
                 try:
                     value = gdb.parse_and_eval(args.value)
+                    # a reference of C++ is taken as the object, since float() and int() refuse it
+                    if value.type.strip_typedefs().code in [gdb.TYPE_CODE_REF, gdb.TYPE_CODE_RVALUE_REF]:
+                        value = value.referenced_value()
                     if value.type.strip_typedefs().code == gdb.TYPE_CODE_FLT:
                         n = float(value)
                     else:
-                        n = int(value)
+                        n = AddressUtil.value_to_integer(value)
                 except gdb.error as e:
                     raise gdb.GdbError("Invalid argument: {}".format(e)) from None
                 if isinstance(n, int):
@@ -103777,8 +104431,16 @@ class KernelAddressHeuristicFinder:
     def get_current_task_for_current_thread():
         if is_kgdb():
             cpu = KernelPerCpu.get_cpu_index(gdb.selected_thread())
-            # ARM64 KGDB has no SP_EL0, so a task thread uses the CPU that KGDB stopped on (as get_current_task() of x86)
-            if cpu is None and is_arm64() and get_register("$SP_EL0") is None:
+            # ARM64 KGDB has no SP_EL0, and ARM32 KGDB has no TPIDRURO, while thread_info has no task since v5.18 (see plan 3).
+            # So a task thread uses the CPU that KGDB stopped on (as get_current_task() of x86)
+            if is_arm64():
+                is_unknown = get_register("$SP_EL0") is None
+            elif is_arm32():
+                kversion = Kernel.version()
+                is_unknown = get_register("$TPIDRURO") is None and kversion is not None and "5.18" <= kversion
+            else:
+                is_unknown = False
+            if cpu is None and is_unknown:
                 kgdb_active = Ksym.get_addr("kgdb_active")
                 if kgdb_active:
                     cpu = read_int32_from_memory(kgdb_active, signed=True)
@@ -107466,6 +108128,10 @@ class KernelAddressHeuristicFinder:
 
         kversion = Kernel.version()
 
+        # reading the image by KGDB is too slow (over an hour)
+        if is_kgdb():
+            return None
+
         # plan 2 (search for the memory; available v4.2 or later)
         # `capability_hooks` is referenced only from `capability_init()`, which is __init and
         # already freed, so there is no instruction to follow. Search the data area for the
@@ -107575,6 +108241,10 @@ class KernelAddressHeuristicFinder:
     @staticmethod
     def find_pointer_sequence(addresses):
         """Yield the addresses in .rodata and .data where the pointers `addresses` are stored in a row."""
+        # reading the image by KGDB is too slow (over an hour)
+        if is_kgdb():
+            return
+
         klayout = Kernel.layout()
         if current_arch.ptrsize == 4:
             patterns = [b"".join(p32(x) for x in addresses)]
@@ -109342,6 +110012,10 @@ class KernelAddressHeuristicFinder:
                         if looks_like_vdso_info(x):
                             return x
 
+        # reading the image by KGDB is too slow (over an hour)
+        if is_kgdb():
+            return None
+
         # plan 3 (from .rodata)
         """
         static struct vdso_abi_info vdso_info[] __ro_after_init = {
@@ -109411,6 +110085,10 @@ class KernelAddressHeuristicFinder:
                 for x in g:
                     return x
 
+        # reading the image by KGDB is too slow (over an hour)
+        if is_kgdb():
+            return None
+
         # plan 3 (from .rodata)
         """
         static struct __vdso_abi vdso_lookup[VDSO_TYPES] __ro_after_init = {
@@ -109458,6 +110136,10 @@ class KernelAddressHeuristicFinder:
     @staticmethod
     def find_vdso_elf(machine, elf_class):
         """Return the address of the page-aligned image of a vDSO in .rodata or .data, or None."""
+        # reading the image by KGDB is too slow (over an hour)
+        if is_kgdb():
+            return None
+
         klayout = Kernel.layout()
         if Endian.is_little_endian():
             elf_type = struct.pack("<HH", Elf.ET_DYN, machine)
@@ -114486,9 +115168,15 @@ class KernelLayout:
                         # A NOMMU kernel has no paging, and the map is the whole space, so `_start` is the nearest
                         # Image header (the magic "RSC\x05" at +0x38) below the vector in .text.
                         if AddrMap.riscv_bare():
-                            for addr in range(stvec & ~0xfff, max(entry.vstart, stvec - 0x400_0000) - 1, -0x1000):
-                                if read_memory(addr + 0x38, 4, safe=True) == b"RSC\x05":
+                            addrs = itertools.chain(
+                                range(stvec & ~0xfff, max(entry.vstart, stvec - 0x100_0000) - 1, -0x1000),
+                                range(stvec & ~0x1f_ffff, max(entry.vstart, stvec - 0x400_0000) - 1, -0x20_0000),
+                            )
+                            for addr in addrs:
+                                data = read_memory(addr + 0x38, 4, safe=True)
+                                if data == b"RSC\x05":
                                     dic["text_base"] = addr
+                                if data is None or data == b"RSC\x05":
                                     break
                         break
 
@@ -114576,6 +115264,27 @@ class KernelLayout:
                 else:
                     # Not found, so fast return
                     return KernelLayout.build(dic, use_iomem)
+
+        # The map without paging is the whole space (2^56 on RV64), and the kernel may not be loaded yet (e.g., stopped in
+        # U-Boot), so only the image is searched for .rodata.
+        if AddrMap.riscv_bare():
+            magic = b"RSC\x05"
+            if read_memory(dic["text_base"] + 0x38, 4, safe=True) != magic:
+                # the vector is of the firmware. The image is aligned to 2MB (RV64) or 4MB (RV32)
+                dic["text_base"] = None
+                for start, end, attr, _ in QemuMonitor.get_mtree_regions("memory"):
+                    if not attr.endswith("ram"):
+                        continue
+                    for addr in range(align(start, 0x20_0000), end, 0x20_0000):
+                        if read_memory(addr + 0x38, 4, safe=True) == magic:
+                            dic["text_base"] = addr
+                            break
+                    if dic["text_base"] is not None:
+                        break
+                else:
+                    dic["text_end"] = None
+                    return KernelLayout.build(dic, use_iomem)
+            dic["text_end"] = min(dic["text_end"], dic["text_base"] + 0x1000_0000)
 
         # The BATs of Book3S 32-bit map .text by IBATs (R-X) and the whole lowmem including .rodata by a DBAT (RW-)
         # from the same start, so .rodata is searched in the latter.
@@ -132259,7 +132968,7 @@ class KernelAddressHeuristicSelftestCommand(GenericCommand, BufferingOutput):
         "  MISMATCH: heuristic differs from direct.",
         "  ERROR   : either run raised an exception. The messages are listed under `errors`.",
         "  n/a     : not compared, because direct is '-', False or None, or heuristic is False.",
-        "            On KGDB, a syscall table finder whose heuristic is None is also n/a.",
+        "            On KGDB, a finder reading the image (e.g., a syscall table) whose heuristic is None is also n/a.",
         "MISS, MISMATCH and ERROR are failures. They are highlighted, and `--failures-only` shows only them.",
         "$ks_selftest_failures is -1 if the test cannot run or compares nothing, otherwise the number of failed results.",
     ])
@@ -132589,9 +133298,14 @@ class KernelAddressHeuristicSelftestCommand(GenericCommand, BufferingOutput):
             kversion = Kernel.version()
             if kversion and kversion >= "4.9":
                 return "OK"
-        # the syscall table finders give up on KGDB before reading the image, which is too slow
-        if heuristic is None and is_kgdb() and name.startswith("get_sys_call_table"):
-            return "n/a"
+        # these finders give up on KGDB before reading the image, which is too slow
+        if heuristic is None and is_kgdb():
+            if name.startswith("get_sys_call_table"):
+                return "n/a"
+            if name in ("get_vdso_info", "get_vdso_lookup", "get_vdso_start", "get_vdso32_start", "get_vdso_image"):
+                return "n/a"
+            if name in ("get_capability_hooks", "get_anon_pipe_buf_ops", "get_ptm_unix98_ops"):
+                return "n/a"
         if heuristic is None:
             return "MISS"
         return "MISMATCH"
@@ -150701,7 +151415,7 @@ class StringsCommand(GenericCommand, BufferingOutput):
                     continue
                 # a huge anonymous map (e.g., the shadow memory of ASAN) takes hours to read and fills the page table
                 # of the target, but the one with sp is the stack of this thread
-                if args.region_size_threshold and m.path == "" and m.size >= args.region_size_threshold:
+                if args.region_size_threshold and m.is_anonymous() and m.size >= args.region_size_threshold:
                     if sp is None or sp < m.page_start or m.page_end <= sp:
                         warn("Skipped a large anonymous map {:#x}-{:#x} (see --region-size-threshold)".format(
                             m.page_start, m.page_end,
@@ -151421,8 +152135,10 @@ class ExecAsm:
     stop_reasons = {}
     # the threads where the user ran queue-signal, whose signal `info program` does not tell at a breakpoint or step stop
     user_queued_threads = set()
+    calls = [] # the stops before the running inferior calls, nested by the condition of a breakpoint
     # True while a breakpoint records in its stop(), where a thread made after the stop looks stopped,
-    # but stepping fails and leaves the injected registers (e.g., `heap timeline`)
+    # but stepping fails and leaves the injected registers (e.g., `heap timeline`), and also in gdb.post_event,
+    # where gdb returns without waiting for the end of the step (e.g., the viewer of it)
     in_bp_stop = False
     # True while executing the code and restoring the stop, whose stops are not of the commands stepping the program
     # (e.g., the internal breakpoint of restore_breakpoint_stop for get_tls of Wine during call-trace)
@@ -151450,6 +152166,39 @@ class ExecAsm:
                     ExecAsm.user_queued_threads.discard(stopped)
         return
 
+    @staticmethod
+    def keep_stop_over_call(event):
+        """Clear the records of the stop before an inferior call (e.g., `call`), and restore them after it.
+        GDB also restores the stop and the pending signal of the calling thread, unless the target stops in the function.
+        The pending signals of the other threads are delivered during the call."""
+        if isinstance(event, gdb.InferiorCallPreEvent):
+            thread = gdb.selected_thread()
+            if gdb.parameter("non-stop"):
+                context = thread
+            else:
+                context = gdb.selected_inferior()
+            ExecAsm.calls.append((
+                thread, context, ExecAsm.queued_signals.get(thread), thread in ExecAsm.user_queued_threads,
+                ExecAsm.stop_reasons.pop(context, None), EventHandler.stop_count,
+            ))
+            # gdb 17 and older tell no resume (see continue_handler) for an inferior call
+            ExecAsm.clear_queued_signal(event)
+            return
+
+        if not ExecAsm.calls:
+            return
+        thread, context, signal, is_user_queued, stop_reason, stop_count = ExecAsm.calls.pop()
+        if EventHandler.stop_count != stop_count or not thread.is_valid():
+            return
+        if signal is not None:
+            ExecAsm.queued_signals[thread] = signal
+        if is_user_queued:
+            ExecAsm.user_queued_threads.add(thread)
+        if stop_reason is not None:
+            siginfo = {k: v for k, v in stop_reason["siginfo"].items() if k == thread}
+            ExecAsm.stop_reasons[context] = {"info": stop_reason["info"], "siginfo": siginfo}
+        return
+
     def __init__(self, target_codes, regs=None, step=None, use_bp=False, debug=False, code_addr=None):
         self.regs = regs
         # run the code there instead of at $pc (e.g., in kseg0 of MIPS), still restoring a breakpoint stop at $pc
@@ -151468,7 +152217,8 @@ class ExecAsm:
         codes = []
         if target_codes:
             # to stop another thread
-            codes += [current_arch.infloop_insn]
+            with ContextManager.newest_frame():
+                codes += [current_arch.infloop_insn]
             if current_arch.has_delay_slot:
                 codes += [current_arch.nop_insn]
             codes += target_codes
@@ -151781,7 +152531,8 @@ class ExecAsm:
                         gdb.execute("set $pc = {:#x}".format(self.pc), to_string=True)
                     if self.debug:
                         gdb.execute("context")
-                    if self.use_bp:
+                    # the first step of Pin in another mapping than $pc runs up to the next branch, not only one instruction
+                    if self.use_bp or (is_pin() and d["code_addr"] != d["pc"]):
                         self.execute_with_bp()
                     else:
                         try:
@@ -151835,6 +152586,17 @@ class ExecAsm:
                     restored_pc -= 1
             if restored_pc != d["pc"]:
                 raise gdb.error("Could not restore breakpoint stop")
+
+            # gdb hides the inline functions starting at the pc unless a breakpoint of the user stops there
+            # (stopped_by_user_bp_inline_frame), and shows all of them after the pc changes (find_inline_frame_state)
+            if gdb.newest_frame() != original_frame:
+                if is_hppa32():
+                    reg = "$pcoqh" # $pc is read-only
+                else:
+                    reg = "$pc"
+                gdb.execute("set {:s} = {:#x}".format(reg, d["pc"] + len(self.code)), to_string=True)
+                gdb.newest_frame()
+                self.revert_state(d)
             return
 
         def restore_execution_state():
@@ -151916,6 +152678,8 @@ class ExecAsm:
             # before the checks reading the registers, which a running thread does not have (e.g., $pc is None)
             if not gdb.selected_thread().is_stopped():
                 raise gdb.error("Cannot execute instructions in a running thread")
+            # the registers below are of the innermost frame, where the code runs
+            gdb.newest_frame().select()
             # The code is of MIPS32, but gdb steps it as MIPS16e or microMIPS (the ISA bit of $pc) by the symbol of the
             # function, also after writing an even $pc (e.g., the breakpoint of stepi on qemu-mips). So run it at the entry
             # point (_start of crt1.o), which is MIPS32 unless crt1.o is built for microMIPS, and restore the code there.
@@ -151956,10 +152720,11 @@ class ExecAsm:
                     return None
                 raise gdb.error(msg)
             if ExecAsm.in_bp_stop:
-                raise gdb.error("Cannot execute instructions in the stop() of a breakpoint")
+                raise gdb.error("Cannot execute instructions in the stop() of a breakpoint or in an event of gdb")
 
             # backup
             d = self.get_state()
+            original_frame = gdb.newest_frame()
             # A syscall interrupted by the stop (e.g., read waiting for input) leaves -ERESTARTSYS and so on in the return
             # register, and the kernel restarts it on resume. But the injected code loses the restart unless get_state keeps
             # its state, then the program gets the error. ARM and ARM64 set the pc and the argument back before the stop.
@@ -152034,14 +152799,32 @@ class ExecAsm:
                         skipped_bps.append(bp)
                         break
 
+            # gdb deletes a watchpoint of a local variable if it does not find the frame (e.g., by the changed frame pointer),
+            # even a disabled one of hardware. So make it a software one, which returns to hardware when enabled again.
+            watchpoints = [bp for bp in gdb.breakpoints() or [] if bp.enabled and bp.is_valid()]
+            hw_watchpoints = [bp for bp in watchpoints if bp.type == gdb.BP_HARDWARE_WATCHPOINT]
+            if hw_watchpoints:
+                with ContextManager.gdb_parameter("can-use-hw-watchpoints", "0"):
+                    with ContextManager.disabled_breakpoints(hw_watchpoints):
+                        pass
+            skipped_bps += [bp for bp in watchpoints if bp.is_valid() and bp.type == gdb.BP_WATCHPOINT]
+            # rwatch and awatch have no software one, so keep the outer frames
+            backtrace_limit = "1"
+            if not is_kgdb() and any(bp.type in (gdb.BP_READ_WATCHPOINT, gdb.BP_ACCESS_WATCHPOINT) for bp in watchpoints):
+                backtrace_limit = "unlimited"
+
             with ContextManager.disabled_breakpoints(skipped_bps):
                 # do not deliver the pending stop signal or let other threads pass it while executing,
                 # and set the registers in C, since `=` of another language may not assign (e.g., Pascal and Ada).
                 # After writing a register, gdb looks for the frame selected before by unwinding the whole stack.
                 # It does not end without the debug frames of a kernel over KGDB (e.g., ARM64 with a stripped vmlinux).
                 # The stop messages go to `pipe` and the log of `set logging`, which redirect_output does not hide (gdb 12+).
+                # gdb (e.g., 9.2) aborts when it prints `arg@entry` of an inline frame whose caller is over the backtrace limit.
+                # Following the child of an injected fork detaches the original process before restoring it.
                 with ContextManager.gdb_parameter("scheduler-locking", "on"), ContextManager.gdb_parameter("language", "c"), \
-                        ContextManager.gdb_parameter("backtrace limit", "1"), \
+                        ContextManager.gdb_parameter("backtrace limit", backtrace_limit), \
+                        ContextManager.gdb_parameter("print entry-values", "no"), \
+                        ContextManager.gdb_parameter("follow-fork-mode", "parent"), \
                         ContextManager.gdb_parameter("suppress-cli-notifications", "on", ignore_error=True):
                     ExecAsm.executing = True
                     try:
@@ -152140,14 +152923,17 @@ class ExecSyscall(ExecAsm):
             step = 1
 
         # syscall opcodes
-        syscall_insn = current_arch.syscall_insn
-        if is_s390x() and nr <= 127:
+        with ContextManager.newest_frame():
+            syscall_insn = current_arch.syscall_insn
+            nop_insn = current_arch.nop_insn
+        # `svc 0` takes the number from $r1, also for the number 0
+        if is_s390x() and 0 < nr <= 127:
             syscall_insn = bytes([nr]) + syscall_insn[1:]
 
         codes = [syscall_insn]
         # Stepping through a syscall instruction may continue execution to the next instruction.
         # Depending on gdb version, this occurs even on architectures without delay slots, requiring a nop.
-        codes += [current_arch.nop_insn]
+        codes += [nop_insn]
 
         super().__init__(codes, step=step, use_bp=use_bp, debug=debug)
         return
@@ -152229,7 +153015,7 @@ class ExecSyscall(ExecAsm):
 
         # modify syscall register
         if is_s390x():
-            if self.syscall_nr > 127: # embedded in instruction
+            if self.syscall_nr == 0 or self.syscall_nr > 127: # otherwise embedded in instruction
                 reg = current_arch.syscall_register[1]
                 gdb.execute("set {:s} = {:#x}".format(reg, self.syscall_nr), to_string=True)
         else:
@@ -152252,6 +153038,28 @@ class ExecSyscall(ExecAsm):
             return True
         gdb.newest_frame().select()
         return current_arch.pc != self.pc
+
+
+class ExecSyscallWithoutTrap(ExecSyscall):
+    """ExecSyscall of x86 that stops by SIGILL after the syscall, since the trap of a step or a breakpoint resets SIGTRAP
+    if it is ignored or blocked. SIGILL must be neither of them, and must stop (see `handle`)."""
+
+    def __init__(self, nr, args):
+        self.syscall_nr = nr
+        self.syscall_args = args
+        codes = [
+            current_arch.syscall_insn,
+            b"\x0f\x0b", # ud2
+            current_arch.nop_insn, # for the breakpoint of use_bp, which is not reached
+        ]
+        super(ExecSyscall, self).__init__(codes, step=2, use_bp=True)
+        return
+
+    def is_complete(self):
+        if not self.stops or not isinstance(self.stops[-1], gdb.SignalEvent):
+            return False
+        gdb.newest_frame().select()
+        return self.stops[-1].stop_signal == "SIGILL" and current_arch.pc == self.pc + self.insn_sizes[0]
 
 
 @register_command
@@ -152431,6 +153239,13 @@ class TlsCommand(GenericCommand, BufferingOutput):
                 err("Could not find the target thread")
                 return
             thread = threads[0]
+        else:
+            try:
+                gdb.selected_thread()
+            except SystemError:
+                # e.g., `call (void)pthread_exit(0)`
+                err("The current thread has terminated")
+                return
 
         self.out = []
         # the annotations of dereference (e.g., the registers and the frames) are also of the target thread
@@ -154134,7 +154949,8 @@ class MemorySwapCommand(GenericCommand):
                 # the first write does not change it if the shared bytes are the same, but the second one does
                 if patch is not patches[0] and MemoryCopyCommand.get_data(phys1, addr1, size) != patches[0].after_data:
                     raise gdb.error("SWAP_ADDRESS2 shares the memory with SWAP_ADDRESS1")
-            except Exception as error:
+            except BaseException as error: # also Ctrl+C
+                interrupted = not isinstance(error, Exception)
                 # the reason is told after restoring the original memory
                 write_error = "Write error {:#x}: {}".format(addr, error)
                 restored = True
@@ -154168,6 +154984,8 @@ class MemorySwapCommand(GenericCommand):
                     info("Original memory restored")
                 else:
                     PatchCommand.clear_redo_history()
+                if interrupted:
+                    raise
                 raise gdb.GdbError(write_error) from None
         return
 
@@ -200508,6 +201326,7 @@ class TimeoutCommand(GenericCommand):
     # the expiry of each running timeout, since an inner one must not clear that of an outer one
     # (e.g., `timeout 1 multi-line timeout 10 continue; echo X`)
     expiries = []
+    in_pager = False # while the pager of gef_print is open
 
     def __init__(self):
         super().__init__(complete="use_user_complete")
@@ -200547,10 +201366,14 @@ class TimeoutCommand(GenericCommand):
         # and gdb.Inferior.threads() raises gdb.error while a remote target is running (e.g., qemu-user).
         if not resumed.is_set() or stop_time[0] is not None:
             return
-        handled.set()
         # `interrupt` (= Ctrl+C) does not work for qemu-user or pin
         current = gdb.selected_inferior()
         if target[0] is not None and target[0][:2] == (current, current.pid):
+            # The commands stepping in a loop (e.g., exec-until) end by `expired` after the step. A signal sent to a short
+            # step may come after its end, and stops the next resume of the user at once.
+            if time.monotonic() - stop_time[1] < 0.5:
+                return
+            handled.set()
             _, _, pid = target[0]
             if pid is None:
                 warn("Could not get the PID of qemu-user or pin, so the running inferior cannot be interrupted")
@@ -200566,6 +201389,7 @@ class TimeoutCommand(GenericCommand):
                 # e.g., qemu-user or pin has exited since the last stop
                 warn("Could not send {:s} to {:d}: {!s}".format(signame, pid, e))
             return
+        handled.set()
         # Ctrl+C does not work for KGDB (docs/SUPPORTED-MODE.md)
         if is_kgdb():
             warn("KGDB may not be interrupted; if so, use `echo g > /proc/sysrq-trigger` on the target")
@@ -200577,7 +201401,7 @@ class TimeoutCommand(GenericCommand):
     def on_resume(self, resumed, handled, stop_time, event):
         resumed.set()
         handled.clear()
-        stop_time[0] = None
+        stop_time[:] = [None, time.monotonic()]
         return
 
     # This is run in the main thread at each stop, after gef's stop handler (e.g., drawing the context).
@@ -200593,7 +201417,11 @@ class TimeoutCommand(GenericCommand):
         target[0] = None
         if not is_alive():
             return
-        thread = gdb.selected_thread()
+        try:
+            thread = gdb.selected_thread()
+        except SystemError:
+            # the selected thread has terminated (e.g., in non-stop mode), while the others may run
+            return
         # the target runs in the background (e.g., `c &`)
         if thread is None or thread.is_running():
             return
@@ -200656,6 +201484,10 @@ class TimeoutCommand(GenericCommand):
 
         if stopped.wait(seconds):
             return
+        # the command has made its output, and the user is reading it
+        while TimeoutCommand.in_pager:
+            if stopped.wait(0.1):
+                return
         # the main thread computes `expired` from these after a nested timeout finishes, so this is set first
         expiry.set()
         TimeoutCommand.expired = True
@@ -200669,7 +201501,7 @@ class TimeoutCommand(GenericCommand):
             gdb.post_event(functools.partial(gdb.post_event, interrupt))
             if stopped.wait(0.1):
                 break
-            if sent_sigint:
+            if sent_sigint or TimeoutCommand.in_pager:
                 continue
             # After a resume, wait for the command to process the stop (e.g., drawing the context).
             # KeyboardInterrupt would break it, and while waiting, gef's hooks on continue/stop events consume it.
@@ -200739,8 +201571,8 @@ class TimeoutCommand(GenericCommand):
         resumed = threading.Event()
         handled = threading.Event()
         expiry = threading.Event()
-        # the time of the last stop, or None while running
-        stop_time = [None]
+        # the time of the last stop, or None while running, and the time of the last resume
+        stop_time = [None, None]
         # (inferior, its PID by GDB, PID to send the signal or None) of qemu-user or pin, or None for the others
         target = [None]
         self.find_target(target)
@@ -200750,7 +201582,7 @@ class TimeoutCommand(GenericCommand):
         on_stop = functools.partial(self.on_stop, stop_time, target)
         TimeoutCommand.expiries.append(expiry)
         try:
-            thread.start()
+            GefUtil.start_thread(thread)
             with EventHooking.temporary("cont", on_resume), EventHooking.temporary("stop", on_stop):
                 with EventHooking.temporary("exited", on_stop), EventHooking.temporary("inferior_call", on_stop):
                     # from_tty shows the messages of the interactive commands (e.g., `Continuing.`), as typed directly
@@ -207385,7 +208217,7 @@ class KernelSlob(KernelSlabAllocator):
             while count < 128:
                 count += 1
                 pc = emulator.from_emu(emulator.emu.reg_read(emulator.pc_reg))
-                if not emulator.map_page(pc, translate=False):
+                if not emulator.map_page(pc):
                     break
                 insn = emulator.disasm(emulator.read_code(pc), pc)
                 if insn is None or emulator.step_one(insn) is not None or selected:
@@ -211782,6 +212614,10 @@ class KernelPageCacheCommand(GenericCommand, BufferingOutput):
                     # A failure while writing (e.g., the disk is full) must not leave a truncated file instead of the
                     # previous one, so a temporary file in the same directory replaces it, like dump-commands
                     target = os.path.realpath(os.path.expanduser(self.args.output)) # replace the target of the symlink
+                    # but a special file (e.g., /dev/null and a FIFO) cannot have the holes, and must not be replaced
+                    if os.path.exists(target) and not os.path.isfile(target):
+                        err("Not a regular file: {:s}".format(target))
+                        return
                     tmp_fd, tmp_path = tempfile.mkstemp(dir=os.path.dirname(target), prefix=".kpagecache-")
                     output = stack.enter_context(os.fdopen(tmp_fd, "wb"))
                 copied = self.dump_pages(sorted(entries), output)
@@ -215456,6 +216292,7 @@ class Ksym:
     version_string_offset = 0
     ro_base = 0
     ro_size = 0
+    is_file_given = False # whether it is read from the file of `ks -M` or `ks -V`
     # {inferior_num: (address, bytes)} of linux_banner, to notice another kernel (e.g., rebooted and moved by KASLR).
     # It is kept over reset() (e.g., by add-symbol-file of ks-apply), since the kernel layout is cached longer.
     banners = {}
@@ -215465,14 +216302,21 @@ class Ksym:
         "kallsyms": None, "kallsyms_map": None, "name_by_addr": None, "address_index": None,
         "sorted_addresses": None, "name_index": None, "descriptors": None,
         "kernel_img": b"", "kernel_version": None, "version_string": None, "version_string_offset": 0,
-        "ro_base": 0, "ro_size": 0,
+        "ro_base": 0, "ro_size": 0, "is_file_given": False,
     }
     inferior = None
     saved_states = {} # {inferior_num: {name: value, ...}, ...}
 
     @staticmethod
-    def reset():
-        """Forget the parsed result. `Cache.reset_gef_caches()` calls this."""
+    def reset(new_objfile=False):
+        """Forget the parsed result. `Cache.reset_gef_caches()` calls this.
+        With `new_objfile`, the one read from the given file is kept, since it does not depend on the files of gdb, and
+        the kernel may have no symbols in the memory (e.g., CONFIG_KALLSYMS=n)."""
+        for inferior in list(Ksym.saved_states):
+            if not new_objfile or not Ksym.saved_states[inferior]["is_file_given"]:
+                del Ksym.saved_states[inferior]
+        if new_objfile and Ksym.is_file_given:
+            return
         Ksym.kallsyms = None
         Ksym.kallsyms_map = None
         Ksym.name_by_addr = None
@@ -215480,7 +216324,7 @@ class Ksym:
         Ksym.sorted_addresses = None
         Ksym.name_index = None
         Ksym.descriptors = None
-        Ksym.saved_states.clear()
+        Ksym.is_file_given = False
         return
 
     @staticmethod
@@ -215888,19 +216732,21 @@ class Ksym:
 
         @staticmethod
         def parse(rescan, verbose, quiet):
-            # Fast path when reattaching GDB after executing this command once (ARM64 only).
-            if is_arm64():
-                kallsyms = Ksym.Memory.arm64_fast_path(rescan, verbose, quiet)
-                if kallsyms:
-                    return kallsyms
-
-            # Slow path
             # KGDB without KDB resolves the layout from the symbols (see KernelLayout.resolve), which come back here
             # without a loaded vmlinux
             if is_kgdb() and not is_kdb():
                 if Ksym.Vmlinux.loaded_path(False, True) is None:
                     Ksym.quiet_err(quiet, "KGDB without KDB cannot scan the memory; load vmlinux, or use -V or -M")
                     return None
+
+            # Fast path when reattaching GDB after executing this command once (ARM64 only).
+            # It needs the saved config, which is not used by the rescan
+            if is_arm64() and not rescan:
+                kallsyms = Ksym.Memory.arm64_fast_path(rescan, verbose, quiet)
+                if kallsyms:
+                    return kallsyms
+
+            # Slow path
             try:
                 klayout = Kernel.layout(use_iomem=False)
                 if not klayout.is_complete:
@@ -217364,6 +218210,7 @@ class Ksym:
 
         Ksym.kallsyms = kallsyms
         Ksym.kallsyms_map = kallsyms_map
+        Ksym.is_file_given = system_map is not None or (vmlinux_file is not None and loaded_vmlinux is None)
 
         # The kernel may be rebooted in this session (e.g., `monitor system_reset`), then KASLR moves it.
         # The stop handler reads linux_banner again to notice it. KALLSYMS_ALL=n has only the one found by the scan.
@@ -224027,10 +224874,10 @@ class V8ListMapsCommand(GenericCommand, BufferingOutput):
             if exec_syscall.refused:
                 raise gdb.error("V8 stdout {:s} was not executed".format(name))
             raise gdb.error("V8 stdout {:s} was not executed (e.g., the page of $pc is not executable)".format(name))
-        value = u2i(ret["reg"][current_arch.return_register])
-        if value < 0:
-            raise gdb.error("V8 stdout {:s} failed: {:d}".format(name, value))
-        return value
+        errno = ExecSyscall.get_errno(ret)
+        if errno is not None:
+            raise gdb.error("V8 stdout {:s} failed: -{:d}".format(name, errno))
+        return u2i(ret["reg"][current_arch.return_register])
 
     @staticmethod
     @contextlib.contextmanager
@@ -227540,16 +228387,28 @@ class SsmallocHeapDumpCommand(GenericCommand, BufferingOutput):
             return [("Thread ID: {:d}".format(gdb.selected_thread().num), local_heap)]
         return None
 
-    def get_global_pool(self):
-        if self.args.global_pool is not None:
-            return self.args.global_pool
-        global_pool = Symbol.resolve_address("global_pool")
-        if global_pool is not None:
-            return global_pool
-
+    def is_gpool_candidate(self, pool_start, pool_end, free_start):
         # gpool_init() sets pool_start, pool_end and free_start to RAW_POOL_START, and they keep
         # pool_start <= free_start <= pool_end. The pool grows by ALLOC_UNIT and is cut into CHUNK_SIZE.
         raw_pool_start = (0x600000000000 // self.CHUNK_SIZE + 1) * self.CHUNK_SIZE
+        if pool_start != raw_pool_start or not raw_pool_start <= free_start <= pool_end:
+            return False
+        return (pool_end - raw_pool_start) % 0x400000 == 0 and (free_start - raw_pool_start) % self.CHUNK_SIZE == 0
+
+    def get_global_pool(self):
+        # the program may have another variable of this name (e.g., a thread pool)
+        global_pool = self.args.global_pool
+        if global_pool is None:
+            global_pool = Symbol.resolve_address("global_pool")
+        if global_pool is not None:
+            data = read_memory(global_pool + self.offset_gpool_pool_start, 0x18, safe=True)
+            # all of them are 0 before gpool_init()
+            if data is not None and (not any(data) or self.is_gpool_candidate(*slice_unpack(data, 8))):
+                return global_pool
+            if self.args.global_pool is not None:
+                self.err_add_out("Invalid global_pool: {:#x}".format(global_pool))
+                return None
+
         reader = lambda addr, size: read_memory(addr, size, safe=True)
         for zone in ProcessMap.get_info_files():
             # the stripped static binary has no symbol, but has the sections
@@ -227570,14 +228429,8 @@ class SsmallocHeapDumpCommand(GenericCommand, BufferingOutput):
                 tail = data[-0x10:]
                 values = slice_unpack(data, 8)
                 for i in range(len(values) - 2):
-                    if values[i] != raw_pool_start:
-                        continue
-                    pool_end, free_start = values[i + 1:i + 3]
-                    if not raw_pool_start <= free_start <= pool_end:
-                        continue
-                    if (pool_end - raw_pool_start) % 0x400000 or (free_start - raw_pool_start) % self.CHUNK_SIZE:
-                        continue
-                    return data_addr + i * 8 - self.offset_gpool_pool_start
+                    if self.is_gpool_candidate(*values[i:i + 3]):
+                        return data_addr + i * 8 - self.offset_gpool_pool_start
         return None
 
     def read_dchunk(self, addr):
@@ -228015,9 +228868,9 @@ class SsmallocHeapDumpCommand(GenericCommand, BufferingOutput):
         # --global_pool implies -g
         if (args.global_pool_queue or args.global_only or args.global_pool is not None) and self.initialize(global_only=True):
             global_pool = self.get_global_pool()
-            if global_pool is None:
+            if global_pool is None and args.global_pool is None:
                 self.err_add_out("Could not find global_pool; specify --global_pool")
-            else:
+            elif global_pool is not None:
                 try:
                     self.dump_global_pool(global_pool)
                 except gdb.error as exception:
@@ -242660,6 +243513,7 @@ class OpteeThreadEnterUserModeBreakpoint(gdb.Breakpoint):
 
     def __init__(self, vaddr, ta_offset, verbose, ta_base=None, persistent=False, ta_head=None):
         super().__init__("*{:#x}".format(vaddr), type=gdb.BP_BREAKPOINT, internal=True)
+        self.placed_inferior = gdb.selected_inferior()
         self.ta_offset = ta_offset
         self.verbose = verbose
         self.ta_base = ta_base
@@ -248613,6 +249467,16 @@ class PageTable(BufferingOutput):
         PageTable.mapping_cache[type(self)]["sources"] = self.mapping_sources.copy()
         return
 
+    def has_same_entries(self, entries, mask, va_start, va_end):
+        """Return True if all the entries of the table link to the same table or page, as the KASAN shadow of the unused area
+        does with the early shadow, which makes billions of pages."""
+        if self.args.include_aliased_pages:
+            return False
+        # keep the table of an address of -t or -v
+        if any(va_start <= address < va_end for address in self.vrange):
+            return False
+        return len({entry & mask for entry in entries}) == 1
+
     def use_cached_mapping(self, field, **registers):
         inferior = gdb.selected_inferior()
         options = {
@@ -248975,6 +249839,12 @@ class PageTableRiscv(PageTable):
     gstage_mappings = None
     is_gstage = False
 
+    def is_aliased_table(self, va_base, entries, bit_shift):
+        # KASAN is only for the kernel half of RV64, while a user region that is only read maps the zero page
+        if is_riscv32() or self.is_gstage or va_base >> 63 == 0 or entries[0] & 1 == 0:
+            return False
+        return self.has_same_entries(entries, ~0xc0, va_base, va_base + (len(entries) << bit_shift)) # except A and D
+
     def is_invalid_entry(self, entry, level, addr, va, bit_shift):
         if (entry & 1) == 0:
             return True
@@ -249159,6 +250029,8 @@ class PageTableRiscv(PageTable):
         for va_base, table_base, parent_flags in self.TABLES:
             entries = self.read_memory(table_base, 2 ** self.bits["L4_BITS"] * entry_size)
             entries = slice_unpack(entries, entry_size)
+            if self.is_aliased_table(va_base, entries, bit_shift):
+                continue
             COUNT += len(entries)
             for i, entry in enumerate(entries):
                 # valid flag
@@ -249258,6 +250130,8 @@ class PageTableRiscv(PageTable):
         for va_base, table_base, parent_flags in self.TABLES:
             entries = self.read_memory(table_base, 2 ** self.bits["L3_BITS"] * entry_size)
             entries = slice_unpack(entries, entry_size)
+            if self.is_aliased_table(va_base, entries, bit_shift):
+                continue
             COUNT += len(entries)
             for i, entry in enumerate(entries):
                 # valid flag
@@ -249360,6 +250234,8 @@ class PageTableRiscv(PageTable):
         for va_base, table_base, parent_flags in self.TABLES:
             entries = self.read_memory(table_base, 2 ** self.bits["L2_BITS"] * entry_size)
             entries = slice_unpack(entries, entry_size)
+            if self.is_aliased_table(va_base, entries, bit_shift):
+                continue
             COUNT += len(entries)
             for i, entry in enumerate(entries):
                 # valid flag
@@ -249450,6 +250326,8 @@ class PageTableRiscv(PageTable):
         for va_base, table_base, parent_flags in self.TABLES:
             entries = self.read_memory(table_base, 2 ** self.bits["L1_BITS"] * entry_size)
             entries = slice_unpack(entries, entry_size)
+            if self.is_aliased_table(va_base, entries, bit_shift):
+                continue
             COUNT += len(entries)
             for i, entry in enumerate(entries):
                 # valid flag
@@ -250468,6 +251346,10 @@ class PageTablePpc(PageTable):
             entries = self.read_be64(table, 1 << bits)
         except gdb.MemoryError:
             return
+        # KASAN is only for Radix (V of each entry), while a user region that is only read maps the zero page
+        if layout is None and va >> 63 and entries[0] >> 63:
+            if self.has_same_entries(entries, ~0x180, va, va + (len(entries) << shift)): # except R and C
+                return
         for i, entry in enumerate(entries):
             new_va = va | (i << shift)
             size = 1 << shift
@@ -251510,6 +252392,14 @@ class PageTableS390x(PageTable):
             return
         shift = self.SHIFTS[level]
         size = 1 << shift
+        # KASAN is only for the kernel, while a user region that is only read maps the zero page
+        if level == 1:
+            invalid_bit = 0x400
+        else:
+            invalid_bit = 0x20
+        if not self.is_user and entries[0] & invalid_bit == 0:
+            if self.has_same_entries(entries, ~0, va | (first << shift), (va | (last << shift)) + size):
+                return
         for i, entry in enumerate(entries, first):
             addr = table + i * 8
             new_va = va | (i << shift)
@@ -252777,7 +253667,12 @@ class PageTableArm32(PageTable):
         if value is None and self.suffix == "":
             cpsr = get_register("$cpsr")
             if cpsr is not None and (cpsr & 0x1f) != 0x10:
-                value = get_register("${}".format(name), use_mbed_exec=True)
+                # MRC is written to $pc, which is a virtual address, while pagewalk reads the tables by the physical mode
+                with QemuMonitor.use_mmu_mode("virt"):
+                    # gdb cannot write a register if it fails to unwind the frame by the virtual memory. The frame found
+                    # by the physical memory hides it until MRC has run, and then $pc is not restored.
+                    gdb.invalidate_cached_frames()
+                    value = get_register("${}".format(name), use_mbed_exec=True)
         return value
 
     def format_flags_short(self, flag_info):
@@ -256778,6 +257673,8 @@ class PagewalkRiscvCommand(PagewalkCommand):
                         help="use specified value as hgatp to walk satp as VS-stage (default: $hgatp if V=1, 0 for none).")
     parser.add_argument("--gstage", action="store_true",
                         help="show G-stage (guest-physical to host-physical) of hgatp instead of satp.")
+    parser.add_argument("-i", "--include-aliased-pages", action="store_true",
+                        help="include aliased pages such as KASAN shadow (heavy memory use).")
     parser.add_argument("-D", "--disable-color", action="store_true", help="disable RWX colored output.")
     parser.add_argument("-c", "--use-cache", action="store_true", help="use previous result.")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
@@ -256879,6 +257776,8 @@ class PagewalkPpcCommand(PagewalkCommand):
     parser.add_argument("--pgd", dest="user_specified_pgd", metavar="PGD",
                         type=lambda x: AddressUtil.parse_address(x, phys=True),
                         help="use specified physical address as PGD of Linux (mm->pgd - PAGE_OFFSET of the user).")
+    parser.add_argument("-i", "--include-aliased-pages", action="store_true",
+                        help="include aliased pages such as KASAN shadow (heavy memory use).")
     parser.add_argument("-D", "--disable-color", action="store_true", help="disable RWX colored output.")
     parser.add_argument("-c", "--use-cache", action="store_true", help="use previous result.")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
@@ -256928,6 +257827,8 @@ class PagewalkS390xCommand(PagewalkCommand):
                         help="show all level page tables only associated with the specified address.")
     parser.add_argument("--asce", dest="user_specified_asce", metavar="ASCE", type=AddressUtil.parse_address,
                         help="walk only the specified ASCE as the user space.")
+    parser.add_argument("-i", "--include-aliased-pages", action="store_true",
+                        help="include aliased pages such as KASAN shadow (heavy memory use).")
     parser.add_argument("-D", "--disable-color", action="store_true", help="disable RWX colored output.")
     parser.add_argument("-c", "--use-cache", action="store_true", help="use previous result.")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
@@ -257327,12 +258228,13 @@ class SwitchELCommand(GenericCommand):
                 error("EL2 does not exist in the secure state without SCR_EL3.EEL2")
                 return False
 
-        cpsr = cpsr & ~(0b11 << 2) # clear EL
-        cpsr |= target_el << 2 # set desired EL
         if target_el == 0:
             cpsr &= ~1 # EL0 only supports SP_EL0
-        else:
+        elif (cpsr >> 2) & 0b11 == 0:
             cpsr |= 1 # use SP_ELx (ELxh), since EL1t panics Linux at the next exception after `switch-el 0`
+        # otherwise SPSel is kept (e.g., OP-TEE and TF-A run on SP_EL0)
+        cpsr = cpsr & ~(0b11 << 2) # clear EL
+        cpsr |= target_el << 2 # set desired EL
         try:
             gdb.parse_and_eval("$cpsr = {:#x}".format(cpsr))
         except gdb.error:
@@ -257396,7 +258298,7 @@ class KernelVMMapCommand(GenericCommand, BufferingOutput):
     parser.add_argument("-U", "--exclude-user", action="store_true", help="exclude userland memory.")
     parser.add_argument("-i", "--include-aliased-pages", action="store_true",
                         help="include aliased pages such as espfix stacks and KASAN shadow "
-                             "(heavy memory; x64/ARM64/LoongArch only).")
+                             "(heavy memory; x64/ARM64/LoongArch/RISCV64/s390x/PPC64 only).")
     parser.add_argument("-v", "--verbose", action="count", default=0,
                         help="-v: also resolve buddy, slab, vDSO and zero pages. -vv: also full slabs and device physmem.")
     parser.add_argument("address_filter", metavar="ADDRESS", nargs="*", type=AddressUtil.parse_address,
@@ -258423,9 +259325,7 @@ class KernelVMMapCommand(GenericCommand, BufferingOutput):
 
         if self.args.include_aliased_pages:
             # the arches whose pagewalk has --include-aliased-pages
-            if is_x86_64() or is_arm64() or is_loongarch64():
-                pass
-            else:
+            if not (is_x86_64() or is_arm64() or is_loongarch64() or is_riscv64() or is_s390x() or is_ppc64()):
                 err("Unsupported --include-aliased-pages option in this arch")
                 return
 
@@ -262690,7 +263590,7 @@ class StringsContinueCommand(GenericCommand):
 
             if not string or len(string) < min_length:
                 continue
-            # a string longer than max_length is read up to max_length or the page boundary after it, so it is compared
+            # a string longer than max_length is read up to one more byte or the page boundary after it, so it is compared
             # up to max_length, and the cut one of the two may be the head of the other
             raw = raw[:max_length]
             duplicate = False
@@ -262985,6 +263885,8 @@ class XSkipCommand(GenericCommand):
             err("Maximum COUNT is 0x10000")
             return
 
+        # $pc of an outer frame is the return address saved in the stack
+        gdb.newest_frame().select()
         try:
             # capstone reads MIPS16e and microMIPS (the PC has the ISA bit) as MIPS32, so they are read by gdb
             if is_mips() and current_arch.pc & 1 and Disasm.use_capstone():
@@ -263159,7 +264061,7 @@ class InterruptAfterCommand(GenericCommand):
         interrupted = threading.Event()
         thread_args = (args, fmt, pid, signum, stopped, interrupted)
         thread = threading.Thread(target=self.countdown, args=thread_args, daemon=True)
-        thread.start()
+        GefUtil.start_thread(thread)
         try:
             gdb.execute("c") # use c wrapper
         except gdb.error as e:
@@ -263399,6 +264301,11 @@ class ExecUntilCommand(GenericCommand):
         gdb.execute(command)
         if not is_alive():
             return True
+        try:
+            gdb.selected_thread()
+        except SystemError:
+            # e.g., the end of a worker thread
+            raise gdb.GdbError("The current thread has terminated") from None
         # The signal sent by timeout to qemu-user or pin is taken as the end of the stepi, and so is the timeout of KGDB,
         # which is not interrupted. The others are stopped by SIGINT, which may come at the next stepi, so it must not be
         # left to the next command (e.g., `interrupt-after` stopped at once).
@@ -264346,6 +265253,16 @@ class ExecUntilRegionChangeCommand(ExecUntilCommand):
     @Decorator.require_arch_set
     def do_invoke(self, args):
         self.args.skip_lib = False
+
+        try:
+            thread = gdb.selected_thread()
+        except SystemError:
+            # e.g., the end of a worker thread
+            err("The current thread has terminated")
+            return
+        if thread is None or not thread.is_stopped():
+            err("Stop the selected thread before executing it")
+            return
 
         start_range = ProcessMap.lookup(current_arch.pc)
         if not start_range.valid:
@@ -268282,6 +269199,16 @@ class KmallocAllocatedByCommand(GenericCommand):
         if is_arm64() and regs["pstate"] & 0x10: # PSR_MODE32_BIT
             err("Unsupported 32-bit (AArch32) `sleep`, which calls the compat syscalls")
             return
+        is_compat = False
+        if is_ppc64():
+            is_compat = regs["msr"] >> 63 == 0 # MSR.SF
+        elif is_s390x():
+            is_compat = regs["pswm"] & (1 << 32) == 0 # PSW.EA
+        elif is_riscv64():
+            is_compat = (regs["status"] >> 32) & 0b11 == 1 # UXL
+        if is_compat:
+            err("Unsupported 32-bit `sleep`, which calls the compat syscalls")
+            return
         rip_of_sleep = regs[pc_name]
         rsp_of_sleep = regs[sp_name]
         info("The sleep's ${:s}: {:#x}, ${:s}: {:#x} (at the return of the syscall in progress)".format(
@@ -268308,7 +269235,12 @@ class KmallocAllocatedByCommand(GenericCommand):
         # what to remove if interrupted: {description: (syscall_name, args)}
         self.leftovers = {}
         hwbp = None
-        with ContextManager.hidden_context():
+        # a stop at a breakpoint of the user (e.g., commit_creds) looks like an interruption
+        user_breakpoints = [bp for bp in gdb.breakpoints() if bp.enabled and bp.visible]
+        if user_breakpoints:
+            numbers = ", ".join(str(bp.number) for bp in user_breakpoints)
+            info("The breakpoints are disabled during the test: {:s}".format(numbers))
+        with ContextManager.hidden_context(), ContextManager.disabled_breakpoints(user_breakpoints):
             try:
                 hwbp = KmallocAllocatedBy_UserlandHardwareBreakpoint(rip_of_sleep, target_task, rsp_of_sleep)
                 self.hwbp = hwbp
@@ -269522,9 +270454,13 @@ class KtraceBreakpoint(gdb.Breakpoint):
             if not isinstance(bp, KtraceRetBreakpoint):
                 continue
             _, ret_sp = bp.call_context
+            if not bp.enabled:
+                continue
             if (bp.task_addr == task_addr and bp.pid != pid) or (ret_sp < sp and ret_sp >> 13 == sp >> 13):
                 warn("call_id:{:#x}: return is not observed: the frame is gone".format(bp.call_id))
-                bp.delete()
+                # It may be at this address (e.g., the function after do_exit), then gdb still calls its stop() at this
+                # stop, and crashes if it is deleted. The next stop deletes it.
+                bp.enabled = False
 
         if self.owner.task_names and task_name not in self.owner.task_names:
             return False
@@ -269580,6 +270516,9 @@ class KtraceRetBreakpoint(gdb.Breakpoint):
         return
 
     def stop(self):
+        # disabled by KtraceBreakpoint at the same address
+        if not self.enabled:
+            return False
         Cache.reset_gef_caches()
         task_addr, task_name = KernelAllocTracer.get_task()
         if self.call_context != Kernel.get_call_context(task_addr, at_return=True):
@@ -270763,6 +271702,9 @@ class AddSymbolTemporaryCommand(GenericCommand):
             self.quiet_err("The function start address must be {:#x} or less".format(max_address))
             return
         if args.function_end is not None:
+            if args.function_end < 0:
+                # e.g., a register of a signed type, which parse_address() takes as an address
+                args.function_end += AddressUtil.get_vmem_end()
             if not 0 <= args.function_end <= max_address + 1:
                 self.quiet_err("The function end address must be {:#x} or less".format(max_address + 1))
                 return
@@ -270771,10 +271713,12 @@ class AddSymbolTemporaryCommand(GenericCommand):
                 return
 
         # make ELF with symbols
-        text_base = args.function_start & get_pagesize_mask_high()
+        # The section starts from the symbol. If it overlaps with that of another file (e.g., .text of the program), gdb
+        # ignores the one which starts later, and the names of the program are lost if it is not this one.
+        text_base = args.function_start
         if args.function_end is None:
             # the symbol covers only the section, so `<name+offset>` is shown up to the end of the page
-            args.function_end = text_base + get_pagesize()
+            args.function_end = (text_base & get_pagesize_mask_high()) + get_pagesize()
         # gdb looks up the name typed in host-charset (UTF-8), so `café` is not stored as Latin-1 by String.str2bytes
         symbols = [(args.function_start, "T", args.function_name.encode("utf-8"))]
         self.quiet_info("1 entry will be added")
@@ -270805,6 +271749,9 @@ class AddSymbolTemporaryCommand(GenericCommand):
                 gdb.execute("remove-symbol-file {:s}".format(GefUtil.quote_gdb_argument(filename)), to_string=True)
         except gdb.error as e:
             err(e)
+        else:
+            if args.function_name not in gdb.execute("p/a {:#x}".format(args.function_start), to_string=True):
+                warn("Not shown by `x/i`, `bt` and `disassemble`, since another file has a section there")
         os.close(fd)
         os.unlink(sym_elf_path)
         return
@@ -271786,6 +272733,7 @@ class KernelRefsCommand(GenericCommand, BufferingOutput):
         empty = False
         # START and END may be expressions with `-` or `+` (e.g., `$pc-0x10+0x20`), so each separator is tried in turn
         for sep in ("-", "+"):
+            ranges = []
             for m in re.finditer(re.escape(sep), text):
                 lhs, rhs = text[:m.start()], text[m.end():]
                 try:
@@ -271798,9 +272746,17 @@ class KernelRefsCommand(GenericCommand, BufferingOutput):
                 except gdb.error:
                     continue
                 # The first parse of Decorator.parse_args gives 0 for an expression (e.g., `$end`), so it is checked later
-                if size > 0 or AddressUtil.parse_only:
+                if AddressUtil.parse_only:
                     return start, size
+                if size > 0:
+                    ranges.append((start, size))
                 empty = True
+            if ranges and sep == "+":
+                return ranges[0]
+            # A negative END is masked to a huge one, which is after START if the kernel is in the lower half (e.g.,
+            # `$sp-0x100-$sp` of s390x as START=$sp and END=0x100-$sp), so the smallest one is taken
+            if ranges:
+                return min(ranges, key=lambda x: x[1])
         # argparse replaces the message of ValueError, but not of ArgumentTypeError
         if empty:
             raise argparse.ArgumentTypeError("empty range: {:s}".format(text))
@@ -285119,8 +286075,35 @@ class KernelRcu(KernelLayoutReader):
             return None
         size &= ~(current_arch.ptrsize - 1)
         self.meta.append(("info", "{:s}: {:#x}-{:#x}".format(name, start, start + size)))
-        data = GefUtil.read_memory_padded(start, size, 0x10000)
+        if is_kgdb():
+            data = self.read_symbols_in_region(start, size)
+        else:
+            data = GefUtil.read_memory_padded(start, size, 0x10000)
         return start, slice_unpack(data, current_arch.ptrsize)
+
+    def read_symbols_in_region(self, start, size):
+        """Read only the variables known by the symbols, and fill the others with zero, since KGDB takes 10 minutes or more
+        to read the whole region (about 1.5KB/s)."""
+        self.incomplete.append("KGDB is slow, so only the queues with a known symbol are searched (e.g., not a dynamic SRCU)")
+        kallsyms = Ksym.get_kallsyms()
+        data = bytearray(size)
+        if kallsyms is None:
+            return data
+        pattern = r"rcu(_sched|_bh|_preempt)?_(data|ctrlblk)|krc|rcu_tasks\w*__percpu|\w+_srcu_data"
+        offset = 0
+        if not self.percpu.is_up:
+            offset = self.percpu.get_offset(0)
+        mask = AddressUtil.get_vmem_end_mask()
+        for static, name, _ in kallsyms[0]:
+            if not re.fullmatch(pattern, name):
+                continue
+            pos = ((static + offset) & mask) - start
+            if not 0 <= pos < size:
+                continue
+            # up to the next symbol
+            length = min((Ksym.get_next_addr(static) or static) - static, 0x1000, size - pos)
+            data[pos:pos + length] = GefUtil.read_memory_padded(start + pos, length)
+        return data
 
     def find_list_heads(self, start, words, width):
         """Return the indexes of `words` (read from `start`) that look like the head of a callback list followed by
@@ -285923,8 +286906,8 @@ class KernelRcu(KernelLayoutReader):
         per group of the units (per NUMA node), which pcpu_get_vm_areas() allocates, and has the units at the same
         distances as the first chunk."""
         ptrsize = current_arch.ptrsize
-        # CONFIG_SMP=n allocates the chunks from the pages (mm/percpu-km.c)
-        if self.percpu.is_up or self.percpu.start is None:
+        # CONFIG_SMP=n allocates the chunks from the pages (mm/percpu-km.c), and KGDB is too slow to read a chunk
+        if self.percpu.is_up or self.percpu.start is None or is_kgdb():
             return
         callers = set(self.get_function_pointers("pcpu_get_vm_areas"))
         if not callers:
@@ -285998,6 +286981,9 @@ class KernelRcu(KernelLayoutReader):
             return
         processes = set(self.get_function_pointers("process_srcu"))
         if not processes:
+            return
+        # the static srcu_struct has no common name, and KGDB is too slow to search .data/.bss
+        if is_kgdb():
             return
         # the per-cpu unit is already .data/.bss with CONFIG_SMP=n
         if not self.percpu.is_up:
@@ -287419,7 +288405,10 @@ class StackRecoverCommand(GenericCommand, BufferingOutput):
                     size = section.page_end - start
                     # argc, argv, envp and auxv are above the frame of the entry point. AT_ENTRY looks like the return
                     # address of the noreturn call at the end of the function before it (e.g., `callr r2` of Nios II)
-                    arrays = Auxv.get_initial_arrays()
+                    # Wine has none of them, and winedbg reads the many mappings above the stack slowly (about 5 minutes)
+                    arrays = None
+                    if not is_wine():
+                        arrays = Auxv.get_initial_arrays()
                     if arrays is not None and start < arrays[0] - ptrsize < section.page_end:
                         size = arrays[0] - ptrsize - start
                 else:
@@ -291662,7 +292651,7 @@ class GefReloadCommand(GenericCommand):
             if state["enabled"] or state["server"] is not None:
                 resets.append("heap timeline clear")
                 break
-        if any(bp.is_valid() for bp in FormatStringSearchCommand.breakpoints):
+        if FormatStringSearchCommand.hooked or any(bp.is_valid() for bp in FormatStringSearchCommand.breakpoints):
             resets.append("format-string-helper -r")
         if resets:
             err("Reload aborted, run `{:s}` first".format("`, `".join(resets)))
@@ -291689,13 +292678,25 @@ class GefReloadCommand(GenericCommand):
         # the new GEF defines the pre-defined aliases again and loads the aliases in the rc
         removed_aliases = [alias for alias in GEF_REGISTERED_ALIASES if alias not in GEF_ALIAS_INSTANCES]
         hiding_aliases = set(GefAlias.hiding_aliases)
-        patch_history = PatchCommand.patch_history
-        redo_history = PatchCommand.redo_history
-        history_epochs = PatchCommand.history_epochs
-        last_tag = PatchCommand.last_tag
-        fork_histories = PatchCommand.fork_histories
+        states = []
+        for owner, names in [
+            (PatchCommand, ["patch_history", "redo_history", "history_epochs", "last_tag", "fork_histories"]),
+            # the panes split before are killed by `gef tmux-setup -r` and at the exit of the new GEF
+            (GefTmuxSetupCommand, ["split_panes", "saved_configs"]),
+            (Config, ["target_values"]),
+            (QemuMonitor, ["detected_parameters"]),
+            (HighlightCommand, ["highlight_table"]),
+            (MemoryWatchCommand, ["mem_watches"]),
+            (ContextCommand, ["context_hidden"]),
+            (ContextExtraCommand, ["context_extra_commands"]),
+            (ContextCodeCommand, ["context_comments"]),
+            (GefUtil, ["user_bases"]),
+            (ValueScanCommand, ["scan_context", "scan_format", "scan_epsilon", "scan_history"]),
+            (GlibcHeapSnapshotCommand, ["last_dumped_filepaths"]),
+        ]:
+            states.extend((owner.__name__, name, getattr(owner, name)) for name in names)
+        kversions = KernelVersion.overrides
         split_panes = GefTmuxSetupCommand.split_panes
-        saved_configs = GefTmuxSetupCommand.saved_configs
         reset_panes = GefTmuxSetupCommand.reset_panes
         follow_fork_mode = gdb.parameter("follow-fork-mode")
         # the arch given by `gef set-arch`, unless another one has been resolved since (e.g., `inferior N`)
@@ -291748,14 +292749,12 @@ class GefReloadCommand(GenericCommand):
         for alias in removed_aliases:
             if alias in new.GEF_ALIAS_INSTANCES:
                 new.AliasesRmCommand.remove_alias(alias)
-        new.PatchCommand.patch_history = patch_history
-        new.PatchCommand.redo_history = redo_history
-        new.PatchCommand.history_epochs = history_epochs
-        new.PatchCommand.last_tag = last_tag
-        new.PatchCommand.fork_histories = fork_histories
-        # the panes split before are killed by `gef tmux-setup -r` and at the exit of the new GEF
-        new.GefTmuxSetupCommand.split_panes = split_panes
-        new.GefTmuxSetupCommand.saved_configs = saved_configs
+        for owner, name, value in states:
+            setattr(getattr(new, owner), name, value)
+        for context, kversion in kversions.items():
+            new.KernelVersion.overrides[context] = new.KernelVersion(
+                kversion.address, kversion.version_string, kversion.major, kversion.minor, kversion.patch,
+            )
         if split_panes:
             import atexit
             atexit.unregister(reset_panes)
@@ -293354,6 +294353,10 @@ class GefTmuxSetupCommand(GenericCommand):
         if failed_panes:
             GefTmuxSetupCommand.split_panes.update(failed_panes)
             return
+        # the others are changed by tmux_setup.py (e.g., context_code.nb_lines)
+        for config, (before, after) in GefTmuxSetupCommand.saved_configs.items():
+            if not config.endswith(".redirect") and Config.get(config) == after:
+                Config.set(config, before)
         GefTmuxSetupCommand.saved_configs.clear()
 
         # remove destructor
@@ -293914,6 +294917,16 @@ class ContextManager:
 
     @staticmethod
     @contextlib.contextmanager
+    def newest_frame():
+        """Select the innermost frame, where ExecAsm runs, and restore the selected one on exit.
+        The code of ARM32 depends on the state of the selected frame (ARM or Thumb)."""
+        with ContextManager.selected_thread():
+            gdb.newest_frame().select()
+            yield
+        return
+
+    @staticmethod
+    @contextlib.contextmanager
     def threads(threads=None):
         """Yield an iterator that selects each thread and restores the original selection on exit.
         Use all threads of the selected inferior when omitted, skipping threads that cannot be selected.
@@ -294215,6 +295228,18 @@ class GefUtil:
     user_bases = {}
     namedtuple_classes = {}
     showing_runtime_environment = False
+
+    @staticmethod
+    def start_thread(thread):
+        """Start a thread with the signals of gdb blocked. The kernel may deliver a signal to any thread, but the handlers
+        of gdb abort outside the main thread (e.g., Ctrl+C)."""
+        signals = (signal.SIGINT, signal.SIGCHLD, signal.SIGWINCH, signal.SIGALRM)
+        old_mask = signal.pthread_sigmask(signal.SIG_BLOCK, signals)
+        try:
+            thread.start()
+        finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
+        return
 
     @staticmethod
     def get_libc():
@@ -294753,6 +295778,9 @@ class GefUtil:
                     m = re.match(r"{:d}(?:\.\d+)?\s.*?\s{:s}\s+(0x[0-9a-f]+)\s".format(bp.number, state), line)
                     if m:
                         addresses.append(int(m.group(1), 16))
+        # gdb sign-extends the addresses of MIPS32 (e.g., 0xffffffff80100010 of the kernel), unlike $pc
+        if is_mips32():
+            addresses = [AddressUtil.normalize_address(address) for address in addresses]
         return addresses
 
     @staticmethod

@@ -773,6 +773,7 @@ unless the stepped instruction intentionally modified DAIF.I/CPSR.I or entered a
 On ARM32, GDB steps by temporary breakpoints, which a pending IRQ handler may hit first.
 On ARM32, Thumb code is stepped without the mask.
 With `&`, it runs `stepi` in the background without the mask.
+With `&`, older AArch64 kernels (e.g., 5.15.18) run only one instruction even with COUNT.
 On AArch64, DAIF.D masks the step, so the step is refused where it is set.
 GDB steps an LDXR/STXR (LDREX/STREX) sequence at once; on AArch64, the step also stops where a branch leaves it.
 ```
@@ -2517,6 +2518,7 @@ future-calls --debug                 # show Unicorn fault details
 ```text
 This command is a best-effort concrete preview based on Unicorn emulation.
 Only x86, x86-64, ARM32, ARM64, RISC-V, and MIPS32 are supported (big endian is not supported).
+The kernel of x86-64 needs unicorn 2.1.2 or later.
 A loop is cut only when the registers and written memory repeat; other loops run until --nb-insn.
 The left column is the address of each call or ret instruction.
 -a reads up to 6 arguments by the calling convention and the return register at each ret; both are guesses.
@@ -2574,6 +2576,7 @@ unicorn-emulate -t 0x805678a4       # from $pc to specified address
 This command emulates entirely inside gef, without generating an external script or dumping memory to files.
 Memory is mapped on demand from the inferior, so Linux kernel emulation is supported (like future-calls).
 Kernel emulation is only supported on x86, x86-64, ARM32, and ARM64.
+Kernel emulation on x86-64 needs unicorn 2.1.2 or later.
 Big endian is not supported.
 MIPS16e and microMIPS are not supported.
 Unicorn does not emulate syscalls (use -E to emulate mmap/munmap/mremap/brk/mprotect/madvise).
@@ -3979,6 +3982,7 @@ options:
 ```text
 Reads dispositions by running rt_sigaction in the inferior; seccomp may block or terminate it.
 Flags and Mask are ??? if the target refuses to query SIGKILL or SIGSTOP (always SIG_DFL).
+If SIGTRAP is ignored or blocked, it may be reset to SIG_DFL and unblocked, as by any step or breakpoint on Linux.
 ```
 
 # 02-g. Process Information - Symbol
@@ -10428,7 +10432,7 @@ options:
   -h, --help            show this help message and exit
   -U, --exclude-user    exclude userland memory.
   -i, --include-aliased-pages
-                        include aliased pages such as espfix stacks and KASAN shadow (heavy memory; x64/ARM64/LoongArch only).
+                        include aliased pages such as espfix stacks and KASAN shadow (heavy memory; x64/ARM64/LoongArch/RISCV64/s390x/PPC64 only).
   -v, --verbose         -v: also resolve buddy, slab, vDSO and zero pages. -vv: also full slabs and device physmem.
   -n, --no-pager        do not use the pager.
   -q, --quiet           quiet execution.
@@ -10595,7 +10599,7 @@ Dump page tables for PowerPC 32/64.
 ### Syntax
 
 ```text
-usage: pagewalk ppc [-h] [-L] [-N] [-P] [-Q] [-f REGEX] [-v VADDR] [-p PADDR] [-t VADDR] [--pgd PGD] [-D] [-c] [-n] [-q]
+usage: pagewalk ppc [-h] [-L] [-N] [-P] [-Q] [-f REGEX] [-v VADDR] [-p PADDR] [-t VADDR] [--pgd PGD] [-i] [-D] [-c] [-n] [-q]
 
 options:
   -h, --help            show this help message and exit
@@ -10609,6 +10613,8 @@ options:
   -p, --prange PADDR    filter by the maps that include the specified physical address.
   -t, --trace VADDR     show all level page tables only associated with the specified address.
   --pgd PGD             use specified physical address as PGD of Linux (mm->pgd - PAGE_OFFSET of the user).
+  -i, --include-aliased-pages
+                        include aliased pages such as KASAN shadow (heavy memory use).
   -D, --disable-color   disable RWX colored output.
   -c, --use-cache       use previous result.
   -n, --no-pager        do not use the pager.
@@ -10624,7 +10630,7 @@ Dump page tables for RISC-V 32/64.
 ### Syntax
 
 ```text
-usage: pagewalk riscv [-h] [-L] [-N] [-P] [-Q] [-f REGEX] [-v VADDR] [-p PADDR] [-t VADDR] [--satp SATP] [--hgatp HGATP] [--gstage] [-D] [-c] [-n] [-q]
+usage: pagewalk riscv [-h] [-L] [-N] [-P] [-Q] [-f REGEX] [-v VADDR] [-p PADDR] [-t VADDR] [--satp SATP] [--hgatp HGATP] [--gstage] [-i] [-D] [-c] [-n] [-q]
 
 options:
   -h, --help            show this help message and exit
@@ -10640,6 +10646,8 @@ options:
   --satp SATP           use specified value as satp.
   --hgatp HGATP         use specified value as hgatp to walk satp as VS-stage (default: $hgatp if V=1, 0 for none).
   --gstage              show G-stage (guest-physical to host-physical) of hgatp instead of satp.
+  -i, --include-aliased-pages
+                        include aliased pages such as KASAN shadow (heavy memory use).
   -D, --disable-color   disable RWX colored output.
   -c, --use-cache       use previous result.
   -n, --no-pager        do not use the pager.
@@ -10655,7 +10663,7 @@ Dump page tables for s390x.
 ### Syntax
 
 ```text
-usage: pagewalk s390x [-h] [-L] [-N] [-P] [-Q] [-f REGEX] [-v VADDR] [-p PADDR] [-t VADDR] [--asce ASCE] [-D] [-c] [-n] [-q]
+usage: pagewalk s390x [-h] [-L] [-N] [-P] [-Q] [-f REGEX] [-v VADDR] [-p PADDR] [-t VADDR] [--asce ASCE] [-i] [-D] [-c] [-n] [-q]
 
 options:
   -h, --help            show this help message and exit
@@ -10669,6 +10677,8 @@ options:
   -p, --prange PADDR    filter by the maps that include the specified physical address.
   -t, --trace VADDR     show all level page tables only associated with the specified address.
   --asce ASCE           walk only the specified ASCE as the user space.
+  -i, --include-aliased-pages
+                        include aliased pages such as KASAN shadow (heavy memory use).
   -D, --disable-color   disable RWX colored output.
   -c, --use-cache       use previous result.
   -n, --no-pager        do not use the pager.
@@ -11105,7 +11115,7 @@ Verdicts:
   MISMATCH: heuristic differs from direct.
   ERROR   : either run raised an exception. The messages are listed under `errors`.
   n/a     : not compared, because direct is '-', False or None, or heuristic is False.
-            On KGDB, a syscall table finder whose heuristic is None is also n/a.
+            On KGDB, a finder reading the image (e.g., a syscall table) whose heuristic is None is also n/a.
 MISS, MISMATCH and ERROR are failures. They are highlighted, and `--failures-only` shows only them.
 $ks_selftest_failures is -1 if the test cannot run or compares nothing, otherwise the number of failed results.
 ```
