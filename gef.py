@@ -1185,7 +1185,9 @@ class Config:
                 continue
 
             cfg.set("user-defined-aliases", alias._alias_, alias._command_)
-            cfg.set("user-defined-aliases.repeat", alias._alias_, str(alias._repeat_))
+            # without the repeat setting, it follows the aliased command (see load)
+            if alias._force_repeat_ is not None:
+                cfg.set("user-defined-aliases.repeat", alias._alias_, str(alias._force_repeat_))
 
         # save the pre-defined aliases removed by `aliases rm`
         cfg.add_section("removed-aliases")
@@ -1249,6 +1251,9 @@ class Config:
 
         if cfg.has_section("user-defined-aliases"):
             for key in cfg.options("user-defined-aliases"):
+                # older GEF saved None for the alias of a command without the repeat setting
+                if cfg.get("user-defined-aliases.repeat", key, fallback=None) == "None":
+                    cfg.remove_option("user-defined-aliases.repeat", key)
                 cfg.getboolean("user-defined-aliases.repeat", key, fallback=None)
 
         for section in cfg.sections():
@@ -20508,6 +20513,7 @@ class EventHandler:
     continue_hooks_enabled = False
     kpti_transition_active = False
     last_stop_thread = None # `info program` of gdb 13 and older does not tell the thread
+    stop_count = 0 # to know whether the commands of a breakpoint have resumed the target in the stop handler
     qemu_pipe_pids = {}
 
     @staticmethod
@@ -20771,6 +20777,15 @@ class EventHandler:
             EventHandler.qemu_pipe_pids[connection.num] = (qemu_pid, started)
         return
 
+    @staticmethod # noqa: V105
+    def run_breakpoint_commands():
+        """Run the commands of the breakpoint at the stop, which gdb.execute does at its end. See hook_stop_handler."""
+        try:
+            Cache.flush_gdb_dcache()
+        except gdb.error as e: # an error of the commands
+            err(str(e))
+        return
+
     @staticmethod
     def hook_stop_handler(event):
         """GDB event handler for stop cases."""
@@ -20789,7 +20804,19 @@ class EventHandler:
         if not commands:
             ContinueForQemuUserCommand.monitor_target = None
         QemuUserStepBreakpointGroup.delay_slot_branch = None
-        Cache.reset_gef_caches()
+        EventHandler.stop_count += 1
+        Cache.reset_gef_caches(gdb_dcache=not commands)
+        if commands:
+            # The first gdb.execute here runs the commands of the breakpoint. gdb hangs if they resume the target (e.g.,
+            # `continue`) in the middle of this stop, since it waits for the next stop only while another command is
+            # running. So run them in a `python` command.
+            stop_count = EventHandler.stop_count
+            module = "__import__('sys').modules['{:s}']".format(__name__)
+            gdb.execute("python {:s}.EventHandler.run_breakpoint_commands()".format(module))
+            # if they have resumed the target, the next stop has been handled, or it is running or has exited
+            thread = gdb.selected_thread()
+            if EventHandler.stop_count != stop_count or thread is None or thread.is_running():
+                return
         thread = getattr(event, "inferior_thread", None) or gdb.selected_thread()
         EventHandler.last_stop_thread = thread
         if isinstance(event, gdb.SignalEvent):
@@ -291614,7 +291641,7 @@ class GefReloadCommand(GenericCommand):
         user_aliases = []
         for alias in GEF_ALIAS_INSTANCES.values():
             if not alias._pre_defined_:
-                user_aliases.append((alias._alias_, alias._command_, alias._repeat_))
+                user_aliases.append((alias._alias_, alias._command_, alias._force_repeat_))
         registered_aliases = set(GEF_REGISTERED_ALIASES)
         # the new GEF defines the pre-defined aliases again and loads the aliases in the rc
         removed_aliases = [alias for alias in GEF_REGISTERED_ALIASES if alias not in GEF_ALIAS_INSTANCES]
