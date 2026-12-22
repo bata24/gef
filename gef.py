@@ -23366,13 +23366,23 @@ class SimpleInternalTemporaryBreakpoint(gdb.Breakpoint):
         self.silent = True
         # Another thread may pass there, so limit it like a momentary breakpoint of gdb (e.g., `until`).
         # A kernel task may go on in another CPU, which is another thread of qemu-system, so it is not limited there.
+        self.parent = None
         if not (is_qemu_system() or is_kgdb() or is_vmware()):
-            self.thread = gdb.selected_thread().global_num
+            if gdb.parameter("follow-fork-mode") == "child":
+                # The thread is gone when gdb detaches the parent at a fork, where newer gdb (e.g., 17.1) aborts by a breakpoint
+                # limited to it, and the child does not stop. So `stop` skips the other threads of the parent instead.
+                self.parent = (gdb.selected_inferior(), gdb.selected_thread())
+            else:
+                self.thread = gdb.selected_thread().global_num
         if group is not None:
             group.add(self)
         return
 
     def stop(self):
+        if self.parent is not None:
+            inferior, thread = self.parent
+            if gdb.selected_inferior() == inferior and gdb.selected_thread() != thread:
+                return False
         if self.rearm is not None:
             self.enabled = False
             if self.rearm.is_valid():
@@ -23429,10 +23439,19 @@ class RecursiveCallBreakpoint(gdb.Breakpoint):
         self.sp = sp
         super().__init__("*{:#x}".format(loc), gdb.BP_BREAKPOINT, internal=True)
         # the call of another thread does not tell the recursion of this call
-        self.thread = gdb.selected_thread().global_num
+        self.parent = None
+        if gdb.parameter("follow-fork-mode") == "child":
+            # see SimpleInternalTemporaryBreakpoint
+            self.parent = (gdb.selected_inferior(), gdb.selected_thread())
+        else:
+            self.thread = gdb.selected_thread().global_num
         return
 
     def stop(self):
+        if self.parent is not None:
+            inferior, thread = self.parent
+            if gdb.selected_inferior() == inferior and gdb.selected_thread() != thread:
+                return False
         self.enabled = False
         # the recursive call returns to the same address with a lower $sp than this call
         if self.return_bp.is_valid():
@@ -262888,6 +262907,27 @@ class XUntilCommand(GenericCommand):
         # so we should use `tbreak` and `continue` instead of `until`.
         bp = SimpleInternalTemporaryBreakpoint(loc=stop_addr)
         call_bp = None
+        inferior = gdb.selected_inferior()
+        progspace = inferior.progspace
+
+        def delete_at_exec(event):
+            # exec puts other code at the address, where gdb may fail to insert the breakpoint and stop (gdb 12.1 aborts later)
+            objfile = event.new_objfile
+            selected = gdb.selected_inferior()
+            if objfile.filename != objfile.progspace.filename or objfile.progspace != selected.progspace:
+                return
+            # at a fork, gdb also loads the program for the parent to detach, and gdb 9.2 for the child which does not run yet
+            if selected == inferior and objfile.progspace != progspace:
+                return
+            thread = gdb.selected_thread()
+            if thread is None or not thread.is_running():
+                return
+            if bp.is_valid():
+                bp.delete()
+            if call_bp is not None and call_bp.is_valid():
+                call_bp.delete()
+            return
+
         # The delay slot may change $sp (e.g., `mov.l r4,@-r15` of SH4), so it is not checked.
         if args.address is None and current_arch.is_call(insn) and not self.is_delayed_branch(insn):
             # gdb steps over the breakpoint at $pc by `stepi`, which needs register 18 that qemu-cris lacks on CRISv10
@@ -262902,10 +262942,12 @@ class XUntilCommand(GenericCommand):
             if args.address is None and stop_addr not in GefUtil.get_breakpoint_addresses(bp):
                 bp.delete()
                 gdb.execute("nexti")
-            elif args.from_wrapper:
-                gdb.execute("continue") # do not use c wrapper because cycle reference
             else:
-                gdb.execute("c")
+                with EventHooking.temporary("new_objfile", delete_at_exec):
+                    if args.from_wrapper:
+                        gdb.execute("continue") # do not use c wrapper because cycle reference
+                    else:
+                        gdb.execute("c")
         except gdb.error as e:
             err(e)
         finally:
@@ -289661,7 +289703,8 @@ class BytearrayCommand(GenericCommand):
                         help="characters to exclude in hex (`\\x` and `0x` are allowed), where `-` or `..` makes a range. "
                         "may be specified multiple times.")
     parser.add_argument("-d", dest="dump", action="store_true",
-                        help="dump to bytearray-*.{{txt,bin}} in {:s}.".format(GEF_TEMP_DIR))
+                        # argparse expands `%` in the help (e.g., TMPDIR of a CI named by `%2F`)
+                        help="dump to bytearray-*.{{txt,bin}} in {:s}.".format(GEF_TEMP_DIR.replace("%", "%%")))
     _syntax_ = parser.format_help()
 
     _example_ = "\n".join([
@@ -291743,7 +291786,8 @@ class GefResetCacheCommand(GenericCommand):
     _aliases_ = ["reset-cache"]
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
-    parser.add_argument("--hard", action="store_true", help="also delete under {:s}.".format(GEF_TEMP_DIR))
+    # argparse expands `%` in the help
+    parser.add_argument("--hard", action="store_true", help="also delete under {:s}.".format(GEF_TEMP_DIR.replace("%", "%%")))
     _syntax_ = parser.format_help()
 
     _note_ = "\n".join([
