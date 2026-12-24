@@ -219109,12 +219109,13 @@ class KernelPipeCommand(GenericCommand, BufferingOutput):
         flags_str = "|".join(flags)
         if flags_str == "":
             flags_str = "none"
-        return flags_str
+        return "{:#x} ({:s})".format(flags_value, flags_str.replace("PIPE_BUF_FLAG_", ""))
 
     def dump_pipe(self, pipe_files, details):
         heap_page_color = Config.get("theme.heap_page_address")
         freed_address_color = Config.get("theme.heap_chunk_address_freed")
         used_address_color = Config.get("theme.heap_chunk_address_used")
+        width = AddressUtil.get_format_address_width()
 
         inodes = {}
         for file, inode in pipe_files:
@@ -219127,17 +219128,16 @@ class KernelPipeCommand(GenericCommand, BufferingOutput):
             if self.args.file_filter and not (set(self.args.file_filter) & set(files)):
                 continue
 
-            related_files = []
-            for file in files:
-                access = {0: " O_PATH", 1: " r", 2: " w", 3: " rw"}.get(details[file]["accmode"], "")
-                owners = details[file]["owners"]
-                fds = ", ".join("{:s}[{:d}] fd={:d}{:s}".format(comm, pid, fd, access) for comm, pid, fd in owners)
-                related_files.append("{:#x} ({:s})".format(file, fds))
             # a file name may have a newline or a tab, which would break the line
             paths = dict.fromkeys(ProcDumpCommand.escape_unprintable(details[file]["path"], keep_tab=False) for file in files)
-            self.out.append("inode: {:#x} {:s} (related struct file: {:s})".format(
-                inode, ", ".join(paths), ", ".join(related_files),
-            ))
+            self.out.append("inode: {:#x} {:s}".format(inode, ", ".join(paths)))
+            for file in files:
+                access = {0: "O_PATH", 1: "r", 2: "w", 3: "rw"}.get(details[file]["accmode"], "?")
+                prefix = "  file: {:#x} ({:s}) ".format(file, access)
+                # many processes may share a file (e.g., by fork)
+                for comm, pid, fd in details[file]["owners"]:
+                    self.out.append("{:s}{:s}[{:d}] fd={:d}".format(prefix, comm, pid, fd))
+                    prefix = " " * len(prefix)
 
             # a broken or freed pipe does not lose the others
             try:
@@ -219165,14 +219165,24 @@ class KernelPipeCommand(GenericCommand, BufferingOutput):
                 self.out.append("    notification pipe")
 
             index_width = max(2, len(str(pipe["ring_size"] - 1)))
+            slot_width = index_width * 2 + len("[-]")
+            flags_width = max([len("flags")] + [len(self.get_flags_str(x["flags"])) for x in pipe["buffers"]])
+            if not self.args.quiet:
+                fmt = "    {:9s} {:{:d}s} {:4s} {:{:d}s} {:{:d}s} {:6s} {:7s} {:{:d}s} {:s}"
+                legend = [
+                    "pos", "slot", slot_width, "stat", "page", width, "virt", width,
+                    "offset", "len", "flags", flags_width, "ops",
+                ]
+                self.out.append(GefUtil.make_legend(fmt.format(*legend)))
+
             values = ["is_used", "is_head", "is_tail", "page", "offset", "len", "ops", "flags", "private"]
             for never_used, items in itertools.groupby(pipe["buffers"], key=lambda x: not any(x[name] for name in values)):
                 items = list(items)
                 # e.g., the pipe extended to 1MB by F_SETPIPE_SZ has 256 slots
                 if never_used and len(items) > 1:
-                    self.out.append("              {:s} [{:0{:d}d}-{:0{:d}d}] never used".format(
+                    self.out.append("    {:9s} [{:0{:d}d}-{:0{:d}d}] {:s} never used".format(
+                        "", items[0]["index"], index_width, items[-1]["index"], index_width,
                         Color.colorify("free", freed_address_color),
-                        items[0]["index"], index_width, items[-1]["index"], index_width,
                     ))
                     continue
 
@@ -219192,21 +219202,24 @@ class KernelPipeCommand(GenericCommand, BufferingOutput):
                     else:
                         tail_marker = "    "
 
-                    out = "    {:s} {:s} {:s} [{:0{:d}d}] page: {:#x}, ".format(
-                        head_marker, tail_marker, status, item["index"], index_width, item["page"],
-                    )
                     if item["virt"]:
-                        colored_virt = Color.colorify_hex(item["virt"], heap_page_color)
-                        out += "(virt: {:s}), ".format(colored_virt)
-                    out += "offset: {:#x}, len: {:#x}, flags: {:#x} ({:s}), ".format(
-                        item["offset"], item["len"], item["flags"], self.get_flags_str(item["flags"]),
-                    )
+                        virt_str = Color.colorify("{:<#{:d}x}".format(item["virt"], width), heap_page_color)
+                    else:
+                        virt_str = "{:{:d}s}".format("-", width)
+
                     # ops tells where the data came from (e.g., anon_pipe_buf_ops for write, page_cache_pipe_buf_ops for splice)
-                    out += "ops: {:#x}".format(item["ops"])
+                    ops_str = "{:#x}".format(item["ops"])
                     ops_sym = Symbol.format(item["ops"], ksym="prefer")
                     if ops_sym:
-                        out += " " + ops_sym
-                    out += ", private: {:#x}".format(item["private"])
+                        ops_str += " " + ops_sym
+
+                    out = "    {:s} {:s} {:{:d}s} {:s} {:<#{:d}x} {:s} {:<#6x} {:<#7x} {:{:d}s} {:s}".format(
+                        head_marker, tail_marker, "[{:0{:d}d}]".format(item["index"], index_width), slot_width, status,
+                        item["page"], width, virt_str, item["offset"], item["len"],
+                        self.get_flags_str(item["flags"]), flags_width, ops_str,
+                    )
+                    if item["private"]:
+                        out += " (private: {:#x})".format(item["private"])
                     self.out.append(out)
         return
 
