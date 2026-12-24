@@ -826,6 +826,7 @@ options:
 
 ```text
 CPU is the CPU time of GDB itself, not of the debuggee.
+The pagination of GDB is off during the command, and is restored after it even if the command changes it.
 ```
 
 ## `timeout`
@@ -2655,16 +2656,18 @@ Add symbol from command temporarily.
 ### Syntax
 
 ```text
-usage: add-symbol-temporary [-h] [-q] FUNCTION_NAME START_ADDR [END_ADDR]
+usage: add-symbol-temporary [-h] [--mode {arm,thumb,mips,mips16,micromips}] [-q] FUNCTION_NAME START_ADDR [END_ADDR]
 
 positional arguments:
-  FUNCTION_NAME  new symbol name to add.
-  START_ADDR     start address to add a symbol.
-  END_ADDR       end address (exclusive) to add a symbol. (default: the end of the page of START_ADDR)
+  FUNCTION_NAME         new symbol name to add.
+  START_ADDR            start address to add a symbol.
+  END_ADDR              end address (exclusive) to add a symbol. (default: the next symbol added by this command, or the end of the page of START_ADDR)
 
 options:
-  -h, --help     show this help message and exit
-  -q, --quiet    enable quiet mode.
+  -h, --help            show this help message and exit
+  --mode {arm,thumb,mips,mips16,micromips}
+                        the instruction set of the function (ARM32 and MIPS only). (default: the current one, or the compressed one if START_ADDR is odd)
+  -q, --quiet           enable quiet mode.
 ```
 
 ### Examples
@@ -8405,7 +8408,8 @@ Only libc/stdlib/malloc-standard is supported, not malloc or malloc-simple.
 Without the __malloc_state symbol, it is searched in the writable segments of libuClibc or the static binary.
 If it is not found, specify --malloc_state.
 Links are plain by default. Use -s for uClibc-ng 1.0.33 or later, which always uses Safe-Linking.
-Safe-Linking shifts by PAGE_SHIFT: 13 on alpha/cris/or1k/sparc64, the page size on aarch64/arc, 12 otherwise.
+Safe-Linking shifts by PAGE_SHIFT of the libc build: 13 on alpha/cris/or1k/sparc64 (and riscv64 before 1.0.47),
+usually the page size on aarch64/arc, 12 otherwise.
 Since the final version of uclibc (not uclibc-ng) uses the same structure,
 this command should also be usable with uclibc.
 ```
@@ -8562,6 +8566,7 @@ options:
 
 ```text
 Each line shows the address, the offset from the chunk, the offset from the heap base and the data.
+If the heap base is unknown (e.g., the heap is not contiguous), the offset from LOCATION is shown instead.
 Only the first 2 lines of the top chunk and the first 16 MiB of another chunk are shown,
 and `...` follows if it continues.
 ```
@@ -8915,6 +8920,8 @@ Simplified dlmalloc structure:
 * Chunks larger than the mmap threshold (0x40000 by default) are mmapped directly and are not listed.
 * Addresses are of chunks. malloc() returns the chunk + sizeof(size_t) * 2.
 * Use `--mstate` if the malloc_state is not found, e.g., when it is corrupted.
+* Without symbols, the malloc_state of the largest footprint is displayed, and the others (e.g., the one of libffi
+  for closures) are listed for `--mstate`.
 * Supported versions are 2.8.0 to 2.8.6 (the latest).
 ```
 
@@ -9760,9 +9767,10 @@ Simplified scalloc structure:
 * `local_free_list_.bump_pointer_` points to the next unused object area (top).
 * `remote_free_list_.top_` is a 48-bit pointer (bit 47 sign-extended) tagged with the length in the upper 16 bits.
 * `owner_` is a 48-bit pointer to the owner's core tagged with the scalloc thread id in the upper 16 bits.
-* `epoch_` has the hot, full and reuse bits; a span without them is floating.
+* `epoch_` has the hot, full (completely free) and reuse bits; a span without them is floating.
 
 * Spans in `span_pool` are shown without their stale free-lists.
+* `(object: A + N)` is a freed object of posix_memalign() etc., and a later malloc() returns the same address.
 * Without debug types, the upstream x86-64 layout is assumed.
 ```
 
@@ -10072,6 +10080,7 @@ Simplified StreamFlow structure:
 
 * Use `--heap` if `local_heap` of the thread is not found.
 * Full pageblocks of exited threads are not displayed.
+* The NUMA build has superpage_list for each thread (`-a` shows all), and global_partial_pageblocks needs the symbol.
 * The HEADERS build prepends a sizeof(void*) header to each object, and malloc() returns the address after it.
 * Supported architectures are x86, x86_64 and PPC64, as upstream.
 ```
@@ -16758,6 +16767,9 @@ Constructors and destructors are encoded as the complete object variants (C1/D1)
 A function named as its scope is a constructor unless the return type is written (e.g., `void fn2::fn2(int)`).
 An operator with one parameter in a scope is treated as a binary member operator,
 unless the scope is `std` or `(anonymous namespace)`.
+`half` and `decimal32/64/128` as a type are the builtin ones, unless they are in a scope (e.g., `Imath_3_1::half`).
+A name without the function is the local class if it appears before (e.g., `L` of `f()::L::L(L const&)`),
+so write `::L` for a global class of the same name.
 Template parameter references (T_), parameter packs and internal linkage are not recovered from the demangled form,
 so function templates and such symbols may differ from the compiler output.
 A function template needs its return type, also in a local name (e.g., `int lt<int>(int)::e` for `lt<int>(int)::e`).
