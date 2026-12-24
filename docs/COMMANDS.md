@@ -10504,7 +10504,7 @@ Dump page tables for ARM64 Cortex-A (ARM v8.7 base).
 usage: pagewalk arm64 [-h] [-L] [-N] [-P] [-Q] [-f REGEX] [-v VADDR] [-p PADDR] [-t VADDR] [--optee] [-0] [-1] [--only-VTTBR_EL2] [--ttbr0 TTBR0] [-i] [-D] [-c] [-n] [-q] [TARGET_EL]
 
 positional arguments:
-  TARGET_EL             target Exception Level. (default: current EL, or EL1 (EL2 of a VHE host) for EL0)
+  TARGET_EL             target Exception Level. (default: EL selected by the options below, or current EL, or EL1 (EL2 of a VHE host) for EL0)
 
 options:
   -h, --help            show this help message and exit
@@ -10518,10 +10518,10 @@ options:
   -p, --prange PADDR    filter by the maps that include the specified physical address.
   -t, --trace VADDR     show all level page tables only associated with the specified address.
   --optee               show the secure world memory maps of OP-TEE.
-  -0, --only-TTBR0_EL1  display only TTBR0_EL1 (if target==EL1)
-  -1, --only-TTBR1_EL1  display only TTBR1_EL1 (if target==EL1)
-  --only-VTTBR_EL2      display only VTTBR_EL2 (if target==EL2)
-  --ttbr0 TTBR0         use specified value as TTBR0_EL1.
+  -0, --only-TTBR0_EL1  display only TTBR0_EL1. (selects EL1)
+  -1, --only-TTBR1_EL1  display only TTBR1_EL1. (selects EL1)
+  --only-VTTBR_EL2      display only VTTBR_EL2. (selects EL2)
+  --ttbr0 TTBR0         use specified value as TTBR0_EL1. (selects EL1, or TTBR0_EL2 and EL2 of a VHE host)
   -i, --include-aliased-pages
                         include aliased pages such as KASAN shadow (heavy memory use).
   -D, --disable-color   disable RWX colored output.
@@ -10723,7 +10723,7 @@ Dump page tables for x86/64.
 ### Syntax
 
 ```text
-usage: pagewalk x64 [-h] [-L] [-N] [-P] [-Q] [-f REGEX] [-v VADDR] [-p PADDR] [-t VADDR] [-i] [-U] [--cr3 CR3] [--cr4 CR4] [--ept] [--ept-levels {4,5}] [-D] [-c] [-n] [-q]
+usage: pagewalk x64 [-h] [-L] [-N] [-P] [-Q] [-f REGEX] [-v VADDR] [-p PADDR] [-t VADDR] [-i] [-U] [--cr3 CR3] [--cr4 CR4] [--ept] [--ept-levels {4,5}] [--eptp EPTP | --ncr3 N_CR3] [-D] [-c] [-n] [-q]
 
 options:
   -h, --help            show this help message and exit
@@ -10740,9 +10740,11 @@ options:
                         include aliased pages such as espfix stacks and KASAN shadow (heavy memory use; x64 only).
   -U, --user-pt         print userland page tables (for KPTI, x64 or PAE only, in kernel context).
   --cr3 CR3             use specified value as cr3.
-  --cr4 CR4             use specified value as cr4.
+  --cr4 CR4             use specified value as cr4 (with the 64-bit paging on qemu-system-x86_64, even for 32-bit).
   --ept                 parse cr3 as EPT (Extended Page Table).
   --ept-levels {4,5}    EPT walk length, independent of CR4.LA57 (default: bits 5:3 of EPTP, or 4).
+  --eptp EPTP           walk cr3 of a nested guest, whose physical addresses are translated by this EPT (see `kkvm`).
+  --ncr3 N_CR3          the same as --eptp, but by this NPT.
   -D, --disable-color   disable RWX colored output.
   -c, --use-cache       use previous result.
   -n, --no-pager        do not use the pager.
@@ -10791,6 +10793,7 @@ This command is intended to dump the GDTR and LDTR when working with qemu-system
 When you're debugging a normal userland app, you can't read the GDTR or LDTR,
 so this is just to show you an example of what information is stored there.
 However, the segment registers show the correct (real) values.
+Qiling framework has its own GDT, which is shown instead of the example.
 KGDB can't read them either, so it shows the per-CPU `gdt_page` of Linux, and the LDT of
 `current->active_mm` if the type information is loaded (e.g., `file vmlinux`).
 The segment names follow Linux, and they are omitted if the TSS is not at the index used by Linux.
@@ -10870,7 +10873,7 @@ usage: qreg [-h] [-v] [-n]
 
 options:
   -h, --help      show this help message and exit
-  -v, --verbose   also display detailed bit information.
+  -v, --verbose   also display detailed bit information (x86/x64 only).
   -n, --no-pager  do not use the pager.
 ```
 
@@ -10939,10 +10942,17 @@ Switch EL (Exception Level) on ARM64 architecture.
 usage: switch-el [-h] [TARGET_EL]
 
 positional arguments:
-  TARGET_EL   Exception Level to change to.
+  TARGET_EL   Exception Level to change to. (default: show the current EL)
 
 options:
   -h, --help  show this help message and exit
+```
+
+### Examples
+
+```gdb
+switch-el    # show the current EL
+switch-el 1  # switch to EL1
 ```
 
 ## `vbar`
@@ -11054,7 +11064,7 @@ Resolve the per-cpu variables and the per-cpu areas.
 usage: kpercpu [-h] [-c CPU] [--online] [-o OFFSET] [-l] [-x SIZE] [-n] [-q] [SYMBOL|ADDRESS]
 
 positional arguments:
-  SYMBOL|ADDRESS       a per-cpu symbol name to resolve, or an address to reverse-resolve.
+  SYMBOL|ADDRESS       a per-cpu symbol name to resolve, or an address to reverse-resolve. a static address or a __percpu pointer is resolved to the address of each cpu.
 
 options:
   -h, --help           show this help message and exit
@@ -11075,6 +11085,7 @@ kpercpu runqueues              # show per_cpu(runqueues, cpu) of each cpu
 kpercpu --online runqueues     # show per_cpu(runqueues, cpu) of each online cpu
 kpercpu -o 0x120 runqueues     # add an offset to the resolved symbol
 kpercpu 0xffff888100600120     # tell which cpu and which variable the address belongs to
+kpercpu 0x15d00                # show the address of each cpu for a static address or a __percpu pointer
 kpercpu -l                     # list all the static per-cpu symbols
 ```
 
@@ -11092,13 +11103,15 @@ Compare kernel-address heuristic finders with kallsyms results.
 ### Syntax
 
 ```text
-usage: ks-selftest [-h] [-n] [-q] [--failures-only]
+usage: ks-selftest [-h] [-n] [-q] [--failures-only] [--hide-data] [--hide-sysctl]
 
 options:
   -h, --help       show this help message and exit
   -n, --no-pager   do not use the pager.
   -q, --quiet      enable quiet mode.
   --failures-only  show only failed finders.
+  --hide-data      hide all the data symbols from the finders, like CONFIG_KALLSYMS_ALL=n.
+  --hide-sysctl    hide the sysctl tree from the finders, like CONFIG_SYSCTL=n.
 ```
 
 ### Notes
@@ -11111,6 +11124,8 @@ False means explicitly unsupported; None means not found; '-' means unavailable 
 
 Verdicts:
   OK      : heuristic equals direct.
+            For get_printk_ring_candidates, one of the candidates equals direct.
+            For get_file_lock_list (v4.9~), heuristic may be a member after the head of direct.
   MISS    : heuristic is None.
   MISMATCH: heuristic differs from direct.
   ERROR   : either run raised an exception. The messages are listed under `errors`.
@@ -11183,7 +11198,7 @@ positional arguments:
 
 options:
   -h, --help     show this help message and exit
-  -S             ARMv7: start the walk from TTBRn_ELm_S. ARMv8: heuristic search the memory of qemu-system.
+  -S             ARMv7: start the walk from TTBRn_ELm_S. ARMv8: heuristically search the memory of qemu-system for the page tables.
   -s             ARMv7/v8: start the walk from TTBRn_ELm.
   -v, --verbose  verbose output, and a full alias walk in KGDB even if the linear map has one.
 ```
@@ -11254,7 +11269,7 @@ mem_map--------------->+-struct page[]-+
                        | pfn#N page    | --> ...
                        +---------------+
 
-[arm32 / CONFIG_FLATMEM]
+[arm32 / arm64 / CONFIG_FLATMEM]
 * `mem_map` starts at pfn#PHYS_PFN_OFFSET, not pfn#0.
 mem_map--------------->+-struct page[]--------------+
                        | pfn#PHYS_PFN_OFFSET   page | --> physmem PHYS_OFFSET
@@ -11501,7 +11516,7 @@ positional arguments:
 
 options:
   -h, --help  show this help message and exit
-  -S          ARMv7: start the walk from TTBRn_ELm_S. ARMv8: heuristic search the memory of qemu-system.
+  -S          ARMv7: start the walk from TTBRn_ELm_S. ARMv8: heuristically search the memory of qemu-system for the page tables.
   -s          ARMv7/v8: start the walk from TTBRn_ELm.
 ```
 
@@ -11518,14 +11533,15 @@ Dump physical memory taking into account ROM mapping.
 ### Syntax
 
 ```text
-usage: xp [-h] /FMT ADDRESS
+usage: xp [-h] [-m MODE] /FMT ADDRESS
 
 positional arguments:
-  /FMT        output format: /[COUNT][x|i][b|h|w|g] (see the note).
-  ADDRESS     dump target address.
+  /FMT             output format: /[COUNT][x|i][b|h|w|g] (see the note).
+  ADDRESS          dump target address.
 
 options:
-  -h, --help  show this help message and exit
+  -h, --help       show this help message and exit
+  -m, --mode MODE  the instruction set for i (see the note).
 ```
 
 ### Examples
@@ -11533,6 +11549,8 @@ options:
 ```gdb
 xp /16xg 0x11223344
 xp /10i 0x11223344
+xp /10i 0x11223344 -m thumb   # AArch32 Thumb code (also on ARM64)
+xp /10i 0x9a000 -m 16         # 16-bit code of x86
 ```
 
 ### Notes
@@ -11542,6 +11560,11 @@ xp /10i 0x11223344
   x: hexdump, i: disassemble
   b/h/w/g: the unit of x (1/2/4/8 bytes)
 On ARM32, an odd ADDRESS is disassembled as Thumb.
+
+MODE is the instruction set of i (default: the current one of the CPU):
+  arm / thumb (ARM32 and ARM64), 16 / 32 / 64 (x86), or the mode of `capstone-disassemble` (the others)
+
+The symbols are shown by i only if ADDRESS is mapped to the same virtual address (e.g., some firmware).
 ```
 
 # 06-e. Qemu-system/KGDB Cooperation - Linux Symbol/Type
@@ -11673,13 +11696,25 @@ Display kernel type information from scanning kernel memory.
 ### Syntax
 
 ```text
-usage: ktypes [-h] [-m MODULE] [-r] [-n]
+usage: ktypes [-h] [-m MODULE] [-o] [-r] [-n] [NAME ...]
+
+positional arguments:
+  NAME                 show only the types with the name (exact match). (default: all)
 
 options:
   -h, --help           show this help message and exit
-  -m, --module MODULE  dump the types of the loaded module (as shown by `kmod`) with those of vmlinux.
+  -m, --module MODULE  dump the types of the loaded module (as shown by `kmod`) with those of vmlinux. If the modules have different types of the same name, all of them are shown.
+  -o, --only-module    show only the types that vmlinux does not have. It requires -m.
   -r, --rescan         do not use cache.
   -n, --no-pager       do not use the pager.
+```
+
+### Examples
+
+```gdb
+ktypes task_struct               # show only `task_struct`
+ktypes -m configfs               # show the types of vmlinux and configfs
+ktypes -m configfs --only-module # show only the types that configfs adds
 ```
 
 ### Notes
@@ -11703,8 +11738,15 @@ usage: ktypes-load [-h] [-m MODULE] [-r]
 
 options:
   -h, --help           show this help message and exit
-  -m, --module MODULE  also load the types of the loaded module (as shown by `kmod`).
+  -m, --module MODULE  also load the types of the loaded module (as shown by `kmod`). If the modules have different types of the same name, the first one is used.
   -r, --rescan         do not use cache.
+```
+
+### Examples
+
+```gdb
+ktypes-load             # load the types of vmlinux
+ktypes-load -m configfs # load the types of vmlinux and configfs
 ```
 
 ### Notes
@@ -11802,7 +11844,7 @@ options:
                         cred address filter.
   -f, --filter FILTER   comm string REGEXP filter.
   -s, --shared          list the tasks that share the same cred, instead of dumping each cred.
-  -v, --verbose         dump each cred in detail even if no task is specified.
+  -v, --verbose         dump each cred in detail even if no task is specified, with all of the supplementary groups.
   -t, --print-thread    display by thread (LWP), not by process.
   -u, --user-process-only
                         display user-land process (+ thread) only.
@@ -11980,6 +12022,7 @@ ksched -f bash    # filter the table by comm
 
 ```text
 This command requires CONFIG_RANDSTRUCT=n unless vmlinux with debug information is loaded.
+A class with `?` (e.g., `CFS?`) is inferred from the priority, since the class itself could not be read.
 ```
 
 ## `ksighands`
@@ -12021,7 +12064,7 @@ options:
   -t, --print-thread    display by thread (LWP), not by process.
   -F, --print-fd        print file descriptors for each user process.
   -s, --print-sighand   print signal handlers for each user process.
-  -S, --print-seccomp   dump the seccomp filter. If the tool is available, it dumps orig_prog; otherwise, it disassembles bpf_func.
+  -S, --print-seccomp   dump the seccomp filter. If the tool is available and the kernel keeps orig_prog, it dumps orig_prog; otherwise, it disassembles bpf_func (or insnsi if it is not JITed).
   -N, --print-namespace
                         print namespaces for each user process.
   -u, --user-process-only
@@ -12073,21 +12116,30 @@ Simplified task_struct structure:
     | group_leader  |                                         +------------------+       +-mount----------+
     | ...           |         +-->+-cred--------------+       |                          | ...            |
     | thread_group  |-->...   |   | ...               |       |                          | mnt_parent     |-->mount
-    | ...           |         |   | uid, gid          |       |                          | mnt_mountpoint |-->dentry
-    | cred          |---------+   | suid, sgid        |       |                       +->| mnt (vfsmount) |
-    | ...           |             | euid, egid        |       |                       |  |   mnt_root     |-->dentry
-    | comm[16]      |             | fsuid, fsgid      |       |                       |  |   ...          |
-    | ...           |             | ..., user_ns, ... |       |                       |  | ...            |
-    | files         |--+          +-------------------+       |                       |  +----------------+
+    |   (~6.6)      |         |   | uid, gid          |       |                          | mnt_mountpoint |-->dentry
+    | thread_node   |-->...   |   | suid, sgid        |       |                       +->| mnt (vfsmount) |
+    |   (6.7~)      |         |   | euid, egid        |       |                       |  |   mnt_root     |-->dentry
+    | ...           |         |   | fsuid, fsgid      |       |                       |  |   ...          |
+    | cred          |---------+   | ..., user_ns, ... |       |                       |  | ...            |
+    | ...           |             +-------------------+       |                       |  +----------------+
+    | comm[16]      |                                         |                       |
+    | ...           |                                         |                       |
+    | files         |--+                                      |                       |
     | ...           |  |                                      |                       |
     | nsproxy       |------->+-nsproxy----------------+       |                       | +--->+-dentry-----+
-    | ...           |  |     | count                  |       |                       | |    | ...        |
-    | sighand       |-----+  | uts_ns, ipc_ns, mnt_ns |       |                       | |    | d_parent   |-->dentry
-    | ...           |  |  |  | pid_ns_for_children    |       |                       | |    | ...        |
-    | seccomp       |  |  |  | net_ns, time_ns, ...   |       |                       | |    | d_inode    |--+
-    | ...           |  |  |  +------------------------+       |                       | |    | d_iname    |  |
-    +---------------+  |  |                                   |                       | |    | ...        |  |
-                       |  +->+-sighand_struct----+            |                       | |    +------------+  |
+    | signal        |------+ | count                  |       |                       | |    | ...        |
+    | sighand       |----+ | | uts_ns, ipc_ns, mnt_ns |       |                       | |    | d_parent   |-->dentry
+    | ...           |  | | | | pid_ns_for_children    |       |                       | |    | ...        |
+    | seccomp       |  | | | | net_ns, time_ns, ...   |       |                       | |    | d_inode    |--+
+    | ...           |  | | | +------------------------+       |                       | |    | d_iname    |  |
+    +---------------+  | | |                                  |                       | |    | ...        |  |
+                       | | +->+-signal_struct------+          |                       | |    +------------+  |
+                       | |    | ...                |          |                       | |                    |
+                       | |    | thread_head (6.7~) |-->...    |                       | |                    |
+                       | |    | ...                |          |                       | |                    |
+                       | |    +--------------------+          |                       | |                    |
+                       | |                                    |                       | |                    |
+                       | +-->+-sighand_struct----+            |                       | |                    |
                        |     | ...               |            v                       | |                    |
                        |     | action[64]        |            +-->+-file-----------+  | | +------------------+
 +----------------------+     +-------------------+            |   | ...            |  | | |
@@ -12099,7 +12151,7 @@ Simplified task_struct structure:
     +--------------+      +-----------+      +-------------+      +----------------+         +------------+
 
 This command will only track tasks that can be tracked from `init_task` or the result of `kcurrent` command.
-Other tasks (such as `swapper/1` if thread 1 is running some task) will not be detected.
+Other tasks (such as `swapper/1` if CPU 1 is running another task) will not be detected.
 
 `nsproxy->pid_ns_for_children` of -N is the PID namespace for the children, not always the task's own one
 (e.g., after unshare(CLONE_NEWPID)).
@@ -12137,7 +12189,7 @@ This command requires CONFIG_RANDSTRUCT=n unless vmlinux with debug information 
 
 ## `kbinder`
 
-Display the binder_proc, binder_thread, binder_node, binder_ref and binder_transaction of Android binder.
+Display the binder_proc, thread, node, ref, buffer and transaction of Android binder.
 
 ### Syntax
 
@@ -12166,6 +12218,18 @@ kbinder --pid 1337
 This command requires CONFIG_RANDSTRUCT=n unless vmlinux with debug information is loaded.
 The binder written in Rust (CONFIG_ANDROID_BINDER_IPC_RUST=y) is not supported.
 
+Legend of the nodes:
+  hs, hw: has_strong_ref, has_weak_ref
+  ls, lw: local_strong_refs, local_weak_refs
+  is:     internal_strong_refs
+Legend of the refs:
+  s, w:   strong, weak
+Legend of the buffers and the transactions:
+  size:   data_size:offsets_size, and :extra_buffers_size of the buffers (v4.11~)
+Legend of the buffers:
+  start, size (in the title): the area that the process has mapped
+  state:  active (its transaction still exists), delivered (only the buffer remains until BC_FREE_BUFFER)
+
 Simplified binder structure:
 
 +-file---------+     +-binder_proc-----+       +-binder_thread-----+     +-binder_transaction-+
@@ -12179,7 +12243,9 @@ Simplified binder structure:
                      | tsk             |  | |                            | buffer             |--->binder_buffer
                      | todo            |  | |                            | code               |
                      | ...             |  | |                            | flags              |
-                     | context         |  | |                            +--------------------+
+                     | alloc           |  | |                            +--------------------+
+                     |   buffers       |--|-|->binder_buffer
+                     | context         |  | |
                      +-----------------+  | |
                                           | |
       +-----------------------------------+ |
@@ -12215,7 +12281,7 @@ options:
   -l, --only-links    print links only (v5.8~).
   --meta              display offset information.
   -n, --no-pager      do not use the pager.
-  -v, --verbose       enable verbose mode.
+  -v, --verbose       also show the code of the progs and the elements of the ARRAY maps.
   -q, --quiet         show result only.
 ```
 
@@ -12292,7 +12358,7 @@ options:
   -hh, --help-simple  show help without ASCII diagram.
   -N, --nodes         list the device nodes (struct device with devt) instead of the registered ranges.
   -n, --no-pager      do not use the pager.
-  -v, --verbose       enable verbose mode.
+  -v, --verbose       also list the cdevs that serve another range than the registered one (no effect with --nodes).
   -q, --quiet         enable quiet mode.
 ```
 
@@ -12330,7 +12396,8 @@ Simplified cdev structure:
 The character devices are managed at chrdevs[] and cdev_map.
 
 With --nodes, `cdev->ops` of a misc device is followed by `->` and the fops of its struct miscdevice,
-which misc_open() switches the file to.
+which misc_open() switches the file to. The open() of mem, alsa, usb and drm also switches the file
+(e.g., /dev/null uses null_fops, not memory_fops), but it is not shown.
 ```
 
 ## `kcfi-hash`
@@ -12408,6 +12475,8 @@ kcgroup -q
 ```text
 This command requires CONFIG_RANDSTRUCT=n unless vmlinux with debug information is loaded.
 Hierarchy 0 is the default hierarchy (cgroup v2) since v3.15, and the dummy hierarchy before it.
+`(dying)` means a removed cgroup that is still referenced (e.g., by a zombie process or its page cache).
+`(disabled)` means a controller disabled by cgroup_disable= of the kernel command line.
 
 Simplified cgroup structure:
 
@@ -12458,6 +12527,23 @@ Simplified clocksource structure:
 | list_head        |--->| list        |--->...
 +------------------+    | ...         |
                         +-------------+
+
+bits: the width of the counter (`mask`).
+
+Flags (CLOCK_SOURCE_*):
+  CONT         : IS_CONTINUOUS
+  VERIFY       : MUST_VERIFY
+  CALIB        : CALIBRATED
+  WD           : WATCHDOG
+  HRES         : VALID_FOR_HRES
+  UNSTABLE     : UNSTABLE
+  NONSTOP      : SUSPEND_NONSTOP
+  RESELECT     : RESELECT
+  VERIFY_PERCPU: VERIFY_PERCPU
+  INLINE       : CAN_INLINE_READ
+  COUPLED      : HAS_COUPLED_CLOCK_EVENT
+  WDTEST       : WDTEST
+  WDTEST_PERCPU: WDTEST_PERCPU
 ```
 
 ## `kconfig`
@@ -12585,6 +12671,12 @@ Simplified DMA-BUF structure:
                                       +--------------+
                                       | ...          |
                                       +--------------+
+
+`system_heap_buffer` is v5.11+. The other DMA heaps have an array of the pointers to the pages instead:
+- `heap_helper_buffer->pages` (the system heap and the CMA heap of v5.6~v5.10)
+- `cma_heap_buffer->pages` (the CMA heap of v5.11+)
+
+The pages are shown only for the buffers of the DMA heaps (`/dev/dma_heap/*`).
 ```
 
 ## `kdmesg`
@@ -12594,21 +12686,25 @@ Dump the ring buffer of the dmesg area.
 ### Syntax
 
 ```text
-usage: kdmesg [-h] [-hh] [-c] [--meta] [-n] [-q]
+usage: kdmesg [-h] [-hh] [-x] [-l {emerg,alert,crit,err,warn,notice,info,debug}] [-c] [--meta] [-n] [-q]
 
 options:
-  -h, --help          show this help message and exit
-  -hh, --help-simple  show help without ASCII diagram.
-  -c, --use-cache     use previous result.
-  --meta              display offset information.
-  -n, --no-pager      do not use the pager.
-  -q, --quiet         enable quiet mode.
+  -h, --help            show this help message and exit
+  -hh, --help-simple    show help without ASCII diagram.
+  -x, --decode          show the facility and the level of each line.
+  -l, --level {emerg,alert,crit,err,warn,notice,info,debug}
+                        show only the lines of this level or more severe.
+  -c, --use-cache       use previous result.
+  --meta                display offset information.
+  -n, --no-pager        do not use the pager.
+  -q, --quiet           enable quiet mode.
 ```
 
 ### Examples
 
 ```gdb
 kdmesg -q
+kdmesg -x -l warn # the warnings and the errors with their levels
 ```
 
 ### Notes
@@ -12618,6 +12714,8 @@ The information such as [T1] or [C0] is the caller context ID.
 Originally, this information is displayed when CONFIG_PRINTK_CALLER=y.
 However it is displayed whenever the record has it, because it is useful.
 With CONFIG_PRINTK_EXECUTION_CTX=y, the other ID and the task name follow it (e.g., [T1 C0 swapper/0]).
+
+The last text without a newline is not in the ring but in `cont` on v3.5~v5.9, and is shown if the symbol is found.
 
 Simplified dmesg structure (5.10~):
 
@@ -12742,7 +12840,8 @@ kepitem --type epitem 0xffff888012340000
 ```text
 `ready` means that the epitem is on the ready list (rdllist), which epoll_wait() reports from.
 `ovf` means that it got ready while rdllist is scanned (`ovflist` is not `-`), so it waits on ovflist instead.
-`expires` is the absolute time on the clock of clockid, and it is kept after the timer stops.
+`expires` is the absolute time on the clock of clockid, but on CLOCK_MONOTONIC if a timer of CLOCK_REALTIME is set
+with a relative time. It is kept after the timer expires, and it is `-` or 0 while the timer is not set.
 
 Simplified epoll structure:
 
@@ -12825,27 +12924,38 @@ options:
 ```text
 This command requires CONFIG_RANDSTRUCT=n unless vmlinux with debug information is loaded.
 
+Columns:
+- s_mount: the first mount of the super_block, which may be internal or in another mount namespace.
+- (parsed) mount: the mount of mount_point. One in the mount namespace of pid 1 is preferred.
+- mount_point: `-` if no mount has a path (e.g., internal mounts), or `???` if it cannot be resolved.
+- devname: `(guessed)` is the name guessed from major and minor.
+- skipped: not looked up because of `-s`.
+
 Simplified file_systems structure:
 
                   +-->+-file_system_type-+  +-->+-file_system_type-+  +-->...
                   |   | name             |  |   | name             |  |
 +--------------+  |   | ...              |  |   | ...              |  |
 | file_systems |--+   | next (~v7.1)     |--+   | next (~v7.1)     |--+
-+--------------+      | fs_supers        |--+   | fs_supers        |
++--------------+  +-->| list (v7.2~)     |----->| list (v7.2~)     |-->...
+                      | fs_supers        |--+   | fs_supers        |
                       | ...              |  |   | ...              |
                       +------------------+  |   +------------------+
                                             |
    +----------------------------------------+
    |
-   |   +-super_block-+   +-super_block-+             +-mount-----------------+
-   |   | s_list      |   | s_list      |             | ...                   |
-   |   | ...         |   | ...         |             | mnt                   |
-   |   | s_mounts    |   | s_mounts    |---------+   |   mnt_root            |
-   |   | ...         |   | ...         |         |   |   ...                 |
-   +-->| s_instances |-->| s_instances |-->...   |   | ...                   |
-       | ...         |   | ...         |         +-->| mnt_instance (~v6.17) |
-       +-------------+   +-------------+             | ...                   |
-                                                     +-----------------------+
+   |   +-super_block-+   +-super_block-+         +-->+-mount--------------------+
+   |   | s_list      |   | s_list      |         |   | ...                      |
+   |   | ...         |   | ...         |         |   | mnt                      |
+   |   | s_mounts    |   | s_mounts    |---------+   |   mnt_root               |
+   |   | ...         |   | ...         |         |   |   ...                    |
+   +-->| s_instances |-->| s_instances |-->...   |   | ...                      |
+       | ...         |   | ...         |         +-->| mnt_instance (~v6.17)    |-->...
+       +-------------+   +-------------+             | mnt_next_for_sb (v6.18~) |-->...
+                                                     | ...                      |
+                                                     +--------------------------+
+file_systems points to the top of file_system_type (~v7.1) or to its list (v7.2~), and s_mounts points to
+mnt_instance (~v6.17) or to the top of the mount (v6.18~).
 ```
 
 ## `kio-uring`
@@ -12870,7 +12980,7 @@ options:
   --no-requests         do not walk pending request lists.
   --meta                display layout and discovery information.
   -n, --no-pager        do not use the pager.
-  -v, --verbose         show request flags and user_data.
+  -v, --verbose         show request flags, user_data and file_path.
   -q, --quiet           show result only.
 ```
 
@@ -12887,7 +12997,10 @@ kio-uring --type request 0xffff888056780000 -v
 
 ```text
 Without the debug information (vmlinux or ktypes-load), only the rings are shown and `--type request` fails.
+`requests` does not have the ones given to io-wq (e.g., IOSQE_ASYNC, statx and fsync), queued or running there.
 `refs` is `-` for a request without REQ_F_REFCOUNT, whose refs is not counted (a stale value).
+`buffer` is `-` for a request that holds neither a registered nor a provided buffer (a stale value).
+`callback` is a stale value (e.g., of the previous request using the same io_kiocb) unless a work is queued.
 
 Simplified io_uring structure:
 
@@ -12920,11 +13033,13 @@ Simplified io_uring structure:
    | submitter_task                 |--->task_struct
    | sq_data                        |--->io_sq_data--->thread (SQPOLL)
    +--------------------------------+
+
+`last` and the entries of `xa` are the file of the ring on ~v5.11.
 ```
 
 ## `kipcs`
 
-Dump IPCs information (System V semaphore, message queue and shared memory).
+Dump IPC information (System V semaphores, message queues and shared memory).
 
 ### Syntax
 
@@ -12991,7 +13106,7 @@ options:
 ```text
 Simplified irq structure:
 
-+-irq_desc_tree(~6.5)-+   +--->+-radix/xa node---+   +--->+-irq_desc------+
++-irq_desc_tree(~6.4)-+   +--->+-radix/xa node---+   +--->+-irq_desc------+
 | lock                |   |    | shift           |   |    | ...           |
 | flags               |   |    | ...             |   |    | irq_data      |
 | rnode/xa_head       |---+    | count           |   |    |   irq         |
@@ -13008,7 +13123,7 @@ Simplified irq structure:
 | ma_root           |---+   | mr64|ma64|alloc |      |    | handler   |
 | ...               |       |   ...           |      |    | ...       |
 +-------------------+       |   slot[]        |------+    | next      |--->irqaction (shared IRQ)
-                            +-----------------+      |    | ...       |
+                            +-----------------+      |    | thread_fn |
                                                      |    | name      |
 +-irq_desc[NR_IRQS] (CONFIG_SPARSE_IRQ=n)-+          |    +-----------+
 | irq_desc[0], irq_desc[1], ...           |----------+
@@ -13040,7 +13155,7 @@ options:
   --max-keys MAX_KEYS   maximum number of keys to walk (default: 0x1000).
   --meta                display offset information.
   -n, --no-pager        do not use the pager.
-  -v, --verbose         display ownership and internal key details.
+  -v, --verbose         display ownership and internal key details, and the tasks with the same keyrings.
   -q, --quiet           show result only.
 ```
 
@@ -13083,7 +13198,7 @@ Simplified keyring structures:
 | expiry                         |
 | uid, gid, perm                 |
 | datalen                        |
-| state (v4.14~)                 |
+| state (v4.14~, stable)         |
 | flags                          |
 | type (v3.13~)                  |
 | description                    |
@@ -13100,8 +13215,8 @@ Simplified keyring structures:
 | cred                  |---->struct cred (requester)
 | callout_info          |
 | callout_len           |
-| pid                   |
-| op[8] (v5.0~)         |
+| pid                   |---->struct pid (some stable kernels; pid_t in the others)
+| op[8] (v5.0~, stable) |
 +-----------------------+
 
 [~v3.12]
@@ -13155,6 +13270,8 @@ kkvm --walk
 ```text
 `shadow` means the shadow paging (ept=0 or npt=0), whose root depends on the page table of the guest.
 The fd `-` means a vcpu whose fd is closed, which is still in the VM (kvm->vcpus[], or vcpu_array of v5.17~).
+It is `?` with --pid, since another process may have the fd.
+`nested` means vmcs02 and the nested EPT root that run a guest of the guest. The next row is vmcs01 and its EPT root.
 A CPU running a vcpu shows the registers of the guest (L2) to gdb, so select another CPU (`thread N`) first.
 
 Simplified KVM structure:
@@ -13185,7 +13302,7 @@ Simplified KVM structure:
 
 ## `klocks`
 
-Display mutex/rwsem owners and the locks held by each task. Useful for investigating hangs and deadlocks.
+Display mutex/rwsem owners, the locks held by each task and file locks. Useful for investigating hangs and deadlocks.
 
 ### Syntax
 
@@ -13313,7 +13430,7 @@ Simplified LSM structure:
 Simplified security blob structure (`--task`):
 
 +-task_struct-+                    +-cred-----+     +-file-------+    +-inode------+
-| security    |--> blob (v5.1~)    | ...      |     | ...        |    | i_sb       |
+| security    |--> blob (v4.17~)   | ...      |     | ...        |    | i_sb       |
 | cred        |------------------->| security |-+   | f_security |-+  | i_mapping  |
 +-------------+                    +----------+ |   +------------+ |  | i_security |-+
                                                 |                  |  +------------+ |
@@ -13348,13 +13465,17 @@ options:
 
 ```gdb
 kmod -q
+kmod -s -f virtio_net # display the symbols of virtio_net
+kmod -a               # add the symbols of all the modules to GDB without the .ko files
 ```
 
 ### Notes
 
 ```text
 This command requires CONFIG_RANDSTRUCT=n.
--s and -a require CONFIG_KALLSYMS=y.
+-s and -a require CONFIG_KALLSYMS=y, and also CONFIG_KALLSYMS_ALL=y for the data symbols.
+A module which is not `Live` in /proc/modules is shown with its state: `Loading`, `Unloading` or `Unformed`
+(being set up or freed, and not listed in /proc/modules).
 
 Simplified module structure:
 
@@ -13375,6 +13496,7 @@ Simplified module structure:
                    |     ro_after_init_size (v4.8~) |
                    |     ...                        |
                    | init_layout (v4.5~v6.3)        |
+                   | data_layout (v5.19~v6.3, PPC32)|
                    | module_init    (~v4.4)         |
                    | module_core    (~v4.4)         |
                    | init_size      (~v4.4)         |
@@ -13382,15 +13504,18 @@ Simplified module structure:
                    | init_text_size (~v4.4)         |  +-->+-mod_kallsyms---+
                    | core_text_size (~v4.4)         |  |   | symtab         |
                    | ...                            |  |   | num_symtab     |
-                   | kallsyms                       |--+   | strtab         |
-                   | ...                            |      | typetab (v5.2~)|
-                   +--------------------------------+      +----------------+
+                   | kallsyms (v4.5~)               |--+   | strtab         |
+                   | symtab         (~v4.4)         |      | typetab (v5.2~)|
+                   | num_symtab     (~v4.4)         |      +----------------+
+                   | strtab         (~v4.4)         |
+                   | ...                            |
+                   +--------------------------------+
 
 Notes for -a option:
 - You can check the added symbols with the `symbols` command.
 - Added symbols are in the format `module_name.symbol` to avoid collisions.
   When used from the command line, they must be enclosed in single quotes.
-  e.g., `p 'virtio_net.__this_module'`
+  e.g., `p &'virtio_net.__this_module'`, `x/10i 'virtio_net.start_xmit'`
 ```
 
 ## `kmount`
@@ -13431,6 +13556,18 @@ This command requires CONFIG_RANDSTRUCT=n unless vmlinux with debug information 
 Mount namespaces are inferred from mounts reachable through tasks, so namespaces with no task are invisible.
 Use `kfilesystems` to see filesystem types and all their `super_block`s, mounted or not.
 `ro(sb)` in mnt_flags is a mount that is rw itself, but whose `super_block` is read-only.
+
+The tree in no mount namespace is shown as:
+- detached mount tree: detached by `umount -l`, but still used by a task.
+- internal mount tree: used only by the kernel itself.
+
+The mark after mount_point:
+- (outside-root): the mount is outside `task->fs->root` of `--pid/--task`, so the path is from the root of the tree.
+- (disconnected), (unreadable), (cyclic): the path is partial (see the note of `kpath`).
+
+The mark in propagation of `-v`:
+- `?` (e.g., `?shared`): unknown.
+- (list mismatch): the flags disagree with the links of mnt_share and mnt_slave.
 
 Simplified mount tree structure:
 
@@ -13592,6 +13729,7 @@ kops file_operations 0xffffffff82224b40
 Reading values requires debug information or a known kernel config for conditional members.
 Without debug information, CONFIG_RANDSTRUCT=n is required for the structures it reorders
 (file_operations, proc_ns_operations, proc_ops, tty_operations, and those of function pointers only).
+`-V` without ADDRESS lists the members of the upstream kernel (not those of Android, Ubuntu and Debian).
 
 Currently it supports from 3.0 to 7.3.4.
 
@@ -13795,15 +13933,21 @@ kpath /etc/passwd
 This command requires CONFIG_RANDSTRUCT=n unless vmlinux with debug information is loaded.
 
 A pathname is looked up in the dentry cache, so access it in the guest first (e.g., `ls -l PATHNAME`).
+It is looked up from the root of pid 1, or that of `--pid/--task` (e.g., for a container).
+No symbolic link is followed.
 
 Status:
 - normal: the path reaches the root.
 - ambiguous: multiple mounts reach the bare dentry, and each line is the path through one of them.
 - outside-root: the target lies outside `task->fs->root` of `--pid/--task`, so the path reaches the global root.
+- detached: the path reaches the root of a mount tree in no mount namespace (e.g., after `umount -l`).
 - disconnected: the walk stops at the root of a filesystem, which is not the root of the mount.
+  It is normal for a pseudo file (e.g., pipe, socket, memfd and eventfd), and another file is out of its bind mount.
 - no-mount: no reachable mount holds the bare dentry, which is normal for pseudo-filesystems or unmounted mounts.
 - unreadable: the walk stops at an unreadable dentry or mount, and `???/` precedes the partial path.
 - cyclic: the walk stops at a loop of dentries or mounts.
+
+`(negative)` after the path is a dentry without an inode, which caches a name that does not exist.
 
 Simplified path structure:
 
@@ -14006,7 +14150,7 @@ Display the RCU callbacks waiting for a grace period. Useful for tracing delayed
 usage: krcu [-h] [-hh] [--cpu CPU] [-m N] [--meta] [-n] [-q] [ADDRESS]
 
 positional arguments:
-  ADDRESS             show only the entries of the object (a slab object or a vmalloc area) that contains ADDRESS.
+  ADDRESS             show only the entries of the object (slab object, vmalloc area or page) that contains ADDRESS.
 
 options:
   -h, --help          show this help message and exit
@@ -14039,11 +14183,14 @@ state (GP: grace period):
   queue, check0/1     : the batches of SRCU before Tree SRCU, which are processed in this order.
   batch               : kvfree_rcu() has not requested a GP yet.
 object: the slab object that contains rcu_head, or the pointer that kfree_rcu() and kvfree_rcu() free.
-gp_seq: the GP that wait and next-ready wait for, which ends when gp_seq of rcu_state reaches it
-        (srcu_gp_seq of srcu_struct for SRCU).
+        It is the page to be freed if rcu_head is in struct page (e.g. rcu_free_slab, pte_free_now).
+gp_seq, completed: the GP that wait and next-ready wait for, which ends when gp_seq or completed of rcu_state
+        (srcu_gp_seq for SRCU, tasks_gp_seq for Tasks RCU) reaches it.
 
 With Tiny SRCU and SRCU before v4.12, the srcu_struct of the modules and the dynamic ones (e.g. kvm->srcu)
 are not displayed. Neither is the dynamic srcu_data with CONFIG_SMP=n.
+The callbacks being invoked are not displayed. Neither are the ones waiting for the GP with Tasks RCU before v5.17
+and Tiny SRCU, since they are taken out of the list.
 
 Simplified callback list (rcu_data, srcu_data and rcu_tasks_percpu are per-cpu):
 
@@ -14067,8 +14214,8 @@ Simplified kvfree_rcu() batches:
 | bulk_head[2]        |--->kvfree_rcu_bulk_data.records[]    ==> state `batch`
 | krw_arr[2]          |
 |   rcu_work          |--->queued as a callback (rcu_work_rcufn)
-|   head_free         |--->rcu_head--->rcu_head--->...       ==> state `wait`
-|   bulk_head_free[2] |--->kvfree_rcu_bulk_data.records[]    ==> state `wait`
+|   head_free         |--->rcu_head--->rcu_head--->...       ==> state of rcu_work
+|   bulk_head_free[2] |--->kvfree_rcu_bulk_data.records[]    ==> state of rcu_work
 |   krcp              |
 | monitor_work        |
 +---------------------+
@@ -14130,7 +14277,10 @@ krefs -t 0x100 0xffff888012345600               # also catch the interior pointe
   since the rest is never written at runtime.
 - Only pointer-size-aligned raw pointers are found; encoded, tagged, XORed, mangled, or unaligned pointers are missed.
   On ARM64, the tag (KASAN) and the PAC above VA_BITS are ignored.
-- `-M` skips the I/O regions of QEMU, since a read of a device may change it. VMware and KGDB read them.
+- `-M` does not read the devices, since a read may change them. They are the I/O regions of QEMU, or everything
+  out of the System RAM of iomem on VMware and KGDB, where nothing is scanned if the System RAM is unknown.
+- On KGDB, `-M` scans only the kernel image and the linear map (x86, ARM and RISC-V), and `-c` skips the full slabs
+  of SLUB.
 - Use `kobj ADDRESS` to identify the referenced object.
 ```
 
@@ -14149,7 +14299,7 @@ positional arguments:
 options:
   -h, --help          show this help message and exit
   -hh, --help-simple  show help without ASCII diagram.
-  -d, --dump          hexdump the first 64 bytes of the linear packet data.
+  -d, --dump          hexdump the first 64 bytes of the packet data.
   --meta              display offset information.
   -n, --no-pager      do not use the pager.
   -q, --quiet         show result only.
@@ -14214,7 +14364,7 @@ options:
                         filter by specific task_struct address.
   -f, --filter FILTER   comm string REGEXP filter.
   -l, --list-skb        list each skb address in the queues.
-  -d, --dump            hexdump the first 64 bytes of each listed skb's linear packet data (implies --list-skb).
+  -d, --dump            hexdump the first 64 bytes of each listed skb's packet data (implies --list-skb).
   --meta                display offset information.
   -n, --no-pager        do not use the pager.
   -q, --quiet           show result only.
@@ -14233,6 +14383,7 @@ ksock 0xffff888012345000
 
 ```text
 This command requires CONFIG_RANDSTRUCT=n unless vmlinux with debug information is loaded.
+reader_queue of UDP (v4.13~) and tcp_rtx_queue of TCP (v4.15~) are shown only with the debug information.
 
 Simplified socket structure:
 
@@ -14377,7 +14528,7 @@ options:
 ### Notes
 
 ```text
-Simplified timer structure (per-cpu):
+Simplified timer structure (per-cpu, v4.8~):
 
 +-timer_bases[0]------+    +-timer_list--+    +-timer_list--+
 | ...                 |    | entry       |    | entry       |
@@ -14393,6 +14544,19 @@ Simplified timer structure (per-cpu):
 | ...                 |
 +-timer_bases[2]------+ <-- v6.9~
 | ...                 |
++---------------------+
+
+Simplified timer structure (per-cpu, ~v4.7):
+
++-tvec_base-----------+    +-timer_list--+    +-timer_list--+
+| ...                 |    | entry       |    | entry       |
+| tv1.vec[0]          |--->|   next      |--->|   next      |--->...
+| ...                 |    |   pprev     |    |   pprev     |
+| tv1.vec[63 or 255]  |    | expires     |    | expires     |
+| ...                 |    | function    |    | function    |
+| tv5.vec[0]          |    | ...         |    | ...         |
+| ...                 |    +-------------+    +-------------+
+| tv5.vec[15 or 63]   |
 +---------------------+
 
 Simplified hrtimer structure (per-cpu):
@@ -14413,6 +14577,9 @@ Simplified hrtimer structure (per-cpu):
 | clock_base[7]      |        | ...           |
 |   ...              |        +---------------+
 +--------------------+
+clock_base[] has 8 entries since v4.16, 4 since v3.10 and 3 before that.
+
+`(running)` is the timer whose callback is running. It is no longer in the list.
 ```
 
 ## `kuffd`
@@ -14528,7 +14695,10 @@ kvfs /etc/passwd
 This command requires CONFIG_RANDSTRUCT=n unless vmlinux with debug information is loaded.
 
 A pathname is looked up in the dentry cache, so access it in the guest first (e.g., `ls -l PATHNAME`).
+It is looked up from the root of pid 1, and no symbolic link is followed. For a file in a container,
+use `kpath --pid PID PATHNAME`, and pass the address of the dentry it shows to this command.
 The path of a dentry is the one inside its filesystem (e.g., `/1/status` of procfs), which crosses no mount.
+`(disconnected)` is a path that does not reach the root of the mount (e.g., moved out of a bind mount).
 
 Simplified VFS object graph:
 
@@ -14594,8 +14764,9 @@ Simplified structures:
 
 +-radix_tree_root(~v4.19)-+  +-xarray(v4.20~)-+
 | height (~v4.6)          |  | xa_lock        |
-| gfp_mask                |  | xa_flags       |
-| rnode                   |  | xa_head        |
+| xa_lock (v4.17~)        |  | xa_flags       |
+| gfp_mask                |  | xa_head        |
+| rnode                   |  |                |
 +-------------------------+  +----------------+
              |                        |
              +------------+-----------+
@@ -14822,6 +14993,7 @@ kwalk xarray -o 8 0xffffffff82640e60   # skip searching offsetof(the struct, xa_
 ```text
 struct idr starts with a struct radix_tree_root (or xarray), so pass its address as is.
 A tree holding no entry or a single entry in xa_head cannot be auto-detected; pass `--head-offset` for it.
+The tag is shown for a pointer stored by xa_tag_pointer(). On 32-bit, a value entry can look like it.
 ```
 
 ## `kworkqueue`
@@ -14887,10 +15059,11 @@ Simplified workqueue structures (`==>` shows where each column comes from):
                     +--------------+
 
 For `delayed` work, `cpu` is the CPU whose timer wheel holds the timer.
-- `--object` scans `[object, object+size)` for initialized `work_struct`s, including unqueued `idle` work.
-  A running work that is queued again shows both states (e.g., `running+pending`).
-  `idle?` is an idle work whose data is 0 (it ran on pool 0), which may be a sequence of other members
-  (e.g., an unlocked mutex and the function pointer after it).
+A running work that is queued again is shown twice (e.g., as `running` and `pending`).
+A work queued by `queue_rcu_work` waits for RCU first; see `rcu_work_rcufn` of `krcu`.
+`--object` scans `[object, object+size)` for initialized `work_struct`s, including unqueued `idle` work.
+`idle?` is an idle work whose data is 0 (it ran on pool 0), which may be a sequence of other members
+(e.g., an unlocked mutex and the function pointer after it).
 ```
 
 # 06-h. Qemu-system/KGDB Cooperation - Linux Allocator
@@ -15121,18 +15294,19 @@ Simplified page/slab structure:
 +------------+    | freelist       |  |
       ^           +----------------+  |   <---virt/page translate--->
       |                               v
-      |                         +-page/slab---+               +-0x1000-page-+ <--base (named by GEF)
-      +-------------------------|  slab_cache |               | chunk       |
-      |                         +-page/slab---+               | ...         |
-      +-------------------------|  slab_cache |               +-0x1000-page-+
-      |                         +-page/slab---+               | chunk       |
-      +-------------------------|  slab_cache |               | chunk       | <--user specified address
+      |                    +--->+-page/slab---+               +-0x1000-page-+ <--base (named by GEF)
+      +--------------------|----|  slab_cache |               | chunk       |
+                           |    +-tail page---+               | ...         |
+                           +----|  (to head)  |               +-0x1000-page-+
+                           |    +-tail page---+               | chunk       |
+                           +----|  (to head)  |               | chunk       | <--user specified address
                                 +-------------+               | ...         |
                                                               +-0x1000-page-+
                                                               | chunk       |
                                                               | ...         |
                                                               +-------------+
-* Compound pages and huge pages are not supported.
+* A slab of two or more pages is resolved from any of its pages.
+* The pages that are not of a slab (e.g., of a large kmalloc or a huge page) are not supported.
 ```
 
 ## `slab-dump`
@@ -15218,16 +15392,20 @@ Simplified SLAB structure:
     |   freed_chunk_ptr  |                            +--------->|        |       |        |
     |   ...              |                                       +-...----+       +-...----+
     +--------------------+
+
 * `struct page` has been split into `struct page` and `struct slab` since kernel 5.17.
   The structure name used for SLAB has been changed to `struct slab`.
+* Before kernel 3.18, `kmem_cache.array[]` holds the pointer to the array_cache of each cpu.
+* Before kernel 3.13, an older `struct slab` on the slab (or outside of it) is used instead of `struct page`.
 
 * Chunks in array_cache are marked as in-use, even though they are actually reusable.
+* Before kernel 3.10, the kmalloc caches are named `size-N` (e.g., `size-256` instead of `kmalloc-256`).
 * SLAB was removed in kernel 6.8.
 ```
 
 ## `slob-dump`
 
-Dump SLOB free-list reachable from slab_caches.
+Dump SLOB free-lists (free_slob_large/medium/small).
 
 ### Syntax
 
@@ -15291,6 +15469,7 @@ Simplified SLOB structure:
 * `struct page` has been split into `struct page` and `struct slab` since kernel 5.17.
   The structure name used for SLOB has been changed to `struct slab`.
 
+* Before kernel 3.7, SLOB does not link the caches, so `-l`, `-L`, `-v` and SLOB_CACHE_NAME are unavailable.
 * SLOB was removed in kernel 6.4.
 ```
 
@@ -15443,8 +15622,9 @@ Simplified SLUB structure:
 * `kmem_cache_cpu` is removed from 7.0, and active/partial slabs no longer exist.
 * To see the CONFIG_SLAB_VIRTUAL ASCII diagram, execute `slub-dump --help-for-slab-virtual`.
 
-* A page (or slab) whose chunks are all in use is not displayed. Use `slab-contains` (if you know
-  the address) or `kvmmap` (if you want to see all slabs even if it takes time).
+* A page (or slab) whose chunks are all in use is not displayed, except the active pages (kernel < 7.0) and
+  the pages of `--slub-debug-y`. Use `slab-contains` (if you know the address) or `kvmmap` (if you want to
+  see all slabs even if it takes time).
 * In 6.18 and 6.19, sheaves are used only by the caches that enable them in `kmem_cache_create`.
   In kernel >= 7.0, most caches use them, and this command dumps the per-cpu sheaves and node slabs by default.
 * `--partial`, `--node`, `--only-partial`, and `--only-node` affect only kernel < 7.0.
@@ -15528,6 +15708,8 @@ Simplified SLUB-TINY structure:
                       ...
 
 * SLUB-TINY was introduced in kernel 6.2.
+* A slab whose chunks are all in use is not displayed. Use `slab-contains` (if you know the address) or
+  `kvmmap` (if you want to see all slabs even if it takes time).
 ```
 
 ## `vmalloc-dump`
@@ -15545,9 +15727,9 @@ options:
   --only-used           display only the areas of the vmap_area lists (in-use, unpurged and pooled).
   --only-freed          display only the free ranges of free_vmap_area_list (v5.2~).
   --meta                display offset information.
-  --hexdump-used SIZE   hexdump the first SIZE bytes of each in-use area except VM_IOREMAP.
+  --hexdump-used SIZE   hexdump the first SIZE bytes of each in-use area except VM_IOREMAP (SIZE is hex).
   --telescope-used SIZE
-                        telescope the first SIZE bytes of each in-use area except VM_IOREMAP.
+                        telescope the first SIZE bytes of each in-use area except VM_IOREMAP (SIZE is hex).
   -r, --rescan          do not use cache.
   -n, --no-pager        do not use the pager.
   -q, --quiet           show result only.
@@ -15575,6 +15757,14 @@ Simplified vmalloc structure:
                                        +------------+     | flags      |
                                                           | ...        |
                                                           +------------+
++-pooled----------------------------+    +-vmap_area--+
+| vmap_nodes[i].pool[].head (v6.9~) |    | va_start   |
++-unpurged--------------------------+    | va_end     |
+| vmap_nodes[i].lazy.head (v6.9~)   |    | ...        |
+| purge_vmap_area_list (v5.11~v6.8) |--->| list       |--->...
+| vmap_purge_list (v4.7~v5.10)      |--->| purge_list |--->...
++-----------------------------------+    | ...        |
+                                         +------------+
                            +-vmap_area--+
                            | va_start   |
 (v5.2~)                    | va_end     |
@@ -15584,7 +15774,11 @@ Simplified vmalloc structure:
                            +------------+
 
 `unpurged` is an area freed lazily but not purged yet, and `pooled` is a purged area kept for reuse.
-`free` is an unallocated range of the vmalloc space, not a history of vfree().
+`free` is a range that the vmalloc allocator does not use, not a history of vfree(). The allocator manages the
+whole address space, so some ranges (e.g., the first and the last) are outside of the vmalloc space.
+
+flags (`vm_struct.flags`, whose other bits depend on the kernel version):
+  0x1: VM_IOREMAP, 0x2: VM_ALLOC, 0x4: VM_MAP, 0x8: VM_USERMAP
 ```
 
 # 06-i. Qemu-system/KGDB Cooperation - Linux Dynamic Inspection
@@ -15623,7 +15817,12 @@ Disable `-enable-kvm` option for qemu-system (#PF may occur).
 Disable `-smp N` option for qemu-system (write memory error may occur).
 Append `tsc=unstable` option for kernel cmdline.
 This command requires CONFIG_RANDSTRUCT=n.
-The selected `sleep` runs the syscalls and exits at the end, so start a disposable one (e.g., `sleep 1000 &`).
+This command requires GDB 11 or later.
+The test starts when the selected `sleep` wakes up, so start one of a short time (e.g., `/bin/sleep 5 &`).
+The selected `sleep` runs the syscalls and exits at the end, so it must be a disposable one.
+The syscalls on files are tested in /tmp of the guest, so `sleep` must be able to create a directory there.
+`(softirq)` is shown if a softirq interrupted the syscall, e.g., RCU frees what the previous syscalls allocated.
+What another task frees later (e.g., kfree_rcu() by kworker) is not shown. Use `kmalloc-tracer` to see it.
 ```
 
 ## `kmalloc-tracer`
@@ -15705,6 +15904,8 @@ Disable `-enable-kvm` option for qemu-system (#PF may occur).
 Append `tsc=unstable` option for kernel cmdline.
 This command requires CONFIG_RANDSTRUCT=n.
 Ctrl-C may be lost while the hooks are hit one after another; use `timeout` to stop it.
+The pages taken by alloc_contig_range (e.g., CMA, 1GB hugetlb) are not shown as ALLOC.
+The memory compaction may take a free page and give it back, which is shown as FREE without ALLOC.
 ```
 
 ## `ktrace`
@@ -15714,16 +15915,17 @@ Trace arguments and returns of the specified kernel functions.
 ### Syntax
 
 ```text
-usage: ktrace [-h] [--asmlinkage] [-T TASK_NAME] [-m MAX_COUNT] FUNCTION [FUNCTION ...]
+usage: ktrace [-h] [--asmlinkage] [-T TASK_NAME] [-t] [-m MAX_COUNT] FUNCTION [FUNCTION ...]
 
 positional arguments:
-  FUNCTION              exact kernel function names.
+  FUNCTION              exact kernel function names (or MODULE.FUNCTION for the function of a module).
 
 options:
   -h, --help            show this help message and exit
   --asmlinkage          use the i386 stack ABI for selected functions.
   -T, --task-name TASK_NAME
                         filter specified task name (e.g., sh)
+  -t, --backtrace       display a backtrace for each call.
   -m, --max-count MAX_COUNT
                         stop at the entry of the N-th traced call (0: unlimited).
 ```
@@ -15733,12 +15935,14 @@ options:
 ```gdb
 ktrace commit_creds prepare_kernel_cred
 ktrace -T sh -m 10 do_sys_openat2   # trace the first 10 calls by `sh`
+ktrace ko_test.my_ioctl             # trace a function of the module `ko_test`
 timeout 30 ktrace do_sys_openat2    # stop after 30 seconds
 ```
 
 ### Notes
 
 ```text
+The task name requires CONFIG_RANDSTRUCT=n.
 Arguments are six guessed machine words; function prototypes and pt_regs syscall arguments are not decoded.
 Tracing continues until interrupted or stopped by another breakpoint; tracing breakpoints are then removed.
 Ctrl-C may be lost while the hooks are hit one after another; use `timeout` or `-m` to stop it.
@@ -15772,6 +15976,7 @@ kuaf-watch 0xffff888012345600 0xffff888012345700  # watch several objects at onc
 kuaf-watch --cache kmalloc-256                    # watch every object of a cache
 kuaf-watch 0xffff888012345600 -s                  # break at the first reuse
 kuaf-watch 0xffff888012345600 -w                  # break at the use after free
+timeout 60 kuaf-watch 0xffff888012345600          # stop after 60 seconds
 ```
 
 ### Notes
@@ -15780,9 +15985,12 @@ kuaf-watch 0xffff888012345600 -w                  # break at the use after free
 Disable `-enable-kvm` option for qemu-system (#PF may occur).
 Append `tsc=unstable` option for kernel cmdline.
 This command requires CONFIG_RANDSTRUCT=n.
-`-w` sets an access watchpoint from the return of the free to the allocation. The accesses by the allocation
-are ignored, but the others by the allocator (e.g., deactivate_slab() of SLUB) and the reuse of the slab page
-are reported too.
+`-w` sets an access watchpoint from the return of the free to the allocation. The accesses in an allocation,
+also by the code called from it (e.g., the shrinkers), do not stop it but are listed at the end. The others by
+the allocator (e.g., deactivate_slab() of SLUB), by the RCU readers of a SLAB_TYPESAFE_BY_RCU cache, and the
+reuse of the slab page are reported too.
+The object of another cache that overlaps ADDRESS but starts at another address is not reported.
+Ctrl-C may be lost while the hooks are hit one after another; use `timeout` to stop it.
 ```
 
 ## `thunk-tracer`
@@ -15804,6 +16012,8 @@ options:
 This command requires the retpoline mitigation on v5.16~ (and the stable kernels with the retbleed fixes).
 Otherwise (e.g., eIBRS CPUs, `spectre_v2=off` and `mitigations=off`), most calls of the thunks are rewritten
 to `call *%reg` or to the ITS thunks allocated at runtime, and they are not observed.
+The assembly code before v5.9 has the retpoline inline, so its indirect calls (e.g., of the interrupt handlers
+and the functions of the kernel threads) are not observed.
 ```
 
 ## `usermodehelper-tracer`
@@ -15813,10 +16023,12 @@ Collect and display the usermode helpers (path and argv) started via call_usermo
 ### Syntax
 
 ```text
-usage: usermodehelper-tracer [-h]
+usage: usermodehelper-tracer [-h] [-e] [-t]
 
 options:
-  -h, --help  show this help message and exit
+  -h, --help       show this help message and exit
+  -e, --envp       display the environment variables too.
+  -t, --backtrace  display backtrace.
 ```
 
 ### Notes
@@ -15888,6 +16100,8 @@ Stop in the TA (e.g., with optee-break-ta). For the heap of OPTEE-OS, stop in OP
 TA ABI is independent of the TEE core ABI. Use --ta-bits 32 for an AArch32 TA on an AArch64 core.
 Without --ta-bits, the ABI is taken from the current user execution state; AArch64 core stops without -a require it.
 Use --ta-base to select a mapping when ldelf is absent or more than two executable mappings are present.
+If the TA uses a shared library, malloc_ctx may be in the library. The offset of -m is from the selected mapping,
+so give the base of the library to --ta-base for it.
 
 Simplified heap structure:
 
@@ -15902,7 +16116,7 @@ Simplified heap structure:
 | (uint64_t free2_sum)            |         +-used chunk-------------+
 | struct malloc_pool* pool        |         | bufsize prevfree       |= the size of upper chunk (if it is freed)
 | size_t pool_len                 |         | bufsize bsize          |= the size of this chunk (negative number)
-| (struct pta_stats_alloc mstats) |         | uchar user_data[bsize] |
+| (struct pta_stats_alloc mstats) |         | uchar user_data[]      |= -bsize - 2 * sizeof(bufsize) bytes
 +---------------------------------+         |                        |
                                             |                        |
                                             +------------------------+
@@ -15950,17 +16164,13 @@ The TA is loaded only when the TEE OS routine thread_enter_user_mode stops for t
    so the TA is still absent.
  - At the 2nd stop, ldelf has finished and the TA is finally present in memory.
 
-Now, thread_enter_user_mode calls __thread_enter_user_mode.
-This __thread_enter_user_mode in TEE OS is written directly in assembly.
-Because of this, it is immune to compiler optimizations. By searching memory for the fixed byte sequence
-of this assembly routine, we can reliably locate its offset and set your breakpoint there.
-
 With -f of a TA, the executable user mapping that has the UUID of the TA (in .ta_head) is selected,
-so the entries of ldelf and other TAs are skipped.
+so the entries of ldelf and other TAs are skipped until that TA is entered (use -r to give up waiting).
 Otherwise, exactly two executable user mappings are required; the higher one is selected as the TA.
-Use --ta-base when ldelf is absent or shared libraries add mappings. Offsets are relative to this mapping.
-With both -f and --ta-base, the mapping at the base must also have the UUID of the TA.
 After two unsuccessful selections, execution stops and the internal breakpoint is deleted.
+Use --ta-base when ldelf is absent or shared libraries add mappings. Offsets are relative to this mapping.
+TEE OS which pages the TA (CFG_PAGED_USER_TA) splits its mappings, so either -f or --ta-base is needed.
+With both -f and --ta-base, the mapping at the base must also have the UUID of the TA.
 The internal breakpoint is deleted after arming the target once; --persistent keeps tracking TA entries.
 It is neither shown by `info breakpoints` nor deleted by `delete`, so use -r to delete it.
 ```
@@ -16157,18 +16367,19 @@ Dump secure memory via qemu-system memory map.
 ### Syntax
 
 ```text
-usage: xsm [-h] (--phys | --off | --virt) [-v] /FMT ADDRESS
+usage: xsm [-h] (--phys | --off | --virt) [-m MODE] [-v] /FMT ADDRESS
 
 positional arguments:
-  /FMT           output format: /[COUNT][x|i][b|h|w|g] (same as xp).
-  ADDRESS        dump target address.
+  /FMT             output format: /[COUNT][x|i][b|h|w|g] (same as xp).
+  ADDRESS          dump target address.
 
 options:
-  -h, --help     show this help message and exit
-  --phys         treat ADDRESS as a physical address.
-  --off          treat ADDRESS as an offset from the start of secure memory.
-  --virt         treat ADDRESS as a virtual address.
-  -v, --verbose  verbose output.
+  -h, --help       show this help message and exit
+  --phys           treat ADDRESS as a physical address.
+  --off            treat ADDRESS as an offset from the start of secure memory.
+  --virt           treat ADDRESS as a virtual address.
+  -m, --mode MODE  the instruction set for i: arm or thumb (same as xp).
+  -v, --verbose    verbose output.
 ```
 
 ### Examples
@@ -16281,6 +16492,7 @@ kdiff save -c 'kops file_operations 0xffffffff81000000'
 
 ```text
 Compare snapshots taken from the same kernel instance.
+The names of the symbols are not compared for the targets, since they depend on the symbols loaded to gdb.
 ```
 
 ## `ksearch-code-ptr`

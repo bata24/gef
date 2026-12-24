@@ -122,6 +122,7 @@ For the usage and options of each command, see [docs/COMMANDS.md](docs/COMMANDS.
 
 - `pagewalk`: dumps page tables.
     - x64 (Supported: 4-Level/5-Level Paging)
+        - The page tables of a nested guest of KVM are also supported (`--eptp` or `--ncr3` with the root of `kkvm`).
         - ![](images/pagewalk-x64.png)
     - x86 (Supported: PAE/Non-PAE)
         - ![](images/pagewalk-x86.png)
@@ -142,10 +143,11 @@ For the usage and options of each command, see [docs/COMMANDS.md](docs/COMMANDS.
     - RISCV64 / RISCV32
         - Two-stage translation (VS-stage and G-stage) is also supported.
     - MIPS32 / MIPS64 (Supported: Linux only, 2-Level to 4-Level, 4KB/16KB/64KB page)
-        - 64-bit PTE on MIPS32 (XPA, etc.) is NOT supported.
-    - PPC32 / PPC64 (Supported: POWER Radix/Hash, G3/G4, e500, 44x, 4KB/64KB page)
-        - POWER Hash, e500 and 44x are Linux only. G3/G4 also shows the page tables of Linux,
+        - 64-bit PTE on MIPS32 (XPA, etc.), EVA, microMIPS, and a 32-bit kernel on `qemu-system-mips64` are NOT supported.
+    - PPC32 / PPC64 (Supported: POWER Radix/Hash, 970, 603, G3/G4, e500, 44x, 4KB/64KB page)
+        - POWER Hash, e500 and 44x are Linux only. 603 and G3/G4 also show the page tables of Linux,
           and otherwise only the pages in the hash table.
+        - Two-stage translation of the guest of KVM-HV (Radix) is also supported.
     - S390X (Supported: 2-Level to 5-Level, 4KB/1MB/2GB page)
         - The kernel and user address spaces overlap, so both are shown.
     - LOONGARCH64 (Supported: 2-Level to 5-Level, 4KB/16KB/64KB page, DMW)
@@ -170,12 +172,12 @@ For the usage and options of each command, see [docs/COMMANDS.md](docs/COMMANDS.
 - `cet`: displays Intel CET settings.
 - `vbar`: displays ARM/ARM64 vector table.
     - ![](images/vbar.png)
-- `gdtinfo`: pretty prints GDT entries. If userland, show sample entries, or the LDT by `modify_ldt` with `--only-ldt`.
+- `gdtinfo`: pretty prints GDT entries. If userland, show sample entries (the real ones under Qiling framework), or the LDT by `modify_ldt` with `--only-ldt`.
     - ![](images/gdtinfo.png)
 - `idtinfo`: pretty prints IDT entries. If userland, show sample entries.
     - ![](images/idtinfo.png)
 - `read-system-register-for-qemu-arm`: reads system register for old `qemu-system-arm`.
-- `read-system-register-for-kgdb`: reads system register for kgdb (x86/x64/ARM32 (ARM state)/ARM64/RISC-V only).
+- `read-system-register-for-kgdb`: reads system register for kgdb (x86/x64/ARM32/ARM64/RISC-V only).
 - `switch-el`: switches EL (Exception Level).
     - Supported on ARM64.
 
@@ -187,7 +189,7 @@ For the usage and options of each command, see [docs/COMMANDS.md](docs/COMMANDS.
 <summary><code>kbase</code>, <code>kversion</code>, <code>kcmdline</code>, <code>kcurrent</code>, <code>kchecksec</code>, <code>kmagic</code>, <code>kpercpu</code>, <code>ks-selftest</code></summary>
 
 - `kbase`: displays the kernel base address.
-- `kversion`: displays the kernel version.
+- `kversion`: displays or overrides the kernel version.
 - `kcmdline`: displays the kernel cmdline used at boot time.
 - `kcurrent`: displays current task address.
     - ![](images/kbase-kversion-kcmdline-kcurrent.png)
@@ -295,6 +297,7 @@ For the usage and options of each command, see [docs/COMMANDS.md](docs/COMMANDS.
     - ![](images/kmod.png)
     - It also displays the symbols of each module.
     - ![](images/kmod-syms.png)
+    - It also adds them to gdb without the `.ko` files (`-a`).
 - `kops`: displays each operation's member.
     - ![](images/kops.png)
 - `kcdev`: displays information for each character device.
@@ -317,11 +320,11 @@ For the usage and options of each command, see [docs/COMMANDS.md](docs/COMMANDS.
     - ![](images/kpagecache.png)
 - `kbpf`: dumps the BPF information.
     - ![](images/kbpf.png)
-- `ktimer`: dumps the timer.
+- `ktimer`: dumps the classic timers and the hrtimers.
     - ![](images/ktimer.png)
 - `kpcidev`: dumps the PCI devices.
     - ![](images/kpcidev.png)
-- `kipcs`: dumps IPCs information (System V semaphore, message queue and shared memory).
+- `kipcs`: dumps IPC information (System V semaphores, message queues and shared memory).
     - ![](images/kipcs.png)
 - `kdevio`: dumps I/O-port and I/O-memory information.
     - ![](images/kdevio.png)
@@ -364,9 +367,10 @@ For the usage and options of each command, see [docs/COMMANDS.md](docs/COMMANDS.
     - ![](images/kprocfs.png)
 - `kcgroup`: displays the cgroup hierarchies, the cgroups of each task and the settings of the main controllers.
     - ![](images/kcgroup.png)
-- `kbinder`: displays the binder_proc, thread, node, ref and transaction of Android binder.
+- `kbinder`: displays the binder_proc, thread, node, ref, buffer and transaction of Android binder.
     - ![](images/kbinder.png)
 - `klocks`: lists task lock records and automatically resolves mutex/rwsem owners and waiters.
+    - It also lists file locks like `/proc/locks`.
     - ![](images/klocks.png)
 - `krcu`: displays the RCU callbacks waiting for a grace period. It helps to trace delayed frees.
 - `kkvm`: lists the KVM VMs, vcpus, VMCS (VMCB) and EPT (NPT) roots of the L1 kernel, and passes the roots to `pagewalk --ept`.
@@ -383,7 +387,7 @@ For the usage and options of each command, see [docs/COMMANDS.md](docs/COMMANDS.
     - Supported regardless of whether `CONFIG_SLAB_FREELIST_HARDENED` is `y` or `n`.
     - Supported regardless of whether `CONFIG_SLAB_VIRTUAL` is `y` or `n` (x64 only).
     - It supports dumping partial pages (`-v`) and NUMA node pages (`-vv`).
-    - Since `page_to_virt` is difficult to implement, it will heuristically determine the virtual address from the free-list.
+    - The virtual address of a slab is calculated as `page_to_virt` does, or heuristically determined from the free-list if it fails.
     - ![](images/slub-dump.png)
     - It supports `sheaf/barn` mechanism for linux 6.18~.
     - ![](images/slub-dump-sheaves.png)
@@ -404,7 +408,7 @@ For the usage and options of each command, see [docs/COMMANDS.md](docs/COMMANDS.
     - ![](images/kmem-cache-alias.png)
 - `buddy-dump`: dumps the free lists of the zones of the page allocator (buddy allocator).
     - ![](images/buddy-dump.png)
-- `buddy-contains`: resolves which buddy allocator block contains it.
+- `buddy-contains`: resolves which buddy allocator block contains the given address.
     - ![](images/buddy-contains.png)
 - `vmalloc-dump`: dumps `vmalloc` used-list and freed-list.
     - ![](images/vmalloc-dump.png)
@@ -423,7 +427,7 @@ For the usage and options of each command, see [docs/COMMANDS.md](docs/COMMANDS.
 - `thunk-tracer`: collects and displays the callers and targets of the indirect call thunks (x64/x86 only).
     - If this address comes from RW area, this is useful for getting RIP.
     - ![](images/thunk-tracer.png)
-- `usermodehelper-tracer`: collects and displays the usermode helpers (path and argv) started via `call_usermodehelper_setup`.
+- `usermodehelper-tracer`: collects and displays the usermode helpers (path and argv) that the kernel starts, and the tasks that request them.
     - ![](images/usermodehelper-tracer.png)
 - `kmalloc-tracer`: collects and displays information when `kmalloc`/`kfree` is called.
     - ![](images/kmalloc-tracer.png)
