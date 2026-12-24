@@ -1389,7 +1389,7 @@ options:
   -h, --help          show this help message and exit
   -a ARCH             specify the architecture. (default: current_arch.arch, or X86)
   -m MODE             specify the mode. (default: current_arch.mode, or 64)
-  -e                  use big-endian.
+  -e                  use big-endian. (default: that of current_arch if -a is omitted or the same without -m)
   -s                  output like shellcode style.
   -H, --hex           show in hex style.
   -l LOCATION         write to memory address.
@@ -1552,7 +1552,7 @@ options:
   -h, --help          show this help message and exit
   -a ARCH             specify the architecture. (default: current_arch.arch, or X86)
   -m MODE             specify the mode. (default: current_arch.mode, or 64)
-  -e                  use big-endian.
+  -e                  use big-endian. (default: that of current_arch if -a is omitted or the same without -m)
   -b, --base ADDRESS  the address of the first instruction. (default: 0x0)
   -i, --infile FILE   read hex code from a file, where `#` starts a comment.
 ```
@@ -2525,6 +2525,10 @@ The left column is the address of each call or ret instruction.
 A call tagged [not run: ...], [failed: ...] or [stopped: loop detected] is skipped by restoring the registers
 to those before the call, so its return value is lost while the memory written until it stopped is kept,
 and the path after it is a guess.
+The walk ends at a skipped call followed by another function, since it never returns (e.g., abort), and at exit
+and exit_group ([no return: process exit]).
+A call tagged [no return: non-local jump] went to an outer frame (e.g., longjmp and a C++ exception); the calls
+after it are shown under the function where it landed.
 The calls in the lazy binding resolver (the loader entered from a PLT) are run without nodes, depth and limits.
 Only mmap, munmap, mremap, brk, mprotect (to read-write), madvise and the read of /proc/sys/vm/overcommit_memory
 (as 0) are emulated among syscalls; a call that issues another syscall fails at it.
@@ -2582,6 +2586,9 @@ MIPS16e and microMIPS are not supported.
 Unicorn does not emulate syscalls (use -E to emulate mmap/munmap/mremap/brk/mprotect/madvise).
 Unicorn does not support some instructions (e.g., AVX-512, SVE).
 The AVX2 instructions used by the glibc string functions and xsavec of the lazy binding are emulated in gef.
+-A needs the symbols of libc (e.g., libc6-dbg).
+x86: at a stop in a syscall (e.g., attached to a process waiting in read), it starts from the syscall instruction
+that the kernel runs again, unless -f is given.
 Unicorn does not emulate the ARM kernel-provided user helpers (e.g., $pc=0xffff0fe0, 0xffff0fc0).
 see: https://www.kernel.org/doc/Documentation/arm/kernel_user_helpers.txt
 ```
@@ -2632,6 +2639,9 @@ unicorn-emulate-script -t 0x805678a4 -s    # from $pc to specified address with 
 MIPS16e and microMIPS are not supported.
 Unicorn does not emulate syscalls (use -E for a best-effort mmap/munmap/brk emulation).
 Unicorn does not support some instructions (e.g., xsavec, vpbroadcastb, AVX-512, SVE).
+-A needs the symbols of libc (e.g., libc6-dbg).
+x86: at a stop in a syscall (e.g., attached to a process waiting in read), it starts from the syscall instruction
+that the kernel runs again, unless -f is given.
 Unicorn does not emulate the ARM kernel-provided user helpers (e.g., $pc=0xffff0fe0, 0xffff0fc0).
 see: https://www.kernel.org/doc/Documentation/arm/kernel_user_helpers.txt
 ```
@@ -3570,7 +3580,7 @@ dynamic -d 0x555555575a98 --size 0x1c0          # dump specified address with sp
 ### Notes
 
 ```text
--f takes only the location of PT_DYNAMIC from the file, and dumps the memory where the file is loaded.
+-f dumps the memory where the file is loaded, not the file itself.
 ```
 
 ## `fpchain`
@@ -4152,7 +4162,7 @@ find-syscall 0x400000 0x4000        # another valid format
 ```text
 x86 searches `int 0x80`, `syscall` and `sysenter`, ARM32 searches both ARM and Thumb `svc #0` and
 `svc #0x900000`-`#0x9fffff` of OABI (not on an arm64 kernel), PPC64 searches `sc` and `scv 0`,
-and SH4 searches `trapa #0x10`-`#0x1f`.
+SH4 searches `trapa #0x10`-`#0x1f`, and s390x searches `svc 0`-`svc 255`.
 ```
 
 ## `scan-section`
@@ -7677,7 +7687,7 @@ options:
 
 ```text
 It is not possible to find candidates that straddle adjacent memory regions.
-[Misaligned] and [Incorrect arena] mark the candidates that malloc rejects.
+[Misaligned] and [Incorrect arena] mark the candidates that malloc rejects in the selected thread.
 ```
 
 ## `heap parse`
@@ -7875,6 +7885,7 @@ malloc, free, calloc and realloc are recorded and can be emulated. memalign, ali
 valloc and pvalloc are also recorded if their symbols are found.
 Without the symbols (e.g., a stripped static binary), specify the addresses as heap try-* does.
 The states are kept until `clear`, so `gef config heap_timeline.max_events N` stops a long recording at N events.
+The reverse execution (e.g., `record full` and rr) is not recorded.
 ```
 
 ## `heap top`
