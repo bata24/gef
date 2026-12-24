@@ -715,7 +715,8 @@ multi-line x/4xg $rax; ---t TAG; x/4xg $rbx  # `---t TAG`: bold white line (`=`)
 
 ```text
 `;` in `"..."`, in a C character literal (e.g., `';'`), in `'...'` of a Python command (python, py and pi)
-or after `\` does not separate the commands.
+or of a command whose arguments the shell reads (e.g., shell, pipe and run), or after `\` does not separate
+the commands.
 The quotes and `\` are passed to GDB as they are, except the quotes around the whole arguments and the quotes
 of the same kind escaped in them (`\"` in `"..."`, and `\'` in `'...'`).
 The rest is skipped after a GDB error, but not after a GEF command that only prints an error.
@@ -1147,7 +1148,7 @@ options:
   -I, --print-insn      print each instruction during execution.
   -n, --use-ni          use `ni` instead of `si`.
   -e, --exclude EXCLUDE
-                        the address of the target instruction to ignore.
+                        the address of the target instruction to ignore. The region entered there is also ignored.
 ```
 
 ## `exec-until memaccess`
@@ -1194,7 +1195,7 @@ options:
   -I, --print-insn      print each instruction during execution.
   -n, --use-ni          use `ni` instead of `si`.
   -e, --exclude EXCLUDE
-                        the address of the target instruction to ignore.
+                        the address of the target instruction to ignore. The region entered there is also ignored.
 ```
 
 ## `exec-until ret`
@@ -1233,7 +1234,7 @@ options:
   -I, --print-insn      print each instruction during execution.
   -n, --use-ni          use `ni` instead of `si`.
   -e, --exclude EXCLUDE
-                        the address of the target instruction to ignore.
+                        the address of the target instruction to ignore. The region entered there is also ignored.
 ```
 
 ## `exec-until syscall`
@@ -1275,7 +1276,7 @@ options:
   -n, --use-ni          use `ni` instead of `si`.
   -N, --skip-lib        use `ni` instead of `si` for a call to a library (e.g., `call xxx@plt`).
   -e, --exclude EXCLUDE
-                        the address of the target instruction to ignore.
+                        the address of the target instruction to ignore. The region entered there is also ignored.
 ```
 
 ## `interrupt-after`
@@ -1393,7 +1394,7 @@ options:
   -e                  use big-endian. (default: that of current_arch if -a is omitted or the same without -m)
   -s                  output like shellcode style.
   -H, --hex           show in hex style.
-  -l LOCATION         write to memory address.
+  -l LOCATION         write to memory address, which ignores -s and -H.
   -b, --base ADDRESS  the address of the first instruction. (default: LOCATION of -l, or 0)
   -i, --infile FILE   read assembly from a file.
 ```
@@ -1470,6 +1471,7 @@ asm-list -a X86 -m 16
 
 ```text
 The instruction data (asmdb/x86data.js of GEF) is downloaded at the first use if it is not next to gef.py.
+-f and -v also match the other names of the instruction (e.g., `jnz` for `jne`).
 
 - F0 (LOCK prefix) is ignored
 - F2/F3 (REPNE/REP prefix) are ignored
@@ -1531,10 +1533,12 @@ Available architectures and modes:
  - RISCV      32 / 64
  - S390X      64
  - M68K       32
+ - SH4        SH4
  - LOONGARCH  32 / 64
  - ALPHA      64
  - HPPA       32 / 64
 LOONGARCH, ALPHA, HPPA need capstone v6.x~.
+Other modes of capstone can be added with `+` (e.g., `mode=ARM+V8`, and `mode=32+MICRO` for microMIPS).
 ```
 
 ## `dasm`
@@ -1584,6 +1588,7 @@ dasm -a RISCV -m 32 "97c10600"
 dasm -a RISCV -m 64 "97c10600"
 dasm -a S390X -m 64 -e "5a0f1fff"
 dasm -a M68K -m 32 -e "9dce"
+dasm -a SH4 -m SH4 "0be40900" # capstone v5.x~
 dasm -a LOONGARCH -m 64 "89001500" # capstone v6.x~
 dasm -a LOONGARCH -m 32 "89001500" # capstone v6.x~
 dasm -a ALPHA -m 64    "0b00bd27" # capstone v6.x~
@@ -1608,6 +1613,7 @@ Available architectures and modes:
  - RISCV      32 / 64
  - S390X      64
  - M68K       32
+ - SH4        SH4
  - LOONGARCH  32 / 64
  - ALPHA      64
  - HPPA       32 / 64
@@ -1803,7 +1809,7 @@ Add a user-specified command to execute each time the context is displayed.
 usage: extra add [-h] GDB_CMD [ARG ...]
 
 positional arguments:
-  GDB_CMD     GDB command.
+  GDB_CMD     GDB command. The quotes around the whole command are not added.
   ARG         arguments of GDB command.
 
 options:
@@ -1814,7 +1820,7 @@ options:
 
 ```gdb
 extra add telescope $sp 8
-extra add "x/4gx $sp"   # a single argument is added without the quotes
+extra add "x/4gx $sp"
 ```
 
 ### Notes
@@ -2526,16 +2532,18 @@ The kernel of x86-64 needs unicorn 2.1.2 or later.
 A loop is cut only when the registers and written memory repeat; other loops run until --nb-insn.
 The left column is the address of each call or ret instruction.
 -a reads up to 6 arguments by the calling convention and the return register at each ret; both are guesses.
-A call tagged [not run: ...], [failed: ...] or [stopped: loop detected] is skipped by restoring the registers
-to those before the call, so its return value is lost while the memory written until it stopped is kept,
-and the path after it is a guess.
+A jump to the head of another function (e.g., `return f();` built with -O2) is shown as `tail call`, and the calls
+and the ret of that function are at the same level as it.
+A call tagged [not run: ...], [failed: ...], [stopped: loop detected] or [stopped: rep limit reached ...] is skipped
+by restoring the registers to those before the call, so its return value is lost while the memory written until it
+stopped is kept, and the path after it is a guess.
 The walk ends at a skipped call followed by another function, since it never returns (e.g., abort), and at exit
 and exit_group ([no return: process exit]).
 A call tagged [no return: non-local jump] went to an outer frame (e.g., longjmp and a C++ exception); the calls
 after it are shown under the function where it landed.
 The calls in the lazy binding resolver (the loader entered from a PLT) are run without nodes, depth and limits.
-Only mmap, munmap, mremap, brk, mprotect (to read-write), madvise and the read of /proc/sys/vm/overcommit_memory
-(as 0) are emulated among syscalls; a call that issues another syscall fails at it.
+Only mmap, munmap, mremap, brk, mprotect (to read-write), madvise, getrandom (with fixed bytes) and the read of
+/proc/sys/vm/overcommit_memory (as 0) are emulated among syscalls; a call that issues another syscall fails at it.
 Unicorn does not support some instructions (e.g., AVX-512, SVE).
 The AVX2 instructions used by the glibc string functions and xsavec of the lazy binding are emulated in gef.
 ```
@@ -2565,8 +2573,8 @@ options:
   -v, --verbose         display the register values for each executed instruction.
   -S, --add-sse         initialize and display the SIMD registers (XMM of x86, D of ARM32, and Q of ARM64).
   -A, --avoid-avx-neon-opt-func
-                        patch the GOT to replace the AVX/EVEX/NEON/SVE versions with the plain ones (e.g., __XXX_avx2 -> __XXX_sse2), as Unicorn does not support them.
-  -E, --emulate-mmap    emulate mmap/munmap/mremap/brk/mprotect/madvise on a best-effort basis (e.g., heap expansion), and /proc/sys/vm/overcommit_memory as 0.
+                        patch the GOT to replace the AVX/EVEX/FMA/NEON/SVE versions with the plain ones (e.g., __XXX_avx2 -> __XXX_sse2), as Unicorn does not support them.
+  -E, --emulate-mmap    emulate mmap/munmap/mremap/brk/mprotect/madvise/getrandom on a best-effort basis (e.g., heap expansion), and /proc/sys/vm/overcommit_memory as 0.
   -q, --quiet           quiet execution.
 ```
 
@@ -2587,7 +2595,7 @@ Kernel emulation is only supported on x86, x86-64, ARM32, and ARM64.
 Kernel emulation on x86-64 needs unicorn 2.1.2 or later.
 Big endian is not supported.
 MIPS16e and microMIPS are not supported.
-Unicorn does not emulate syscalls (use -E to emulate mmap/munmap/mremap/brk/mprotect/madvise).
+Unicorn does not emulate syscalls (use -E to emulate mmap/munmap/mremap/brk/mprotect/madvise/getrandom).
 Unicorn does not support some instructions (e.g., AVX-512, SVE).
 The AVX2 instructions used by the glibc string functions and xsavec of the lazy binding are emulated in gef.
 -A needs the symbols of libc (e.g., libc6-dbg).
@@ -2622,7 +2630,7 @@ options:
   -v, --verbose         display the register values for each executed instruction.
   -S, --add-sse         initialize and display the SIMD registers (XMM of x86, D of ARM32, and Q of ARM64).
   -A, --avoid-avx-neon-opt-func
-                        patch the GOT to replace the AVX/EVEX/NEON/SVE versions with the plain ones (e.g., __XXX_avx2 -> __XXX_sse2), as Unicorn does not support them.
+                        patch the GOT to replace the AVX/EVEX/FMA/NEON/SVE/MOPS versions with the plain ones (e.g., __XXX_avx2 -> __XXX_sse2), as Unicorn does not support them.
   -E, --emulate-mmap    emulate mmap/munmap/brk on a best-effort basis (e.g., for main_arena expansion).
   --region-size-threshold REGION_SIZE_THRESHOLD
                         threshold for the size of anonymous maps to skip dumping (0: no skip). (default: 0x40000000)
@@ -3350,10 +3358,11 @@ Display the entire stack of the current frame.
 ### Syntax
 
 ```text
-usage: stack-frame [-h]
+usage: stack-frame [-h] [-n]
 
 options:
-  -h, --help  show this help message and exit
+  -h, --help      show this help message and exit
+  -n, --no-pager  do not use the pager.
 ```
 
 ## `tid`
@@ -4732,7 +4741,7 @@ Pretty print JSON from specified value.
 usage: json value [-h] [-n] VALUE
 
 positional arguments:
-  VALUE           the string of JSON.
+  VALUE           the string of JSON. Enclose it in single quotes, unless it is an object or an array.
 
 options:
   -h, --help      show this help message and exit
@@ -4743,6 +4752,7 @@ options:
 
 ```gdb
 json value '["foo", {"bar": ["baz", null, 1.0, 2]}]'
+json value {"foo": [1, "bar"]}
 ```
 
 ## `sigreturn`
@@ -5668,6 +5678,7 @@ options:
 
 ```gdb
 stub -r 0 fork
+stub -r 0 ptrace  # also before `run` (e.g., for the call from a constructor)
 ```
 
 # 03-e. Memory - Calculation
@@ -6272,11 +6283,11 @@ options:
   -l, --length-filter LENGTH_FILTER
                         filter by hash byte length.
   -s, --smart, --failed-only
-                        show only failed and errors. ignored with -t and -T.
-  --extended            also check a long input for tree hashes, repeated digests, split input, independent states, update after digest and interleaved updates.
-  -t, --time            measure the time taken to compute the hash using large bytes of data.
-  -T, --time-with-sort  measure and sort the time taken to compute the hash using large bytes of data.
-  --size SIZE           the data size of 'AAAA...' to measure the time taken to compute the hash with -t and -T.
+                        show only the failures, the errors and the hashes without the expected value. ignored with -t and -T.
+  --extended            also check the long inputs, repeated digests, split input, independent states, update after digest and interleaved updates. it may take a minute or more.
+  -t, --time            measure the time taken to compute the hash using the data of --size bytes.
+  -T, --time-with-sort  measure and sort the time taken to compute the hash using the data of --size bytes.
+  --size SIZE           the data size of 'AAAA...' to measure the time taken to compute the hash with -t and -T (default: 0x1000, max: 0x40000000 = 1 GiB).
   --no-cffi             disable CFFI accelerated hash implementations during this test.
   -n, --no-pager        do not use the pager.
 ```
@@ -6485,7 +6496,8 @@ command:
 
 ```text
 Uses one space between letters and three spaces between words, and keeps line breaks.
-A character without a code (e.g., `!`) is kept as is, and morse-decode shows it in brackets.
+A byte without a code (e.g., `!` or non-ASCII) is kept as is, and morse-decode shows it in brackets.
+A tab is also kept, but morse-decode takes it as a space between letters.
 ```
 
 ## `morse-encode memory`
@@ -6515,7 +6527,8 @@ morse-encode memory $rsp 0x20
 
 ```text
 Uses one space between letters and three spaces between words, and keeps line breaks.
-A character without a code (e.g., `!`) is kept as is, and morse-decode shows it in brackets.
+A byte without a code (e.g., `!` or non-ASCII) is kept as is, and morse-decode shows it in brackets.
+A tab is also kept, but morse-decode takes it as a space between letters.
 ```
 
 ## `morse-encode value`
@@ -6544,7 +6557,8 @@ morse-encode value AAAA
 
 ```text
 Uses one space between letters and three spaces between words, and keeps line breaks.
-A character without a code (e.g., `!`) is kept as is, and morse-decode shows it in brackets.
+A byte without a code (e.g., `!` or non-ASCII) is kept as is, and morse-decode shows it in brackets.
+A tab is also kept, but morse-decode takes it as a space between letters.
 ```
 
 ## `seq-length`
@@ -7041,10 +7055,12 @@ before it is a call. Among them, the most consistent chain is selected by scorin
   - the same function appears again across an unconfirmed link (penalty; stale sub-chain).
 If the frame pointer or the frame size tells where the caller of a frame is, and a candidate is there, no other is
 taken as its caller. The frame size is supported on x86, ARM, RISC-V, LoongArch, m68k, MIPS, Alpha, OR1K,
-MicroBlaze, Nios II, ARC, PPC, SH4, s390x, and Xtensa (by the register windows).
+MicroBlaze, Nios II, ARC, PPC, SH4, s390x, HPPA, C-SKY, and SPARC and Xtensa (by the register windows).
 The chain ends at the entry point of the program, and at the bottom of the stack of a thread, a goroutine (Go) or
 a coroutine (makecontext).
 The frame of a signal handler leads to the context interrupted by the signal (except SPARC64).
+In the kernel (x86_64 and ARM64), the entry code of an exception or an interrupt leads to the function interrupted
+there, and the stack of the CPU for the interrupts leads to the previous one.
 To scan the stack of another task, specify its saved sp, since the frames near ADDRESS are taken as the newest.
 confidence=high:   the call target matches the callee, or a frame pointer links to it.
 confidence=medium: the call target is near or unknown, or the caller is confirmed by the next frame.
@@ -8114,8 +8130,9 @@ It may be detected as a failure even though it actually succeeded.
   - An instruction that Unicorn does not support was executed
   - The number of the emulated instructions reached the limit
 They are emulated to the best extent possible, but the emulation may be incomplete.
-  - Only mmap, munmap, mremap, brk, mprotect, madvise and the read of /proc/sys/vm/overcommit_memory are emulated
-    among system calls, and the first one is shown as `System call emulated` on success.
+  - Only mmap, munmap, mremap, brk, mprotect, madvise, getrandom and the read of
+    /proc/sys/vm/overcommit_memory are emulated among system calls, and the first one is shown as
+    `System call emulated` on success.
   - The address returned by mmap or mremap can differ from the actual one; this is an emulation limitation.
 The failure message may not be detected because it is searched for heuristically.
 The changes reflected for -c are kept if a command resumes the process (e.g., `continue`).
@@ -8164,8 +8181,9 @@ It may be detected as a failure even though it actually succeeded.
   - An instruction that Unicorn does not support was executed
   - The number of the emulated instructions reached the limit
 They are emulated to the best extent possible, but the emulation may be incomplete.
-  - Only mmap, munmap, mremap, brk, mprotect, madvise and the read of /proc/sys/vm/overcommit_memory are emulated
-    among system calls, and the first one is shown as `System call emulated` on success.
+  - Only mmap, munmap, mremap, brk, mprotect, madvise, getrandom and the read of
+    /proc/sys/vm/overcommit_memory are emulated among system calls, and the first one is shown as
+    `System call emulated` on success.
   - The address returned by mmap or mremap can differ from the actual one; this is an emulation limitation.
 The failure message may not be detected because it is searched for heuristically.
 The changes reflected for -c are kept if a command resumes the process (e.g., `continue`).
@@ -8214,8 +8232,9 @@ It may be detected as a failure even though it actually succeeded.
   - An instruction that Unicorn does not support was executed
   - The number of the emulated instructions reached the limit
 They are emulated to the best extent possible, but the emulation may be incomplete.
-  - Only mmap, munmap, mremap, brk, mprotect, madvise and the read of /proc/sys/vm/overcommit_memory are emulated
-    among system calls, and the first one is shown as `System call emulated` on success.
+  - Only mmap, munmap, mremap, brk, mprotect, madvise, getrandom and the read of
+    /proc/sys/vm/overcommit_memory are emulated among system calls, and the first one is shown as
+    `System call emulated` on success.
   - The address returned by mmap or mremap can differ from the actual one; this is an emulation limitation.
 The failure message may not be detected because it is searched for heuristically.
 The changes reflected for -c are kept if a command resumes the process (e.g., `continue`).
@@ -8265,8 +8284,9 @@ It may be detected as a failure even though it actually succeeded.
   - An instruction that Unicorn does not support was executed
   - The number of the emulated instructions reached the limit
 They are emulated to the best extent possible, but the emulation may be incomplete.
-  - Only mmap, munmap, mremap, brk, mprotect, madvise and the read of /proc/sys/vm/overcommit_memory are emulated
-    among system calls, and the first one is shown as `System call emulated` on success.
+  - Only mmap, munmap, mremap, brk, mprotect, madvise, getrandom and the read of
+    /proc/sys/vm/overcommit_memory are emulated among system calls, and the first one is shown as
+    `System call emulated` on success.
   - The address returned by mmap or mremap can differ from the actual one; this is an emulation limitation.
 The failure message may not be detected because it is searched for heuristically.
 The changes reflected for -c are kept if a command resumes the process (e.g., `continue`).
@@ -8702,7 +8722,7 @@ PartitionAlloc free-list viewer for Chromium v150 ~ v160.
 ### Syntax
 
 ```text
-usage: partition-alloc-dump [-h] [-f] [-r ROOT] [-n] [-v] [--debug] {fast_malloc,array_buffer,buffer,malloc,fm,ab,b,m}
+usage: partition-alloc-dump [-h] [-hh] [-f] [-r ROOT] [-n] [-v] [--debug] [{fast_malloc,array_buffer,buffer,malloc,fm,ab,b,m}]
 
 positional arguments:
   {fast_malloc,array_buffer,buffer,malloc,fm,ab,b,m}
@@ -8710,6 +8730,7 @@ positional arguments:
 
 options:
   -h, --help            show this help message and exit
+  -hh, --help-simple    show help without ASCII diagram.
   -f, --force-heuristic
                         use heuristic roots detection.
   -r, --root ROOT       the address of target {buffer,array_buffer,fast_malloc}_root_ or g_roots, or of the root itself.
@@ -8722,17 +8743,13 @@ options:
 
 ```gdb
 partition-alloc-dump array_buffer  # walk from array_buffer_root_
-partition-alloc-dump ab            # same above
+partition-alloc-dump ab            # same as above
 partition-alloc-dump malloc        # walk from the root of malloc, and the ThreadCaches of all threads
 ```
 
 ### Notes
 
 ```text
-Version numbers do not identify the build layout; the fixed layout is checked against the heap.
-Requires 4 KiB system pages, 2 MiB super pages and 32-byte metadata entries.
-Settings must occupy 0x80 or 0xc0 bytes; metadata placement is checked against the extents.
-
 Simplified partition alloc structure:
 
 +-root-----------------+
@@ -8746,11 +8763,11 @@ Simplified partition alloc structure:
 |                      |          | next_extent       |--+   | next_extent       |--+
 |                      |          +-------------------+      +-------------------+
 |                      |
-+-bucket[0](0x20)------+
++-bucket[0]------------+
 | head                 |--------->+-slot_span---------+  +-->+-slot_span---------+  +-> ...
 | slot_size            |<---------| bucket            |  |   | bucket            |  |
 | ...                  |    +-----| freelist_head     |  |   | freelist_head     |  |
-+-bucket[1](0x20)------+    |     | next_slot_span    |--+   | next_slot_span    |--+
++-bucket[1]------------+    |     | next_slot_span    |--+   | next_slot_span    |--+
 | head                 |    |     +-------------------+      +-------------------+
 | slot_size            |    |
 | ...                  |    |
@@ -8803,7 +8820,11 @@ Simplified partition alloc structure:
  4KB | Guard Page           |      | Guard Page           | | Guard Page           |
      +----------------------+      +----------------------+ +----------------------+
 
-                                   * super_page_for_meta - metadata_offset_ == super_page_for_chunk
+                                   * &extent - metadata_offset_ == super_page(for chunk)
+
+Version numbers do not identify the build layout; the fixed layout is checked against the heap.
+Requires 4 KiB system pages, 2 MiB super pages and 32-byte metadata entries.
+Settings must occupy 0x80 or 0xc0 bytes; metadata placement is checked against the extents.
 ```
 
 ## `v8`
@@ -9092,7 +9113,6 @@ Simplified Go heap structure:
 * `freeindex` and `allocBits` distinguish allocated/free objects in an in-use span.
 
 * Go 1.7 or later is supported.
-* Fully stripped binaries of Go 1.12 or earlier are read with the latest layout, since the version is unknown.
 * If runtime.mheap_ is stripped and not found, specify its address with `--mheap`.
 * `arenas` and `central` are not displayed.
 ```
@@ -9110,7 +9130,7 @@ options:
   -h, --help            show this help message and exit
   -hh, --help-simple    show help without ASCII diagram.
   -b, --superblock SUPERBLOCK
-                        the address of superblock.
+                        dump only the superblock at this address, without the TLABs (repeatable).
   -n, --no-pager        do not use the pager.
 ```
 
@@ -9413,9 +9433,9 @@ Simplified mimalloc structure:
 +-mi_heap_t(_mi_heap_main / heap_main)-+
 | ...                                  |
 | next                                 |----> mi_heap_t --> ...
-| pages_free_direct[] (v2.x/v3.0/v3.1) |------+
-| pages[]                              |------+
-| theap / theaps (v3.2.x~)             |---+  |
+| pages_free_direct[] (~v3.1.x)        |------+
+| pages[] (~v3.1.x)                    |------+
+| theaps (v3.2.x~)                     |---+  |
 +--------------------------------------+   |  |
                                            |  |
   +----------------------------------------+  |
@@ -9447,10 +9467,11 @@ Simplified mimalloc structure:
 | prev                  |
 +-----------------------+
 
-* `page_start` exists since v1.8.4 and v2.1.4.
+* `page_start` exists since v1.8.4 and v2.1.4, except v3.4.0~v3.6.0.
 
 * In a stripped binary, use `-m` if the heap is not found.
-* Pages abandoned by exited threads are not displayed.
+* Abandoned pages are not displayed: the pages of exited threads, most of the full pages (v3.x),
+  and the pages of huge blocks (~v1.7.7, ~v2.0.7).
 ```
 
 ## `mozjemalloc-heap-dump`
@@ -9553,13 +9574,14 @@ options:
 
 ```text
 Supports mallocng (1.2.1~) and the legacy malloc (0.5.0~1.2.0, or 1.2.1~ built with --with-malloc=oldmalloc).
-Without the __malloc_context symbol, specify --malloc-context; x86 also has heuristic detection.
+Without the symbols, __malloc_context and mal are searched for in .data and .bss of the modules.
+Specify --malloc-context or --mal if they are not found.
 By default, the unused mode lists only the groups on active[0..47]; individually mapped large allocations
 are not enumerated.
 find ADDRESS shows the innermost slot containing ADDRESS (the start, the user address, or any address inside).
 Find can also locate full groups and individually mapped large allocations.
-Without the mal symbol, specify --mal if mal is not found.
 Only free chunks on bins[0..63] of the legacy malloc are listed.
+A static binary that does not use free() has only __simple_malloc of musl, which has no free-list to dump.
 
 Simplified musl mallocng structure:
 
@@ -9814,6 +9836,8 @@ Simplified rpmalloc v2.0.x structure:
 
 * Use `--heap` if `heap_t` of the thread is not found, e.g., when it is corrupted.
 * Heaps of exited threads are not displayed.
+* v1: `heap_t` does not link a span whose blocks are all allocated (only counted in `full_span_count`),
+  so the blocks in it freed by other threads are not displayed.
 * The global caches (`_memory_span_cache` and `_memory_global_reserve` of v1, `global_huge_cache` of v2)
   are displayed only with symbols.
 * Supported versions are v1.4.1-v1.4.5 and v2.0.0-v2.0.1 with the default build configuration.
@@ -9878,7 +9902,7 @@ Simplified scalloc structure:
 * `owner_` is a 48-bit pointer to the owner's core tagged with the scalloc thread id in the upper 16 bits.
 * `epoch_` has the hot, full (completely free) and reuse bits; a span without them is floating.
 
-* Spans in `span_pool` are shown without their stale free-lists.
+* Spans in `span_pool` (needs the symbol) are shown without their stale free-lists.
 * `(object: A + N)` is a freed object of posix_memalign() etc., and a later malloc() returns the same address.
 * Without debug types, the upstream x86-64 layout is assumed.
 ```
@@ -9937,7 +9961,8 @@ Simplified Scudo structure (64-bit):
 
 * malloc() returns the block + 0x10 (64-bit) or + 0x8 (32-bit), just after the chunk header.
 * The quarantine (disabled by default) is not displayed.
-* Symbols are not needed. -a also dumps TSDs[] that no thread uses now.
+* Symbols are not needed. -a also dumps TSDs[] that no thread uses now, and FallbackTSD, which has the blocks
+  freed by the threads that never allocate.
 * Supported versions are LLVM 11 to 23 and main (2026/12). Officially, Scudo supports x86 and x86_64,
   ARM32, ARM64, MIPS32, MIPS64 and PPC64 (LLVM 13~), LoongArch64 (LLVM 16~), RISC-V64 (LLVM 17~)
   and S390X (LLVM 22~).
@@ -10007,9 +10032,12 @@ Simplified SFMalloc structure:
 * `pb_cache` keeps up to two freed page blocks for each page count (larger than 0x8000 bytes).
 * A freed page block goes to `pb_cache` of the freeing thread first. If the owner of the superpage is
   another thread, it is linked to `remote_pb_list` when it is evicted or its way is full.
+* A superpage whose pages are all free moves from `sp_list` to the global `g_free_sp_list` (or is unmapped if the
+  list has twice as many superpages as the threads), and a new superpage is taken from the head of the list.
 
 * Use `--tlh` if `l_tlh` of the thread is not found, e.g., when it is corrupted.
 * Superpages of exited threads are not displayed.
+* `g_free_sp_list` is displayed only with symbols.
 * Only the upstream x86_64 build with the default sf_malloc_ctrl.h is supported.
 ```
 
@@ -10445,7 +10473,7 @@ usage: zend-heap-dump [-h] [-hh] [--heap HEAP] [-n] [-v] [--meta]
 options:
   -h, --help          show this help message and exit
   -hh, --help-simple  show help without ASCII diagram.
-  --heap HEAP         dump only the specified zend_mm_heap (e.g. alloc_globals.mm_heap, or *(zend_mm_heap**)((char*)_tsrm_ls_cache+alloc_globals_offset) on ZTS).
+  --heap HEAP         dump only the specified zend_mm_heap (e.g. alloc_globals.mm_heap, or *(zend_mm_heap**)((char*)_tsrm_ls_cache+alloc_globals_offset) on ZTS of PHP 7.4 to 8.5).
   -n, --no-pager      do not use the pager.
   -v, --verbose       also dump empty bins and the page runs of each chunk.
   --meta              display offset information (taken from a found heap, since it depends on the PHP version).
@@ -10542,6 +10570,7 @@ Simplified Zig heap structure:
 * Retained freed large entries are shown with --verbose; their data is not read because it may be unmapped.
 * --dump shows only the first 16 MiB of an object.
 * Fully freed buckets kept by retain_metadata are shown with --verbose in 0.11-0.13, but not in 0.14 or later.
+  Debug symbols are needed, and those of a global allocator of 0.11 are not found.
 * --verbose also shows the requested sizes and the symbolized stack traces of the objects if they are kept.
 * ArenaAllocator, FixedBufferAllocator, page_allocator, smp_allocator, and SafeAllocator (0.17+) are unsupported.
 ```
@@ -17243,16 +17272,16 @@ options:
   --prefix PREFIX       prefix string (ASCII).
   --suffix SUFFIX       suffix string (ASCII).
   --prefix-hex PREFIX_HEX
-                        prefix string (HEX).
+                        prefix string (HEX). Invalid characters are ignored.
   --suffix-hex SUFFIX_HEX
-                        suffix string (HEX).
+                        suffix string (HEX). Invalid characters are ignored.
   --charset CHARSET     the character set (ASCII) for bruteforce (default: 0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_).
   -b, --bridge-length BRIDGE_LENGTH
                         the bridge length (default: from 4 up to 10).
   -c                    search up to the length 10, not stopping at the length (>= 6) with bridges found.
   -k, --known IDX CHAR  specified known fixed value at IDX (0-origin) of the bridge.
   -K, --known-hex IDX HEX_CHAR
-                        specified known fixed value (HEX) at IDX (0-origin) of the bridge.
+                        specified known fixed value (HEX) at IDX (0-origin) of the bridge. Invalid characters are ignored.
 ```
 
 ### Examples
