@@ -564,9 +564,9 @@ For the usage and options of each command, see [docs/COMMANDS.md](docs/COMMANDS.
         - Tested on x64, x86, ARM, ARM64, MIPS, PPC, RISC-V, Alpha, SPARC64 and OR1K.
     - ![](images/uclibc-ng-heap-dump.png)
     - How to test (x64):
-        - Download and extract `x86-64--uclibc--stable-2025.08-1.tar.bz2` from https://toolchains.bootlin.com/
-        - Add `/PATH/TO/x86_64-buildroot-linux-uclibc/bin` to `$PATH`, then build as `x86_64-linux-gcc test.c`.
-        - Fix interpreter by `patchelf --set-interpreter /PATH/TO/x86_64-buildroot-linux-uclibc/sysroot/lib/ld64-uClibc.so.0 a.out`.
+        - Download and extract `x86-64--uclibc--stable-2025.08-1.tar.xz` from https://toolchains.bootlin.com/
+        - Add `/PATH/TO/x86-64--uclibc--stable-2025.08-1/bin` to `$PATH`, then build as `x86_64-linux-gcc test.c`.
+        - Fix interpreter by `patchelf --set-interpreter /PATH/TO/x86-64--uclibc--stable-2025.08-1/x86_64-buildroot-linux-uclibc/sysroot/lib/ld64-uClibc.so.0 a.out`.
 - `uclibc-ng-visual-heap`: is a colorized heap viewer for uClibc-ng.
     - ![](images/uclibc-ng-visual-heap.png)
 - `uclibc-ng-top`, `uclibc-ng-arena`, `uclibc-ng-chunk`, `uclibc-ng-chunks`, `uclibc-ng-parse`, `uclibc-ng-bins-simple`,
@@ -636,7 +636,7 @@ For the usage and options of each command, see [docs/COMMANDS.md](docs/COMMANDS.
     - How to test (x64):
         - Get and extract the upstream source from https://github.com/microsoft/mimalloc
         - Build with `mkdir build && cd build && cmake -DCMAKE_BUILD_TYPE=Debug .. && make`.
-        - Run your test program with `LD_PRELOAD=/PATH/TO/libmimalloc.so ./a.out`.
+        - Run your test program with `LD_PRELOAD=/PATH/TO/libmimalloc-debug.so ./a.out`.
 - `scalloc-heap-dump`: dumps scalloc free-list (x64 only).
     - ![](images/scalloc-heap-dump.png)
     - How to test (x64):
@@ -677,7 +677,7 @@ For the usage and options of each command, see [docs/COMMANDS.md](docs/COMMANDS.
     - How to test (x64):
         - Get and extract the upstream source from https://github.com/mjansson/rpmalloc
         - Build with `cd rpmalloc && git switch main && python3 configure.py && ninja`.
-        - Run your test program with `LD_PRELOAD=/PATH/TO/bin/linux/release/librpmalloc.so ./a.out`.
+        - Run your test program with `LD_PRELOAD=/PATH/TO/bin/linux/release/x86-64/librpmalloc.so ./a.out`.
 - `tbbmalloc-heap-dump`: dumps tbbmalloc free-list.
     - ![](images/tbbmalloc-heap-dump.png)
     - How to test (x64):
@@ -877,7 +877,7 @@ For the supported architectures, see [docs/QEMU-USER-SUPPORTED-ARCH.md](docs/QEM
 
 - `up`/`down`: are wrappers for native `up`/`down`.
     - They also show the backtrace.
-- `time`: measures the time of the GDB command.
+- `time`: measures how long a GDB command takes.
     - ![](images/time.png)
 - `timeout`: aborts the GDB command if it does not finish within the specified seconds.
 - `multi-line`: executes multiple GDB commands in sequence.
@@ -914,7 +914,7 @@ For the supported architectures, see [docs/QEMU-USER-SUPPORTED-ARCH.md](docs/QEM
     - It prints the value if it is memory access operation.
     - ![](images/ii.png)
 - `asm`: assembles instructions using Keystone.
-- `dasm`: disassembles the code by capstone.
+- `dasm`: disassembles the code using Capstone.
     - ![](images/dasm.png)
 - `capstone-disassemble`: disassembles instructions at the current PC or a specified address using Capstone.
 - `asm-list`: lists instructions. (x64/x86 only)
@@ -1070,13 +1070,13 @@ For the supported architectures, see [docs/QEMU-USER-SUPPORTED-ARCH.md](docs/QEM
     - ![](images/argv-envp.png)
 - `dumpargs`: dumps arguments of current function.
     - ![](images/dumpargs.png)
-- `vdso`: disassembles the text area of vdso smartly.
+- `vdso`: disassembles the `.text` section of the vDSO.
     - ![](images/vdso.png)
 - `vvar`: dumps the area of vvar.
     - This area is mapped to userland, but cannot be accessed from gdb.
     - Therefore, it executes the assembly code and retrieves the contents.
     - ![](images/vvar.png)
-- `errno`: displays errno list or specified errno (by number or name).
+- `errno`: displays the errno of the current thread, the specified errno (by number or name), or the errno list.
     - ![](images/errno.png)
 - `stack-frame`: displays the stack contents of the selected frame.
 
@@ -1211,7 +1211,7 @@ For the supported architectures, see [docs/QEMU-USER-SUPPORTED-ARCH.md](docs/QEM
 - `scan-section`: searches a memory region for pointers into another region.
 - `strings`: searches for ASCII strings recursively from a location or all userland regions.
     - ![](images/strings.png)
-- `search-cfi-gadgets`: searches for CFI-valid (for CET IBT) and controllable generally gadgets in the executable area.
+- `search-cfi-gadgets`: searches for CFI-valid (for CET IBT) and generally controllable gadgets in the executable area.
     - ![](images/search-cfi-gadgets.png)
 - `find-syscall`: searches the syscall gadget.
     - ![](images/find-syscall.png)
@@ -1226,7 +1226,7 @@ For the supported architectures, see [docs/QEMU-USER-SUPPORTED-ARCH.md](docs/QEM
 <summary><code>hexdump</code>, <code>hexdump-flexible</code>, <code>json</code>, <code>xs</code>, <code>xc</code>, <code>sigreturn</code>, <code>ucontext</code>, <code>jmpbuf</code></summary>
 
 - `hexdump` *(improved)*
-    - It supports physical memory if under qemu-system.
+    - It supports physical memory if under qemu-system, vmware or kgdb.
     - It will retry with adjusting read size if reading memory fails.
     - By default, the same line is omitted.
     - ![](images/hexdump.png)
@@ -1281,14 +1281,14 @@ For the supported architectures, see [docs/QEMU-USER-SUPPORTED-ARCH.md](docs/QEM
 <details>
 <summary><code>hash</code>, <code>crc</code>, <code>xor</code>, <code>base-n-decode</code>, <code>base-n-encode</code>, <code>morse-decode</code>, <code>morse-encode</code>, <code>strlen</code>, <code>is-mem-zero</code>, <code>seq-length</code></summary>
 
-- `hash`: calculates various (450+) hashes, or show known-collisions.
+- `hash`: calculates various (450+) hashes, or shows known collisions.
     - ![](images/hash.png)
 - `crc`: calculates various CRCs.
     - ![](images/crc.png)
 - `xor`: applies XOR to memory or files.
 - `base-n-decode`/`base-n-encode`: decodes/encodes various baseN.
     - ![](images/base-n-decode.png)
-- `morse-decode`/`morse-encode`: decodes/encodes morse code.
+- `morse-decode`/`morse-encode`: decodes/encodes Morse code.
     - ![](images/morse-decode.png)
 - `strlen`: detects the length of the string.
     - ![](images/strlen.png)
@@ -1366,9 +1366,9 @@ For the supported architectures, see [docs/QEMU-USER-SUPPORTED-ARCH.md](docs/QEM
         - ![](images/edit-flags-x64.png)
         - ![](images/edit-flags-arm.png)
         - ![](images/edit-flags-arm64.png)
-- `xmmset`: sets the value to xmm/ymm/zmm/k register simply.
+- `xmmset`: sets the value of an XMM/YMM/ZMM/k register.
     - ![](images/xmmset.png)
-- `mmxset`: sets the value to mm register simply.
+- `mmxset`: sets the value of an MMX register.
     - ![](images/mmxset.png)
 
 </details>
@@ -1429,7 +1429,7 @@ For the supported architectures, see [docs/QEMU-USER-SUPPORTED-ARCH.md](docs/QEM
 <details>
 <summary><code>distance</code>, <code>crc32rev</code></summary>
 
-- `distance`: calculates the offset from its base address.
+- `distance`: calculates the offset from its base address, or between two addresses.
     - ![](images/distance.png)
 - `crc32rev`: performs CRC32 reverse calculation that finds a bridge in an ASCII character set.
     - ![](images/crc32rev.png)

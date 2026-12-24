@@ -295,7 +295,7 @@ options:
   -h, --help            show this help message and exit
   -a, --is-addr         display only valid addresses.
   -A, --is-not-addr     display only invalid addresses.
-  -P, --perm PERM       display only the values pointing to the specified permission (e.g., `r-x`, `?` matches both).
+  -P, --perm PERM       display only the values pointing to the specified permission (e.g., `r-x`, `?` matches both). `_` is interpreted as `-`.
   -z, --is-zero         display only zero values.
   -Z, --is-not-zero     display only non-zero values.
   -m, --mask-hits MASK [VALUE ...]
@@ -478,7 +478,7 @@ Before the run, it is set at the linked address, and resolved again at each run,
 
 ## `command-break`
 
-Set a breakpoint which executes a user-defined command silently and continues, if hit.
+Set a breakpoint that executes a user-defined command silently and continues when hit.
 
 ### Syntax
 
@@ -1496,11 +1496,11 @@ usage: capstone-disassemble [-h] [-l LENGTH] [LOCATION] [ARGS ...]
 
 positional arguments:
   LOCATION             the address to disassemble. (default: current_arch.pc)
-  ARGS                 KEY=VALUE arguments (arch, mode, endian, nb_prev, code). see following example.
+  ARGS                 KEY=VALUE arguments (arch, mode, endian, nb_prev, code). See the following examples.
 
 options:
   -h, --help           show this help message and exit
-  -l, --length LENGTH  the length to disassemble. (default: capstone_disassemble.nb_lines_code_default)
+  -l, --length LENGTH  the number of instructions to disassemble. (default: capstone_disassemble.nb_lines_code_default)
 ```
 
 ### Examples
@@ -2198,6 +2198,8 @@ hijack-fd 2 localhost:8000  # determined as the socket by the presence of `:`.
 
 ```text
 OLD_FD loses FD_CLOEXEC, as with dup2().
+The debuggee opens the file, so its path is resolved from the current directory and the root of the debuggee.
+An existing file is appended to (O_APPEND), even by pwrite() and by write() after lseek().
 `socketcall` is not supported; on i386, s390x and m68k with Linux < 4.3, SPARC32 with Linux < 4.4,
 or old qemu-user, the socket redirection fails with ENOSYS.
 IPv6 socket destinations accept `::1:PORT` and `[::1]:PORT`.
@@ -2341,14 +2343,14 @@ usage: syscall-search [-h] [-a ARCH] [-m MODE] [-n] [-v] [SYSCALL_NAME|SYSCALL_N
 
 positional arguments:
   SYSCALL_NAME|SYSCALL_NUM
-                        syscall name (case-insensitive) or number to search. Regex is available.
+                        syscall name (case-insensitive) or number to search. Regex and a register (e.g., $rax) are available.
 
 options:
   -h, --help            show this help message and exit
   -a ARCH               specify the architecture. (default: current_arch.arch, or X86)
-  -m MODE               specify the mode, case-insensitive (see examples). (default: the mode of the current process, or 64)
+  -m MODE               specify the mode, case-insensitive (see examples). (default: the mode of the current process, or 64. For another architecture by -a, 32 of X86 and ARM, and it is required for MIPS, PPC, SPARC, RISCV and ARC)
   -n, --no-pager        do not use the pager.
-  -v, --verbose         display prototype of syscall and the registers of arguments.
+  -v, --verbose         display prototype of syscall and the registers of arguments. The registers follow each argument (HIGH:LOW of a 64-bit one) if a 64-bit one is passed in two registers.
 ```
 
 ### Examples
@@ -2388,6 +2390,7 @@ syscall-search -a ARC -m 32       "^writev?"  # arc32
 syscall-search -a ARC -m 64       "^writev?"  # arc64
 syscall-search -a CSKY            "^writev?"  # csky
 syscall-search -a ARM64 -m S      "_log$"     # OP-TEE (secure world)
+syscall-search -a ARM64 -m ldelf  "_map_"     # ldelf of OP-TEE (secure world)
 syscall-search -a X86 -m 16       "Write"     # DOS (int 21h)
 ```
 
@@ -2902,7 +2905,7 @@ usage: fds [-h] [-v]
 
 options:
   -h, --help     show this help message and exit
-  -v, --verbose  also display the position and the flags from /proc/PID/fdinfo/FD.
+  -v, --verbose  also display /proc/PID/fdinfo/FD (e.g., the position, the flags, the counter of eventfd and the targets of epoll).
 ```
 
 ## `proc-dump`
@@ -3425,7 +3428,7 @@ cpp-vtable '(Base2 *)&object' -c 8
 ### Notes
 
 ```text
-Uses the Itanium C++ ABI with pointer-sized virtual function entries (Linux GCC/Clang).
+Uses the Itanium C++ ABI with pointer-sized virtual function entries (Linux GCC/Clang, and MinGW on Wine).
 No debug information is required; RTTI is decoded from target memory.
 Stripped functions are shown by address; class names are recovered from RTTI.
 Relative vtables are unsupported. The entries of PPC64 ELFv1 are shown as function descriptors.
@@ -3475,7 +3478,7 @@ options:
   -f, --file FILE     the file path to parse.
   -r, --remote        parse remote binary if download feature is available.
   -x, --hexdump       with hexdump.
-  -d, --debug-frame   parse .debug_frame (also of the separate debug file) instead of .eh_frame.
+  -d, --debug-frame   parse .debug_frame (also of the separate debug file loaded by gdb) instead of .eh_frame.
   -n, --no-pager      do not use the pager.
 ```
 
@@ -3628,11 +3631,11 @@ options:
   -h, --help            show this help message and exit
   -f, --file FILE       the filename to parse.
   -e, --elf-address ELF_ADDRESS
-                        the base address where the file of -f is loaded.
+                        the base address where the file of -f (or -r) is loaded.
   -r, --remote          parse remote binary if download feature is available.
   -n, --no-pager        do not use the pager.
   -q, --quiet           enable quiet mode.
-  -v, --verbose         verbose output, which also shows the RELATIVE entries of the GOT.
+  -v, --verbose         verbose output, which also shows the RELATIVE and TLS entries of the GOT.
   --exact               use exact match for function name.
   --cppfilt             use c++filt to demangle.
 ```
@@ -3661,7 +3664,7 @@ options:
   -h, --help      show this help message and exit
   -r, --remote    parse remote binary if download feature is available.
   -n, --no-pager  do not use the pager.
-  -v, --verbose   verbose output, which also shows the RELATIVE entries of the GOT.
+  -v, --verbose   verbose output, which also shows the RELATIVE and TLS entries of the GOT.
   --exact         use exact match for function name.
   --cppfilt       use c++filt to demangle.
 ```
@@ -4164,7 +4167,8 @@ find-syscall 0x400000 0x4000        # another valid format
 
 ```text
 x86 searches `int 0x80`, `syscall` and `sysenter`, ARM32 searches both ARM and Thumb `svc #0` and
-`svc #0x900000`-`#0x9fffff` of OABI (not on an arm64 kernel), PPC64 searches `sc` and `scv 0`,
+`svc #0x900000`-`#0x9fffff` of OABI (on an arm64 kernel, `svc #0x77` and `svc #0xad` only in [sigpage]),
+MIPS also searches `syscall` of microMIPS if the binary is of microMIPS, PPC64 searches `sc` and `scv 0`,
 SH4 searches `trapa #0x10`-`#0x1f`, and s390x searches `svc 0`-`svc 255`.
 ```
 
@@ -4185,7 +4189,7 @@ positional arguments:
 
 options:
   -h, --help           show this help message and exit
-  -s, --stride STRIDE  number of bytes between pointer candidates (default: pointer size).
+  -s, --stride STRIDE  number of bytes between pointer candidates (default: pointer size, or 2 on m68k).
 ```
 
 ### Examples
@@ -4245,7 +4249,7 @@ positional arguments:
 options:
   -h, --help            show this help message and exit
   --hex                 interpret PATTERN as hex. Invalid characters are ignored.
-  --hex-regex           interpret PATTERN as hex with REGEX-style. space is ignored.
+  --hex-regex           interpret PATTERN as hex with REGEX-style. Spaces are ignored.
   -d, --disable-utf16   disable UTF-16 search if PATTERN is an ASCII string.
   -b, --big             interpret PATTERN as big endian if PATTERN is 0xXXXXXXXX style.
   -a, --aligned ALIGNED
@@ -4290,6 +4294,7 @@ the region into chunks. The chunk size is 0x10 pages for qemu-system, and 0x400 
 
 However, when the --hex-regex option is enabled, this chunked search is disabled,
 because it is difficult to implement regular expression searches that span multiple chunks.
+A match of --hex-regex runs over the end of a region into the adjacent ones by up to 64 KiB.
 ```
 
 ## `strings`
@@ -4557,6 +4562,7 @@ the region into chunks. The chunk size is 0x10 pages for qemu-system, and 0x400 
 
 However, when the --hex-regex option is enabled, this chunked search is disabled,
 because it is difficult to implement regular expression searches that span multiple chunks.
+A match of --hex-regex runs over the end of a region into the adjacent ones by up to 64 KiB.
 ```
 
 ## `xref-to-string`
@@ -4629,14 +4635,14 @@ Display the hexdump with user-defined format.
 usage: hexdump-flexible [-h] [--phys] [-t IDX TAG] [-n] FORMAT LOCATION [COUNT]
 
 positional arguments:
-  FORMAT             dump format of a line: B/H/I/L/Q (unsigned), b/h/i/l/q (signed) and f/d (float) with counts, `-` to skip the next one, and the leading `<` or `>` for the endian.
+  FORMAT             dump format of a line: B/H/I/L/Q (unsigned, 1/2/4/4/8 bytes), b/h/i/l/q (signed) and f/d (float, 4/8 bytes) with counts, `-` to skip the next one, and the leading `<` or `>` for the endian.
   LOCATION           the memory address to dump.
   COUNT              the count of displayed lines, each of which is FORMAT. (default: 1)
 
 options:
   -h, --help         show this help message and exit
   --phys             treat LOCATION as a physical address (qemu-system, vmware and kgdb only).
-  -t, --tag IDX TAG  display with tags.
+  -t, --tag IDX TAG  display TAG at the line of IDX (0-origin). It can be specified multiple times.
   -n, --no-pager     do not use the pager.
 ```
 
@@ -4646,6 +4652,7 @@ options:
 hexdump-flexible "2Q2I2H2B" $rsp 4  # "Show qword*2, dword*2, short*2, byte*2" from $rsp and repeat 4 times
 hexdump-flexible "4Q-2Q" $rsp 4     # "Show qword*4 and skip qword*2" from $rsp and repeat 4 times
 hexdump-flexible -- "-2Q4Q" $rsp 4  # "Skip qword*2 and show qword*4"; `--` is needed for FORMAT starting with `-`
+hexdump-flexible 2Q $sp 4 -t 1 ret  # with the tag "ret" at the line of +001
 ```
 
 ## `jmpbuf`
@@ -4748,11 +4755,11 @@ Display stack values for sigreturn syscall.
 usage: sigreturn [-h] [-r | -N] [-n] [LOCATION]
 
 positional arguments:
-  LOCATION        the address interpreted as the beginning of a sigframe, or the ucontext_t on architectures other than x86/arm/SPARC without -N. (default: from current_arch.sp at the handler entry or at the sigreturn syscall)
+  LOCATION        the address interpreted as the beginning of a sigframe, or the ucontext_t on architectures other than x86/arm/SPARC without -N. (default: from current_arch.sp in the handler or at the sigreturn syscall)
 
 options:
   -h, --help      show this help message and exit
-  -r, --rt        interpret the frame as a realtime (SA_SIGINFO) frame on i386/ARM32/MIPS o32/PPC32/s390x/SH4/m68k/Alpha. (default: detect it at the handler entry or at the sigreturn syscall)
+  -r, --rt        interpret the frame as a realtime (SA_SIGINFO) frame on i386/ARM32/MIPS o32/PPC32/s390x/SH4/m68k/Alpha. (default: detect it in the handler or at the sigreturn syscall; if LOCATION is given, a non-realtime frame on i386/ARM32 and a realtime one on the others)
   -N, --non-rt    interpret the frame as a non-realtime frame on the architectures of -r.
   -n, --no-pager  do not use the pager.
 ```
@@ -4794,6 +4801,8 @@ On QEMU-user of SH4 on a 64-bit host, give the 3rd argument of a SA_SIGINFO hand
 the later fields are 8 bytes behind in its frame, where uc_flags and uc_link are not shown correctly.
 QEMU-user of Nios II on a 64-bit host has gregs of 8 bytes each in the frame of a signal handler, so show it by
 sigreturn instead.
+On ARC, getcontext of the glibc by Synopsys (arc32-snps-linux-gnu) writes uc_sigmask at +320 instead of +192, so
+it is not shown correctly.
 ```
 
 ## `xc`
@@ -4815,7 +4824,7 @@ options:
   -i, --interval INTERVAL
                         change the color every INTERVAL lines. (default: not changed)
   -c, --color-num COLOR_NUM
-                        the number of colors used (1-5).
+                        the number of colors used by -i (1-5). (default: 4)
   -n, --no-pager        do not use the pager.
   -q, --quiet           quiet mode.
 ```
@@ -4925,7 +4934,7 @@ options:
   -h, --help            show this help message and exit
   --file-offset FILE_OFFSET
                         specifies the file offset.
-  -f, --full            display repeated lines without collapsing them.
+  -f, --full            also display the lines that are the same on both sides.
   -n, --no-pager        do not use the pager.
 ```
 
@@ -4952,9 +4961,9 @@ positional arguments:
 
 options:
   -h, --help            show this help message and exit
-  --phys1               treat LOCATION1 as a physical address.
-  --phys2               treat LOCATION2 as a physical address.
-  -f, --full            display repeated lines without collapsing them.
+  --phys1               treat LOCATION1 as a physical address (qemu-system, vmware and kgdb only).
+  --phys2               treat LOCATION2 as a physical address (qemu-system, vmware and kgdb only).
+  -f, --full            also display the lines that are the same on both sides.
   -t, --telescope-like  compare the output like telescope.
   -n, --no-pager        do not use the pager.
 ```
@@ -4993,8 +5002,8 @@ positional arguments:
 
 options:
   -h, --help    show this help message and exit
-  --phys1       treat TO_ADDRESS as a physical address.
-  --phys2       treat FROM_ADDRESS as a physical address.
+  --phys1       treat TO_ADDRESS as a physical address (qemu-system and vmware only).
+  --phys2       treat FROM_ADDRESS as a physical address (qemu-system, vmware and kgdb only).
 ```
 
 ### Examples
@@ -5043,8 +5052,8 @@ positional arguments:
 
 options:
   -h, --help    show this help message and exit
-  --phys1       treat TO_ADDRESS as a physical address.
-  --phys2       treat FROM_ADDRESS as a physical address.
+  --phys1       treat TO_ADDRESS as a physical address (qemu-system and vmware only).
+  --phys2       treat FROM_ADDRESS as a physical address (qemu-system, vmware and kgdb only).
 ```
 
 ### Examples
@@ -5092,7 +5101,7 @@ positional arguments:
 
 options:
   -h, --help  show this help message and exit
-  --phys      treat TO_ADDRESS as a physical address.
+  --phys      treat TO_ADDRESS as a physical address (qemu-system and vmware only).
 ```
 
 ### Examples
@@ -5123,8 +5132,8 @@ positional arguments:
 
 options:
   -h, --help     show this help message and exit
-  --phys1        treat SWAP_ADDRESS1 as a physical address.
-  --phys2        treat SWAP_ADDRESS2 as a physical address.
+  --phys1        treat SWAP_ADDRESS1 as a physical address (qemu-system and vmware only).
+  --phys2        treat SWAP_ADDRESS2 as a physical address (qemu-system and vmware only).
 ```
 
 ### Examples
@@ -5281,7 +5290,7 @@ Patch the instruction(s) at the given address with an infinite loop.
 usage: patch inf [-h] [--mode {arm,thumb}] [--phys] [LOCATION]
 
 positional arguments:
-  LOCATION            the memory address to patch. (default: current_arch.pc)
+  LOCATION            the memory address to patch. An odd one selects Thumb on ARM32, and MIPS16e or microMIPS on MIPS. (default: current_arch.pc)
 
 options:
   -h, --help          show this help message and exit
@@ -5307,14 +5316,14 @@ Patch the instruction(s) at the given address with NOP.
 usage: patch nop [-h] [--mode {arm,thumb}] [--phys] [-b BYTE_LENGTH | -i INST_COUNT] [LOCATION]
 
 positional arguments:
-  LOCATION            the memory address to patch. (default: current_arch.pc)
+  LOCATION            the memory address to patch. An odd one selects Thumb on ARM32, and MIPS16e or microMIPS on MIPS. (default: current_arch.pc)
 
 options:
   -h, --help          show this help message and exit
   --mode {arm,thumb}  select the instruction mode at LOCATION (ARM32 only).
   --phys              treat LOCATION as a physical address (qemu-system and vmware only). -i disassembles it, which needs QEMU 4.1 or later, but -b does not.
-  -b BYTE_LENGTH      the patch length in bytes instead of -i.
-  -i INST_COUNT       the number of instructions to patch. (default: 1)
+  -b BYTE_LENGTH      the patch length in bytes (up to 1 MiB) instead of -i.
+  -i INST_COUNT       the number of instructions to patch (up to 0x10000). (default: 1)
 ```
 
 ### Examples
@@ -5457,7 +5466,7 @@ Patch the instruction(s) at the given address with a return instruction.
 usage: patch ret [-h] [--mode {arm,thumb}] [--phys] [--return-mode {leaf,windowed,call0,far}] [--pop BYTES] [--interworking | --no-interworking] [LOCATION]
 
 positional arguments:
-  LOCATION              the memory address to patch. (default: current_arch.pc)
+  LOCATION              the memory address to patch. An odd one selects Thumb on ARM32, and MIPS16e or microMIPS on MIPS. (default: current_arch.pc)
 
 options:
   -h, --help            show this help message and exit
@@ -5486,7 +5495,7 @@ Revert patches recorded in the patch history stack.
 usage: patch revert [-h] (--all | TARGET_STATE)
 
 positional arguments:
-  TARGET_STATE  the history state index number to revert.
+  TARGET_STATE  the history state index number to revert to. All the patches newer than it are reverted.
 
 options:
   -h, --help    show this help message and exit
@@ -5537,7 +5546,7 @@ Patch the instruction(s) at the given address with a syscall instruction.
 usage: patch syscall [-h] [--mode {arm,thumb}] [--phys] [LOCATION]
 
 positional arguments:
-  LOCATION            the memory address to patch. (default: current_arch.pc)
+  LOCATION            the memory address to patch. An odd one selects Thumb on ARM32, and MIPS16e or microMIPS on MIPS. (default: current_arch.pc)
 
 options:
   -h, --help          show this help message and exit
@@ -5561,7 +5570,7 @@ Patch the instruction(s) at the given address with a breakpoint or trap instruct
 usage: patch trap [-h] [--mode {arm,thumb}] [--phys] [LOCATION]
 
 positional arguments:
-  LOCATION            the memory address to patch. (default: current_arch.pc)
+  LOCATION            the memory address to patch. An odd one selects Thumb on ARM32, and MIPS16e or microMIPS on MIPS. (default: current_arch.pc)
 
 options:
   -h, --help          show this help message and exit
@@ -5763,7 +5772,7 @@ Decode baseN from specified values.
 usage: base-n-decode value [-h] [--hex] [-n] VALUE
 
 positional arguments:
-  VALUE           the string for baseN decoding, whose escapes (e.g., `\x41`) are decoded. use --hex to keep `\`.
+  VALUE           the string for baseN decoding, whose escapes (e.g., `\x41`) are decoded. Use --hex to keep `\`.
 
 options:
   -h, --help      show this help message and exit
@@ -5886,7 +5895,7 @@ Encode specified values to baseN.
 usage: base-n-encode value [-h] [--hex] [-n] VALUE
 
 positional arguments:
-  VALUE           the string for baseN encoding, whose escapes (e.g., `\x41`) are decoded. use --hex to keep `\`.
+  VALUE           the string for baseN encoding, whose escapes (e.g., `\x41`) are decoded. Use --hex to keep `\`.
 
 options:
   -h, --help      show this help message and exit
@@ -6012,7 +6021,7 @@ Calculate crc from specified values.
 usage: crc value [-h] [--hex] [-f REGEX] [-n] VALUE
 
 positional arguments:
-  VALUE               the string for crc calculation, whose escapes (e.g., `\x41`) are decoded. use --hex to keep `\`.
+  VALUE               the string for crc calculation, whose escapes (e.g., `\x41`) are decoded. Use --hex to keep `\`.
 
 options:
   -h, --help          show this help message and exit
@@ -6059,6 +6068,19 @@ The salt for BLAKE2s and BLAKE2b is blank.
 The key for KMAC128 and KMAC256 is blank.
 The key for SipHash is "\0" * 16.
 The key for HalfSipHash is "\0" * 8.
+The key for HighwayHash is "\0" * 32.
+The block size of ParallelHash is 8 bytes, and the window of BuzHash is 64 bytes.
+The following are shown as little-endian bytes (each integer of the reference code is in the reverse order).
+  Beamsplitter, Bebb4185, BuzHash, FastHash, GxHash, HalfSipHash, HighwayHash, MetroHash, Murmur,
+  SipHash, SpookyHash and SuperFastHash
+CityHash-128 is shown from the lower 64 bits, and FarmHash-128 is shown from the upper 64 bits.
+The entropy for HalfTimeHash is of std::mt19937_64 with the default seed.
+CityHash is v1.1, GxHash is 3.x, SpookyHash is V2, WYHash-64 is final version 3, and Bebb4185 is of the 512-bit state.
+(fp) means Fingerprint32/64/128 of FarmHash.
+Blender-384 and SHAvite3 follow the reference code, where it differs from the specification.
+Blender-384Spec and SpectralHash-160/192 follow the specification, where the reference code differs from it.
+MD6-*Spec is the output of the NIST SHA-3 API.
+Vortex uses 10 rounds and the integer multiplication (the default of the reference code).
 To calculate FSB hash, install `gmpy2` into the Python environment used by GEF.
 ```
 
@@ -6103,6 +6125,19 @@ The salt for BLAKE2s and BLAKE2b is blank.
 The key for KMAC128 and KMAC256 is blank.
 The key for SipHash is "\0" * 16.
 The key for HalfSipHash is "\0" * 8.
+The key for HighwayHash is "\0" * 32.
+The block size of ParallelHash is 8 bytes, and the window of BuzHash is 64 bytes.
+The following are shown as little-endian bytes (each integer of the reference code is in the reverse order).
+  Beamsplitter, Bebb4185, BuzHash, FastHash, GxHash, HalfSipHash, HighwayHash, MetroHash, Murmur,
+  SipHash, SpookyHash and SuperFastHash
+CityHash-128 is shown from the lower 64 bits, and FarmHash-128 is shown from the upper 64 bits.
+The entropy for HalfTimeHash is of std::mt19937_64 with the default seed.
+CityHash is v1.1, GxHash is 3.x, SpookyHash is V2, WYHash-64 is final version 3, and Bebb4185 is of the 512-bit state.
+(fp) means Fingerprint32/64/128 of FarmHash.
+Blender-384 and SHAvite3 follow the reference code, where it differs from the specification.
+Blender-384Spec and SpectralHash-160/192 follow the specification, where the reference code differs from it.
+MD6-*Spec is the output of the NIST SHA-3 API.
+Vortex uses 10 rounds and the integer multiplication (the default of the reference code).
 To calculate FSB hash, install `gmpy2` into the Python environment used by GEF.
 ```
 
@@ -6153,6 +6188,19 @@ The salt for BLAKE2s and BLAKE2b is blank.
 The key for KMAC128 and KMAC256 is blank.
 The key for SipHash is "\0" * 16.
 The key for HalfSipHash is "\0" * 8.
+The key for HighwayHash is "\0" * 32.
+The block size of ParallelHash is 8 bytes, and the window of BuzHash is 64 bytes.
+The following are shown as little-endian bytes (each integer of the reference code is in the reverse order).
+  Beamsplitter, Bebb4185, BuzHash, FastHash, GxHash, HalfSipHash, HighwayHash, MetroHash, Murmur,
+  SipHash, SpookyHash and SuperFastHash
+CityHash-128 is shown from the lower 64 bits, and FarmHash-128 is shown from the upper 64 bits.
+The entropy for HalfTimeHash is of std::mt19937_64 with the default seed.
+CityHash is v1.1, GxHash is 3.x, SpookyHash is V2, WYHash-64 is final version 3, and Bebb4185 is of the 512-bit state.
+(fp) means Fingerprint32/64/128 of FarmHash.
+Blender-384 and SHAvite3 follow the reference code, where it differs from the specification.
+Blender-384Spec and SpectralHash-160/192 follow the specification, where the reference code differs from it.
+MD6-*Spec is the output of the NIST SHA-3 API.
+Vortex uses 10 rounds and the integer multiplication (the default of the reference code).
 To calculate FSB hash, install `gmpy2` into the Python environment used by GEF.
 ```
 
@@ -6193,6 +6241,19 @@ The salt for BLAKE2s and BLAKE2b is blank.
 The key for KMAC128 and KMAC256 is blank.
 The key for SipHash is "\0" * 16.
 The key for HalfSipHash is "\0" * 8.
+The key for HighwayHash is "\0" * 32.
+The block size of ParallelHash is 8 bytes, and the window of BuzHash is 64 bytes.
+The following are shown as little-endian bytes (each integer of the reference code is in the reverse order).
+  Beamsplitter, Bebb4185, BuzHash, FastHash, GxHash, HalfSipHash, HighwayHash, MetroHash, Murmur,
+  SipHash, SpookyHash and SuperFastHash
+CityHash-128 is shown from the lower 64 bits, and FarmHash-128 is shown from the upper 64 bits.
+The entropy for HalfTimeHash is of std::mt19937_64 with the default seed.
+CityHash is v1.1, GxHash is 3.x, SpookyHash is V2, WYHash-64 is final version 3, and Bebb4185 is of the 512-bit state.
+(fp) means Fingerprint32/64/128 of FarmHash.
+Blender-384 and SHAvite3 follow the reference code, where it differs from the specification.
+Blender-384Spec and SpectralHash-160/192 follow the specification, where the reference code differs from it.
+MD6-*Spec is the output of the NIST SHA-3 API.
+Vortex uses 10 rounds and the integer multiplication (the default of the reference code).
 To calculate FSB hash, install `gmpy2` into the Python environment used by GEF.
 ```
 
@@ -6228,6 +6289,19 @@ The salt for BLAKE2s and BLAKE2b is blank.
 The key for KMAC128 and KMAC256 is blank.
 The key for SipHash is "\0" * 16.
 The key for HalfSipHash is "\0" * 8.
+The key for HighwayHash is "\0" * 32.
+The block size of ParallelHash is 8 bytes, and the window of BuzHash is 64 bytes.
+The following are shown as little-endian bytes (each integer of the reference code is in the reverse order).
+  Beamsplitter, Bebb4185, BuzHash, FastHash, GxHash, HalfSipHash, HighwayHash, MetroHash, Murmur,
+  SipHash, SpookyHash and SuperFastHash
+CityHash-128 is shown from the lower 64 bits, and FarmHash-128 is shown from the upper 64 bits.
+The entropy for HalfTimeHash is of std::mt19937_64 with the default seed.
+CityHash is v1.1, GxHash is 3.x, SpookyHash is V2, WYHash-64 is final version 3, and Bebb4185 is of the 512-bit state.
+(fp) means Fingerprint32/64/128 of FarmHash.
+Blender-384 and SHAvite3 follow the reference code, where it differs from the specification.
+Blender-384Spec and SpectralHash-160/192 follow the specification, where the reference code differs from it.
+MD6-*Spec is the output of the NIST SHA-3 API.
+Vortex uses 10 rounds and the integer multiplication (the default of the reference code).
 To calculate FSB hash, install `gmpy2` into the Python environment used by GEF.
 ```
 
@@ -6241,7 +6315,7 @@ Calculate hash from specified values.
 usage: hash value [-h] [--hex] [-f REGEX] [-l LENGTH_FILTER] [-s] [-n] [-q] VALUE
 
 positional arguments:
-  VALUE                 the string for hash calculation, whose escapes (e.g., `\x41`) are decoded. use --hex to keep `\`.
+  VALUE                 the string for hash calculation, whose escapes (e.g., `\x41`) are decoded. Use --hex to keep `\`.
 
 options:
   -h, --help            show this help message and exit
@@ -6269,6 +6343,19 @@ The salt for BLAKE2s and BLAKE2b is blank.
 The key for KMAC128 and KMAC256 is blank.
 The key for SipHash is "\0" * 16.
 The key for HalfSipHash is "\0" * 8.
+The key for HighwayHash is "\0" * 32.
+The block size of ParallelHash is 8 bytes, and the window of BuzHash is 64 bytes.
+The following are shown as little-endian bytes (each integer of the reference code is in the reverse order).
+  Beamsplitter, Bebb4185, BuzHash, FastHash, GxHash, HalfSipHash, HighwayHash, MetroHash, Murmur,
+  SipHash, SpookyHash and SuperFastHash
+CityHash-128 is shown from the lower 64 bits, and FarmHash-128 is shown from the upper 64 bits.
+The entropy for HalfTimeHash is of std::mt19937_64 with the default seed.
+CityHash is v1.1, GxHash is 3.x, SpookyHash is V2, WYHash-64 is final version 3, and Bebb4185 is of the 512-bit state.
+(fp) means Fingerprint32/64/128 of FarmHash.
+Blender-384 and SHAvite3 follow the reference code, where it differs from the specification.
+Blender-384Spec and SpectralHash-160/192 follow the specification, where the reference code differs from it.
+MD6-*Spec is the output of the NIST SHA-3 API.
+Vortex uses 10 rounds and the integer multiplication (the default of the reference code).
 To calculate FSB hash, install `gmpy2` into the Python environment used by GEF.
 ```
 
@@ -6908,6 +6995,7 @@ peek-pageframe -i -f 0 -t 0x800000000000            # read present pages of the 
 Reads the local host's /proc/PID/pagemap; qemu-user is not supported.
 Range flags: P=present, S=swapped, F=file/shared-anon, D=soft-dirty, E=exclusive, U=uffd-wp, G=guard-region.
 Unknown or unavailable flags are shown as '?' (or 'unknown' for a single address).
+Without CAP_SYS_ADMIN, a swapped page with uffd-wp cannot be told from an unpopulated one (Linux 5.19+).
 On Linux 3.11-4.1, bits 55-60 are decoded only when the entry identifies the format.
 ```
 
@@ -6943,16 +7031,21 @@ stack-recover -v                      # also show rejected candidates
 ```text
 The link register and each code pointer on the stack are candidates only if the instruction
 before it is a call. Among them, the most consistent chain is selected by scoring:
-  - the direct call target matches the function of the callee frame (strong).
+  - the direct call target matches the function of the callee frame, or jumps to it as a tail call (strong).
   - the direct call target is the nearest one before the callee, and no symbol tells their functions (near).
   - the call target is unknown (indirect call, PLT, thunk) (weak).
   - the direct call target differs, i.e., some frames may be missing (penalty).
   - a saved frame pointer links to the frame (bonus; x86, ARM, RISC-V, LoongArch, m68k, Nios II, ARC).
   - the frame is inside the callee frame (or an older one) according to its frame pointer (penalty),
-    or is not at the end of the callee frame (or inside an older one) according to its size (stronger penalty;
-    x86, m68k, MIPS, Alpha, OR1K, MicroBlaze, Nios II, ARC, RISC-V, PPC, SH4, and Xtensa by the register windows).
+    or is not at the end of the callee frame (or inside an older one) according to its size (stronger penalty).
   - the same function appears again across an unconfirmed link (penalty; stale sub-chain).
+If the frame pointer or the frame size tells where the caller of a frame is, and a candidate is there, no other is
+taken as its caller. The frame size is supported on x86, ARM, RISC-V, LoongArch, m68k, MIPS, Alpha, OR1K,
+MicroBlaze, Nios II, ARC, PPC, SH4, s390x, and Xtensa (by the register windows).
+The chain ends at the entry point of the program, and at the bottom of the stack of a thread, a goroutine (Go) or
+a coroutine (makecontext).
 The frame of a signal handler leads to the context interrupted by the signal (except SPARC64).
+To scan the stack of another task, specify its saved sp, since the frames near ADDRESS are taken as the newest.
 confidence=high:   the call target matches the callee, or a frame pointer links to it.
 confidence=medium: the call target is near or unknown, or the caller is confirmed by the next frame.
 confidence=low:    only the preceding call instruction supports it.
@@ -6982,11 +7075,11 @@ options:
   -A, --auto-width-increment
                         repeat the display while shifting the interpretation of the width.
   -Ab, --auto-increment-begin-width AUTO_INCREMENT_BEGIN_WIDTH
-                        auto increment begin width. (default: 16)
+                        auto increment begin width (implies -A). (default: 16)
   -Ae, --auto-increment-end-width AUTO_INCREMENT_END_WIDTH
-                        auto increment end width. (default: max(begin_width, min(len(data) // begin_width, 512)))
+                        auto increment end width (implies -A). (default: max(begin_width, min(len(data) // begin_width, 512)))
   -As, --auto-increment-step-width AUTO_INCREMENT_STEP_WIDTH
-                        auto increment step width. (default: 2)
+                        auto increment step width (implies -A). (default: 2)
 ```
 
 ### Examples
@@ -6998,6 +7091,12 @@ vdump -c r $rsp 0x1000                            # change color: gray -> red
 vdump -c r -n $rsp 0x1000                         # change color: gray -> red and negate
 vdump -A $rsp 0x1000                              # bruteforce the width
 vdump -A -Ab 0x100 -Ae 0x200 -As 0x10 $rsp 0x1000 # bruteforce the width (w=0x100; w<=0x200; w+=0x10)
+```
+
+### Notes
+
+```text
+A terminal that supports sixel is needed to show the image.
 ```
 
 # 04-a. Register - View
@@ -7106,9 +7205,9 @@ options:
 ### Notes
 
 ```text
-The Linux kernel with in-kernel PAC (CONFIG_ARM64_PTR_AUTH_KERNEL=y) switches only APIAKEY at the kernel entry
-and exit. So in the kernel, APIAKEY is the key of the kernel, and the other keys belong to the current user task.
-The keys of the user are in current->thread.keys_user.
+The keys of the current user task are in current->thread.keys_user.
+In the Linux kernel with in-kernel PAC (e.g., CONFIG_ARM64_PTR_AUTH_KERNEL=y), APIAKEY is the key of the kernel, and
+the other keys are of the user task whose keys were installed last on the CPU, which may not be the current one.
 ```
 
 ## `sse`
@@ -7255,24 +7354,17 @@ command:
 
 ```text
 Supports up to glibc 2.44.
-- 2.15+: GEF treats malloc_par.pagesize as absent (always None).
-- 2.15+: malloc_state.next_free is handled.
-- 2.23+: malloc_state.attached_threads is handled.
-- 2.24+: GEF treats malloc_par.max_total_mem as absent (always None).
 - 2.24+: MALLOC_ALIGNMENT changes for ppc32/mipsn32/riscv32 affect NFASTBINS and bin-size tables.
 - 2.26: tcache is introduced.
 - 2.26+: MALLOC_ALIGNMENT changes for x86_32 affect NFASTBINS and bin-size tables.
-- 2.27+: malloc_state layout handling changes (have_fastchunks/fastbins offsets).
 - 2.30: tcache_perthread_struct.counts element size changes 1->2 bytes.
 - 2.32: Safe-Linking (pointer mangling) for tcache/fastbins fd is supported.
-- 2.34+: GEF no longer uses the __malloc_hook-based strategy to locate main_arena.
-- 2.35: heap_info.pagesize is handled.
-- 2.35: malloc_par.{thp_pagesize,hp_pagesize,hp_flags} are handled.
 - 2.42: TCACHE_MAX_BINS 64->76 (+12 large bins, arch-dependent size ranges).
 - 2.42: tcache_perthread_struct.counts changes to num_slots.
 - 2.43: fastbins are removed.
 - 2.43: TCACHE_FILL_COUNT 7->16.
-- 2.44: malloc_par.tcache_unsorted_limit is removed.
+The glibc version of the host is assumed for a static binary. If it differs, specify the right one with
+`gef config libc.assume_version (2,39)`.
 
 Under qemu-user, multi-threaded mips/mipsn32/mips64/m68k targets may produce unreliable TLS/heap results
 because ExecAsm/ExecSyscall can fail after thread switches.
@@ -7579,7 +7671,7 @@ About the annotations:
     - sz : the size of the chunk including metadata.
     - 1/ : a position in the free-list.
     -  /2: parsed free-list length including corrupted chunks.
-           NOT the value of tcache_perthread_struct.count[idx], be careful!
+           NOT the value of tcache_perthread_struct.counts[idx] (2.42+: num_slots[idx]), be careful!
   - "largebins[idx=98,sz=0x1000-0x1200][8/8]"
     - idx: zero-based index, where the i-th idx means `bins[i*2 : (i+1)*2]`.
     - sz : the size range of the chunk including metadata.
@@ -7631,6 +7723,7 @@ The top chunk (-t) is displayed in muted blue.
 Corrupted chunks are displayed in red.
 
 Small chunks may disappear; narrow the range by LOCATION and -c.
+A terminal that supports sixel is needed to show the image; otherwise, use --save-as-png.
 ```
 
 ## `heap extract-heap-addr`
@@ -7663,6 +7756,7 @@ The protected fd is `(pos >> 12) ^ ptr`, where pos is the address of the fd itse
 VALUE is decoded on the assumption that pos and ptr are in the same 16 MiB-aligned area.
 Otherwise, the result is wrong even if it is mapped (e.g., a link across a 16 MiB boundary or between two heaps).
 If pos is known, `heap calc-protected-fd VALUE POS` gives ptr exactly.
+The last chunk of a list has `pos >> 12`, so `VALUE << 12` is its page. Both are shown without a process.
 ```
 
 ## `heap find-fake-fast`
@@ -7728,7 +7822,7 @@ About the annotations:
     - sz : the size of the chunk including metadata.
     - 1/ : a position in the free-list.
     -  /2: parsed free-list length including corrupted chunks.
-           NOT the value of tcache_perthread_struct.count[idx], be careful!
+           NOT the value of tcache_perthread_struct.counts[idx] (2.42+: num_slots[idx]), be careful!
   - "largebins[idx=98,sz=0x1000-0x1200][8/8]"
     - idx: zero-based index, where the i-th idx means `bins[i*2 : (i+1)*2]`.
     - sz : the size range of the chunk including metadata.
@@ -8360,9 +8454,9 @@ options:
 ### Examples
 
 ```gdb
-heap dump-image
-heap dump-image -a 1 -t
-heap dump-image -s -S 2
+uclibc-ng-dump-image
+uclibc-ng-dump-image -s -t
+uclibc-ng-dump-image -s -p -S 2
 ```
 
 ### Notes
@@ -8376,6 +8470,7 @@ The top chunk (-t) is displayed in muted blue.
 Corrupted chunks are displayed in red.
 
 Small chunks may disappear; narrow the range by LOCATION and -c.
+A terminal that supports sixel is needed to show the image; otherwise, use --save-as-png.
 ```
 
 ## `uclibc-ng-heap-dump`
@@ -8512,6 +8607,7 @@ options:
 ### Examples
 
 ```gdb
+uclibc-ng-snapshot-compare                                        # compare the current memory and the last snapshot
 uclibc-ng-snapshot-compare /path/to/snapshot1                     # compare the current memory and file1
 uclibc-ng-snapshot-compare /path/to/snapshot1 /path/to/snapshot2  # compare file1 and file2
 ```
@@ -8521,6 +8617,10 @@ uclibc-ng-snapshot-compare /path/to/snapshot1 /path/to/snapshot2  # compare file
 ```text
 Please specify the file obtained by the `uclibc-ng-snapshot` command.
 Usually, it is saved in /tmp/gef/uclibc-ng-heap-ss-...
+A file name without a directory is looked up there, so use ./NAME for the current directory.
+
+A line starting with `+` has a difference, and the different words are bold.
+The size of a chunk is magenta, the last line of a chunk is underlined, and in-use chunks are graphite.
 ```
 
 ## `uclibc-ng-top`
@@ -8583,13 +8683,13 @@ Display V8 (Chromium and d8) ubercage area.
 usage: cage [-h] [-f] [-v] [-vv] [-vvv] [-n] [LOCATION]
 
 positional arguments:
-  LOCATION              the address for filtering.
+  LOCATION              the address for filtering (implies -vv).
 
 options:
   -h, --help            show this help message and exit
   -f, --force-heuristic
                         use heuristic detection.
-  -v, --verbose         also show zero-filled maps.
+  -v, --verbose         also show zero-filled maps of 1 MiB or less (larger ones are always shown).
   -vv, --vverbose       also show maps with no permission (implies -v).
   -vvv, --vvverbose     show all maps (=~ vmmap, implies -vv).
   -n, --no-pager        do not use the pager.
@@ -8723,7 +8823,14 @@ options:
   -l, --load-v8-gdbinit
                         load gdbinit for V8 from the Internet.
   -L, --list-command    show newly added commands from V8 gdbinit.
-  --revision REVISION   V8 revision or tag for the external gdbinit. (default: main, or the last loaded one for -L)
+  --revision REVISION   V8 revision or tag for the external gdbinit (e.g., `14.2.231.1` for 14.2.231). (default: main, or the last loaded one for -L)
+```
+
+### Notes
+
+```text
+For Chromium: `v8 ADDRESS` needs `--no-sandbox` to bypass `seccomp`.
+Also, since it uses V8 commands internally, `_v8_internal_Print_Object` must be resolvable.
 ```
 
 ## `v8-dump-space`
@@ -8741,7 +8848,7 @@ positional arguments:
 options:
   -h, --help            show this help message and exit
   -m, --max-count MAX_COUNT
-                        max count for each space.
+                        max count for each space (0: unlimited).
   -n, --no-pager        do not use the pager.
   -v, --verbose         display also object details for string like objects (slow!).
   -vv, --vverbose       display also object details for all objects (very slow!).
@@ -8793,15 +8900,12 @@ chromium: partition-alloc    | +-ro_space-----+ |
 | ...            |           | | ...          | |
 | *map           |------------>| map          | |
 | *map           |------------>| map          | |
-| *map1          |------------>| map1         |<----+
-| *map           |------------>| map          | |   |
-| *map           |------------>| map          | |   |
-| ...            |           | | ...          | |   + cage_base
-+----------------+           | | ...          | |   |
-                             | +-old_space----+ |   |
-                             | | ...          | |   |
-                             | | +0x10: ofs   |-----+
-                             | | ...          | |
+| *meta map      |------------>| meta map     |<----+
+|                |           | |   +0x00: map |-----+ cage_base
+| *map           |------------>| map          | |
+| *map           |------------>| map          | |
+| ...            |           | | ...          | |
++----------------+           | | ...          | |
                              | +--------------+ |
                              | | ...          | |
                              | +--------------+ |
@@ -9153,7 +9257,9 @@ Simplified jemalloc (v3.x/v4.x) structure:
 
 * Objects cached in tcache are marked as used in the slab/run bitmap.
 * Full slabs/runs are also displayed (as `unlinked` on v5.x).
+* `sampled` (v5.x) is a small allocation in its own extent, which the heap profiler (prof:true) selected.
 * Debug types and symbols are not needed.
+* If the process has 2 or more jemalloc (v5.x), --arenas selects the one to dump.
 * v4.x shows the run range of a large allocation, as cache-oblivious addresses are randomized in its first page.
 * v3.x/v4.x huge allocations (outside arena chunks) and jemalloc v2.x or older are not supported.
 ```
@@ -9212,7 +9318,7 @@ Simplified libpas structure:
 * In the free bits mode, the free objects of the page of a local allocator are in current_word and bits[].
 
 * Debug symbols are not needed. Use -c if the cache of the thread is not found.
-* Walking all the caches and heaps, and the medium pages, needs the exported symbols of libpas,
+* Walking all the caches and heaps, and the medium and JIT pages, needs the exported symbols of libpas,
   which remain in .dynsym even if stripped.
 * Small and medium segregated pages are enumerated, but bitfit pages are not.
 * Supported versions are WebKitGTK 2.50 - 2.54 and main (not 2.38 - 2.48).
@@ -9410,6 +9516,8 @@ Simplified mozjemalloc structure:
   Firefox 134~: mNonFullRuns is a list of arena_run_t, and its head is used first.
 * Full runs are not linked from the bin.
 * The region in a run is picked randomly since Firefox 78, so the next region is not predictable.
+  In a content process, this is only for the arenas of ArrayBuffer and string buffers of JS, and the other arenas
+  use the first free region.
 
 * Full runs are also displayed as `full run`.
 * Debug symbols are not needed. Arenas without chunks or huge allocations are not displayed.
@@ -9448,10 +9556,10 @@ Supports mallocng (1.2.1~) and the legacy malloc (0.5.0~1.2.0, or 1.2.1~ built w
 Without the __malloc_context symbol, specify --malloc-context; x86 also has heuristic detection.
 By default, the unused mode lists only the groups on active[0..47]; individually mapped large allocations
 are not enumerated.
-Use find ADDRESS to inspect the innermost slot containing its start, user address, or another address inside it.
+find ADDRESS shows the innermost slot containing ADDRESS (the start, the user address, or any address inside).
 Find can also locate full groups and individually mapped large allocations.
 Without the mal symbol, specify --mal if mal is not found.
-Only free chunks on bins[64] of the legacy malloc are listed.
+Only free chunks on bins[0..63] of the legacy malloc are listed.
 
 Simplified musl mallocng structure:
 
@@ -9618,6 +9726,7 @@ Simplified obmalloc structure:
 
 * Debug symbols are not needed.
 * Isolated subinterpreters (3.12~) have their own obmalloc on the heap. Use --usedpools for them.
+* An `unlinked` pool of -v has free blocks, but is in no list (e.g., after a corrupted entry).
 * The free-threaded build (3.13~), PYTHONMALLOC=malloc, PYTHONMALLOC=mimalloc (3.13~) and --without-pymalloc
   do not use obmalloc.
 ```
@@ -9821,7 +9930,7 @@ Simplified Scudo structure (64-bit):
 +-------------------------------+
 
 * The blocks of each size class are carved from its region (64-bit), or from PossibleRegions (32-bit).
-* When Count reaches MaxCount, a half of Chunks are moved to the free list of the primary as a batch.
+* When Count reaches MaxCount, half of Chunks are moved to the free list of the primary as a batch.
   Before LLVM 16, the free list is a list of TransferBatch.
 * On 64-bit, a block in Chunks and Blocks is (block - RegionBeg) >> CompactPtrScale since LLVM 17,
   or since LLVM 13 with u32 CompactPtrT (e.g., AndroidConfig).
@@ -9893,7 +10002,8 @@ Simplified SFMalloc structure:
   so `free_blk_list` also has blocks that were never allocated.
 * `remote_list` holds blocks freed by other threads if the page block is `AGAINST_FALSE_SHARING`
   (the size is not a multiple of 0x40); its head is a block index in the page block.
-  Otherwise, blocks freed by other threads go to `free_blk_list` of the freeing thread.
+  Otherwise, blocks freed by other threads go to `free_blk_list` of the freeing thread, and they move to
+  `remote_list` when `free_blk_list` is full (as many as the blocks of a page block) or the thread exits.
 * `pb_cache` keeps up to two freed page blocks for each page count (larger than 0x8000 bytes).
 * A freed page block goes to `pb_cache` of the freeing thread first. If the owner of the superpage is
   another thread, it is linked to `remote_pb_list` when it is evicted or its way is full.
@@ -9919,7 +10029,7 @@ options:
   -l, --laden         dump laden (large or inactive slabs).
   -r, --remote        dump remote_alloc message queue.
   -n, --no-pager      do not use the pager.
-  -v, --verbose       display also empty freelists.
+  -v, --verbose       display also empty freelists and the entries omitted as `...`.
 ```
 
 ### Notes
@@ -9973,7 +10083,7 @@ options:
   -g, --global          dump global_pool queues.
   --global-only         dump only global_pool queues without inspecting TLS.
   -n, --no-pager        do not use the pager.
-  -v, --verbose         display also empty freelists.
+  -v, --verbose         display also empty freelists and the entries omitted as `...`.
 ```
 
 ### Notes
@@ -10007,10 +10117,13 @@ Simplified SSMalloc structure:
                                        +--------+  +--------+
 
 * `local_heap` is the per-thread entry point.
-* `lheap_t.free_head` is completely free chunks kept by the local heap.
+* `lheap_t.free_head` is a list of completely free dchunks kept by the local heap.
 * `lheap_t.foreground[size_cls]` points to the active `dchunk_t` for that size class.
 * `lheap_t.background[size_cls]` is a doubly linked list of non-full dchunks.
-* `dchunk_t.free_head` is locally freed objects.
+* `dchunk_t.free_head` is a list of locally freed objects.
+* An object freed by another thread is first kept in `lheap_t.block_bufs[]` of the freeing thread. It moves to
+  `dchunk_t.remote_free_head` (the upper 16 bits are the count) later, e.g., when another dchunk takes the buffer,
+  and the dchunk is linked to `lheap_t.need_gc[size_cls]` of its owner.
 * Allocation from a `dchunk_t` pops `free_head` first; if it is empty, allocation advances `free_mem`.
 ```
 
@@ -10424,12 +10537,13 @@ Simplified Zig heap structure:
 * Freed slots are recorded in the bitmap, not in a free list.
 
 * `--allocator` takes a concrete allocator, not a `mem.Allocator`.
+* With debug symbols, the allocators only in the heap may be missed. Use --force-heuristic to find them.
 * Slots never allocated are omitted.
 * Retained freed large entries are shown with --verbose; their data is not read because it may be unmapped.
 * --dump shows only the first 16 MiB of an object.
 * Fully freed buckets kept by retain_metadata are shown with --verbose in 0.11-0.13, but not in 0.14 or later.
 * --verbose also shows the requested sizes and the symbolized stack traces of the objects if they are kept.
-* ArenaAllocator, FixedBufferAllocator, page_allocator, and smp_allocator are unsupported.
+* ArenaAllocator, FixedBufferAllocator, page_allocator, smp_allocator, and SafeAllocator (0.17+) are unsupported.
 ```
 
 # 06-a. Qemu-system/KGDB Cooperation - Memory Map
@@ -16492,6 +16606,42 @@ command:
     list                list saved snapshots.
     diff                compare snapshots or a snapshot with current state.
     clear               delete saved snapshots.
+
+usage: kdiff save [-h] [-t {task,module,sysctl,irq,syscall,idt,gdt}] [-c COMMAND]
+
+options:
+  -h, --help            show this help message and exit
+  -t, --target {task,module,sysctl,irq,syscall,idt,gdt}
+                        target to snapshot; may be specified multiple times. (default: all, or none with -c)
+  -c, --command COMMAND
+                        additional GDB command to snapshot; may be specified multiple times.
+
+usage: kdiff list [-h] [-n]
+
+options:
+  -h, --help      show this help message and exit
+  -n, --no-pager  do not use the pager.
+
+usage: kdiff diff [-h] [-t {task,module,sysctl,irq,syscall,idt,gdt}] [-c COMMAND] [-n] [N ...]
+
+positional arguments:
+  N                     snapshot index.
+
+options:
+  -h, --help            show this help message and exit
+  -t, --target {task,module,sysctl,irq,syscall,idt,gdt}
+                        target to compare; may be specified multiple times. (default: saved targets, or none with -c)
+  -c, --command COMMAND
+                        additional GDB command to compare; may be specified multiple times.
+  -n, --no-pager        do not use the pager.
+
+usage: kdiff clear [-h] N|all [N|all ...]
+
+positional arguments:
+  N|all       snapshot index or all.
+
+options:
+  -h, --help  show this help message and exit
 ```
 
 ### Examples
@@ -16761,7 +16911,8 @@ cpp-mangle -t 'ns::Foo*'
 
 ```text
 Uses the Itanium C++ ABI (Linux GCC/Clang). NAME is written in the form printed by `cpp-demangle`.
-Typedefs and default template arguments are not expanded (e.g., write std::basic_string<...> instead of std::string).
+Typedefs and default template arguments are not expanded, except std::istream, std::ostream, std::iostream and
+std::string (Ss, that of the old ABI. Write std::__cxx11::basic_string<...> for the new one).
 Constructors and destructors are encoded as the complete object variants (C1/D1), and the others are also shown.
 `decltype(nullptr)` in template arguments is a type, and the nullptr value of GCC (LDnE) is also shown.
 A function named as its scope is a constructor unless the return type is written (e.g., `void fn2::fn2(int)`).
@@ -16772,10 +16923,13 @@ A name without the function is the local class if it appears before (e.g., `L` o
 so write `::L` for a global class of the same name.
 Template parameter references (T_), parameter packs and internal linkage are not recovered from the demangled form,
 so function templates and such symbols may differ from the compiler output.
+The 2nd and later local names of the same spelling are taken as the 1st (e.g., `_ZZ1fvE1x_0` as `_ZZ1fvE1x`),
+and a local name of `main` or a C function as that of a namespace (e.g., `_ZZ4mainE1x` as `_ZN4main1xE`).
 A function template needs its return type, also in a local name (e.g., `int lt<int>(int)::e` for `lt<int>(int)::e`).
 Lambdas, unnamed types and expressions in template arguments are unsupported.
 A local type of a function template is unsupported (e.g., `typeinfo for lt<int>(int)::Loc`).
 Thunks and construction vtables are unsupported, since their offsets are not in the demangled form.
+Names of a C++20 module are unsupported (e.g., `foo@mod(int)`), and `@mod` at the end is taken as a symbol version.
 ```
 
 ## `u2d`
@@ -16950,7 +17104,7 @@ Search for the cyclic de Bruijn pattern generated by `pattern create`.
 usage: pattern search [-h] [-c CHARSET] [-n PERIOD] [-w {1,2,4,8}] [-d] [PATTERN] [SIZE]
 
 positional arguments:
-  PATTERN               the pattern to offset search.
+  PATTERN               the value, address, or string to search for.
   SIZE                  the size of the pattern (up to 16 MiB), which comes first with --detect. (default: pattern.length * 64, up to the maximum)
 
 options:
@@ -17038,16 +17192,23 @@ Hint for sigreturn oriented programming.
 ### Syntax
 
 ```text
-usage: srop-hint [-h] [--abi {linux,linux-compat,qemu-user}] [{x86,x64,arm,aarch64,riscv32,riscv64,mips,mipsn32,mips64,ppc32,ppc64,s390x,loongarch64,sparc64,sh4,m68k,alpha,hppa}]
+usage: srop-hint [-h] [--abi {linux,linux-compat,qemu-user}] [{x86,x64,arm,aarch64,riscv32,riscv64,mips,mipsn32,mips64,ppc32,ppc64,s390x,loongarch64,sparc32,sparc64,sh4,m68k,alpha,hppa,or1k,microblaze,arc32,nios2}]
 
 positional arguments:
-  {x86,x64,arm,aarch64,riscv32,riscv64,mips,mipsn32,mips64,ppc32,ppc64,s390x,loongarch64,sparc64,sh4,m68k,alpha,hppa}
+  {x86,x64,arm,aarch64,riscv32,riscv64,mips,mipsn32,mips64,ppc32,ppc64,s390x,loongarch64,sparc32,sparc64,sh4,m68k,alpha,hppa,or1k,microblaze,arc32,nios2}
                         the target architecture.
 
 options:
   -h, --help            show this help message and exit
   --abi {linux,linux-compat,qemu-user}
                         the signal frame ABI for PPC64, SH4, m68k or PA-RISC32. (default: detect QEMU-user, else Linux)
+```
+
+### Notes
+
+```text
+The memory after the template also needs to be readable, otherwise sigreturn causes SIGSEGV
+(640 bytes for x86, and 4 KiB for x64, arm and aarch64 on QEMU-user), so do not put it at the end of a mapping.
 ```
 
 # 07-e. Misc - Calculation
@@ -17290,7 +17451,7 @@ options:
 
 ```text
 Attach GDB to the qemu-system process (e.g., `gdb -p PID`), not to the gdbstub of its guest.
-Without the debug information of QEMU, use --qemu-version for gdbserver, rr and core files.
+Without the debug information of QEMU, use --qemu-version if its version is not found (e.g., a core file).
 Each region is shown as `info mtree` of the monitor, with the host address of RAM and the ops of MMIO.
 ```
 
@@ -17585,7 +17746,7 @@ usage: gef reset-cache [-h] [--hard]
 
 options:
   -h, --help  show this help message and exit
-  --hard      also delete under /tmp/gef.
+  --hard      also delete the files under /tmp/gef.
 ```
 
 ### Notes
