@@ -122815,6 +122815,13 @@ class KernelLayout:
             return None
 
         base = self
+        # The no-NX .rodata start is the page of the banner, but the redzones of KASAN may push it out of the first page
+        # (e.g., LoongArch v7.2). It is only moved down, since .text of old ARM32 has a part of .rodata (e.g., v3.0).
+        if base.rwx and base.ro_base and base.text_base:
+            ro_base = lookup(("__start_rodata",), base.text_base + 1, base.ro_base)
+            if ro_base is not None:
+                ro_base &= get_pagesize_mask_high()
+                base = base.replace(text_end=ro_base, ro_base=ro_base)
         # The no-NX .rodata end is only a guess from the mapping
         if base.rwx and base.ro_base:
             ro_end = lookup(("__end_rodata", "_edata"), base.ro_base + 1, base.ro_end)
