@@ -137115,7 +137115,9 @@ class KernelText:
         stext, etext = Ksym.get_addr("_stext"), Ksym.get_addr("_etext")
         if stext is not None and start <= stext < end:
             start = stext
-        if etext is not None and start < etext <= end:
+        # .text may end in the page where .rodata starts, and the layout takes the whole page for .rodata (e.g., the fixup
+        # code of the exception table on RISC-V v5.4)
+        if etext is not None and start < etext < end + Kernel.slab_page_size():
             end = etext
         self.kernel_text_ranges = [(start, end)]
         if self.init_text:
@@ -143551,6 +143553,10 @@ class KernelTask:
                 # 0xffffa122c17dc000 U   109     chal    ... 0xffffa431002d4000 0x277c67d5e5854500
                 # 0xffffa122c17dd000 K   110     3       ... 0x0000000000000000 0x22a999743f180500 <-- here
                 if v == 0:
+                    # init_task never exits, so it always has its kstack. Without this, a register of a few user tasks in
+                    # thread_info is taken for it (e.g., the VFP register of `sleep 30` is 0x41f00000 with VMSPLIT_1G of ARM32).
+                    if task == self.init_task:
+                        break
                     continue
                 if (v & 0x1fff) != 0:
                     break
@@ -158958,9 +158964,10 @@ class KernelSearchCodePtrCommand(GenericCommand, BufferingOutput):
                 found = False
                 for rw_addr, rw_d in ProgressBar(rw_data, total=total, disable=args.quiet):
                     # The descriptors of PPC64 ELFv1 (.opd) may be in the data area (e.g., v5.4),
-                    # and their first words are the entries, not function pointers.
+                    # and their first words are the entries, not function pointers. A return address, the TOC and 0 may be
+                    # in a row on the stack of init_task too, but it is not the start of a function.
                     if self.toc is not None and self.klayout.text_base <= rw_d < self.klayout.text_end:
-                        if self.read_descriptor_entry(rw_addr) is not None:
+                        if self.read_descriptor_entry(rw_addr) is not None and Ksym.get_name(rw_d) is not None:
                             continue
                     backtrack_info = [(rw_addr, 0)]
                     found |= self.search(backtrack_info, rw_d, args.max_range, args.depth - 1)
