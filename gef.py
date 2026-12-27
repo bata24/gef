@@ -268944,8 +268944,6 @@ class PageTableArm32(PageTable):
         self.AFE = ((SCTLR >> 29) & 0x1) == 1 # codespell:ignore
         self.SCTLR_S = (SCTLR >> 8) & 0x1
         self.SCTLR_R = (SCTLR >> 9) & 0x1
-        self.WXN = ((SCTLR >> 19) & 0x1) == 1
-        self.UWXN = ((SCTLR >> 20) & 0x1) == 1
 
         # the MMU is disabled, so the tables (e.g., the reset value 0 of TTBR0) are not used
         HCR = get_register("$HCR")
@@ -268985,6 +268983,15 @@ class PageTableArm32(PageTable):
             self.quiet_info_add_out("{:s} is supported".format(Color.boldify("PXN")))
         else:
             self.quiet_info_add_out("PXN is unsupported")
+
+        # WXN and UWXN are from the Virtualization Extensions, which need LPAE (ID_MMFR0.VMSA>=5).
+        # They are reserved bits on the older CPUs (e.g., SCTLR[19] is 1 on ARM926, whose maps have no XN).
+        if ID_MMFR0 is not None and (ID_MMFR0 & 0xf) >= 5:
+            self.WXN = ((SCTLR >> 19) & 0x1) == 1
+            self.UWXN = ((SCTLR >> 20) & 0x1) == 1
+        else:
+            self.WXN = False
+            self.UWXN = False
 
         # PAN is from ARMv8.1 (ID_MMFR3.PAN), and the CPUs without ID_MMFR0 have no ID_MMFR3
         if ID_MMFR0 is not None:
